@@ -1,4 +1,5 @@
-pub type NoteError = Malformed | InvalidKey | WrongOrigin | MissingSignature | BadSignature | StaleCosignature | WrongCheckpoint | DuplicateSignature | Signing(KeyError)
+pub type NoteError = Malformed | InvalidKey | WrongOrigin | MissingSignature | BadSignature
+    | StaleCosignature | WrongCheckpoint | DuplicateSignature | Signing(KeyError)
 
 const LOG_ED25519: u8 = 1
 
@@ -42,7 +43,8 @@ fn valid_name(name: String) -> bool {
     let mut at: u64 = 0
     while let Some((scalar, next)) = string.next_scalar(name, at) {
         let code = char.to_u32(scalar)
-        if scalar == '+' || code < 32 || (code >= 127 && code <= 159) || std.char.is_whitespace(scalar) {
+        if scalar == '+' || code < 32 || (code >= 127 && code <= 159) || std.char.is_whitespace(
+            scalar) {
             return false
         }
         at = next
@@ -75,7 +77,8 @@ pub fn verifier_key(vkey: String) -> Result[VerifierKey, NoteError] {
     if std.hex.encode(list.slice(digest, 0, 4)) != id {
         return Error(InvalidKey)
     }
-    Ok(VerifierKey(name: string.from(name), id: list.word_be(digest, 0), kind: raw[0], public_key: clone(list.slice(raw, 1, 33))))
+    Ok(VerifierKey(name: string.from(name), id: list.word_be(digest, 0), kind: raw[0],
+        public_key: clone(list.slice(raw, 1, 33))))
 }
 
 pub fn same_public_key(a: VerifierKey, b: VerifierKey) -> bool {
@@ -117,7 +120,8 @@ pub fn parse_size(text: String) -> Option[u64] {
 
 /// Checks the three-line registry checkpoint format before signing.
 pub fn checkpoint_text(origin: String, size: u64, root: tlog.Hash) -> Result[String, NoteError] {
-    if list.len(string.as_bytes(origin)) > 255 || !valid_name(origin) || (size == 0 && root != tlog.empty_root()) {
+    if list.len(string.as_bytes(origin)) > 255 || !valid_name(origin) || (size == 0 && root !=
+        tlog.empty_root()) {
         return Error(Malformed)
     }
     let mut out = string.from(origin)
@@ -138,7 +142,8 @@ fn push_signature(mut out: String, signature: Signature) {
 }
 
 /// Fixes the signed checkpoint before any witness request can be constructed.
-pub fn sign(origin: String, size: u64, root: tlog.Hash, log_key: VerifierKey, key: Secret, random: Random) -> Result[SignedHead, NoteError] {
+pub fn sign(origin: String, size: u64, root: tlog.Hash, log_key: VerifierKey, key: Secret,
+    random: Random) -> Result[SignedHead, NoteError] {
     if log_key.kind != LOG_ED25519 {
         return Error(InvalidKey)
     }
@@ -159,10 +164,12 @@ pub fn sign(origin: String, size: u64, root: tlog.Hash, log_key: VerifierKey, ke
     push_signature(mut wire, signature)
     let mut signatures: List[Signature] = list.new()
     list.push(mut signatures, take signature)
-    Ok(SignedHead(size: size, root: root, text: take text, wire: take wire, signatures: take signatures))
+    Ok(SignedHead(size: size, root: root, text: take text, wire: take wire,
+        signatures: take signatures))
 }
 
-fn find_signature(signatures: List[Signature], key: VerifierKey) -> Option[View[Signature]] in signatures {
+fn find_signature(signatures: List[Signature], key: VerifierKey) -> Option[View[
+    Signature]] in signatures {
     for i in 0 .. list.len(signatures) {
         if signatures[i].id == key.id && signatures[i].name == key.name {
             return list.get(signatures, i)
@@ -262,14 +269,17 @@ pub fn verify(origin: String, key: VerifierKey, wire: String) -> Result[SignedHe
         let Some(sig) = find_signature(signatures, key) else {
             return Error(MissingSignature)
         }
-        if list.len(sig.body) != 68 || !ed25519.verify(key.public_key, string.as_bytes(text), list.slice(sig.body, 4, 68)) {
+        if list.len(sig.body) != 68 || !ed25519.verify(key.public_key, string.as_bytes(text),
+            list.slice(sig.body, 4, 68)) {
             return Error(BadSignature)
         }
     }
-    Ok(SignedHead(size: size, root: root, text: take text, wire: string.from(wire), signatures: take signatures))
+    Ok(SignedHead(size: size, root: root, text: take text, wire: string.from(wire),
+        signatures: take signatures))
 }
 
-fn verified_cosignature(head: SignedHead, key: VerifierKey, now: Option[u64], signatures: List[Signature]) -> Result[Cosignature, NoteError] {
+fn verified_cosignature(head: SignedHead, key: VerifierKey, now: Option[u64], signatures: List[
+    Signature]) -> Result[Cosignature, NoteError] {
     if key.kind != WITNESS_ED25519 {
         return Error(InvalidKey)
     }
@@ -288,27 +298,32 @@ fn verified_cosignature(head: SignedHead, key: VerifierKey, now: Option[u64], si
             string.push_u64(mut message, time)
             string.push(mut message, "\n")
             string.push(mut message, head.text)
-            if !ed25519.verify(key.public_key, string.as_bytes(message), list.slice(sig.body, 12, 76)) {
+            if !ed25519.verify(key.public_key, string.as_bytes(message), list.slice(sig.body, 12,
+                76)) {
                 return Error(BadSignature)
             }
-            return Ok(Cosignature(text: string.from(head.text), signature: clone(sig), timestamp: time))
+            return Ok(Cosignature(text: string.from(head.text), signature: clone(sig),
+                timestamp: time))
         }
     }
     Error(MissingSignature)
 }
 
 /// Verifies response signature lines against the pinned key and fixed head.
-pub fn verify_cosignatures(head: SignedHead, key: VerifierKey, now: u64, lines: String) -> Result[Cosignature, NoteError] {
+pub fn verify_cosignatures(head: SignedHead, key: VerifierKey, now: u64, lines: String) -> Result[
+    Cosignature, NoteError] {
     let signatures = parse_signatures(lines)?
     verified_cosignature(head, key, Some(now), signatures)
 }
 
 /// Verifies a pinned witness already attached to a parsed checkpoint.
-pub fn attached_cosignature(head: SignedHead, key: VerifierKey, now: u64) -> Result[Cosignature, NoteError] {
+pub fn attached_cosignature(head: SignedHead, key: VerifierKey, now: u64) -> Result[Cosignature,
+    NoteError] {
     verified_cosignature(head, key, Some(now), head.signatures)
 }
 
-pub fn historical_cosignature(head: SignedHead, key: VerifierKey) -> Result[Cosignature, NoteError] {
+pub fn historical_cosignature(head: SignedHead, key: VerifierKey) -> Result[Cosignature,
+    NoteError] {
     verified_cosignature(head, key, None, head.signatures)
 }
 
@@ -322,10 +337,12 @@ pub fn attach(head: SignedHead, cosignature: Cosignature) -> Result[SignedHead, 
     }
     let mut wire = string.from(head.wire)
     push_signature(mut wire, signature)
-    if list.len(head.signatures) == MAX_SIGNATURES || list.len(string.as_bytes(wire)) > MAX_NOTE_BYTES {
+    if list.len(head.signatures) == MAX_SIGNATURES || list.len(string.as_bytes(wire)) >
+        MAX_NOTE_BYTES {
         return Error(Malformed)
     }
     let mut signatures: List[Signature] = clone(head.signatures)
     list.push(mut signatures, clone(signature))
-    Ok(SignedHead(size: head.size, root: head.root, text: string.from(head.text), wire: take wire, signatures: take signatures))
+    Ok(SignedHead(size: head.size, root: head.root, text: string.from(head.text), wire: take wire,
+        signatures: take signatures))
 }

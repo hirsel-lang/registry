@@ -8,8 +8,10 @@ pub opaque type Lookup {
 
 pub fn lookup(n: Net, clock: Clock, tasks: Tasks) -> Result[Lookup, Refusal] {
     let mut rules: List[Rule] = list.new()
-    list.push(mut rules, Rule(dir: Connect, prefix: V4(0), bits: 0, ports: (1, 65535), reach: Public))
-    list.push(mut rules, Rule(dir: Connect, prefix: V6(0, 0), bits: 0, ports: (1, 65535), reach: Public))
+    list.push(mut rules, Rule(dir: Connect, prefix: V4(0), bits: 0, ports: (1, 65535),
+        reach: Public))
+    list.push(mut rules, Rule(dir: Connect, prefix: V6(0, 0), bits: 0, ports: (1, 65535),
+        reach: Public))
     list.push(mut rules, Tls(names: "*", ports: (1, 65535), trust: SystemPin))
     list.push(mut rules, Resolve(names: "*"))
     let Ok(public_net) = net.narrow(n, rules) else {
@@ -36,7 +38,8 @@ type OrgDocument {
 
 fn cached_org(rows: List[OrgDocument], api: String, tenant: String, now: u64) -> Option[String] {
     for row in rows {
-        if row.api == api && row.tenant == tenant && now >= row.fetched && now - row.fetched < ORG_TTL_NS {
+        if row.api == api && row.tenant == tenant && now >= row.fetched && now - row.fetched <
+            ORG_TTL_NS {
             return Some(clone(row.body))
         }
     }
@@ -53,7 +56,8 @@ fn remember_org(mut rows: List[OrgDocument], api: String, tenant: String, body: 
     if list.len(rows) == ORG_CACHE_SIZE {
         let _ = list.remove(mut rows, 0)
     }
-    list.push(mut rows, OrgDocument(api: clone(api), tenant: clone(tenant), body: clone(body), fetched: now))
+    list.push(mut rows, OrgDocument(api: clone(api), tenant: clone(tenant), body: clone(body),
+        fetched: now))
 }
 
 fn rate_limited(status: u16, exhausted: bool, retry_after: bool) -> bool {
@@ -62,20 +66,25 @@ fn rate_limited(status: u16, exhausted: bool, retry_after: bool) -> bool {
 
 fn request_headers(credential: Option[Secret]) -> List[std.http_client.Header] {
     let mut headers: List[std.http_client.Header] = list.new()
-    list.push(mut headers, std.http_client.Header(name: "User-Agent", value: Public(b"Hirsel-registry")))
+    list.push(mut headers, std.http_client.Header(name: "User-Agent", value: Public(
+        b"Hirsel-registry")))
     if let Some(token) = credential {
-        list.push(mut headers, std.http_client.Header(name: "Authorization", value: Protected(b"Bearer ", secret.share(token))))
+        list.push(mut headers, std.http_client.Header(name: "Authorization", value: Protected(
+            b"Bearer ", secret.share(token))))
     }
     take headers
 }
 
-fn fetch_document(client: Lookup, url: String, credential: Option[Secret], deadline_ns: u64) -> Result[String, Refusal] waits {
+fn fetch_document(client: Lookup, url: String, credential: Option[Secret], deadline_ns: u64) ->
+    Result[String, Refusal] waits {
     if !https_url(url) {
         return Error(EnrollmentRefused)
     }
     let mut body: Bytes = list.new()
-    let req = std.http_client.Fetch(method: "GET", url: clone(url), headers: request_headers(credential), body: list.new())
-    match std.http_client.fetch_all(std.http_client.handle(client.pool), req, mut body, deadline_ns) {
+    let req = std.http_client.Fetch(method: "GET", url: clone(url), headers: request_headers(
+        credential), body: list.new())
+    match std.http_client.fetch_all(std.http_client.handle(client.pool), req, mut body,
+        deadline_ns) {
         Ok(h) if std.http_client.status(h) == 200 => match string.from_utf8(take body) {
             Ok(take text) => Ok(take text),
             Error(_) => Error(EnrollmentRefused),
@@ -85,7 +94,8 @@ fn fetch_document(client: Lookup, url: String, credential: Option[Secret], deadl
             let mut retry_after = false
             for i in 0u64 .. std.http_client.field_count(h) {
                 let (name, value) = option.unwrap(std.http_client.field_at(h, i))
-                exhausted = exhausted || (std.http1.equal_ascii(name, b"x-ratelimit-remaining") && value == b"0")
+                exhausted = exhausted || (std.http1.equal_ascii(name, b"x-ratelimit-remaining") &&
+                    value == b"0")
                 retry_after = retry_after || std.http1.equal_ascii(name, b"retry-after")
             }
             if rate_limited(std.http_client.status(h), exhausted, retry_after) {
@@ -184,7 +194,8 @@ type OrgRecord {
 
 fn read_record(s: String, mut c: std.json.Cursor) -> Result[OrgRecord, std.json.Error] {
     let seed = OrgRecord(login: string.new(), id: 0, description: string.new(), seen: std.set.new())
-    std.json.record_of(s, mut c, take seed, fn(k: String, text: String, mut cursor: std.json.Cursor, mut rec: OrgRecord) -> Result[(), std.json.Error] {
+    std.json.record_of(s, mut c, take seed, fn(k: String, text: String, mut cursor: std.json.Cursor,
+        mut rec: OrgRecord) -> Result[(), std.json.Error] {
         if !std.set.insert(mut rec.seen, clone(k)) {
             return Error(Syntax(0))
         }
@@ -241,17 +252,20 @@ fn confirm_document(i: Intent, v: Verified, document: String) -> Result[Enrollme
         let Ok(rec) = std.json.decode(document, read_record) else {
             return Error(EnrollmentRefused)
         }
-        if rec.login != org.login || decimal(rec.id) != org.id || !endorsement(rec.description, digest(value)) {
+        if rec.login != org.login || decimal(rec.id) != org.id || !endorsement(rec.description,
+            digest(value)) {
             return Error(EnrollmentRefused)
         }
     }
     let mut evidence = cat("[", quoted(profile))
     field(mut evidence, quoted(url))
     field(mut evidence, value)
-    Ok(Enrollment(intent_digest: clone(v.intent_digest), signer: subject_wire(v.subject), evidence: cat(evidence, "]")))
+    Ok(Enrollment(intent_digest: clone(v.intent_digest), signer: subject_wire(v.subject),
+        evidence: cat(evidence, "]")))
 }
 
-pub fn fetch_enrollment(mut client: Lookup, i: Intent, v: Verified, deadline_ns: u64) -> Result[Enrollment, Refusal] waits {
+pub fn fetch_enrollment(mut client: Lookup, i: Intent, v: Verified, deadline_ns: u64) -> Result[
+    Enrollment, Refusal] waits {
     if digest(intent_wire(i)?) != v.intent_digest || !member(initial(i)?, v.subject) {
         return Error(EnrollmentRefused)
     }
@@ -260,7 +274,8 @@ pub fn fetch_enrollment(mut client: Lookup, i: Intent, v: Verified, deadline_ns:
         let Some(org) = view v.organization else {
             return Error(EnrollmentRefused)
         }
-        if let Some(body) = cached_org(client.orgs, org.org_api, tenant, host.mono_ns(client.clock)) {
+        if let Some(body) = cached_org(client.orgs, org.org_api, tenant, host.mono_ns(
+            client.clock)) {
             return confirm_document(i, v, body)
         }
         let body = fetch_document(client, url, org.org_credential, deadline_ns)?
@@ -302,7 +317,8 @@ fn check_head(i: Intent, head: Option[StatusHead]) -> Result[(), Refusal] {
 
 // Call against the origin's current scope state at the sequencer's chosen parent.
 // next_authority takes effect only when its bind or rebind commits.
-pub fn authorize(origin: String, i: Intent, state: ScopeState, v: Verified, enrollment: Option[Enrollment], head: Option[StatusHead], now: u64) -> Result[Admission, Refusal] {
+pub fn authorize(origin: String, i: Intent, state: ScopeState, v: Verified, enrollment: Option[
+    Enrollment], head: Option[StatusHead], now: u64) -> Result[Admission, Refusal] {
     let wire = intent_wire(i)?
     if origin != i.origin || digest(wire) != v.intent_digest {
         return Error(Unauthorized)
@@ -321,7 +337,8 @@ pub fn authorize(origin: String, i: Intent, state: ScopeState, v: Verified, enro
             let Some(doc) = view enrollment else {
                 return Error(EnrollmentRefused)
             }
-            if doc.intent_digest != v.intent_digest || doc.signer != subject_wire(v.subject) || !member(set, v.subject) {
+            if doc.intent_digest != v.intent_digest || doc.signer != subject_wire(v.subject) ||
+                !member(set, v.subject) {
                 return Error(EnrollmentRefused)
             }
             evidence = Some(clone(doc.evidence))
@@ -333,7 +350,8 @@ pub fn authorize(origin: String, i: Intent, state: ScopeState, v: Verified, enro
             if subject_set(set)? != subject_set(a.subjects)? {
                 return Error(EnrollmentRefused)
             }
-            next = Some(Authority(scope: clone(a.scope), generation: 1, subjects: clone(a.subjects)))
+            next = Some(Authority(scope: clone(a.scope), generation: 1, subjects: clone(
+                a.subjects)))
         },
         Committed(a) => {
             check_authority(a, i, v)?
@@ -345,7 +363,8 @@ pub fn authorize(origin: String, i: Intent, state: ScopeState, v: Verified, enro
                     if a.generation == 18446744073709551615u64 {
                         return Error(StaleGeneration)
                     }
-                    next = Some(Authority(scope: clone(a.scope), generation: a.generation + 1, subjects: clone(set)))
+                    next = Some(Authority(scope: clone(a.scope), generation: a.generation + 1,
+                        subjects: clone(set)))
                 },
                 Publish(p) => {
                     if let Some(_) = p.enrollment {
@@ -358,13 +377,16 @@ pub fn authorize(origin: String, i: Intent, state: ScopeState, v: Verified, enro
         },
     }
     let status_authority = match i.action {
-        ChangeStatus(_, _, _) => Some(StatusAuthority(principal: Scope(i.generation, subject_wire(v.subject)), intent_digest: clone(v.intent_digest), auth: auth_row(v))),
+        ChangeStatus(_, _, _) => Some(StatusAuthority(principal: Scope(i.generation, subject_wire(
+            v.subject)), intent_digest: clone(v.intent_digest), auth: auth_row(v))),
         _ => None,
     }
-    Ok(Admission(status_authority: take status_authority, intent: take wire, auth: auth_row(v), enrollment_evidence: take evidence, next_authority: take next))
+    Ok(Admission(status_authority: take status_authority, intent: take wire, auth: auth_row(v),
+        enrollment_evidence: take evidence, next_authority: take next))
 }
 
-pub fn authorize_legal(origin: String, i: Intent, legal_key: Bytes, signature: Bytes, head: StatusHead) -> Result[Admission, Refusal] {
+pub fn authorize_legal(origin: String, i: Intent, legal_key: Bytes, signature: Bytes,
+    head: StatusHead) -> Result[Admission, Refusal] {
     if i.origin != origin || i.generation != 0 {
         return Error(Unauthorized)
     }
@@ -373,5 +395,7 @@ pub fn authorize_legal(origin: String, i: Intent, legal_key: Bytes, signature: B
     }
     check_head(i, Some(clone(head)))?
     let v = verify_key(i, legal_key, signature)?
-    Ok(Admission(status_authority: Some(StatusAuthority(principal: Legal(clone(legal_key)), intent_digest: clone(v.intent_digest), auth: auth_row(v))), intent: intent_wire(i)?, auth: auth_row(v), enrollment_evidence: None, next_authority: None))
+    Ok(Admission(status_authority: Some(StatusAuthority(principal: Legal(clone(legal_key)),
+        intent_digest: clone(v.intent_digest), auth: auth_row(v))), intent: intent_wire(i)?,
+        auth: auth_row(v), enrollment_evidence: None, next_authority: None))
 }

@@ -18,10 +18,12 @@ fn trust(cfg: Settings) -> Result[directory_log.Trust, String] {
     let Some(host) = std.string.strip_prefix(cfg.origin, "https://") else {
         return Error("expected HTTPS registry origin")
     }
-    if uri.host == None || uri.userinfo != None || uri.query != None || uri.fragment != None || uri.path.start != uri.path.end {
+    if uri.host == None || uri.userinfo != None || uri.query != None || uri.fragment != None ||
+        uri.path.start != uri.path.end {
         return Error("expected a registry origin")
     }
-    if !(cfg.mode == "preview" && list.len(cfg.witness_keys) == 0) && !(cfg.mode == "witnessed" && list.len(cfg.witness_keys) == 2) {
+    if !(cfg.mode == "preview" && list.len(cfg.witness_keys) == 0) && !(cfg.mode == "witnessed" &&
+        list.len(cfg.witness_keys) == 2) {
         return Error("invalid witness mode")
     }
     let Ok(release) = tlog.note.verifier_key(cfg.release_key) else {
@@ -37,15 +39,19 @@ fn trust(cfg: Settings) -> Result[directory_log.Trust, String] {
         }
         list.push(mut witnesses, take key)
     }
-    Ok(directory_log.Trust(origin: string.from(host), release_key: take release, status_key: take status, witnesses: take witnesses))
+    Ok(directory_log.Trust(origin: string.from(host), release_key: take release,
+        status_key: take status, witnesses: take witnesses))
 }
 
-fn fetch(cl: std.http_client.Client, origin: String, key: String, limit: u64, clock: Clock) -> Result[Bytes, String] waits {
+fn fetch(cl: std.http_client.Client, origin: String, key: String, limit: u64, clock: Clock) ->
+    Result[Bytes, String] waits {
     let mut url = string.from(origin)
     string.push(mut url, "/")
     string.push(mut url, key)
-    let req = std.http_client.Fetch(method: "GET", url: take url, headers: list.new(), body: list.new())
-    let Ok(response) = std.http_client.fetch(cl, req, std.clock.deadline_after_ms(host.mono_ns(clock), 30000)) else {
+    let req = std.http_client.Fetch(method: "GET", url: take url, headers: list.new(),
+        body: list.new())
+    let Ok(response) = std.http_client.fetch(cl, req, std.clock.deadline_after_ms(host.mono_ns(
+        clock), 30000)) else {
         return Error("registry read unavailable")
     }
     let mut r = take response
@@ -69,7 +75,8 @@ fn fetch(cl: std.http_client.Client, origin: String, key: String, limit: u64, cl
     }
 }
 
-pub fn frame(cl: std.http_client.Client, origin: String, root: String, clock: Clock) -> Result[Bytes, String] waits {
+pub fn frame(cl: std.http_client.Client, origin: String, root: String, clock: Clock) -> Result[
+    Bytes, String] waits {
     let mut key = string.from("c/")
     string.push(mut key, root)
     string.push(mut key, ".zst")
@@ -88,10 +95,13 @@ pub fn public_origin(config: Dir) -> Result[String, String] waits {
     Ok(clone(cfg.origin))
 }
 
-pub fn refresh(mut db: store.Db, tables: directory.Tables, mut history: directory_log.History, pins: directory_log.Trust, now: u64, get: scoped fn(String, u64) -> Result[Bytes, String] waits) -> Result[(), String] waits {
+pub fn refresh(mut db: store.Db, tables: directory.Tables, mut history: directory_log.History,
+    pins: directory_log.Trust, now: u64, get: scoped fn(String, u64) -> Result[Bytes,
+    String] waits) -> Result[(), String] waits {
     directory_log.advance(mut history, pins, Status, now, get)?
     directory_log.advance(mut history, pins, Release, now, get)?
-    match directory.replay(mut db, tables, history, scoped fn(digest: String, limit: u64) -> Result[Bytes, String] waits {
+    match directory.replay(mut db, tables, history, scoped fn(digest: String, limit: u64) -> Result[
+        Bytes, String] waits {
         let mut key = string.from("e/")
         string.push(mut key, digest)
         get(key, limit)
@@ -102,7 +112,8 @@ pub fn refresh(mut db: store.Db, tables: directory.Tables, mut history: director
     }
 }
 
-pub fn compiler_source(c: Compiler, content: Bytes, path: String, limit: u64) -> Result[String, String] waits {
+pub fn compiler_source(c: Compiler, content: Bytes, path: String, limit: u64) -> Result[String,
+    String] waits {
     match compiler.read_source(c, content, path, limit) {
         Ok(text) => Ok(take text),
         Error(InvalidPath) => Error("invalid source path"),
@@ -125,7 +136,8 @@ type ListenerJob: send {
 }
 
 fn serve_mcp(take job: ListenerJob) -> Result[(), std.http.ServeError] waits {
-    let ListenerJob(site: take site, ctx: take ctx, clock, tasks, random, origins: take origins) = take job
+    let ListenerJob(site: take site, ctx: take ctx, clock, tasks, random, origins: take origins) =
+        take job
     mcp_hub.serve(take site, ctx.requests, clock, tasks, random, origins, None)
 }
 
@@ -134,7 +146,8 @@ fn serve_json(take job: ListenerJob) -> Result[(), std.http.ServeError] waits {
     directory_http.serve(take site, ctx.requests, clock, tasks, None)
 }
 
-pub fn main(c: Compiler, n: Net, clock: Clock, tasks: Tasks, random: Random, config: Dir, projection: Dir, err: Stderr) -> Result[(), Exit] waits {
+pub fn main(c: Compiler, n: Net, clock: Clock, tasks: Tasks, random: Random, config: Dir,
+    projection: Dir, err: Stderr) -> Result[(), Exit] waits {
     let down = Exit(status: 1)
     let invalid = Exit(status: 2)
     let Ok(raw) = std.file.read_string_bounded(config, "discovery.json", 65536) else {
@@ -148,7 +161,8 @@ pub fn main(c: Compiler, n: Net, clock: Clock, tasks: Tasks, random: Random, con
         return Error(invalid)
     }
     if cfg.mode == "preview" {
-        let _ = stderr.write(err, "registry discovery: single-operator signed-log wipeable preview (quorum 0), unwitnessed\n")
+        let _ = stderr.write(err,
+            "registry discovery: single-operator signed-log wipeable preview (quorum 0), unwitnessed\n")
     }
     let mut limits = std.http_client.limits(pending.MAX_COMPRESSED_FRAME)
     limits.redirects = Return
@@ -170,18 +184,23 @@ pub fn main(c: Compiler, n: Net, clock: Clock, tasks: Tasks, random: Random, con
     let Ok((mcp_site, _)) = host.listen(n, Addr(ip: V4(2130706433), port: cfg.mcp_port), 32) else {
         return Error(down)
     }
-    let Ok((json_site, _)) = host.listen(n, Addr(ip: V4(2130706433), port: cfg.json_port), 32) else {
+    let Ok((json_site, _)) = host.listen(n, Addr(ip: V4(2130706433), port: cfg.json_port),
+        32) else {
         return Error(down)
     }
     let (to, from): (Sender[mcp_hub.Call], Receiver[mcp_hub.Call]) = channel.new(32)
-    let mcp_job = task.spawn(tasks, bytes 1073741824, ListenerJob(site: take mcp_site, ctx: mcp_hub.Ctx(requests: channel.sender(to)), clock, tasks, random, origins: clone(cfg.allowed_origins)), serve_mcp)
-    let json_job = task.spawn(tasks, bytes 1073741824, ListenerJob(site: take json_site, ctx: mcp_hub.Ctx(requests: take to), clock, tasks, random, origins: list.new()), serve_json)
+    let mcp_job = task.spawn(tasks, bytes 1073741824, ListenerJob(site: take mcp_site,
+        ctx: mcp_hub.Ctx(requests: channel.sender(to)), clock, tasks, random, origins: clone(
+        cfg.allowed_origins)), serve_mcp)
+    let json_job = task.spawn(tasks, bytes 1073741824, ListenerJob(site: take json_site,
+        ctx: mcp_hub.Ctx(requests: take to), clock, tasks, random, origins: list.new()), serve_json)
     let mut history = directory_log.empty()
     let mut ready = false
     let mut next = 0u64
     loop {
         if host.mono_ns(clock) >= next {
-            match refresh(mut db, tables, mut history, pins, host.wall_ms(clock) / 1000, scoped fn(key: String, limit: u64) -> Result[Bytes, String] waits {
+            match refresh(mut db, tables, mut history, pins, host.wall_ms(clock) / 1000, scoped fn(
+                key: String, limit: u64) -> Result[Bytes, String] waits {
                 fetch(std.http_client.handle(pool), cfg.origin, key, limit, clock)
             }) {
                 Ok(()) => {
@@ -197,9 +216,11 @@ pub fn main(c: Compiler, n: Net, clock: Clock, tasks: Tasks, random: Random, con
         match channel.receive_until(from, At(clock, next)) {
             Ok(msg) => {
                 let value = if ready {
-                    mcp_hub.answer(reader, store.snapshot(db), tables, msg.name, msg.arguments, scoped fn(root: String) -> Result[Bytes, String] waits {
+                    mcp_hub.answer(reader, store.snapshot(db), tables, msg.name, msg.arguments,
+                        scoped fn(root: String) -> Result[Bytes, String] waits {
                         frame(std.http_client.handle(pool), cfg.origin, root, clock)
-                    }, scoped fn(content: Bytes, path: String, limit: u64) -> Result[String, String] waits {
+                    }, scoped fn(content: Bytes, path: String, limit: u64) -> Result[String,
+                        String] waits {
                         compiler_source(c, content, path, limit)
                     })
                 } else {

@@ -19,7 +19,9 @@ pub const CC_CHECKPOINT: String = "public, max-age=5, must-revalidate"
 
 pub const CC_NO_STORE: String = "no-store"
 
-pub type Target: send = Checkpoint(checkpoint.LogKind) | HistoricalHead(checkpoint.LogKind, u64) | HashTile(checkpoint.LogKind, u32, u64, u64) | EntryBundle(checkpoint.LogKind, u64, u64) | Frame(String) | Evidence(String) | VersionHint(String) | PrivateDenied | NotFound
+pub type Target: send = Checkpoint(checkpoint.LogKind) | HistoricalHead(checkpoint.LogKind, u64)
+    | HashTile(checkpoint.LogKind, u32, u64, u64) | EntryBundle(checkpoint.LogKind, u64, u64)
+    | Frame(String) | Evidence(String) | VersionHint(String) | PrivateDenied | NotFound
 
 pub type StaticResponse: send {
     status: u16,
@@ -85,7 +87,8 @@ fn parse_tile_suffix(kind: checkpoint.LogKind, rel: String) -> Target {
     let Some(after_tile) = std.string.strip_prefix(rel, "tile/") else {
         return NotFound
     }
-    let (tile_kind, rest): (tlog.tiles.Kind, View[String]) = match std.string.strip_prefix(after_tile, "entries/") {
+    let (tile_kind, rest): (tlog.tiles.Kind, View[String]) = match std.string.strip_prefix(
+        after_tile, "entries/") {
         Some(r) => (Entries, r),
         None => {
             let Some((lvl_str, r)) = std.string.split_once(after_tile, "/") else {
@@ -147,11 +150,14 @@ fn parse_log_subpath(kind: checkpoint.LogKind, rest: String) -> Target {
 }
 
 fn valid_hint_name(name: String) -> bool {
-    if name == "" || string.byte_len(name) > 255 || std.string.starts_with(name, "/") || std.string.ends_with(name, "/") || std.string.find(name, 0, "..") != None || std.string.find(name, 0, "//") != None {
+    if name == "" || string.byte_len(name) > 255 || std.string.starts_with(name, "/") ||
+        std.string.ends_with(name, "/") || std.string.find(name, 0, "..") != None ||
+        std.string.find(name, 0, "//") != None {
         return false
     }
     for b in string.as_bytes(name) {
-        let ok = (b >= b'a' && b <= b'z') || int.is_ascii_digit(b) || b == b'.' || b == b'-' || b == b'_' || b == b'/'
+        let ok = (b >= b'a' && b <= b'z') || int.is_ascii_digit(b) || b == b'.' || b == b'-' || b ==
+            b'_' || b == b'/'
         if !ok {
             return false
         }
@@ -164,10 +170,12 @@ pub fn parse_path(raw_path: String) -> Target {
     let Some(trimmed) = std.string.strip_prefix(raw_path, "/") else {
         return NotFound
     }
-    if trimmed == "" || std.string.find(trimmed, 0, "?") != None || std.string.find(trimmed, 0, "#") != None || std.string.find(trimmed, 0, "..") != None {
+    if trimmed == "" || std.string.find(trimmed, 0, "?") != None || std.string.find(trimmed, 0,
+        "#") != None || std.string.find(trimmed, 0, "..") != None {
         return NotFound
     }
-    if trimmed == "s" || std.string.starts_with(trimmed, "s/") || trimmed == "l" || std.string.starts_with(trimmed, "l/") {
+    if trimmed == "s" || std.string.starts_with(trimmed, "s/") || trimmed == "l" ||
+        std.string.starts_with(trimmed, "l/") {
         return PrivateDenied
     }
     if let Some(rest) = std.string.strip_prefix(trimmed, "log/") {
@@ -205,11 +213,13 @@ fn takedown_response(reason: String, message: String) -> StaticResponse {
     string.push(mut out, ",")
     string.push(mut out, pending.quoted(message))
     string.push(mut out, "]")
-    StaticResponse(status: 410, content_type: string.from(CT_JSON), cache_control: string.from(CC_NO_STORE), etag: None, body: string.into_bytes(take out))
+    StaticResponse(status: 410, content_type: string.from(CT_JSON), cache_control: string.from(
+        CC_NO_STORE), etag: None, body: string.into_bytes(take out))
 }
 
 fn empty_status(status: u16) -> StaticResponse {
-    StaticResponse(status: status, content_type: string.from(CT_CHECKPOINT), cache_control: string.from(CC_NO_STORE), etag: None, body: list.new())
+    StaticResponse(status: status, content_type: string.from(CT_CHECKPOINT),
+        cache_control: string.from(CC_NO_STORE), etag: None, body: list.new())
 }
 
 fn etag_option(tag: std.object.ETag) -> Option[String] {
@@ -233,21 +243,28 @@ fn storage_error_status(e: std.object.Error) -> StaticResponse {
 }
 
 /// Serves one static origin GET against the bucket and committed status log.
-pub fn serve_get(mut seq: commit.Sequencer, mut client: std.object.Client, path: String, deadline_ns: u64) -> StaticResponse waits {
+pub fn serve_get(mut seq: commit.Sequencer, mut client: std.object.Client, path: String,
+    deadline_ns: u64) -> StaticResponse waits {
     match parse_path(path) {
         PrivateDenied => empty_status(403),
         NotFound => empty_status(404),
         Checkpoint(kind) => {
             let key = checkpoint.checkpoint_key(kind)
-            match checkpoint.fetch_object(mut client, key, 4096, tlog.note.MAX_NOTE_BYTES, deadline_ns) {
-                Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(CT_CHECKPOINT), cache_control: string.from(CC_CHECKPOINT), etag: etag_option(meta.etag), body: take body),
+            match checkpoint.fetch_object(mut client, key, 4096, tlog.note.MAX_NOTE_BYTES,
+                deadline_ns) {
+                Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(
+                    CT_CHECKPOINT), cache_control: string.from(CC_CHECKPOINT), etag: etag_option(
+                    meta.etag), body: take body),
                 Error(e) => storage_error_status(e),
             }
         },
         HistoricalHead(kind, size) => {
             let key = checkpoint.head_key(kind, size)
-            match checkpoint.fetch_object(mut client, key, 4096, tlog.note.MAX_NOTE_BYTES, deadline_ns) {
-                Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(CT_CHECKPOINT), cache_control: string.from(CC_IMMUTABLE), etag: etag_option(meta.etag), body: take body),
+            match checkpoint.fetch_object(mut client, key, 4096, tlog.note.MAX_NOTE_BYTES,
+                deadline_ns) {
+                Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(
+                    CT_CHECKPOINT), cache_control: string.from(CC_IMMUTABLE), etag: etag_option(
+                    meta.etag), body: take body),
                 Error(e) => storage_error_status(e),
             }
         },
@@ -255,7 +272,9 @@ pub fn serve_get(mut seq: commit.Sequencer, mut client: std.object.Client, path:
             let rel = option.unwrap(tlog.tiles.path(Hashes(level), index, width))
             let key = checkpoint.tile_key(kind, rel)
             match checkpoint.fetch_object(mut client, key, 8192, 8192, deadline_ns) {
-                Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(CT_TILE), cache_control: string.from(CC_IMMUTABLE), etag: etag_option(meta.etag), body: take body),
+                Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(
+                    CT_TILE), cache_control: string.from(CC_IMMUTABLE), etag: etag_option(
+                    meta.etag), body: take body),
                 Error(NotFound) if width < 256 => {
                     let full_rel = option.unwrap(tlog.tiles.path(Hashes(level), index, 256))
                     let full_key = checkpoint.tile_key(kind, full_rel)
@@ -265,7 +284,9 @@ pub fn serve_get(mut seq: commit.Sequencer, mut client: std.object.Client, path:
                             if list.len(full_body) < need {
                                 return empty_status(502)
                             }
-                            StaticResponse(status: 200, content_type: string.from(CT_TILE), cache_control: string.from(CC_IMMUTABLE), etag: etag_option(meta.etag), body: clone(list.slice(full_body, 0, need)))
+                            StaticResponse(status: 200, content_type: string.from(CT_TILE),
+                                cache_control: string.from(CC_IMMUTABLE), etag: etag_option(
+                                meta.etag), body: clone(list.slice(full_body, 0, need)))
                         },
                         Error(e) => storage_error_status(e),
                     }
@@ -277,16 +298,22 @@ pub fn serve_get(mut seq: commit.Sequencer, mut client: std.object.Client, path:
             let rel = option.unwrap(tlog.tiles.path(Entries, index, width))
             let key = checkpoint.tile_key(kind, rel)
             match checkpoint.fetch_object(mut client, key, 65536, 16777728, deadline_ns) {
-                Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(CT_TILE), cache_control: string.from(CC_IMMUTABLE), etag: etag_option(meta.etag), body: take body),
+                Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(
+                    CT_TILE), cache_control: string.from(CC_IMMUTABLE), etag: etag_option(
+                    meta.etag), body: take body),
                 Error(NotFound) if width < 256 => {
                     let full_rel = option.unwrap(tlog.tiles.path(Entries, index, 256))
                     let full_key = checkpoint.tile_key(kind, full_rel)
-                    match checkpoint.fetch_object(mut client, full_key, 65536, 16777728, deadline_ns) {
+                    match checkpoint.fetch_object(mut client, full_key, 65536, 16777728,
+                        deadline_ns) {
                         Ok((meta, full_body)) => {
-                            let Some(prefix_len) = pending.entry_bundle_prefix_len(full_body, width) else {
+                            let Some(prefix_len) = pending.entry_bundle_prefix_len(full_body,
+                                width) else {
                                 return empty_status(502)
                             }
-                            StaticResponse(status: 200, content_type: string.from(CT_TILE), cache_control: string.from(CC_IMMUTABLE), etag: etag_option(meta.etag), body: clone(list.slice(full_body, 0, prefix_len)))
+                            StaticResponse(status: 200, content_type: string.from(CT_TILE),
+                                cache_control: string.from(CC_IMMUTABLE), etag: etag_option(
+                                meta.etag), body: clone(list.slice(full_body, 0, prefix_len)))
                         },
                         Error(e) => storage_error_status(e),
                     }
@@ -304,7 +331,8 @@ pub fn serve_get(mut seq: commit.Sequencer, mut client: std.object.Client, path:
             let mut key = string.from("c/")
             string.push(mut key, root)
             string.push(mut key, ".zst")
-            match checkpoint.fetch_object(mut client, key, 65536, pending.MAX_COMPRESSED_FRAME, deadline_ns) {
+            match checkpoint.fetch_object(mut client, key, 65536, pending.MAX_COMPRESSED_FRAME,
+                deadline_ns) {
                 Ok((meta, take body)) => {
                     if list.len(body) == 0 {
                         if let Ok(_) = commit.sync_status(mut seq, mut client, deadline_ns) {
@@ -312,9 +340,12 @@ pub fn serve_get(mut seq: commit.Sequencer, mut client: std.object.Client, path:
                                 return takedown_response(reason, message)
                             }
                         }
-                        return takedown_response(string.from("removed"), string.from("content removed"))
+                        return takedown_response(string.from("removed"), string.from(
+                            "content removed"))
                     }
-                    StaticResponse(status: 200, content_type: string.from(CT_FRAME), cache_control: string.from("public, max-age=0, must-revalidate"), etag: etag_option(meta.etag), body: take body)
+                    StaticResponse(status: 200, content_type: string.from(CT_FRAME),
+                        cache_control: string.from("public, max-age=0, must-revalidate"),
+                        etag: etag_option(meta.etag), body: take body)
                 },
                 Error(e) => storage_error_status(e),
             }
@@ -323,7 +354,9 @@ pub fn serve_get(mut seq: commit.Sequencer, mut client: std.object.Client, path:
             let mut key = string.from("e/")
             string.push(mut key, digest)
             match checkpoint.fetch_object(mut client, key, 65536, 67108864, deadline_ns) {
-                Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(CT_EVIDENCE), cache_control: string.from(CC_IMMUTABLE), etag: etag_option(meta.etag), body: take body),
+                Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(
+                    CT_EVIDENCE), cache_control: string.from(CC_IMMUTABLE), etag: etag_option(
+                    meta.etag), body: take body),
                 Error(e) => storage_error_status(e),
             }
         },
@@ -331,7 +364,9 @@ pub fn serve_get(mut seq: commit.Sequencer, mut client: std.object.Client, path:
             let mut key = string.from("versions/")
             string.push(mut key, name)
             match checkpoint.fetch_object(mut client, key, 16384, 16777216, deadline_ns) {
-                Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(CT_JSON), cache_control: string.from(CC_CHECKPOINT), etag: etag_option(meta.etag), body: take body),
+                Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(
+                    CT_JSON), cache_control: string.from(CC_CHECKPOINT), etag: etag_option(
+                    meta.etag), body: take body),
                 Error(e) => storage_error_status(e),
             }
         },
@@ -339,13 +374,18 @@ pub fn serve_get(mut seq: commit.Sequencer, mut client: std.object.Client, path:
 }
 
 /// Converts a StaticResponse into a std.http.Response for Slice G's HTTP server.
-pub fn to_http_response(take resp: StaticResponse) -> Result[std.http.Response, std.http.ResponseError] {
-    let StaticResponse(status, content_type: take ct, cache_control: take cc, etag: take et, body: take body) = take resp
+pub fn to_http_response(take resp: StaticResponse) -> Result[std.http.Response,
+    std.http.ResponseError] {
+    let StaticResponse(status, content_type: take ct, cache_control: take cc, etag: take et,
+        body: take body) = take resp
     let mut reply = std.http.response(status, take body, false)?
-    std.http.header(mut reply, string.into_bytes(string.from("content-type")), string.into_bytes(take ct))?
-    std.http.header(mut reply, string.into_bytes(string.from("cache-control")), string.into_bytes(take cc))?
+    std.http.header(mut reply, string.into_bytes(string.from("content-type")), string.into_bytes(
+        take ct))?
+    std.http.header(mut reply, string.into_bytes(string.from("cache-control")), string.into_bytes(
+        take cc))?
     if let Some(take tag) = take et {
-        std.http.header(mut reply, string.into_bytes(string.from("etag")), string.into_bytes(take tag))?
+        std.http.header(mut reply, string.into_bytes(string.from("etag")), string.into_bytes(
+            take tag))?
     }
     Ok(take reply)
 }

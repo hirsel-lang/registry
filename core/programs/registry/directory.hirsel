@@ -26,19 +26,28 @@ pub fn schema(mut decl: store.Declare) -> Result[Tables, store.Error] {
     let codec: std.codec.Codec[directory_facts.Document] = std.codec.of()
     let mut docs = store.declare_table(mut decl, "releases", std.codec.key_string(), codec)?
     let text_index = search.declare(mut decl, mut docs, "text", list.new(), code.describe(terms))?
-    let identities = store.index(mut decl, mut docs, "identity", Many, code.describe(identity), std.codec.key_string())?
-    let dependents = store.index(mut decl, mut docs, "depends", Many, code.describe(dependencies), std.codec.key_string())?
-    let facts = store.declare_table(mut decl, "facts", std.codec.key_string(), (std.codec.of() : std.codec.Codec[directory_facts.Facts]))?
-    let ready = store.declare_table(mut decl, "complete", std.codec.key_u8(), (std.codec.of() : std.codec.Codec[bool]))?
-    let heads = store.declare_table(mut decl, "heads", std.codec.key_u8(), (std.codec.of() : std.codec.Codec[(u64, String)]))?
-    Ok(Tables(docs: store.finish(mut decl, take docs)?, facts: store.finish(mut decl, take facts)?, text_index: take text_index, identities: take identities, dependents: take dependents, ready: store.finish(mut decl, take ready)?, heads: store.finish(mut decl, take heads)?))
+    let identities = store.index(mut decl, mut docs, "identity", Many, code.describe(identity),
+        std.codec.key_string())?
+    let dependents = store.index(mut decl, mut docs, "depends", Many, code.describe(dependencies),
+        std.codec.key_string())?
+    let facts = store.declare_table(mut decl, "facts", std.codec.key_string(),
+        (std.codec.of() : std.codec.Codec[directory_facts.Facts]))?
+    let ready = store.declare_table(mut decl, "complete", std.codec.key_u8(),
+        (std.codec.of() : std.codec.Codec[bool]))?
+    let heads = store.declare_table(mut decl, "heads", std.codec.key_u8(),
+        (std.codec.of() : std.codec.Codec[(u64, String)]))?
+    Ok(Tables(docs: store.finish(mut decl, take docs)?, facts: store.finish(mut decl, take facts)?,
+        text_index: take text_index, identities: take identities, dependents: take dependents,
+        ready: store.finish(mut decl, take ready)?, heads: store.finish(mut decl, take heads)?))
 }
 
 pub type Error = Database(store.Error) | Input(String) | Incomplete
 
-type Change = Published(String, directory_facts.Document, directory_facts.Facts) | Disposition(String, String, Option[String], Option[String], Map[String, String])
+type Change = Published(String, directory_facts.Document, directory_facts.Facts) | Disposition(
+    String, String, Option[String], Option[String], Map[String, String])
 
-fn apply(mut tx: store.Tx, batch: (Tables, List[Change], u8, u64, String)) -> Result[(), store.Error] {
+fn apply(mut tx: store.Tx, batch: (Tables, List[Change], u8, u64, String)) -> Result[(),
+    store.Error] {
     let tables = view batch.0
     for change in batch.1 {
         match change {
@@ -63,7 +72,8 @@ fn apply(mut tx: store.Tx, batch: (Tables, List[Change], u8, u64, String)) -> Re
     store.put(mut tx, tables.heads, batch.2, (batch.3, clone(batch.4)))
 }
 
-fn status_change(folded: pending.Fold, raw: Bytes, evidence: scoped fn(String, u64) -> Result[Bytes, String] waits) -> Result[Change, Error] waits {
+fn status_change(folded: pending.Fold, raw: Bytes, evidence: scoped fn(String, u64) -> Result[Bytes,
+    String] waits) -> Result[Change, Error] waits {
     let Ok(root) = directory_log.status_root(raw) else {
         return Error(Incomplete)
     }
@@ -99,7 +109,8 @@ fn status_change(folded: pending.Fold, raw: Bytes, evidence: scoped fn(String, u
 
 // The caller supplies the verified Phase 1 log pair. Each transaction advances
 // its log position alongside the rows. Serve a snapshot only after both finish.
-pub fn replay(mut db: store.Db, tables: Tables, history: directory_log.History, evidence: scoped fn(String, u64) -> Result[Bytes, String] waits) -> Result[(), Error] waits {
+pub fn replay(mut db: store.Db, tables: Tables, history: directory_log.History, evidence: scoped fn(
+    String, u64) -> Result[Bytes, String] waits) -> Result[(), Error] waits {
     let Ok(reader) = store.reader(db, 0) else {
         return Error(Incomplete)
     }
@@ -149,7 +160,8 @@ pub fn replay(mut db: store.Db, tables: Tables, history: directory_log.History, 
                 }
             }
             let hash = pending.hash_to_hex(option.unwrap(tlog.root_at(log, at)))
-            match store.run(mut db, None, (store.copy_env(tables), take batch, slot, at, take hash), apply) {
+            match store.run(mut db, None, (store.copy_env(tables), take batch, slot, at, take hash),
+                apply) {
                 Ok(Committed(_)) => {},
                 Error(e) => return Error(Database(take e)),
                 _ => return Error(Incomplete),
@@ -168,7 +180,8 @@ pub fn replay(mut db: store.Db, tables: Tables, history: directory_log.History, 
         Error(e) => return Error(Database(take e)),
         _ => {},
     }
-    match store.run(mut db, None, store.copy_env(tables.ready), fn(mut tx, table) -> Result[(), store.Error] {
+    match store.run(mut db, None, store.copy_env(tables.ready), fn(mut tx, table) -> Result[(),
+        store.Error] {
         store.put(mut tx, table, 0u8, true)
     }) {
         Ok(Committed(_)) => Ok(()),

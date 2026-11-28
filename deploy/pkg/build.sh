@@ -14,7 +14,7 @@ build() {
     entry=$2
     shift 2
     "$driver" build core/programs/registry --libraries core --runtime "$runtime" --cc cc \
-        --entry "hirsel.ai/registry@1/$entry" --limit 4294967296 --grant Compiler \
+        --entry "hirsel.ai/registry@1/$entry" --set build.root_limit=4294967296 --grant Compiler \
         --grant Clock --grant Random --grant Tasks --dir /etc/hirsel/registry \
         --output "$out/$name" "$@"
 }

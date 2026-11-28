@@ -113,7 +113,7 @@ def prepare(args):
     for name in ['release', 'status']:
         grants.append(f'Secret:{name}_signer=file:{w}/{name}.der sign(ed25519)')
     subprocess.run([args.driver, 'build', REPO / 'core/programs/registry', '--libraries', REPO / 'core',
-                    '--runtime', args.runtime, '--cc', 'cc', '--dir', w, '--limit', '4294967296',
+                    '--runtime', args.runtime, '--cc', 'cc', '--dir', w, '--set', 'build.root_limit=4294967296',
                     '--output', w / 'registry', *(v for grant in grants for v in ['--grant', grant])],
                    env=dict(os.environ, XDG_CACHE_HOME=str(w / 'build-cache')), check=True)
 

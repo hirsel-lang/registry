@@ -186,21 +186,43 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
         "cold bucket replay changed query bytes")?
     let (_, frame) = result.unwrap(checkpoint.fetch_object(mut c, cat3("c/", roots.old, ".zst"),
         65536, policy.upload_frame_bytes(policy.defaults()), DEADLINE))
+    let (listener, addr) = result.unwrap(host.listen(n, Addr(ip: V4(2130706433), port: 0), 8))
+    let mut cfg_name = string.from("discovery-writer-")
+    string.reserve(mut cfg_name, 32)
+    let cfg_dir = result.unwrap(host.mkdtemp(parent, mut cfg_name))
+    fixture_config(cfg_dir, addr.port)?
+    let status_page = static.serve_get(mut seq, mut c, "/status/checkpoint", DEADLINE)
+    require(status_page.status == 200 && status_page.cache_control == "no-store",
+        "writer must refuse status caching")?
+    result.unwrap(std.file.write(cfg_dir, "checkpoint", status_page.body))
+    let parent3 = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut c, DEADLINE)))
+    let last = option.unwrap(commit.root_status(seq, roots.latest))
+    let final_removal = signed_status(roots.latest, Some(clone(last.last_leaf_hash)), Takedown(
+        "legal", "fixture"), parent3, 1730000040, random)
+    let _ = result.unwrap(do_status(mut seq, mut c, mut witnesses, take final_removal, None,
+        random))
+    let newer = static.serve_get(mut seq, mut c, "/status/checkpoint", DEADLINE)
+    require(newer.status == 200 && newer.body != status_page.body,
+        "takedown did not advance signed checkpoint")?
     let _ = take c
     let _ = finish_bucket(take bucket)
-    let queries = sample_queries(roots)
-    for i in 0u64 .. list.len(queries) {
-        let value = discovery_cli.query(queries[i].0, queries[i].1, cold, parent, source_compiler,
-            n, clock, tasks, list.new())?
-        require(value == before[i], "local --json twin disagrees with live snapshot")?
-    }
+    let (stop, stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let origin = task.spawn(tasks, bytes 134217728, CheckpointServer(listener: take listener,
+        config: cfg_dir, clock, tasks, stop: take stopping), serve_checkpoint)
+    let outcome = probe_fenced_cli(roots, before, cold, cfg_dir, newer.body, source_compiler, n,
+        clock, tasks)
+    let _ = channel.try_send(stop, 0u64)
+    let _ = task.join(take origin)
+    (take outcome)?
+    result.unwrap(std.file.replace(cfg_dir, "checkpoint", status_page.body))
     let gone = cat3("{\"path\":\"leaf.hirsel\",\"root\":", pending.quoted(roots.reader), "}")
     match read_query(rebuilt, rebound, "source", gone) {
         Error(msg) if msg == "release taken down" => {},
         _ => return Error("source must refuse takedown before reading the frame"),
     }
     let dispatch_result = dispatch_law(source_compiler, n, clock, random, tasks, rebuilt, rebound,
-        roots, frame, out)
+        roots, frame, out, cfg_dir, newer.body)
+    result.unwrap(std.dir.remove_all(parent, cfg_name))
     result.unwrap(store.close(take rebuilt))
     result.unwrap(std.dir.remove_all(parent, cold_name))
     take dispatch_result
@@ -238,11 +260,14 @@ fn directory_search_latency(worker: Compiler, parent: Dir, clock: Clock, random:
         let digest: String = clone(checked.facts_digest)
         map.insert(mut sidecars, clone(digest), clone(checked.facts_bytes))
         map.insert(mut archives, clone(root), std.zstd.encode(content, 1))
+        let wire = fixture_intent(id, version, root, false, false)
+        let intent_digest = pending.sha256_hex(wire)
+        map.insert(mut sidecars, clone(intent_digest), take wire)
         let _ = result.unwrap(tlog.append(mut history.logs[0], make_release_entry(id, version, root,
-            1, digest, 1730000000 + i, SUB_A, digest)))
+            1, digest, 1730000000 + i, SUB_A, intent_digest)))
     }
-    let result_replay = directory.replay(mut db, tables, history, scoped fn(hash: String,
-        cap: u64) -> Result[Bytes, String] {
+    let result_replay = directory.replay(mut db, tables, history, "https://pkg.example", scoped fn(
+        hash: String, cap: u64) -> Result[Bytes, String] {
         let Some(data) = map.get(sidecars, hash) else {
             return Error("missing fixture evidence")
         }

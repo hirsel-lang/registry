@@ -28,5 +28,7 @@ build writer main/static_main \
     --grant 'Secret:release_signer=file:/run/registry-keys/log sign(ed25519)' \
     --grant 'Secret:status_signer=file:/run/registry-keys/status sign(ed25519)'
 build discovery discovery/main --dir /data/projection \
-    --grant 'Net=Listen 127.0.0.1/32 8112-8113;Connect 0.0.0.0/0 443-443 public;Connect ::/0 443-443 public;Resolve pkg.hirsel.ai;Tls pkg.hirsel.ai 443-443 System'
+    --grant 'Net=Listen 127.0.0.1/32 8112-8113;Connect 127.0.0.1/32 8111-8111;Connect 0.0.0.0/0 443-443 public;Connect ::/0 443-443 public;Resolve pkg.hirsel.ai;Tls pkg.hirsel.ai 443-443 System'
+build discovery_cli discovery_cli/main --dir /data/projection --grant Stdout \
+    --grant 'Net=Connect 127.0.0.1/32 8111-8111;Connect 0.0.0.0/0 443-443 public;Connect ::/0 443-443 public;Resolve pkg.hirsel.ai;Tls pkg.hirsel.ai 443-443 System'
 cp -r deploy/pkg/.dockerignore deploy/pkg/assets deploy/pkg/config deploy/pkg/Dockerfile deploy/pkg/fly.toml deploy/pkg/nginx.conf deploy/pkg/start.py "$out/"

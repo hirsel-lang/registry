@@ -4,10 +4,14 @@ pub type Request: send = Tool(String, String) | Page(directory_web.Page, directo
 
 pub type Answer: send = Data(Result[String, mcp_hub.Error]) | View(directory_html.Html)
 
-pub type Call: send {
-    request: Request,
-    reply: Sender[Answer]
+pub type Ready: send {
+    reader: store.Reader,
+    snapshot: store.Snapshot,
+    tables: directory.Tables
 }
+
+pub type Call: send = Call(request: Request, reply: Sender[Answer]) | Projection(Option[Ready])
+    | ClosedListener
 
 pub type Ctx: send {
     requests: Sender[Call]
@@ -17,12 +21,31 @@ pub fn tool_answer(profile: policy.Bound, reader: store.Reader, snapshot: store.
     tables: directory.Tables, name: String, arguments: String, frame: scoped fn(String) -> Result[
     Bytes, String] waits, extract: mcp_hub.SourceExtractor) -> Result[String, mcp_hub.Error] waits {
     let query = result.map_err(directory_query.request(name, arguments), mcp_hub.request_error)?
-    let Ok(Seen(seen)) = store.look(reader, snapshot, None, (store.copy_env(tables), store.copy_env(
-        query)), directory_query.answer) else {
-        return Error(Request("directory snapshot unavailable"))
+    read_tool(profile, reader, snapshot, tables, query, frame, extract)
+}
+
+pub fn read_tool(profile: policy.Bound, reader: store.Reader, snapshot: store.Snapshot,
+    tables: directory.Tables, query: directory_query.Query, frame: scoped fn(String) -> Result[
+    Bytes, String] waits, extract: mcp_hub.SourceExtractor) -> Result[String, mcp_hub.Error] waits {
+    let Ok(Seen(seen)) = store.look(reader, snapshot, Some(50000000), (store.copy_env(tables),
+        store.copy_env(query)), directory_query.answer) else {
+        return Error(Temporary("directory snapshot unavailable"))
     }
     let store.Seen(value: take value, ..) = take seen
-    let data = result.map_err(take value, mcp_hub.request_error)?
+    let data = match take value {
+        Ok(wire) => take wire,
+        Error(e) => {
+            if directory_query.bounded(query) && e != "release taken down" && e !=
+                "unknown release root" {
+                return Error(Temporary(take e))
+            }
+            return Error(Request(take e))
+        },
+    }
+    if directory_query.bounded(query) && (string.byte_len(data) > 262144 || string.byte_len(
+        pending.quoted(data)) + policy.MCP_REQUEST_BYTES + 128 > 262144) {
+        return Error(Temporary("discovery reply exceeds byte limit"))
+    }
     if let Source(q) = query {
         return mcp_hub.source(profile, q.root, q.path, frame, extract)
     }
@@ -31,8 +54,8 @@ pub fn tool_answer(profile: policy.Bound, reader: store.Reader, snapshot: store.
 
 fn page_answer(reader: store.Reader, snapshot: store.Snapshot, tables: directory.Tables,
     wanted: directory_web.Page, site: directory_web.Site) -> directory_html.Html waits {
-    let Ok(Seen(seen)) = store.look(reader, snapshot, None, (store.copy_env(tables), store.copy_env(
-        wanted), store.copy_env(site)), directory_web.answer) else {
+    let Ok(Seen(seen)) = store.look(reader, snapshot, Some(50000000), (store.copy_env(tables),
+        store.copy_env(wanted), store.copy_env(site)), directory_web.answer) else {
         return directory_web.unavailable()
     }
     let store.Seen(value: take value, ..) = take seen
@@ -49,15 +72,45 @@ pub fn answer(profile: policy.Bound, reader: store.Reader, snapshot: store.Snaps
     }
 }
 
+pub type FreshHead = scoped fn() -> Result[(u64, String), String] waits
+
+pub fn fenced(reader: store.Reader, snapshot: store.Snapshot, tables: directory.Tables,
+    take prepared: Answer, fresh: FreshHead, refresh: scoped fn()) -> Answer waits {
+    let failed = match prepared {
+        Data(Error(_)) => true,
+        _ => false
+    }
+    if failed {
+        return take prepared
+    }
+    let expected = match store.get(reader, snapshot, tables.heads, 1u8) {
+        Ok(Some(head)) => Some(take head),
+        Ok(None) => Some((0u64, pending.hash_to_hex(tlog.empty_root()))),
+        Error(_) => None,
+    }
+    if let Some(h) = view expected {
+        if let Ok(observed) = fresh() {
+            if h == observed {
+                return take prepared
+            }
+        }
+    }
+    refresh()
+    match prepared {
+        Data(_) => Data(Error(Temporary("status checkpoint unavailable or changed"))),
+        View(_) => View(directory_web.unavailable()),
+    }
+}
+
 pub fn call(ctx: Ctx, take request: Request, clock: Clock) -> Result[Answer, mcp_hub.Error] waits {
     let (to, from): (Sender[Answer], Receiver[Answer]) = channel.new(1)
     if let Error(_) = channel.try_send(ctx.requests, Call(request: take request, reply: take to)) {
-        return Error(Request("directory busy"))
+        return Error(Temporary("directory busy"))
     }
     match channel.receive_until(from, At(clock, std.clock.deadline_after_ms(host.mono_ns(clock),
         30000))) {
         Ok(a) => Ok(take a),
-        Error(_) => Error(Request("directory unavailable")),
+        Error(_) => Error(Temporary("directory unavailable")),
     }
 }
 

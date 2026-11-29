@@ -66,7 +66,8 @@ pub type SourceArgs: codec + send {
 }
 
 pub type Query: send = Search(SearchArgs) | Releases(ReleasesArgs) | Interface(InterfaceArgs)
-    | Authority(RootArgs) | Diff(DiffArgs) | Advisories(AdvisoryArgs) | Source(SourceArgs)
+    | Authority(RootArgs) | Diff(DiffArgs) | Advisories(AdvisoryArgs) | Source(SourceArgs) | Code(
+    CodeArgs) | Symbols(SymbolArgs) | Dependencies(DependenciesArgs) | Dependents(DependentsArgs)
 
 fn parse[T: codec](raw: String) -> Result[T, String] {
     let format: std.json.Format[T] = result.unwrap(std.json.interop())
@@ -77,6 +78,41 @@ fn parse[T: codec](raw: String) -> Result[T, String] {
 }
 
 pub fn request(name: String, raw: String) -> Result[Query, String] {
+    if name == "code_search" {
+        let q: CodeArgs = parse(raw)?
+        let _ = directory_hits.window(q.page, q.limit)?
+        let _ = directory_code.query(q.query)?
+        return Ok(Code(take q))
+    }
+    if name == "symbol_search" {
+        let q: SymbolArgs = parse(raw)?
+        let _ = directory_hits.window(q.page, q.limit)?
+        let _ = directory_code.query(q.query)?
+        if let Some(kind) = view q.authority {
+            if !registry_auth.authority_kind(kind) {
+                return Error("unknown authority kind")
+            }
+        }
+        return Ok(Symbols(take q))
+    }
+    if name == "dependencies" {
+        let q: DependenciesArgs = parse(raw)?
+        if !pending.lower_hex(q.root, 64) {
+            return Error("invalid release root")
+        }
+        let _ = directory_graph.page_limit(q.limit)?
+        let _ = directory_graph.cursor(q.after, name, q.root)?
+        return Ok(Dependencies(take q))
+    }
+    if name == "dependents" {
+        let q: DependentsArgs = parse(raw)?
+        if !registry_auth.registry_identity(q.identity) {
+            return Error("invalid registry identity")
+        }
+        let _ = directory_graph.page_limit(q.limit)?
+        let _ = directory_graph.cursor(q.after, name, q.identity)?
+        return Ok(Dependents(take q))
+    }
     if name == "search" {
         let q: SearchArgs = parse(raw)?
         if let Some(target) = view q.depends_on_identity {
@@ -399,9 +435,67 @@ fn diff(a: directory_facts.Facts, b: directory_facts.Facts) -> String {
     mcp.rpc.encode_object(out)
 }
 
+fn with_next(mut fields: mcp.rpc.Fields, next: Option[String]) {
+    mcp.rpc.put(mut fields, "next", match next {
+        Some(token) => pending.quoted(token),
+        None => "null",
+    })
+}
+
+fn symbol_json(page: directory_index.Hits[directory_index.SymbolHit]) -> Result[String, String] {
+    let mut rows: List[String] = list.new()
+    for hit in page.hits {
+        let mut obj = directory_facts.object(mcp.rpc.typed_json(hit))?
+        if let None = view hit.location {
+            mcp.rpc.put(mut obj, "location", "null")
+        }
+        list.push(mut rows, mcp.rpc.encode_object(obj))
+    }
+    let mut result: mcp.rpc.Fields = map.new()
+    mcp.rpc.put(mut result, "hits", admit.array(rows))
+    mcp.rpc.put(mut result, "page", mcp.rpc.typed_json(page.page))
+    mcp.rpc.put(mut result, "has_more", mcp.rpc.typed_json(page.has_more))
+    mcp.rpc.put(mut result, "coverage", mcp.rpc.typed_json(page.coverage))
+    Ok(mcp.rpc.encode_object(result))
+}
+
+fn forward_json(page: directory_graph.ForwardPage) -> String {
+    let mut result: mcp.rpc.Fields = map.new()
+    mcp.rpc.put(mut result, "identity", pending.quoted(page.identity))
+    mcp.rpc.put(mut result, "version", pending.quoted(page.version))
+    mcp.rpc.put(mut result, "root", pending.quoted(page.root))
+    mcp.rpc.put(mut result, "total", mcp.rpc.typed_json(page.total))
+    let mut rows: List[String] = list.new()
+    for (edge, ceiling) in page.bindings {
+        list.push(mut rows, directory_graph.edge_json(edge, ceiling))
+    }
+    mcp.rpc.put(mut result, "bindings", admit.array(rows))
+    with_next(mut result, page.next)
+    mcp.rpc.encode_object(result)
+}
+
+pub fn bounded(query: Query) -> bool {
+    match query {
+        Code(_) => true,
+        Symbols(_) => true,
+        Dependencies(_) => true,
+        Dependents(_) => true,
+        _ => false
+    }
+}
+
 pub fn answer(tx: store.Tx, inputs: (directory.Tables, Query)) -> Result[String, String] {
     let tables = view inputs.0
     match view inputs.1 {
+        Code(q) => Ok(mcp.rpc.typed_json(directory_hits.code_search(tx, tables, q)?)),
+        Symbols(q) => symbol_json(directory_hits.symbol_search(tx, tables, q)?),
+        Dependencies(q) => Ok(forward_json(directory_graph.dependencies(tx, tables, q)?)),
+        Dependents(q) => {
+            let page = directory_graph.dependents(tx, tables, q)?
+            let mut obj = directory_facts.object(mcp.rpc.typed_json(page))?
+            with_next(mut obj, page.next)
+            Ok(mcp.rpc.encode_object(obj))
+        },
         Search(q) => search_rows(tx, tables, q),
         Releases(q) => releases(tx, tables, q.identity),
         Interface(q) => {

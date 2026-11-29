@@ -7,6 +7,7 @@ pub type Export: codec + send {
 }
 
 pub type Facts: codec + send {
+    ceilings: Option[Map[String, List[String]]],
     authority: String,
     bindings: String,
     exports: List[Export]
@@ -161,6 +162,48 @@ pub fn decode(release: pending.ReleaseFields, index: u64, data: Bytes) -> Result
         release.source_commit), description: clone(release.description), search_text: take words,
         signatures: take signatures, dependencies: take deps, dependency_ids: take dependency_ids,
         reached: take reached, verdict: take verdict, kinds: take kinds, lifecycle: "active",
-        reason: None, message: None, advisories: map.new()), Facts(authority: take authority,
-        bindings: take bindings, exports: take exports)))
+        reason: None, message: None, advisories: map.new()), Facts(ceilings: None,
+        authority: take authority, bindings: take bindings, exports: take exports)))
+}
+
+// The signed release leaf authenticates the digest of the original intent.
+// A historical five-field publish body carries no per-alias declaration.
+pub fn allowances(data: Bytes, release: pending.ReleaseFields, origin: String, checked: String) ->
+    Result[Option[Map[String, List[String]]], String] {
+    if pending.sha256_hex(data) != release.auth.intent_digest {
+        return Error("publish intent digest mismatch")
+    }
+    let Some(raw) = string.view_utf8(data) else {
+        return Error("invalid publish intent")
+    }
+    let intent = submit.parse_intent(raw) ?=> |_| "invalid publish intent"
+    let Publish(publication) = view intent.action else {
+        return Error("expected a publish intent")
+    }
+    if intent.origin != origin || intent.scope != option.unwrap(registry_auth.scope_of_identity(
+        release.identity)) || order.max(intent.generation, 1u64) != release.generation ||
+        publication.root != release.root || publication.identity != release.identity ||
+        publication.version != release.version || publication.description != release.description ||
+        publication.source_commit != release.source_commit {
+        return Error("publish intent disagrees with release")
+    }
+    let Some(ceilings) = view publication.ceilings else {
+        return Ok(None)
+    }
+    let mut grants: Map[String, List[String]] = map.new()
+    let mut at = 0u64
+    for binding in directory_graph.bindings(checked)? {
+        if binding.tag == "toolchain" {
+            continue
+        }
+        if at >= list.len(ceilings) || ceilings[at].0 != binding.alias {
+            return Error("binding allowance alias mismatch")
+        }
+        map.insert(mut grants, clone(binding.alias), clone(ceilings[at].1))
+        at += 1
+    }
+    if at != list.len(ceilings) {
+        return Error("binding allowance alias mismatch")
+    }
+    Ok(Some(take grants))
 }

@@ -1010,6 +1010,7 @@ fn case_100_contenders_and_rebind(tasks: Tasks, random: Random) -> Result[(), St
     let mut wins: u64 = 0
     let mut conflicts: u64 = 0
     let mut winning_root = string.new()
+    let mut winning_index = 0u64
     for wave in 0u64 .. 5 {
         let mut handles: List[Task[Result[commit.Receipt, commit.Error]]] = list.with_capacity(20)
         for j in 0u64 .. 20 {
@@ -1025,6 +1026,7 @@ fn case_100_contenders_and_rebind(tasks: Tasks, random: Random) -> Result[(), St
                 Ok(take rec) => {
                     wins += 1
                     winning_root = option.unwrap(clone(rec.root))
+                    winning_index = rec.leaf_index
                     list.push(mut acked, take rec)
                 },
                 Error(LabelConflict) => {
@@ -1064,7 +1066,14 @@ fn case_100_contenders_and_rebind(tasks: Tasks, random: Random) -> Result[(), St
     let Some(lbl_obj) = map.get(report.objects, "l/acme.dev/race@1/1.0.0") else {
         return Error("missing immutable label")
     }
-    require(lbl_obj.data == string.as_bytes(winning_root), "label must match winner root")?
+    let Some(release_bytes) = tlog.entry_at(seq.logs[0].log, winning_index) else {
+        return Error("missing winning release")
+    }
+    let Ok(Release(winner)) = pending.decode_release_entry(release_bytes) else {
+        return Error("winning leaf is not a release")
+    }
+    require(lbl_obj.data == pending.label_reservation(winning_root, winner.auth.intent_digest),
+        "label must match the winning intent and root")?
     verify_oracle_log(report.objects, make_log_config(Release), final_w.a.release_state,
         final_w.b.release_state, acked)
 }

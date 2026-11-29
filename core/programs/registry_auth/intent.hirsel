@@ -1,13 +1,16 @@
 // Package registry §1. P is the verified Phase 0 library root supplied by admission.
 pub type Subject: shareable + send = Workload(String, String, String) | SigningKey(Bytes)
 
+pub type Ceilings = List[(String, List[String])]
+
 pub type Publication: shareable + send {
     root: String,
     identity: String,
     version: String,
     description: String,
     source_commit: Option[String],
-    enrollment: Option[List[Subject]]
+    enrollment: Option[List[Subject]],
+    ceilings: Option[Ceilings]
 }
 
 pub type Status: shareable + send = Retire(String, String) | Reinstate(String) | Advise(String,
@@ -293,6 +296,42 @@ fn package_label(scope: String, identity: String, version: String) -> bool {
     version_major == major && std.string.find(version, 0, "+") == None
 }
 
+pub fn binding_alias(name: String) -> bool {
+    let raw = string.as_bytes(name)
+    if list.len(raw) == 0 || list.len(raw) > 64 || raw[0] < b'a' || raw[0] > b'z' || name ==
+        "core" {
+        return false
+    }
+    for b in raw {
+        if (b < b'a' || b > b'z') && !int.is_ascii_digit(b) && b != b'_' {
+            return false
+        }
+    }
+    true
+}
+
+fn ceiling_wire(ceilings: Ceilings) -> Result[String, Refusal] {
+    let mut rows: List[String] = list.new()
+    let mut previous = string.new()
+    for (alias, kinds) in ceilings {
+        if !binding_alias(alias) || previous >= alias {
+            return Error(InvalidIntent)
+        }
+        previous = clone(alias)
+        let mut names: List[String] = list.new()
+        let mut last = string.new()
+        for kind in kinds {
+            if !authority_kind(kind) || last >= kind {
+                return Error(InvalidIntent)
+            }
+            last = clone(kind)
+            list.push(mut names, quoted(kind))
+        }
+        list.push(mut rows, pair(quoted(alias), tuple(names)))
+    }
+    Ok(tuple(rows))
+}
+
 fn action_fields(i: Intent) -> Result[(String, Option[String], String), Refusal] {
     match i.action {
         Publish(p) => {
@@ -308,11 +347,18 @@ fn action_fields(i: Intent) -> Result[(String, Option[String], String), Refusal]
                 Some(set) => subject_set(set)?,
                 None => string.from("null"),
             }
-            let mut body = cat("[", quoted(p.identity))
+            let mut body = string.from("[")
+            if let Some(_) = view p.ceilings {
+                string.push(mut body, "\"publish-v2\",")
+            }
+            string.push(mut body, quoted(p.identity))
             field(mut body, quoted(p.version))
             field(mut body, quoted(p.description))
             field(mut body, nullable(p.source_commit))
             field(mut body, enrollment)
+            if let Some(ceilings) = view p.ceilings {
+                field(mut body, ceiling_wire(ceilings)?)
+            }
             Ok((string.from("publish"), Some(clone(p.root)), cat(body, "]")))
         },
         Rebind(next) => Ok((string.from("scope-rebind"), None, subject_set(next)?)),

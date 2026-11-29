@@ -1,7 +1,7 @@
 FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates nginx-core python3 && rm -rf /var/lib/apt/lists/*
 COPY toolchain/ /opt/hirsel/
-COPY writer discovery /opt/registry/
+COPY writer discovery discovery_cli /opt/registry/
 COPY config/ /etc/hirsel/registry/
 RUN chmod 0644 /etc/hirsel/registry/*.json
 COPY assets/ /opt/registry/assets/

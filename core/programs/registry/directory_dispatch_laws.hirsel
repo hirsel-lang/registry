@@ -21,12 +21,15 @@ type DiscoveryReader: send {
     reader: store.Reader,
     snapshot: store.Snapshot,
     tables: directory.Tables,
-    frame: Bytes
+    frame: Bytes,
+    checkpoint_dir: Dir
 }
 
 fn read_calls(take job: DiscoveryReader) waits {
     while let Ok(call) = channel.receive(job.calls) {
-        let directory_service.Call(request: take request, reply: take reply) = take call
+        let directory_service.Call(request: take request, reply: take reply) = take call else {
+            return
+        }
         let value = directory_service.answer(policy.defaults(), job.reader, job.snapshot,
             job.tables, request, scoped fn(root: String) -> Result[Bytes, String] {
             if root != pending.library_root(fixture_content()) {
@@ -40,7 +43,14 @@ fn read_calls(take job: DiscoveryReader) waits {
             }
             discovery.compiler_source(job.compiler, content, path, limit)
         })
-        let _ = channel.try_send(reply, take value)
+        let guarded = directory_service.fenced(job.reader, job.snapshot, job.tables, take value,
+            scoped fn() -> Result[(u64, String), String] waits {
+            let raw = std.file.read_bounded(job.checkpoint_dir, "checkpoint",
+                tlog.note.MAX_NOTE_BYTES) ?=> |_| "fixture checkpoint unavailable"
+            let head = directory_log.verified_head(discovery_trust(), Status, 1730000040, take raw)?
+            Ok((tlog.note.tree_size(head), pending.hash_to_hex(tlog.note.tree_root(head))))
+        }, scoped fn() {})
+        let _ = channel.try_send(reply, take guarded)
     }
 }
 
@@ -67,8 +77,8 @@ fn dispatched(n: Net, c: Clock, peer: mcp.client.Endpoint, session: mcp.client.S
     Ok((take text, string.byte_len(envelope)))
 }
 
-fn check_tools(n: Net, clock: Clock, address: Addr, roots: SampleRoots, out: Stdout) -> Result[(),
-    String] waits {
+fn check_tools(n: Net, clock: Clock, address: Addr, roots: SampleRoots, expected_bytes: List[
+    String], out: Stdout, cfg_dir: Dir, newer: Bytes) -> Result[(), String] waits {
     let peer = mcp.client.Endpoint(address: address, authority: cat2("127.0.0.1:", pending.decimal(
         int.widen(address.port))), target: "/mcp", origin: "http://registry.test", security: Plain)
     let identity = mcp.rpc.Identity(name: "directory-law", version: "1")
@@ -82,13 +92,36 @@ fn check_tools(n: Net, clock: Clock, address: Addr, roots: SampleRoots, out: Std
         return Error("MCP list failed")
     }
     let listed = result.unwrap(mcp.metadata.tools(catalog.body))
-    require(list.len(listed.tools) == 7 && list.len(listed.rejected) == 0, "wrong catalog")?
+    require(list.len(listed.rejected) == 0, "discovery catalog contains invalid schemas")?
+    let mut remaining: Map[String, String] = map.new()
+    map.insert(mut remaining, "advisories", "roots")
+    map.insert(mut remaining, "authority", "root")
+    map.insert(mut remaining, "diff", "root_a root_b")
+    map.insert(mut remaining, "interface", "root module cursor")
+    map.insert(mut remaining, "releases", "identity")
+    map.insert(mut remaining, "search",
+        "query authority_within pure_only scope status signature depends_on depends_on_identity authority limit")
+    map.insert(mut remaining, "source", "root path")
+    map.insert(mut remaining, "code_search", "query page limit")
+    map.insert(mut remaining, "symbol_search", "query pure_only authority page limit")
+    map.insert(mut remaining, "dependencies", "root after limit")
+    map.insert(mut remaining, "dependents", "identity after limit")
     let inputs = sample_queries(roots)
-    let mut called: Map[String, bool] = map.new()
     for tool in listed.tools {
         let name = mcp.metadata.tool_name(tool)
-        require(!map.contains(called, name), "duplicate discovery tool")?
-        map.insert(mut called, string.from(name), true)
+        let Some(names) = map.remove(mut remaining, name) else {
+            return Error("unexpected discovery tool")
+        }
+        let schema = directory_facts.object(mcp.metadata.tool_schema(tool))?
+        let properties = directory_facts.object(directory_facts.member(schema, "properties")?)?
+        let mut at = 0u64
+        let mut count = 0u64
+        while let Some((field, next)) = std.string.next_split(names, at, " ") {
+            require(map.contains(properties, field), "missing tool schema property")?
+            at = next
+            count += 1
+        }
+        require(map.len(properties) == count, "unexpected schema properties")?
         if name == "interface" {
             let mut cursor = string.from("null")
             let mut exports = 0u64
@@ -123,9 +156,12 @@ fn check_tools(n: Net, clock: Clock, address: Addr, roots: SampleRoots, out: Std
                 "/// quartz quartz quartz\npub fn one() -> u64 { 1 }\n", "source file disagrees")?
         } else {
             let mut matched = false
-            for input in inputs {
+            for index in 0u64 .. list.len(inputs) {
+                let input = view inputs[index]
                 if input.0 == name {
                     let (wire, _) = dispatched(n, clock, peer, session, tool, input.1)?
+                    require(wire == expected_bytes[index],
+                        "MCP tool disagrees with read-only snapshot")?
                     if name == "search" || name == "releases" {
                         require(list.len(directory_facts.array(wire)?) > 0, "empty tool result")?
                     } else {
@@ -138,7 +174,24 @@ fn check_tools(n: Net, clock: Clock, address: Addr, roots: SampleRoots, out: Std
             require(matched, "unrecognized MCP tool")?
         }
     }
-    Ok(())
+    result.unwrap(std.file.replace(cfg_dir, "checkpoint", newer))
+    for tool in listed.tools {
+        let name = mcp.metadata.tool_name(tool)
+        let args = if name == "source" {
+            cat3("{\"path\":\"leaf.hirsel\",\"root\":", pending.quoted(roots.old), "}")
+        } else if name == "code_search" {
+            string.from("{\"query\":\"store.look\"}")
+        } else if name == "interface" {
+            fixture_args(roots.latest)
+        } else {
+            continue
+        }
+        match dispatched(n, clock, peer, session, tool, args) {
+            Error(reason) if reason == "status checkpoint unavailable or changed" => {},
+            _ => return Error("MCP session returned content from a revoked snapshot"),
+        }
+    }
+    require(map.len(remaining) == 0, "missing discovery tools")
 }
 
 fn serve_test_json(take job: DiscoveryListener) -> Result[(), std.http.ServeError] waits {
@@ -148,7 +201,7 @@ fn serve_test_json(take job: DiscoveryListener) -> Result[(), std.http.ServeErro
 }
 
 fn check_json_queries(n: Net, clock: Clock, tasks: Tasks, address: Addr, roots: SampleRoots,
-    expected: List[String]) -> Result[(), String] waits {
+    expected: List[String], revoked: bool) -> Result[(), String] waits {
     let pool = result.unwrap(std.http_client.pool(n, clock, tasks, System, std.http_client.limits(
         1048576)))
     let mut queries = sample_queries(roots)
@@ -167,7 +220,10 @@ fn check_json_queries(n: Net, clock: Clock, tasks: Tasks, address: Addr, roots: 
             std.clock.deadline_after_ms(host.mono_ns(clock), 5000)) else {
             return Error("HTTP discovery request failed")
         }
-        if i == list.len(expected) {
+        if revoked && i < list.len(expected) {
+            require(std.http_client.status(head) == 503,
+                "HTTP discovery served a revoked snapshot")?
+        } else if i == list.len(expected) {
             require(std.http_client.status(head) == 500 && data == b"[\"internal\"]",
                 "source worker crash must return HTTP 500")?
         } else {
@@ -175,18 +231,28 @@ fn check_json_queries(n: Net, clock: Clock, tasks: Tasks, address: Addr, roots: 
                 "HTTP JSON twin disagrees with Directory")?
         }
     }
+    if revoked {
+        let request = std.http_client.Fetch(method: "GET", url: cat3("http://127.0.0.1:",
+            pending.decimal(int.widen(address.port)), "/p/acme.dev/codec@1/1.1.0"),
+            headers: list.new(), body: list.new())
+        let mut data: Bytes = list.new()
+        let head = std.http_client.fetch_all(std.http_client.handle(pool), request, mut data,
+            std.clock.deadline_after_ms(host.mono_ns(clock),
+            5000)) ?=> |_| "HTTP package page failed"
+        require(std.http_client.status(head) == 503, "HTML served a revoked snapshot")?
+    }
     Ok(())
 }
 
 fn dispatch_law(compiler: Compiler, n: Net, c: Clock, random: Random, tasks: Tasks, db: store.Db,
-    tables: directory.Tables, roots: SampleRoots, frame: Bytes, out: Stdout) -> Result[(),
-    String] waits {
+    tables: directory.Tables, roots: SampleRoots, frame: Bytes, out: Stdout, cfg_dir: Dir,
+    newer: Bytes) -> Result[(), String] waits {
     let (listener, address) = result.unwrap(host.listen(n, Addr(ip: V4(2130706433), port: 0), 8))
     let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
         channel.new(8)
     let worker = task.spawn(tasks, bytes 67108864, DiscoveryReader(calls: take from, compiler,
         reader: result.unwrap(store.reader(db, 0)), snapshot: store.snapshot(db),
-        tables: store.copy_env(tables), frame: clone(frame)), read_calls)
+        tables: store.copy_env(tables), frame: clone(frame), checkpoint_dir: cfg_dir), read_calls)
     let (stop, stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
     let (json_listener, json_address) = result.unwrap(host.listen(n, Addr(ip: V4(2130706433),
         port: 0), 8))
@@ -196,16 +262,18 @@ fn dispatch_law(compiler: Compiler, n: Net, c: Clock, random: Random, tasks: Tas
         serve_test_json)
     let server = task.spawn(tasks, bytes 805306368, DiscoveryListener(site: take listener,
         requests: take to, stop: take stopping, clock: c, tasks, random), serve_discovery)
-    let checked_json = check_json_queries(n, c, tasks, json_address, roots, sample_answers(db,
-        tables, roots)?)
+    let expected = sample_answers(db, tables, roots)?
+    let checked_json = check_json_queries(n, c, tasks, json_address, roots, expected, false)
+    let checked = check_tools(n, c, address, roots, expected, out, cfg_dir, newer)
+    let revoked = check_json_queries(n, c, tasks, json_address, roots, expected, true)
     let _ = channel.try_send(end_json, 1u64)
     let _ = task.join(take json_server)
-    let checked = check_tools(n, c, address, roots, out)
     let _ = channel.try_send(stop, 1u64)
     let served = task.join(take server)
     let _ = task.join(take worker)
     (take checked_json)?
     (take checked)?
+    (take revoked)?
     if let Ok(Ok(())) = served {
         return Ok(())
     }

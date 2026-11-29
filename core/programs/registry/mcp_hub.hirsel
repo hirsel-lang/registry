@@ -1,4 +1,4 @@
-pub type Error: send = Request(String) | Internal
+pub type Error: send = Request(String) | Temporary(String) | Internal
 
 pub type SourceExtractor = scoped fn(Bytes, String, u64) -> Result[String, Error] waits
 
@@ -9,6 +9,7 @@ pub fn request_error(take text: String) -> Error {
 pub fn message(take e: Error) -> String {
     match take e {
         Request(text) => take text,
+        Temporary(text) => take text,
         Internal => "internal",
     }
 }
@@ -85,10 +86,30 @@ fn source_tool(mut c: mcp.server.Call, clock: Clock, mut ctx: directory_service.
     invoke("source", c, clock, ctx)
 }
 
+fn code_search_tool(mut c: mcp.server.Call, clock: Clock, mut ctx: directory_service.Ctx) ->
+    mcp.server.Step waits {
+    invoke("code_search", c, clock, ctx)
+}
+
+fn symbol_search_tool(mut c: mcp.server.Call, clock: Clock, mut ctx: directory_service.Ctx) ->
+    mcp.server.Step waits {
+    invoke("symbol_search", c, clock, ctx)
+}
+
+fn dependencies_tool(mut c: mcp.server.Call, clock: Clock, mut ctx: directory_service.Ctx) ->
+    mcp.server.Step waits {
+    invoke("dependencies", c, clock, ctx)
+}
+
+fn dependents_tool(mut c: mcp.server.Call, clock: Clock, mut ctx: directory_service.Ctx) ->
+    mcp.server.Step waits {
+    invoke("dependents", c, clock, ctx)
+}
+
 pub fn catalog() -> List[mcp.server.Tool[directory_service.Ctx]] {
     let mut tools: List[mcp.server.Tool[directory_service.Ctx]] = list.new()
     list.push(mut tools, tool("search",
-        "Search package releases by text, signature, scope, status or dependency root.",
+        "Search package releases by text, signature, scope, status or dependency root or identity. Filter reached authority with authority.",
         (result.unwrap(std.json.interop()) : std.json.Format[directory_query.SearchArgs]),
         search_tool))
     list.push(mut tools, tool("releases", "List every release of a package identity.",
@@ -108,6 +129,22 @@ pub fn catalog() -> List[mcp.server.Tool[directory_service.Ctx]] {
     list.push(mut tools, tool("source", "Read one source file by release root and archive path.",
         (result.unwrap(std.json.interop()) : std.json.Format[directory_query.SourceArgs]),
         source_tool))
+    list.push(mut tools, tool("code_search",
+        "Search one physical line for case-folded identifiers, components, comments, strings and punctuation. Dotted terms must be adjacent. Space-separated words must all occur.",
+        (result.unwrap(std.json.interop()) : std.json.Format[directory_query.CodeArgs]),
+        code_search_tool))
+    list.push(mut tools, tool("symbol_search",
+        "Search current checked exports by name, signature, type shape and package authority.",
+        (result.unwrap(std.json.interop()) : std.json.Format[directory_query.SymbolArgs]),
+        symbol_search_tool))
+    list.push(mut tools, tool("dependencies",
+        "List the checked dependency bindings and declared ceilings of a release.", (result.unwrap(
+        std.json.interop()) : std.json.Format[directory_query.DependenciesArgs]),
+        dependencies_tool))
+    list.push(mut tools, tool("dependents",
+        "List active dependent identities and the highest matching release of each.",
+        (result.unwrap(std.json.interop()) : std.json.Format[directory_query.DependentsArgs]),
+        dependents_tool))
     take tools
 }
 

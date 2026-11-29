@@ -146,9 +146,9 @@ fn commit_metadata(mut db: store.Db, tables: Tables, log: tlog.Log, slot: u8, at
 
 // The caller supplies the verified Phase 1 log pair. Each transaction advances
 // its log position alongside the rows. Serve a snapshot only after both finish.
-pub fn replay(mut db: store.Db, tables: Tables, history: directory_log.History, evidence: scoped fn(
-    String, u64) -> Result[Bytes, String] waits, loader: directory_project.Loader) -> Result[(),
-    Error] waits {
+pub fn replay(mut db: store.Db, tables: Tables, history: directory_log.History, origin: String,
+    evidence: scoped fn(String, u64) -> Result[Bytes, String] waits,
+    loader: directory_project.Loader) -> Result[(), Error] waits {
     let Ok(reader) = store.reader(db, 0) else {
         return Error(Incomplete)
     }
@@ -187,7 +187,12 @@ pub fn replay(mut db: store.Db, tables: Tables, history: directory_log.History, 
                     continue
                 }
                 let data = evidence(row.facts_digest, 67108864) ?=> |e| Input(take e)
-                let (doc, facts) = directory_facts.decode(row, at, data) ?=> |e| Input(take e)
+                let (doc, take initial_facts) = directory_facts.decode(row, at, data) ?=> |e| Input(
+                    take e)
+                let mut facts = take initial_facts
+                let intent = evidence(row.auth.intent_digest, 67108864) ?=> |e| Input(take e)
+                facts.ceilings = directory_facts.allowances(intent, row, origin,
+                    facts.bindings) ?=> |e| Input(take e)
                 Published(clone(row.root), take doc, take facts)
             }
             let cost = std.codec.encoded_len((std.codec.of() : std.codec.Codec[Change]),

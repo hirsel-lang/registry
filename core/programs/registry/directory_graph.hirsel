@@ -6,22 +6,8 @@ pub type Binding: codec + send {
     floor_version: Option[String]
 }
 
-fn valid_alias(name: String) -> bool {
-    let raw = string.as_bytes(name)
-    if list.len(raw) == 0 || list.len(raw) > 64 || raw[0] < b'a' || raw[0] > b'z' || name ==
-        "core" {
-        return false
-    }
-    for b in raw {
-        if (b < b'a' || b > b'z') && !int.is_ascii_digit(b) && b != b'_' {
-            return false
-        }
-    }
-    true
-}
-
 fn binding(row: List[String]) -> Result[Binding, String] {
-    if list.len(row) < 3 || !valid_alias(row[0]) {
+    if list.len(row) < 3 || !registry_auth.binding_alias(row[0]) {
         return Error("invalid checked binding alias")
     }
     let Some((name, major)) = std.string.split_once(row[1], "@") else {
@@ -31,7 +17,8 @@ fn binding(row: List[String]) -> Result[Binding, String] {
     let mut root: Option[String] = None
     let mut floor: Option[String] = None
     if tag == "toolchain" {
-        if list.len(row) != 3 || !valid_alias(name) || tlog.note.parse_size(major) == None {
+        if list.len(row) != 3 || !registry_auth.binding_alias(name) || tlog.note.parse_size(
+            major) == None {
             return Error("invalid toolchain binding")
         }
     } else {
@@ -144,7 +131,7 @@ pub fn cursor(raw: Option[String], tool: String, target: String) -> Result[Optio
         !pending.lower_hex(c.status_head.hash, 64) {
         return Error("invalid graph cursor")
     }
-    if tool == "dependencies" && !valid_alias(c.last) {
+    if tool == "dependencies" && !registry_auth.binding_alias(c.last) {
         return Error("invalid graph cursor")
     }
     if tool == "dependents" && !registry_auth.registry_identity(c.last) {
@@ -241,7 +228,7 @@ pub fn dependencies(tx: store.Tx, tables: directory.Tables, q: directory_query.D
         let item = resolve(tx, tables, entry.binding)?
         let encoded = edge_json(item, entry.declared)
         let cost = string.byte_len(pending.quoted(encoded)) + 1
-        if cost > 245760 - size {
+        if cost > 188416 - size {
             if size == 0 {
                 return Error("binding exceeds reply limit")
             }
@@ -305,7 +292,7 @@ pub fn dependents(tx: store.Tx, tables: directory.Tables, q: directory_query.Dep
             break
         }
         let cost = string.byte_len(pending.quoted(mcp.rpc.typed_json(row))) + 1
-        if list.len(links) == limit || cost > 245760 - size {
+        if list.len(links) == limit || cost > 188416 - size {
             if size == 0 {
                 return Error("dependent exceeds reply limit")
             }

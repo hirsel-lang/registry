@@ -520,10 +520,13 @@ fn propose_and_finish(mut seq: Sequencer, mut client: std.object.Client, kind: c
 }
 
 fn check_release_included(seq: Sequencer, identity: String, version: String, root: String,
-    checkpoint_wire: String) -> Result[Option[Receipt], Error] {
+    intent: String, checkpoint_wire: String) -> Result[Option[Receipt], Error] {
     let lkey = pending.label_key_str(identity, version)
     if let Some(rec) = map.get(seq.labels, lkey) {
-        if rec.root != root {
+        let Some((index, _, _)) = map.get(seq.release_by_intent, intent) else {
+            return Error(LabelConflict)
+        }
+        if rec.root != root || rec.leaf_index != index {
             return Error(LabelConflict)
         }
         return Ok(Some(Receipt(origin: string.from(seq.logs[0u64].cfg.origin),
@@ -591,7 +594,7 @@ pub fn commit_publish_with_hook(mut seq: Sequencer, mut client: std.object.Clien
     }
     let _ = sync_status(mut seq, mut client, deadline_ns)?
     if let Some(take receipt) = check_release_included(seq, req.identity, req.version, req.root,
-        initial_parent.wire)? {
+        req.intent_digest, initial_parent.wire)? {
         return Ok(take receipt)
     }
     if let Some(_) = lookup_takedown(seq, req.root) {
@@ -658,7 +661,7 @@ pub fn commit_publish_with_hook(mut seq: Sequencer, mut client: std.object.Clien
         on_step(AfterScopeReserve)?
     }
     let lkey = prefix_key("l/", pending.label_key_str(req.identity, req.version))
-    let p_bytes = string.into_bytes(string.from(req.root))
+    let p_bytes = pending.label_reservation(req.root, req.intent_digest)
     match checkpoint.put_no_clobber_readback(mut client, lkey, p_bytes, 128, deadline_ns) {
         Ok(CreatedNew) => (),
         Ok(ExistedBytes(existing_p)) => {
@@ -669,7 +672,7 @@ pub fn commit_publish_with_hook(mut seq: Sequencer, mut client: std.object.Clien
                 return Error(IntegrityFailure)
             }
             if let Some(take receipt) = check_release_included(seq, req.identity, req.version,
-                req.root, cur.wire)? {
+                req.root, req.intent_digest, cur.wire)? {
                 return Ok(take receipt)
             }
         },
@@ -705,7 +708,7 @@ pub fn commit_publish_with_hook(mut seq: Sequencer, mut client: std.object.Clien
             return Error(IntegrityFailure)
         }
         if let Some(take receipt) = check_release_included(seq, req.identity, req.version, req.root,
-            parent.wire)? {
+            req.intent_digest, parent.wire)? {
             return Ok(take receipt)
         }
         recheck(tlog.note.tree_size(parent.head))?
@@ -736,7 +739,7 @@ pub fn commit_publish_with_hook(mut seq: Sequencer, mut client: std.object.Clien
         if let CommittedBatch(cp) = propose_and_finish(mut seq, mut client, Release, take parent,
             take my_batch, random, deadline_ns, now_seconds, post_witness, on_step)? {
             if let Some(take receipt) = check_release_included(seq, req.identity, req.version,
-                req.root, cp.wire)? {
+                req.root, req.intent_digest, cp.wire)? {
                 return Ok(take receipt)
             }
         }

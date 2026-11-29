@@ -76,9 +76,8 @@ fn append_suffix(mut log: tlog.Log, folded: pending.Fold, kind: checkpoint.LogKi
     Ok(take delta)
 }
 
-pub fn advance(mut history: History, trust: Trust, kind: checkpoint.LogKind, now: u64,
-    get: scoped fn(String, u64) -> Result[Bytes, String] waits) -> Result[(), String] waits {
-    let raw = get(checkpoint.checkpoint_key(kind), tlog.note.MAX_NOTE_BYTES)?
+pub fn verified_head(trust: Trust, kind: checkpoint.LogKind, now: u64, take raw: Bytes) -> Result[
+    tlog.note.SignedHead, String] {
     let Ok(wire) = string.from_utf8(take raw) else {
         return Error("invalid checkpoint")
     }
@@ -109,6 +108,13 @@ pub fn advance(mut history: History, trust: Trust, kind: checkpoint.LogKind, now
             return Error("missing or stale witness signature")
         }
     }
+    Ok(take head)
+}
+
+pub fn advance(mut history: History, trust: Trust, kind: checkpoint.LogKind, now: u64,
+    get: scoped fn(String, u64) -> Result[Bytes, String] waits) -> Result[(), String] waits {
+    let raw = get(checkpoint.checkpoint_key(kind), tlog.note.MAX_NOTE_BYTES)?
+    let head = verified_head(trust, kind, now, take raw)?
     let index = commit.log_index(kind)
     let start = tlog.size(history.logs[index])
     let delta = match append_suffix(mut history.logs[index], history.folded, kind, head, get) {

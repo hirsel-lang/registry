@@ -92,7 +92,7 @@ fn subjects(raw: String) -> Result[List[registry_auth.Subject], Error] {
     Ok(take set)
 }
 
-fn parse_intent(raw: String) -> Result[registry_auth.Intent, Error] {
+pub fn parse_intent(raw: String) -> Result[registry_auth.Intent, Error] {
     let row = parts(raw)?
     if list.len(row) != 7 || row[0u64] != "\"hirsel-intent-v1\"" {
         return Error(Invalid)
@@ -100,17 +100,38 @@ fn parse_intent(raw: String) -> Result[registry_auth.Intent, Error] {
     let tag = text(row[2u64])?
     let body = parts(row[6u64])?
     let action: registry_auth.Action = if tag == "publish" {
-        if list.len(body) != 5 {
+        let at = if list.len(body) == 7 && body[0] == "\"publish-v2\"" {
+            1u64
+        } else if list.len(body) == 5 {
+            0u64
+        } else {
             return Error(Invalid)
         }
-        let enrollment: Option[List[registry_auth.Subject]] = if body[4u64] == "null" {
+        let enrollment: Option[List[registry_auth.Subject]] = if body[at + 4] == "null" {
             None
         } else {
-            Some(subjects(body[4u64])?)
+            Some(subjects(body[at + 4])?)
         }
-        Publish(registry_auth.Publication(root: text(row[5u64])?, identity: text(body[0u64])?,
-            version: text(body[1u64])?, description: text(body[2u64])?, source_commit: optional(
-            body[3u64])?, enrollment: take enrollment))
+        let ceilings: Option[registry_auth.Ceilings] = if at == 1 {
+            let mut declarations: registry_auth.Ceilings = list.new()
+            for item in parts(body[6])? {
+                let pair = parts(item)?
+                if list.len(pair) != 2 {
+                    return Error(Invalid)
+                }
+                let mut kinds: List[String] = list.new()
+                for name in parts(pair[1])? {
+                    list.push(mut kinds, text(name)?)
+                }
+                list.push(mut declarations, (text(pair[0])?, take kinds))
+            }
+            Some(take declarations)
+        } else {
+            None
+        }
+        Publish(registry_auth.Publication(root: text(row[5])?, identity: text(body[at])?,
+            version: text(body[at + 1])?, description: text(body[at + 2])?, source_commit: optional(
+            body[at + 3])?, enrollment: take enrollment, ceilings: take ceilings))
     } else if tag == "scope-rebind" {
         Rebind(subjects(row[6u64])?)
     } else {
@@ -178,6 +199,11 @@ pub fn metadata(profile: policy.Bound, take data: Bytes) -> Result[(Submission, 
         return Error(Invalid)
     }
     let i = parse_intent(row[0u64])?
+    if let Publish(p) = view i.action {
+        if let None = view p.ceilings {
+            return Error(Invalid)
+        }
+    }
     let signer = subject(row[1u64])?
     let roots = parts(row[3u64])?
     let locators = parts(row[4u64])?
@@ -361,7 +387,7 @@ fn publish(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: st
     string.push(mut label, pending.label_key_str(p.identity, p.version))
     match checkpoint.fetch_object(mut client, label, 4096, 128, deadline) {
         Ok((_, root)) => {
-            if root != string.as_bytes(p.root) {
+            if root != pending.label_reservation(p.root, registry_auth.digest(a.intent)) {
                 return Error(Conflict)
             }
         },

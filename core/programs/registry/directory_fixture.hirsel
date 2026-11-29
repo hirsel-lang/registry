@@ -62,6 +62,37 @@ fn fixture_extract(data: Bytes, path: String, limit: u64) -> Result[String, mcp_
     Ok(string.from(OLD_SOURCE))
 }
 
+fn fixture_intent(id: String, version: String, root: String, first: bool, with_dep: bool) -> Bytes {
+    let mut fields: List[String] = list.new()
+    if with_dep {
+        list.push(mut fields, "\"publish-v2\"")
+    }
+    list.push(mut fields, pending.quoted(id))
+    list.push(mut fields, pending.quoted(version))
+    list.push(mut fields, "\"fixture\"")
+    list.push(mut fields, "null")
+    list.push(mut fields, if first {
+        subjects_one(SUB_A)
+    } else {
+        string.from("null")
+    })
+    if with_dep {
+        list.push(mut fields, "[[\"codec\",[\"Clock\",\"Net\"]]]")
+    }
+    let mut intent = string.from(
+        "[\"hirsel-intent-v1\",\"https://pkg.example\",\"publish\",\"acme.dev\",")
+    string.push(mut intent, if first {
+        "\"0\","
+    } else {
+        "\"1\","
+    })
+    string.push(mut intent, pending.quoted(root))
+    string.push(mut intent, ",")
+    string.push(mut intent, admit.array(fields))
+    string.push(mut intent, "]")
+    string.into_bytes(take intent)
+}
+
 fn discovery_publish(c: Compiler, content: Bytes, target: Option[String], first: bool) -> Result[
     commit.PublishRequest, String] waits {
     let mut closure: List[compiler.LibraryEntry] = list.new()
@@ -92,6 +123,9 @@ fn discovery_publish(c: Compiler, content: Bytes, target: Option[String], first:
     let data: Bytes = clone(checked.facts_bytes)
     let digest = pending.sha256_hex(data)
     req.evidence[0] = commit.EvidenceInput(digest: clone(digest), data: take data)
+    let wire = fixture_intent(id, version, req.root, first, target != None)
+    req.intent_digest = pending.sha256_hex(wire)
+    req.evidence[1] = commit.EvidenceInput(digest: clone(req.intent_digest), data: take wire)
     req.release_entry = make_release_entry(id, version, req.root, 1, digest, 1730000000, SUB_A,
         req.intent_digest)
     Ok(take req)
@@ -168,6 +202,10 @@ fn sample_queries(roots: SampleRoots) -> List[(String, String)] {
     list.push(mut inputs, ("diff", cat3("{\"root_a\":", pending.quoted(roots.old), cat3(
         ",\"root_b\":", pending.quoted(roots.latest), "}"))))
     list.push(mut inputs, ("advisories", cat3("{\"roots\":[", pending.quoted(roots.old), "]}")))
+    list.push(mut inputs, ("code_search", "{\"query\":\"store.look\",\"limit\":5}"))
+    list.push(mut inputs, ("symbol_search", "{\"query\":\"Bytes -> Result\"}"))
+    list.push(mut inputs, ("dependencies", fixture_args(roots.latest)))
+    list.push(mut inputs, ("dependents", "{\"identity\":\"acme.dev/codec@1\"}"))
     take inputs
 }
 
@@ -251,6 +289,11 @@ fn checked_queries(tx: store.Tx, env: (directory.Tables, SearchFixture)) -> Resu
         deps.bindings[0].0 .binding.floor_version == Some("1.0.0") &&
         deps.bindings[0].0 .tested_version == Some("1.0.0") &&
         deps.bindings[0].0 .binding.tested_root == Some(clone(data.old)), "resolved floor binding")?
+    let Some(grants) = view deps.bindings[0].1 else {
+        return Error("missing declared allowance")
+    }
+    require(list.len(grants) == 2 && grants[0] == "Clock" && grants[1] == "Net",
+        "declared allowance was lost")?
     let users = directory_graph.dependents(tx, tables, directory_query.DependentsArgs(
         identity: "acme.dev/codec@1", after: None, limit: None))?
     require(users.total == 1 && users.dependents[0].package_url == "/p/acme.dev/reader@1/1.0.0",
@@ -360,4 +403,75 @@ fn latency_archive(identity: String, minor: u64, topic: String, exports: u64, pu
     fixture_member(mut archive, "leaf.hirsel", "leaf", source)
     list.push(mut archive, 0)
     take archive
+}
+
+type CheckpointServer: send {
+    listener: Listener,
+    config: Dir,
+    clock: Clock,
+    tasks: Tasks,
+    stop: Receiver[u64]
+}
+
+fn checkpoint_reply(_req: std.http.Request, _r: Region, mut _res: std.http.Responder,
+    config: Dir) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let mut response = match std.file.read_bounded(config, "checkpoint", tlog.note.MAX_NOTE_BYTES) {
+        Ok(data) => std.http.response(200, take data, false)?,
+        Error(_) => std.http.response(503, list.new(), false)?,
+    }
+    std.http.header(mut response, b"Cache-Control", b"no-store")?
+    Ok(Reply(take response))
+}
+
+fn serve_checkpoint(take input: CheckpointServer) waits {
+    let CheckpointServer(listener: take listener, config, clock, tasks, stop: take stop) =
+        take input
+    let mut listeners: List[Listener] = list.new()
+    list.push(mut listeners, take listener)
+    let mut routes: std.router.Builder[Dir] = std.router.builder()
+    result.unwrap(std.router.add(mut routes, "GET", "/status/checkpoint", std.router.raw(
+        checkpoint_reply)))
+    let mut settings = std.http.defaults()
+    settings.sockets_max = 4
+    settings.conns_max = 4
+    settings.http_max = 4
+    settings.ip_sockets_max = 4
+    settings.refuse_max = 1
+    result.unwrap(std.http.serve_with_stop(take listeners, clock, tasks, take settings,
+        result.unwrap(std.router.build(take routes)), config, take stop))
+}
+
+fn fixture_config(config: Dir, writer: u16) -> Result[(), String] waits {
+    let cfg = discovery.Settings(origin: "https://pkg.example", release_key: string.from(
+        RELEASE_VKEY), status_key: string.from(STATUS_VKEY), legal_key: std.base64.encode_string(
+        option.unwrap(std.hex.decode(string.as_bytes(LEGAL_PK)))), mode: "preview",
+        witness_keys: list.new(), allowed_origins: list.new(), mcp_port: 0, writer_port: Some(
+        writer), json_port: 0)
+    std.file.write(config, "discovery.json", string.as_bytes(mcp.rpc.typed_json(
+        cfg))) ?=> |_| "fixture config write"
+    Ok(())
+}
+
+fn probe_fenced_cli(roots: SampleRoots, before: List[String], cold: Dir, cfg_dir: Dir,
+    removed: Bytes, source_compiler: Compiler, n: Net, clock: Clock, tasks: Tasks) -> Result[(),
+    String] waits {
+    let queries = sample_queries(roots)
+    for i in 0u64 .. list.len(queries) {
+        let value = discovery_cli.query(queries[i].0, queries[i].1, cold, cfg_dir, source_compiler,
+            n, clock, tasks, list.new())?
+        require(value == before[i], "local --json twin disagrees with live snapshot")?
+    }
+    result.unwrap(std.file.replace(cfg_dir, "checkpoint", removed))
+    for q in queries {
+        if let Ok(_) = discovery_cli.query(q.0, q.1, cold, cfg_dir, source_compiler, n, clock,
+            tasks, list.new()) {
+            return Error("read-only CLI returned a pre-takedown result")
+        }
+    }
+    result.unwrap(std.file.replace(cfg_dir, "checkpoint", b"invalid checkpoint"))
+    if let Ok(_) = discovery_cli.query("code_search", "{\"query\":\"store.look\"}", cold, cfg_dir,
+        source_compiler, n, clock, tasks, list.new()) {
+        return Error("read-only CLI served an unverified status checkpoint")
+    }
+    Ok(())
 }

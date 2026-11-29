@@ -195,19 +195,25 @@ fn project(profile: policy.Bound, c: Compiler, mut db: store.Db, tables: directo
     }
 }
 
+pub fn source_error(take error: compiler.SourceReadError) -> mcp_hub.Error {
+    match error {
+        InvalidPath => Request("invalid source path"),
+        MissingPath => Request("source path not found"),
+        IndexLimit(_) => Request("source exceeds inventory limits"),
+        MalformedArchive => Request("invalid package archive"),
+        Limit(Output) => Request("source file exceeds the byte limit"),
+        Limit(_) => Request("compiler source read exceeded its resource limit"),
+        Busy => Temporary("compiler busy"),
+        Unavailable(_) => Temporary("compiler source read unavailable"),
+        Internal(_) => Internal,
+    }
+}
+
 pub fn compiler_source(c: Compiler, content: Bytes, path: String, limit: u64) -> Result[String,
     mcp_hub.Error] waits {
     match compiler.read_source(c, content, path, limit) {
         Ok(text) => Ok(take text),
-        Error(InvalidPath) => Error(Request("invalid source path")),
-        Error(MissingPath) => Error(Request("source path not found")),
-        Error(IndexLimit(_)) => Error(Request("source exceeds inventory limits")),
-        Error(MalformedArchive) => Error(Request("invalid package archive")),
-        Error(Limit(Output)) => Error(Request("source file exceeds the byte limit")),
-        Error(Limit(_)) => Error(Request("compiler source read exceeded its resource limit")),
-        Error(Busy) => Error(Request("compiler busy")),
-        Error(Unavailable(_)) => Error(Request("compiler source read unavailable")),
-        Error(Internal(_)) => Error(Internal),
+        Error(e) => Error(source_error(take e)),
     }
 }
 

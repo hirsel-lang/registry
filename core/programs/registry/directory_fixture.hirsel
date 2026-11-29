@@ -28,7 +28,7 @@ fn fixture_content() -> Bytes {
 fn newer_content() -> Bytes {
     let mut content: Bytes = clone(b"\x03\x0eacme.dev/codec\x01\x01\x00\x00\x09charge-v1\x00\x03")
     fixture_member(mut content, "helpers.hirsel", "leaf",
-        "// store.look <fixture> HTTPServer\r\nfn read_source() -> String { \"<&>\" }\r\n// store look . store look . store look .\n")
+        "// store.look <fixture> HTTPServer\r\nfn read_source() -> String { \"<&>\" }\r\n// store look . store look . store look .\n// store look . store look .\n")
     let mut source = string.from("/// numeric conversion\npub fn one() -> u64 { 1 }\n")
     for i in 1u64 .. 48 {
         string.push(mut source, "pub fn count_")
@@ -293,7 +293,9 @@ fn checked_queries(tx: store.Tx, env: (directory.Tables, SearchFixture)) -> Resu
     let tables = view env.0
     let data = view env.1
     for (q, number, byte, column) in[("store.look", 1u64, 3u64, 4u64), ("server", 1u64, 28u64,
-        29u64), ("source", 2u64, 8u64, 9u64), ("->", 2u64, 17u64, 18u64)] {
+        29u64), ("httpserver", 1u64, 24u64, 25u64), ("fixture", 1u64, 15u64, 16u64), ("read_source",
+        2u64, 3u64, 4u64), ("source", 2u64, 8u64, 9u64), ("string", 2u64, 20u64, 21u64), ("&", 2u64,
+        31u64, 32u64), ("->", 2u64, 17u64, 18u64)] {
         let page = directory_hits.code_search(tx, tables, directory_query.CodeArgs(
             query: string.from(q), page: None, limit: Some(100)))?
         let mut found = false
@@ -311,7 +313,33 @@ fn checked_queries(tx: store.Tx, env: (directory.Tables, SearchFixture)) -> Resu
         page: None, limit: Some(1)))?
     require(list.len(top.hits) == 1 && top.hits[0].root == data.root && top.hits[0].path ==
         "helpers.hirsel" && top.hits[0].line == 1 && !top.has_more,
-        "false dotted candidates displaced a verified line")?
+        "two false dotted candidates outnumbered k and displaced the verified line")?
+    let repeated = directory_hits.code_search(tx, tables, directory_query.CodeArgs(
+        query: "store look", page: None, limit: Some(100)))?
+    let mut hit_one = false
+    let mut hit_three = false
+    let mut hit_four = false
+    for hit in repeated.hits {
+        if hit.root == data.root && hit.path == "helpers.hirsel" {
+            if hit.line == 1 {
+                hit_one = true
+            }
+            if hit.line == 3 {
+                hit_three = true
+            }
+            if hit.line == 4 {
+                hit_four = true
+            }
+        }
+    }
+    require(list.len(repeated.hits) == 3 && hit_one && hit_three && hit_four,
+        "repeated hits within one file collapsed or leaked across files")?
+    for q in["fixture", "read_source", "&"] {
+        let wrong = directory_hits.symbol_search(tx, tables, directory_query.SymbolArgs(
+            query: string.from(q), pure_only: None, authority: None, page: None, limit: None))?
+        require(list.len(wrong.hits) == 0, cat2(
+            "comment, private or string-only text became a public declaration hit: ", q))?
+    }
     let absent = directory_hits.code_search(tx, tables, directory_query.CodeArgs(
         query: "store read_source", page: None, limit: None))?
     require(list.len(absent.hits) == 0 && absent.coverage.complete &&
@@ -332,6 +360,10 @@ fn checked_queries(tx: store.Tx, env: (directory.Tables, SearchFixture)) -> Resu
         query: "Bytes -> Result", pure_only: None, authority: None, page: None, limit: None))?
     require(list.len(shaped.hits) == 1 && shaped.hits[0].definition == "acme.dev/codec@1/other/one",
         "row-level structural match")?
+    let wildcard = directory_hits.symbol_search(tx, tables, directory_query.SymbolArgs(
+        query: "Bytes -> Result[_, _]", pure_only: None, authority: None, page: None, limit: None))?
+    require(list.len(wildcard.hits) == 1 && wildcard.hits[0].definition ==
+        "acme.dev/codec@1/other/one", "wildcard signature query missed the indexed export")?
     for query in["bytes", "yte"] {
         let fragment = directory_hits.symbol_search(tx, tables, directory_query.SymbolArgs(
             query: string.from(query), pure_only: None, authority: None, page: None, limit: None))?
@@ -400,14 +432,42 @@ fn checked_queries(tx: store.Tx, env: (directory.Tables, SearchFixture)) -> Resu
         "identity-wide dependent")
 }
 
+fn stale_pure_read(tx: store.Tx, tables: directory.Tables) -> Result[(), String] {
+    let Search(filter) = directory_query.request("search",
+        "{\"query\":\"staleness\",\"pure_only\":true}")? else {
+        return Error("invalid stale-pure filter")
+    }
+    let page = directory_query.packages(tx, tables, filter, 1, 20) ?=> |_| "stale-pure lookup"
+    require(list.len(page.releases) == 1 && page.releases[0].identity == "acme.dev/edge@1" &&
+        page.releases[0].version == "1.0.0" && !page.has_more,
+        "stale pure hit was hidden or rewritten to the effectful current release")
+}
+
+fn stale_pure_fixture(db: store.Db, tables: directory.Tables) -> Result[(), String] waits {
+    let r = store.reader(db, 0) ?=> |_| "stale-pure reader"
+    let Ok(Seen(seen)) = store.look(r, store.snapshot(db), Some(50000000), store.copy_env(tables),
+        stale_pure_read) else {
+        return Error("stale-pure read failed")
+    }
+    let store.Seen(value: take value, ..) = take seen
+    take value
+}
+
 fn typed_fixture(mut db: store.Db, tables: directory.Tables, roots: SampleRoots,
     worker: Compiler) -> Result[(), String] waits {
     let data = newer_content()
-    let bounds = compiler.IndexBounds(files: 3, byte_count: 1718, file_bytes: 1535, lines: 53,
-        line_bytes: 67, exports: 49, output_bytes: 2682)
+    let bounds = compiler.IndexBounds(files: 3, byte_count: 1747, file_bytes: 1535, lines: 54,
+        line_bytes: 67, exports: 49, output_bytes: 2711)
     let inventory = compiler.index_release(worker, data, bounds) ?=> |_| "inventory refused"
+    let corrupt_raw: Bytes = clone(b"invalid C")
+    let corrupt_root = pending.library_root(clone(corrupt_raw))
+    let corrupt_frame = std.zstd.encode(take corrupt_raw, 1)
+    match directory_project.load(worker, policy.defaults(), corrupt_root, take corrupt_frame) {
+        Ok(Refused(reason)) if reason == "invalid archive" => {},
+        _ => return Error("corrupt worker frame was not a deterministic invalid-archive exclusion"),
+    }
     require(list.len(inventory) == 3 && inventory[0].file.path == "helpers.hirsel" &&
-        inventory[0].file.lines == 3 && list.len(inventory[0].declarations) == 0 &&
+        inventory[0].file.lines == 4 && list.len(inventory[0].declarations) == 0 &&
         inventory[1].declarations[0].offset == 23 && inventory[2].declarations[0].offset == 0 &&
         inventory[1].declarations[0].name == inventory[2].declarations[0].name,
         "confined inventory did not locate both public declarations")?
@@ -472,7 +532,17 @@ fn typed_fixture(mut db: store.Db, tables: directory.Tables, roots: SampleRoots,
         return Error("typed fixture read failed")
     }
     let store.Seen(value: take value, ..) = take seen
-    take value
+    (take value)?
+    let exhausted_reader = store.reader(db, 0) ?=> |_| "exhausted-query reader"
+    let query: directory_query.Query = Code(directory_query.CodeArgs(query: "store.look",
+        page: None, limit: Some(1)))
+    match store.look(exhausted_reader, store.snapshot(db), Some(1000), (store.copy_env(tables),
+        take query), directory_query.answer) {
+        Ok(Stopped(e, reads)) => require(e.steps == 1000 && list.len(reads) > 0,
+            "Store step exhaustion produced partial or unstarted search results")?,
+        _ => return Error("Store step exhaustion during a query was not a typed stop"),
+    }
+    Ok(())
 }
 
 fn latency_archive(identity: String, minor: u64, topic: String, exports: u64, pure: bool) -> Bytes {
@@ -490,10 +560,10 @@ fn latency_archive(identity: String, minor: u64, topic: String, exports: u64, pu
     string.push(mut source, topic)
     string.push(mut source, "\n")
     if pure {
-        string.push(mut source, "pub fn one() -> u64 { 1 }\n")
+        string.push(mut source, "pub fn probe() -> u64 { 1 }\n")
     } else {
         string.push(mut source,
-            "pub fn one(n: Net, addr: Addr) -> u64 waits { let _ = host.listen(n, addr, 1); 1 }\n")
+            "pub fn probe(n: Net, addr: Addr) -> u64 waits { let _ = host.listen(n, addr, 1); 1 }\n")
     }
     for i in 1u64 .. exports {
         string.push(mut source, "pub fn count_")

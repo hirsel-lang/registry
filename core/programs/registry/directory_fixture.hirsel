@@ -167,6 +167,13 @@ fn discovery_trust() -> directory_log.Trust {
 fn refresh_bucket(worker: Compiler, mut db: store.Db, tables: directory.Tables,
     mut history: directory_log.History, mut client: std.object.Client, now: u64, denied: Option[
     String]) -> Result[List[String], String] waits {
+    refresh_controlled(worker, mut db, tables, mut history, mut client, now, denied,
+        directory.uninterrupted)
+}
+
+fn refresh_controlled(worker: Compiler, mut db: store.Db, tables: directory.Tables,
+    mut history: directory_log.History, mut client: std.object.Client, now: u64, denied: Option[
+    String], control: directory.ReplayControl) -> Result[List[String], String] waits {
     let mut frames: List[String] = list.new()
     discovery.refresh(policy.defaults(), worker, mut db, tables, mut history, discovery_trust(),
         now, scoped fn(key: String, limit: u64) -> Result[Bytes, String] waits {
@@ -180,8 +187,28 @@ fn refresh_bucket(worker: Compiler, mut db: store.Db, tables: directory.Tables,
             Ok((_, data)) => Ok(take data),
             Error(_) => Error(cat2("missing bucket key ", key)),
         }
-    })?
+    }, control)?
     Ok(take frames)
+}
+
+// Stop one refresh at the first durable boundary of the given phase.
+fn interrupted(worker: Compiler, mut db: store.Db, tables: directory.Tables,
+    mut history: directory_log.History, mut client: std.object.Client, now: u64,
+    phase: directory.ReplayPhase) -> Result[(), String] waits {
+    match refresh_controlled(worker, mut db, tables, mut history, mut client, now, None, scoped fn(
+        at: directory.ReplayPhase) -> Result[(), String] {
+        if at == phase {
+            return Error("fixture interruption")
+        }
+        Ok(())
+    }) {
+        Error(e) if e == "fixture interruption" => {},
+        Error(e) => return Error(cat2("interrupted replay failed elsewhere: ", e)),
+        Ok(_) => return Error("replay never reached the interrupted phase"),
+    }
+    let reader = store.reader(db, 0) ?=> |_| "interrupted reader"
+    require((store.get(reader, store.snapshot(db), tables.ready, 0) ?=> |_| "read readiness") !=
+        Some(true), "interrupted replay remained ready")
 }
 
 fn read_query(db: store.Db, tables: directory.Tables, name: String, args: String) -> Result[String,

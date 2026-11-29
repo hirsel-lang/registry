@@ -161,15 +161,16 @@ pub fn fresh_status(cl: std.http_client.Client, cfg: Settings, pins: directory_l
 
 pub fn refresh(profile: policy.Bound, c: Compiler, mut db: store.Db, tables: directory.Tables,
     mut history: directory_log.History, pins: directory_log.Trust, now: u64, get: scoped fn(String,
-    u64) -> Result[Bytes, String] waits) -> Result[(), String] waits {
+    u64) -> Result[Bytes, String] waits, control: directory.ReplayControl) -> Result[(),
+    String] waits {
     directory_log.advance(mut history, pins, Status, now, get)?
     directory_log.advance(mut history, pins, Release, now, get)?
-    project(profile, c, mut db, tables, history, pins.origin, get)
+    project(profile, c, mut db, tables, history, pins.origin, get, control)
 }
 
 fn project(profile: policy.Bound, c: Compiler, mut db: store.Db, tables: directory.Tables,
     history: directory_log.History, host_name: String, get: scoped fn(String, u64) -> Result[Bytes,
-    String] waits) -> Result[(), String] waits {
+    String] waits, control: directory.ReplayControl) -> Result[(), String] waits {
     let mut origin = string.from("https://")
     string.push(mut origin, host_name)
     match directory.replay(mut db, tables, history, origin, scoped fn(digest: String, limit: u64) ->
@@ -183,7 +184,7 @@ fn project(profile: policy.Bound, c: Compiler, mut db: store.Db, tables: directo
         string.push(mut key, ".zst")
         let data = get(key, policy.upload_frame_bytes(profile))?
         directory_project.load(c, profile, root, take data)
-    }) {
+    }, control) {
         Ok(()) => Ok(()),
         Error(Input(e)) => Error(take e),
         Error(Database(MigrationFault)) => Error("directory schema or index invariant failed"),
@@ -273,6 +274,7 @@ fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
             Error(e) => Error(take e),
         }
         let advanced_pair = old != (tlog.size(history.logs[0]), tlog.size(history.logs[1]))
+        let mut superseded = false
         let work = match take advanced {
             Ok(()) => {
                 if !ready || advanced_pair {
@@ -281,12 +283,21 @@ fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
                         ready = false
                     }
                     project(job.profile, job.compiler, mut db, tables, history, job.pins.origin,
-                        get)
+                        get, scoped fn(_phase: directory.ReplayPhase) -> Result[(), String] {
+                        if let Ok(()) = channel.try_receive(job.urgent) {
+                            superseded = true
+                            return Error("refresh requested a new status checkpoint")
+                        }
+                        Ok(())
+                    })
                 } else {
                     Ok(())
                 }
             },
             Error(e) => Error(take e),
+        }
+        if superseded {
+            continue
         }
         match take work {
             Ok(()) => {

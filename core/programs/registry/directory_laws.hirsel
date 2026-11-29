@@ -218,6 +218,8 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
     let restored = signed_status(roots.latest, Some(clone(prior.last_leaf_hash)), Reinstate(
         "fixed"), parent_head2, 1730000002, random)
     let _ = result.unwrap(do_status(mut seq, mut c, mut witnesses, take restored, None, random))
+    interrupted(source_compiler, mut db, tables, mut history, mut c, witnesses.a.clock_s,
+        Removal) ?=> |e| cat2("removal: ", e)
     let restored_frames = (refresh_bucket(source_compiler, mut db, tables, mut history, mut c,
         witnesses.a.clock_s, None) ?=> |e| cat2("reinstate codec: ", e))
     require(list.len(restored_frames) == 1 && restored_frames[0] == cat3("c/", roots.latest,
@@ -263,6 +265,26 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
     result.unwrap(store.close(take db))
     result.unwrap(std.dir.remove_all(parent, live_name))
     let _ = take history
+    let mut resumed_name = string.from("registry-resumed-")
+    string.reserve(mut resumed_name, 32)
+    let resumed_dir = result.unwrap(host.mkdtemp(parent, mut resumed_name))
+    let mut resumed = result.unwrap(store.open(tasks, result.unwrap(directory.generation(
+        resumed_dir, true)), clock, random, options))
+    let resumed_tables = result.unwrap(store.bind_declaration(mut resumed, Migrate,
+        directory.schema))
+    let mut resumed_history = directory_log.empty()
+    let phases: Inline[directory.ReplayPhase, 7] =[Metadata, Edges, Winner, Inventory, Rows, Fold,
+        Ready]
+    for i in 0u64 .. 7 {
+        interrupted(source_compiler, mut resumed, resumed_tables, mut resumed_history, mut c,
+            witnesses.a.clock_s, phases[i]) ?=> |e| cat2("cold phase: ", e)
+    }
+    let _ = (refresh_bucket(source_compiler, mut resumed, resumed_tables, mut resumed_history,
+        mut c, witnesses.a.clock_s, None) ?=> |e| cat2("resumed rebuild: ", e))
+    require(before == sample_answers(resumed, resumed_tables, roots)?,
+        "interrupted replay changed query bytes")?
+    result.unwrap(store.close(take resumed))
+    result.unwrap(std.dir.remove_all(parent, resumed_name))
     let mut cold_name = string.from("registry-rebuild-")
     string.reserve(mut cold_name, 32)
     let cold = result.unwrap(host.mkdtemp(parent, mut cold_name))
@@ -370,7 +392,7 @@ fn directory_search_latency(worker: Compiler, parent: Dir, clock: Clock, random:
             return Error("unknown latency fixture frame")
         }
         directory_project.load(worker, policy.defaults(), root, clone(frame))
-    })
+    }, directory.uninterrupted)
     if let Error(_) = result_replay {
         return Error("latency fixture replay failed")
     }

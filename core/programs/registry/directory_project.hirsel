@@ -231,19 +231,19 @@ fn store_rows(mut tx: store.Tx, env: (directory.Tables, Batch)) -> Result[(), st
 }
 
 fn flush(mut db: store.Db, tables: directory.Tables, identity: String, root: String, next: u64,
-    take rows: List[SourceRow]) -> Result[(), String] waits {
+    take rows: List[SourceRow], control: directory.ReplayControl) -> Result[(), String] waits {
     let batch = Batch(identity: clone(identity), root: clone(root), next: next, rows: take rows)
     let Ok(Committed(_)) = store.run(mut db, Some(50000000), (store.copy_env(tables), take batch),
         store_rows) else {
         return Error("source batch unavailable")
     }
-    Ok(())
+    control(Rows)
 }
 
 // Source rows are disposable while incomplete. Delete a bounded page before
 // advancing the current winner. A restart resumes the same root prefix.
-fn erase[K: key, V: codec + send](mut db: store.Db, table: store.Table[K, V], root: String) ->
-    Result[(), String] waits {
+fn erase[K: key, V: codec + send](mut db: store.Db, table: store.Table[K, V], root: String,
+    control: directory.ReplayControl) -> Result[(), String] waits {
     loop {
         let input: (store.Table[K, V], String) = (store.copy_env(table), clone(root))
         let result = store.run(mut db, Some(50000000), take input, fn(mut tx: store.Tx, env: (
@@ -265,19 +265,22 @@ fn erase[K: key, V: codec + send](mut db: store.Db, table: store.Table[K, V], ro
             Ok(list.len(keys) < 120)
         })
         match take result {
-            Ok(Committed(done)) => if done.value {
-                return Ok(())
+            Ok(Committed(done)) => {
+                control(Removal)?
+                if done.value {
+                    return Ok(())
+                }
             },
             _ => return Error("cannot remove obsolete index rows"),
         }
     }
 }
 
-fn drop_code(mut db: store.Db, idx: directory_index.Index, root: String) -> Result[(),
-    String] waits {
-    erase(mut db, idx.lines, root)?
-    erase(mut db, idx.blocks, root)?
-    erase(mut db, idx.files, root)
+fn drop_code(mut db: store.Db, idx: directory_index.Index, root: String,
+    control: directory.ReplayControl) -> Result[(), String] waits {
+    erase(mut db, idx.lines, root, control)?
+    erase(mut db, idx.blocks, root, control)?
+    erase(mut db, idx.files, root, control)
 }
 
 pub fn empty_coverage() -> directory_index.Coverage {
@@ -395,8 +398,8 @@ fn plan(tx: store.Tx, tables: directory.Tables) -> Result[Option[(String, u64, O
 }
 
 fn build_tab(mut db: store.Db, tables: directory.Tables, id: String, root: String, first: u64,
-    start: u64, symbols: bool, prepare: scoped fn(YieldRow) -> Result[(), String] waits) -> Result[(
-    u64, Option[String]), String] waits {
+    start: u64, symbols: bool, control: directory.ReplayControl, prepare: scoped fn(YieldRow) ->
+    Result[(), String] waits) -> Result[(u64, Option[String]), String] waits {
     let mut next = first
     let mut size = 0u64
     let mut rows: List[SourceRow] = list.new()
@@ -409,7 +412,7 @@ fn build_tab(mut db: store.Db, tables: directory.Tables, id: String, root: Strin
         if next >= start {
             if list.len(rows) >= 120 || size + cost > 1048576 {
                 let batch = replace(mut rows, list.new())
-                if let Error(e) = flush(mut db, tables, id, root, next, take batch) {
+                if let Error(e) = flush(mut db, tables, id, root, next, take batch, control) {
                     unavailable = true
                     return Error(take e)
                 }
@@ -430,23 +433,23 @@ fn build_tab(mut db: store.Db, tables: directory.Tables, id: String, root: Strin
                 return Error(take e)
             }
             if symbols {
-                erase(mut db, tables.index.symbols, root)?
+                erase(mut db, tables.index.symbols, root, control)?
             } else {
-                drop_code(mut db, tables.index, root)?
+                drop_code(mut db, tables.index, root, control)?
             }
             Ok((next, Some(take e)))
         },
         Ok(()) => {
             if list.len(rows) > 0 {
-                flush(mut db, tables, id, root, next, take rows)?
+                flush(mut db, tables, id, root, next, take rows, control)?
             }
             Ok((next, None))
         },
     }
 }
 
-pub fn reconcile(mut db: store.Db, tables: directory.Tables, reader: store.Reader,
-    loader: Loader) -> Result[(), String] waits {
+pub fn reconcile(mut db: store.Db, tables: directory.Tables, reader: store.Reader, loader: Loader,
+    control: directory.ReplayControl) -> Result[(), String] waits {
     loop {
         let snapshot = store.snapshot(db)
         let Ok(Seen(answer)) = store.look(reader, snapshot, Some(50000000), store.copy_env(tables),
@@ -482,14 +485,15 @@ pub fn reconcile(mut db: store.Db, tables: directory.Tables, reader: store.Reade
                     invalidate) else {
                     return Error("cannot invalidate previous winner")
                 }
-                drop_code(mut db, tables.index, old)?
-                erase(mut db, tables.index.symbols, old)?
+                drop_code(mut db, tables.index, old, control)?
+                erase(mut db, tables.index.symbols, old, control)?
             }
             let input: (directory.Tables, String, Option[directory_graph.Link]) = (store.copy_env(
                 tables), clone(id), clone(best))
             let Ok(Committed(_)) = store.run(mut db, Some(50000000), take input, change) else {
                 return Error("cannot change index winner")
             }
+            control(Winner)?
         }
         let Some(link) = view best else {
             continue
@@ -508,16 +512,17 @@ pub fn reconcile(mut db: store.Db, tables: directory.Tables, reader: store.Reade
             return Error("missing facts")
         }
         let result = loader(link.root)?
+        control(Inventory)?
         let coverage = match take result {
             Refused(s) => directory_graph_index.Coverage(code: Some(clone(s)), symbols: Some(
                 take s)),
             Members(items) => {
                 let (next, code) = build_tab(mut db, tables, id, link.root, 0, start, false,
-                    scoped fn(write_row: YieldRow) -> Result[(), String] waits {
+                    control, scoped fn(write_row: YieldRow) -> Result[(), String] waits {
                     source_rows(items, write_row)
                 })?
                 let (_, symbols) = build_tab(mut db, tables, id, link.root, next, start, true,
-                    scoped fn(write_row: YieldRow) -> Result[(), String] waits {
+                    control, scoped fn(write_row: YieldRow) -> Result[(), String] waits {
                     symbol_rows(link.root, doc, facts, items, write_row)
                 })?
                 directory_graph_index.Coverage(code: take code, symbols: take symbols)

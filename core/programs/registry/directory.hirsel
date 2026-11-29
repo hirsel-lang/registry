@@ -62,6 +62,15 @@ pub fn schema(mut decl: store.Declare) -> Result[Tables, store.Error] {
         mut decl, take heads)?))
 }
 
+// Replay can yield at durable boundaries when a response discovers a newer status head.
+pub type ReplayPhase: key = Metadata | Edges | Winner | Inventory | Rows | Removal | Fold | Ready
+
+pub type ReplayControl = scoped fn(ReplayPhase) -> Result[(), String]
+
+pub fn uninterrupted(_phase: ReplayPhase) -> Result[(), String] {
+    Ok(())
+}
+
 pub type Error = Database(store.Error) | Input(String) | Incomplete
 
 type Change: codec + send = Published(String, directory_facts.Document, directory_facts.Facts)
@@ -151,7 +160,7 @@ fn commit_metadata(mut db: store.Db, tables: Tables, log: tlog.Log, slot: u8, at
 // its log position alongside the rows. Serve a snapshot only after both finish.
 pub fn replay(mut db: store.Db, tables: Tables, history: directory_log.History, origin: String,
     evidence: scoped fn(String, u64) -> Result[Bytes, String] waits,
-    loader: directory_project.Loader) -> Result[(), Error] waits {
+    loader: directory_project.Loader, control: ReplayControl) -> Result[(), Error] waits {
     let Ok(reader) = store.reader(db, 0) else {
         return Error(Incomplete)
     }
@@ -206,6 +215,7 @@ pub fn replay(mut db: store.Db, tables: Tables, history: directory_log.History, 
             // Each release updates up to five metadata rows, plus the shared heads.
             if list.len(batch) == 24 || size + cost > 1048576 {
                 commit_metadata(mut db, tables, log, slot, at, replace(mut batch, list.new()))?
+                control(Metadata) ?=> |e| Input(take e)
                 committed = at
                 size = 0
             }
@@ -215,16 +225,19 @@ pub fn replay(mut db: store.Db, tables: Tables, history: directory_log.History, 
         }
         if committed != at {
             commit_metadata(mut db, tables, log, slot, at, take batch)?
+            control(Metadata) ?=> |e| Input(take e)
         }
     }
-    directory_graph_index.reconcile(mut db, tables, reader)?
-    directory_project.reconcile(mut db, tables, reader, loader) ?=> |e| Input(take e)
+    directory_graph_index.reconcile(mut db, tables, reader, control)?
+    directory_project.reconcile(mut db, tables, reader, loader, control) ?=> |e| Input(take e)
     for projection in["text", "code_text", "symbol_text", "symbol_grams"] {
         loop {
             match store.project_step(mut db, projection, store.Limits(rows: 128,
                 byte_limit: 1048576)) {
                 Ok(Idle) => break,
-                Ok(_) => {},
+                Ok(_) => {
+                    control(Fold) ?=> |e| Input(take e)
+                },
                 Error(Store(e)) => return Error(Database(take e)),
                 Error(Apply(e)) => return Error(Database(take e)),
                 Error(Stopped(_)) => return Error(Input(
@@ -237,6 +250,7 @@ pub fn replay(mut db: store.Db, tables: Tables, history: directory_log.History, 
         Error(e) => return Error(Database(take e)),
         _ => {},
     }
+    control(Ready) ?=> |e| Input(take e)
     match store.run(mut db, Some(50000000), store.copy_env(tables), fn(mut tx, t) -> Result[(),
         store.Error] {
         for tab in["code", "symbols"] {

@@ -171,17 +171,19 @@ type Server: send {
     clock: Clock,
     tasks: Tasks,
     tx: Sender[Call],
-    handler_bytes: u64
+    handler_bytes: u64,
+    errors: Stderr
 }
 
 fn http_server(take job: Server) -> Result[(), std.http.ServeError] waits {
-    let Server(profile, listener: take site, clock, tasks, tx: take tx, handler_bytes) = take job
+    let Server(profile, listener: take site, clock, tasks, tx: take tx, handler_bytes, errors) =
+        take job
     let mut sites: List[Listener] = list.new()
     list.push(mut sites, take site)
     let mut routes: std.router.Builder[Front] = std.router.builder()
     result.unwrap(std.router.add(mut routes, "GET", "/{path...}", std.router.raw(read_route)))
     result.unwrap(std.router.add(mut routes, "POST", "/v1/submit", std.router.raw(upload)))
-    let mut cfg = std.http.defaults()
+    let mut cfg = std.http.defaults(errors)
     cfg.body_max = policy.max_body(profile)
     cfg.handler_bytes = handler_bytes / policy.http_slots(profile)
     cfg.conns_max = policy.http_slots(profile)
@@ -389,7 +391,7 @@ pub fn main(argv: Args, err: Stderr, c: Compiler, n: Net, clock: Clock, random: 
     let Ok(credentials) = std.cred.credentials(aws, At(clock, deadline)) else {
         return Error(Exit(status: 1))
     }
-    start(c, n, clock, random, tasks, take cfg, take credentials, Some(source), deadline)
+    start(c, n, clock, random, tasks, err, take cfg, take credentials, Some(source), deadline)
 }
 
 pub fn static_main(argv: Args, err: Stderr, c: Compiler, n: Net, clock: Clock, random: Random,
@@ -401,12 +403,12 @@ pub fn static_main(argv: Args, err: Stderr, c: Compiler, n: Net, clock: Clock, r
     }
     let credentials = std.cred.from_secret(string.from(id), secret.share(bucket_secret), "")
     let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 30000)
-    start(c, n, clock, random, tasks, take cfg, take credentials, None, deadline)
+    start(c, n, clock, random, tasks, err, take cfg, take credentials, None, deadline)
 }
 
-fn start(c: Compiler, n: Net, clock: Clock, random: Random, tasks: Tasks, take configured: Settings,
-    take credentials: std.cred.Credentials, refresh: Option[std.cred.RefreshSource],
-    deadline: u64) -> Result[(), Exit] waits {
+fn start(c: Compiler, n: Net, clock: Clock, random: Random, tasks: Tasks, err: Stderr,
+    take configured: Settings, take credentials: std.cred.Credentials, refresh: Option[
+    std.cred.RefreshSource], deadline: u64) -> Result[(), Exit] waits {
     let down = Exit(status: 1)
     let Settings(admission: take cfg, bucket: take bucket, seq: take empty, urls: take urls, port) =
         take configured
@@ -442,12 +444,12 @@ fn start(c: Compiler, n: Net, clock: Clock, random: Random, tasks: Tasks, take c
     serve(take site, mut seq, mut client, cfg, take lookup, scoped fn(
         request: compiler.CheckLibrary) -> Result[compiler.CheckedLibrary, compiler.Refusal] waits {
         compiler.check_library(c, request)
-    }, clock, random, tasks, HANDLER_BYTES, post)
+    }, clock, random, tasks, err, HANDLER_BYTES, post)
 }
 
 pub fn serve(take site: Listener, mut seq: commit.Sequencer, mut client: std.object.Client,
     cfg: submit.Config, take initial_lookup: registry_auth.Lookup, worker: admit.CheckLibrary,
-    clock: Clock, random: Random, tasks: Tasks, handler_bytes: u64, post: scoped fn(
+    clock: Clock, random: Random, tasks: Tasks, err: Stderr, handler_bytes: u64, post: scoped fn(
     checkpoint.LogKind, u64, String, String) -> Result[tlog.witness.HttpResponse,
     tlog.witness.Error] waits) -> Result[(), Exit] waits {
     let down = Exit(status: 1)
@@ -456,8 +458,8 @@ pub fn serve(take site: Listener, mut seq: commit.Sequencer, mut client: std.obj
     let mut lookup = take initial_lookup
     let (tx, rx): (Sender[Call], Receiver[Call]) = channel.new(policy.http_slots(profile))
     let http = task.spawn(tasks, bytes (2 * handler_bytes + 16777216), Server(profile,
-        listener: take site, clock: clock, tasks: tasks, tx: take tx, handler_bytes: handler_bytes),
-        http_server)
+        listener: take site, clock: clock, tasks: tasks, tx: take tx, handler_bytes: handler_bytes,
+        errors: err), http_server)
     let mut next_refresh = host.mono_ns(clock)
     loop {
         if host.mono_ns(clock) >= next_refresh {

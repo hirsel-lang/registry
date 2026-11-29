@@ -229,6 +229,7 @@ pub fn compiler_source(c: Compiler, content: Bytes, path: String, limit: u64) ->
 }
 
 type ListenerJob: send {
+    errors: Stderr,
     site: Listener,
     ctx: directory_service.Ctx,
     clock: Clock,
@@ -239,18 +240,19 @@ type ListenerJob: send {
 }
 
 fn serve_mcp(take job: ListenerJob) -> Result[(), std.http.ServeError] waits {
-    let ListenerJob(site: take site, ctx: take ctx, clock, tasks, random, origins: take origins,
-        ..) = take job
-    let result = mcp_hub.serve(take site, channel.sender(ctx.requests), clock, tasks, random,
-        origins, None)
+    let ListenerJob(errors, site: take site, ctx: take ctx, clock, tasks, random,
+        origins: take origins, ..) = take job
+    let result = mcp_hub.serve(take site, channel.sender(ctx.requests), clock, errors, tasks,
+        random, origins, None)
     let _ = channel.send(ctx.requests, ClosedListener)
     take result
 }
 
 fn serve_json(take job: ListenerJob) -> Result[(), std.http.ServeError] waits {
-    let ListenerJob(site: take site, ctx: take ctx, clock, tasks, web: take web, ..) = take job
-    let result = directory_http.serve(take site, channel.sender(ctx.requests), clock, tasks, web,
-        None)
+    let ListenerJob(errors, site: take site, ctx: take ctx, clock, tasks, web: take web, ..) =
+        take job
+    let result = directory_http.serve(take site, channel.sender(ctx.requests), clock, errors, tasks,
+        web, None)
     let _ = channel.send(ctx.requests, ClosedListener)
     take result
 }
@@ -427,12 +429,12 @@ pub fn main(argv: Args, c: Compiler, n: Net, clock: Clock, tasks: Tasks, random:
         profile, clock, tasks, random, origin: clone(cfg.origin), pins: clone(pins),
         client: std.http_client.handle(pool), events: channel.sender(to), urgent: take urgent, err),
         run_refresh)
-    let mcp_job = task.spawn(tasks, bytes 1073741824, ListenerJob(site: take mcp_site,
+    let mcp_job = task.spawn(tasks, bytes 1073741824, ListenerJob(errors: err, site: take mcp_site,
         ctx: directory_service.Ctx(requests: channel.sender(to)), clock, tasks, random,
         origins: clone(cfg.allowed_origins), web: clone(site)), serve_mcp)
-    let json_job = task.spawn(tasks, bytes 1073741824, ListenerJob(site: take json_site,
-        ctx: directory_service.Ctx(requests: take to), clock, tasks, random, origins: list.new(),
-        web: take site), serve_json)
+    let json_job = task.spawn(tasks, bytes 1073741824, ListenerJob(errors: err,
+        site: take json_site, ctx: directory_service.Ctx(requests: take to), clock, tasks, random,
+        origins: list.new(), web: take site), serve_json)
     let mut active: Option[directory_service.Ready] = None
     while let Ok(msg) = channel.receive(from) {
         match take msg {

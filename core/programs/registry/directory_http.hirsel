@@ -48,19 +48,8 @@ fn query(req: std.http.Request, scratch: Region, mut responder: std.http.Respond
     if list.len(segments) != 3 {
         return response(404, "\"unknown route\"")
     }
-    let mut data: Bytes = list.new()
-    if let Some(body) = std.http.inline_body(req) {
-        data = clone(body)
-    } else {
-        loop {
-            list.reserve(mut data, 4096)
-            let Ok(n) = std.http.read(mut responder, mut data) else {
-                return response(400, "\"invalid body\"")
-            }
-            if n == 0 {
-                break
-            }
-        }
+    let Ok(take data) = std.http.read_body(mut responder) else {
+        return response(400, "\"invalid body\"")
     }
     let Ok(raw) = string.from_utf8(take data) else {
         return response(400, "\"invalid UTF-8\"")
@@ -112,8 +101,8 @@ fn web(req: std.http.Request, scratch: Region, mut responder: std.http.Responder
 }
 
 pub fn serve(take listener: Listener, requests: Sender[directory_service.Call], clock: Clock,
-    tasks: Tasks, site: directory_web.Site, take stop: Option[Receiver[u64]]) -> Result[(),
-    std.http.ServeError] waits {
+    errors: Stderr, tasks: Tasks, site: directory_web.Site, take stop: Option[Receiver[u64]]) ->
+    Result[(), std.http.ServeError] waits {
     let mut listeners: List[Listener] = list.new()
     list.push(mut listeners, take listener)
     let mut routes: std.router.Builder[Front] = std.router.builder()
@@ -121,7 +110,7 @@ pub fn serve(take listener: Listener, requests: Sender[directory_service.Call], 
     result.unwrap(std.router.add(mut routes, "GET", "/", std.router.raw(web)))
     result.unwrap(std.router.add(mut routes, "GET", "/search", std.router.raw(web)))
     result.unwrap(std.router.add(mut routes, "GET", "/p/{path...}", std.router.raw(web)))
-    let mut config = std.http.defaults()
+    let mut config = std.http.defaults(errors)
     config.body_max = 65536
     config.handler_bytes = 33554432
     config.sockets_max = 16

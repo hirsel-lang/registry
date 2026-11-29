@@ -368,6 +368,59 @@ fn checked_queries(tx: store.Tx, env: (directory.Tables, SearchFixture)) -> Resu
 fn typed_fixture(mut db: store.Db, tables: directory.Tables, roots: SampleRoots,
     worker: Compiler) -> Result[(), String] waits {
     let data = newer_content()
+    let bounds = compiler.IndexBounds(files: 3, byte_count: 1718, file_bytes: 1535, lines: 53,
+        line_bytes: 67, exports: 49, output_bytes: 2682)
+    let inventory = compiler.index_release(worker, data, bounds) ?=> |_| "inventory refused"
+    require(list.len(inventory) == 3 && inventory[0].file.path == "helpers.hirsel" &&
+        inventory[0].file.lines == 3 && list.len(inventory[0].declarations) == 0 &&
+        inventory[1].declarations[0].offset == 23 && inventory[2].declarations[0].offset == 0 &&
+        inventory[1].declarations[0].name == inventory[2].declarations[0].name,
+        "confined inventory did not locate both public declarations")?
+    for i in 0u64 .. 7 {
+        let mut small: compiler.IndexBounds = clone(bounds)
+        match i {
+            0u64 => {
+                small.files -= 1
+            },
+            1u64 => {
+                small.byte_count -= 1
+            },
+            2u64 => {
+                small.file_bytes -= 1
+            },
+            3u64 => {
+                small.lines -= 1
+            },
+            4u64 => {
+                small.line_bytes -= 1
+            },
+            5u64 => {
+                small.exports -= 1
+            },
+            _ => {
+                small.output_bytes -= 1
+            },
+        }
+        let refusal = match compiler.index_release(worker, data, small) {
+            Error(IndexLimit(Files)) => 0u64,
+            Error(IndexLimit(LibraryBytes)) => 1u64,
+            Error(IndexLimit(FileBytes)) => 2u64,
+            Error(IndexLimit(Lines)) => 3u64,
+            Error(IndexLimit(LineBytes)) => 4u64,
+            Error(IndexLimit(Exports)) => 5u64,
+            Error(Limit(Output)) => 6u64,
+            _ => return Error("inventory boundary accepted or failed internally"),
+        }
+        require(refusal == i, "wrong inventory refusal")?
+    }
+    let members = compiler.list_source(worker, data, 2, 262144) ?=> |_| "metadata inventory refused"
+    require(members.total == 3 && list.len(members.files) == 1 && members.files[0].path ==
+        "other.hirsel", "metadata-only sidebar pagination")?
+    let historical = compiler.read_window(worker, data, "helpers.hirsel", 1, 1,
+        262144) ?=> |_| "historical window refused"
+    require(historical.sidebar.total == 3 && list.len(historical.sidebar.files) == 2 &&
+        historical.source == inventory[0].source && historical.previous == None &&
+        historical.next == None, "historical sidebar or source window")?
     let helper = compiler.read_source(worker, data, "helpers.hirsel",
         1048576) ?=> |_| "cannot read helper fixture"
     let other = compiler.read_source(worker, data, "other.hirsel",

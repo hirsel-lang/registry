@@ -42,76 +42,75 @@ type DirectoryCaller: send {
     clock: Clock
 }
 
-fn invoke(name: String, arguments: String, caller: mcp.server.Caller[DirectoryCaller]) ->
+fn invoke(take query: directory_query.Query, caller: mcp.server.Caller[DirectoryCaller]) ->
     mcp.server.ToolReply waits {
     let ctx = mcp.server.context(caller)
-    match directory_service.tool(ctx.directory, name, arguments, ctx.clock) {
+    match directory_service.tool(ctx.directory, take query, ctx.clock) {
         Ok(data) => Value(take data),
         Error(QueryTooBroad) => Refused(message(QueryTooBroad)),
         Error(e) => Failed(message(take e)),
     }
 }
 
-fn tool[T: codec](name: String, description: String, format: std.json.Format[T], handle: fn(String,
-    mcp.server.Caller[DirectoryCaller]) -> mcp.server.ToolReply waits) -> mcp.server.Tool[
-    DirectoryCaller] {
-    mcp.server.Tool(name: string.from(name), description: string.from(description),
-        input_schema: result.unwrap(mcp.server.schema(format, list.new())), call: Immediate(handle))
+fn tool[A: codec + send](name: String, description: String, take format: std.json.Format[A],
+    handle: fn(A, mcp.server.Caller[DirectoryCaller]) -> mcp.server.ToolReply waits) ->
+    mcp.server.Tool[DirectoryCaller] {
+    result.unwrap(mcp.server.tool(name, description, take format, list.new(), Immediate(handle)))
 }
 
-fn search_tool(arguments: String, caller: mcp.server.Caller[DirectoryCaller]) ->
+fn search_tool(arguments: directory_query.SearchArgs, caller: mcp.server.Caller[DirectoryCaller]) ->
     mcp.server.ToolReply waits {
-    invoke("search", arguments, caller)
+    invoke(Search(clone(arguments)), caller)
 }
 
-fn releases_tool(arguments: String, caller: mcp.server.Caller[DirectoryCaller]) ->
-    mcp.server.ToolReply waits {
-    invoke("releases", arguments, caller)
+fn releases_tool(arguments: directory_query.ReleasesArgs, caller: mcp.server.Caller[
+    DirectoryCaller]) -> mcp.server.ToolReply waits {
+    invoke(Releases(clone(arguments)), caller)
 }
 
-fn interface_tool(arguments: String, caller: mcp.server.Caller[DirectoryCaller]) ->
-    mcp.server.ToolReply waits {
-    invoke("interface", arguments, caller)
+fn interface_tool(arguments: directory_query.InterfaceArgs, caller: mcp.server.Caller[
+    DirectoryCaller]) -> mcp.server.ToolReply waits {
+    invoke(Interface(clone(arguments)), caller)
 }
 
-fn authority_tool(arguments: String, caller: mcp.server.Caller[DirectoryCaller]) ->
-    mcp.server.ToolReply waits {
-    invoke("authority", arguments, caller)
+fn authority_tool(arguments: directory_query.RootArgs, caller: mcp.server.Caller[
+    DirectoryCaller]) -> mcp.server.ToolReply waits {
+    invoke(Authority(clone(arguments)), caller)
 }
 
-fn diff_tool(arguments: String, caller: mcp.server.Caller[DirectoryCaller]) ->
+fn diff_tool(arguments: directory_query.DiffArgs, caller: mcp.server.Caller[DirectoryCaller]) ->
     mcp.server.ToolReply waits {
-    invoke("diff", arguments, caller)
+    invoke(Diff(clone(arguments)), caller)
 }
 
-fn advisories_tool(arguments: String, caller: mcp.server.Caller[DirectoryCaller]) ->
-    mcp.server.ToolReply waits {
-    invoke("advisories", arguments, caller)
+fn advisories_tool(arguments: directory_query.AdvisoryArgs, caller: mcp.server.Caller[
+    DirectoryCaller]) -> mcp.server.ToolReply waits {
+    invoke(Advisories(clone(arguments)), caller)
 }
 
-fn source_tool(arguments: String, caller: mcp.server.Caller[DirectoryCaller]) ->
+fn source_tool(arguments: directory_query.SourceArgs, caller: mcp.server.Caller[DirectoryCaller]) ->
     mcp.server.ToolReply waits {
-    invoke("source", arguments, caller)
+    invoke(Source(clone(arguments)), caller)
 }
 
-fn code_search_tool(arguments: String, caller: mcp.server.Caller[DirectoryCaller]) ->
-    mcp.server.ToolReply waits {
-    invoke("code_search", arguments, caller)
+fn code_search_tool(arguments: directory_query.CodeArgs, caller: mcp.server.Caller[
+    DirectoryCaller]) -> mcp.server.ToolReply waits {
+    invoke(Code(clone(arguments)), caller)
 }
 
-fn symbol_search_tool(arguments: String, caller: mcp.server.Caller[DirectoryCaller]) ->
-    mcp.server.ToolReply waits {
-    invoke("symbol_search", arguments, caller)
+fn symbol_search_tool(arguments: directory_query.SymbolArgs, caller: mcp.server.Caller[
+    DirectoryCaller]) -> mcp.server.ToolReply waits {
+    invoke(Symbols(clone(arguments)), caller)
 }
 
-fn dependencies_tool(arguments: String, caller: mcp.server.Caller[DirectoryCaller]) ->
-    mcp.server.ToolReply waits {
-    invoke("dependencies", arguments, caller)
+fn dependencies_tool(arguments: directory_query.DependenciesArgs, caller: mcp.server.Caller[
+    DirectoryCaller]) -> mcp.server.ToolReply waits {
+    invoke(Dependencies(clone(arguments)), caller)
 }
 
-fn dependents_tool(arguments: String, caller: mcp.server.Caller[DirectoryCaller]) ->
-    mcp.server.ToolReply waits {
-    invoke("dependents", arguments, caller)
+fn dependents_tool(arguments: directory_query.DependentsArgs, caller: mcp.server.Caller[
+    DirectoryCaller]) -> mcp.server.ToolReply waits {
+    invoke(Dependents(clone(arguments)), caller)
 }
 
 fn catalog() -> List[mcp.server.Tool[DirectoryCaller]] {
@@ -164,7 +163,7 @@ pub fn serve(take listener: Listener, requests: Sender[directory_service.Call], 
     let (take registry, _sessions) = result.unwrap(mcp.sessions.start(tasks, clock, random, 128,
         3600000))
     let state = mcp.server.Server(identity: mcp.rpc.Identity(name: "hirsel-registry", version: "1"),
-        origins: clone(origins), tools: Fixed(catalog()), resources: list.new(),
+        origins: clone(origins), tools: Fixed(catalog), resources: list.new(),
         event_max: policy.MCP_EVENT_BYTES, producer_bytes: 33554432, producer_steps: 100000000)
     let mut routes: std.router.Builder[mcp.server.Endpoint[DirectoryCaller, DirectoryCaller]] =
         std.router.builder()

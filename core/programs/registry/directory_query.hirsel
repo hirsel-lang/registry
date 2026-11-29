@@ -81,77 +81,82 @@ fn parse[T: codec](raw: String) -> Result[T, String] {
 }
 
 pub fn request(name: String, raw: String) -> Result[Query, String] {
-    if name == "code_search" {
-        let q: CodeArgs = parse(raw)?
-        let _ = directory_hits.window(q.page, q.limit)?
-        let _ = directory_code.query(q.query)?
-        return Ok(Code(take q))
+    let query: Query = if name == "code_search" {
+        Code(parse(raw)?)
+    } else if name == "symbol_search" {
+        Symbols(parse(raw)?)
+    } else if name == "dependencies" {
+        Dependencies(parse(raw)?)
+    } else if name == "dependents" {
+        Dependents(parse(raw)?)
+    } else if name == "search" {
+        Search(parse(raw)?)
+    } else if name == "releases" {
+        Releases(parse(raw)?)
+    } else if name == "interface" {
+        Interface(parse(raw)?)
+    } else if name == "authority" {
+        Authority(parse(raw)?)
+    } else if name == "diff" {
+        Diff(parse(raw)?)
+    } else if name == "advisories" {
+        Advisories(parse(raw)?)
+    } else if name == "source" {
+        Source(parse(raw)?)
+    } else {
+        return Error("unknown discovery tool")
     }
-    if name == "symbol_search" {
-        let q: SymbolArgs = parse(raw)?
-        let _ = directory_hits.window(q.page, q.limit)?
-        let _ = directory_code.query(q.query)?
-        if let Some(kind) = view q.authority {
-            if !registry_auth.authority_kind(kind) {
-                return Error("unknown authority kind")
+    validate(query)?
+    Ok(take query)
+}
+
+pub fn validate(query: Query) -> Result[(), String] {
+    match query {
+        Code(q) => {
+            let _ = directory_hits.window(q.page, q.limit)?
+            let _ = directory_code.query(q.query)?
+        },
+        Symbols(q) => {
+            let _ = directory_hits.window(q.page, q.limit)?
+            let _ = directory_code.query(q.query)?
+            if let Some(kind) = q.authority {
+                if !registry_auth.authority_kind(kind) {
+                    return Error("unknown authority kind")
+                }
             }
-        }
-        return Ok(Symbols(take q))
-    }
-    if name == "dependencies" {
-        let q: DependenciesArgs = parse(raw)?
-        if !pending.lower_hex(q.root, 64) {
-            return Error("invalid release root")
-        }
-        let _ = directory_graph.page_limit(q.limit)?
-        let _ = directory_graph.cursor(q.after, name, q.root)?
-        return Ok(Dependencies(take q))
-    }
-    if name == "dependents" {
-        let q: DependentsArgs = parse(raw)?
-        if !registry_auth.registry_identity(q.identity) {
-            return Error("invalid registry identity")
-        }
-        let _ = directory_graph.page_limit(q.limit)?
-        let _ = directory_graph.cursor(q.after, name, q.identity)?
-        return Ok(Dependents(take q))
-    }
-    if name == "search" {
-        let q: SearchArgs = parse(raw)?
-        if string.byte_len(q.query) > 200 {
-            return Error("query exceeds 200 bytes")
-        }
-        if let Some(target) = view q.depends_on_identity {
-            if q.depends_on != None || !registry_auth.registry_identity(target) {
-                return Error("invalid dependency identity or conflicting selectors")
+        },
+        Dependencies(q) => {
+            if !pending.lower_hex(q.root, 64) {
+                return Error("invalid release root")
             }
-        }
-        if let Some(kind) = view q.authority {
-            if !registry_auth.authority_kind(kind) {
-                return Error("unknown authority kind")
+            let _ = directory_graph.page_limit(q.limit)?
+            let _ = directory_graph.cursor(q.after, "dependencies", q.root)?
+        },
+        Dependents(q) => {
+            if !registry_auth.registry_identity(q.identity) {
+                return Error("invalid registry identity")
             }
-        }
-        return Ok(Search(take q))
+            let _ = directory_graph.page_limit(q.limit)?
+            let _ = directory_graph.cursor(q.after, "dependents", q.identity)?
+        },
+        Search(q) => {
+            if string.byte_len(q.query) > 200 {
+                return Error("query exceeds 200 bytes")
+            }
+            if let Some(target) = q.depends_on_identity {
+                if q.depends_on != None || !registry_auth.registry_identity(target) {
+                    return Error("invalid dependency identity or conflicting selectors")
+                }
+            }
+            if let Some(kind) = q.authority {
+                if !registry_auth.authority_kind(kind) {
+                    return Error("unknown authority kind")
+                }
+            }
+        },
+        _ => {},
     }
-    if name == "releases" {
-        return Ok(Releases(parse(raw)?))
-    }
-    if name == "interface" {
-        return Ok(Interface(parse(raw)?))
-    }
-    if name == "authority" {
-        return Ok(Authority(parse(raw)?))
-    }
-    if name == "diff" {
-        return Ok(Diff(parse(raw)?))
-    }
-    if name == "advisories" {
-        return Ok(Advisories(parse(raw)?))
-    }
-    if name == "source" {
-        return Ok(Source(parse(raw)?))
-    }
-    Error("unknown discovery tool")
+    Ok(())
 }
 
 pub fn allows(doc: directory_facts.Document, q: SearchArgs) -> bool {

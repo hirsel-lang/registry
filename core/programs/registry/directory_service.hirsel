@@ -1,6 +1,7 @@
 // The one Directory dispatcher. MCP, the JSON listener, the HTML view and
 // discovery_cli all reach the single DB-owning loop through these calls.
-pub type Request: send = Tool(String, String) | Page(directory_web.Page, directory_web.Site)
+pub type Request: send = Tool(directory_query.Query) | JsonTool(String, String) | Page(
+    directory_web.Page, directory_web.Site)
 
 pub type Answer: send = Data(Result[String, mcp_hub.Error]) | View(directory_html.Html)
 
@@ -81,7 +82,13 @@ pub fn answer(profile: policy.Bound, reader: store.Reader, snapshot: store.Snaps
     tables: directory.Tables, request: Request, frame: scoped fn(String) -> Result[Bytes,
     String] waits, extract: mcp_hub.SourceExtractor) -> Answer waits {
     match request {
-        Tool(name, arguments) => Data(tool_answer(profile, reader, snapshot, tables, name,
+        Tool(query) => {
+            if let Error(take reason) = directory_query.validate(query) {
+                return Data(Error(Request(take reason)))
+            }
+            Data(read_tool(profile, reader, snapshot, tables, query, frame, extract))
+        },
+        JsonTool(name, arguments) => Data(tool_answer(profile, reader, snapshot, tables, name,
             arguments, frame, extract)),
         Page(wanted, site) => View(page_answer(reader, snapshot, tables, wanted, site)),
     }
@@ -130,9 +137,18 @@ pub fn call(ctx: Ctx, take request: Request, clock: Clock) -> Result[Answer, mcp
     }
 }
 
-pub fn tool(ctx: Ctx, name: String, args: String, clock: Clock) -> Result[String,
+pub fn tool(ctx: Ctx, take query: directory_query.Query, clock: Clock) -> Result[String,
     mcp_hub.Error] waits {
-    match call(ctx, Tool(string.from(name), string.from(args)), clock) {
+    tool_call(ctx, Tool(take query), clock)
+}
+
+pub fn json_tool(ctx: Ctx, name: String, arguments: String, clock: Clock) -> Result[String,
+    mcp_hub.Error] waits {
+    tool_call(ctx, JsonTool(string.from(name), string.from(arguments)), clock)
+}
+
+fn tool_call(ctx: Ctx, take request: Request, clock: Clock) -> Result[String, mcp_hub.Error] waits {
+    match call(ctx, take request, clock) {
         Ok(Data(r)) => take r,
         Ok(View(_)) => Error(Internal),
         Error(e) => Error(take e),

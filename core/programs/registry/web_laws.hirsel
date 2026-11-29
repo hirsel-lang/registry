@@ -365,7 +365,12 @@ fn inert(body: String, page: String) -> Result[(), String] {
         let mut padded = string.from(" ")
         string.push(mut padded, name)
         string.push(mut padded, " ")
-        require(contains(ALLOWED, padded), cat3(page, " emits the element ", name))?
+        // The one script is the same-origin copy script, with no inline body.
+        let copy_tag = "<script src=\"/p/copy.js\""
+        let script_ok = name == "script" && (raw[lt + 1] == b'/' || string.slice(body, lt, gt) ==
+            copy_tag && std.string.starts_with(string.slice(body, gt + 1, string.byte_len(body)),
+            "</script>"))
+        require(script_ok || contains(ALLOWED, padded), cat3(page, " emits the element ", name))?
         // The tag lowercased with its quoted attribute values dropped, so text inside a
         // value cannot pass for an attribute.
         let mut tag = string.new()
@@ -415,14 +420,19 @@ fn csp_matches(reply: directory_web.Reply) -> Result[(), String] {
     require(contains(policy, cat3("style-src 'sha256-", digest, "'")),
         "the CSP hash does not match the served <style>")?
     require(contains(policy, "default-src 'none'") && !contains(policy, "unsafe-inline"),
-        "the CSP must deny by default and never allow inline code")
+        "the CSP must deny by default and never allow inline code")?
+    let loads = contains(reply.body, "<script src=\"/p/copy.js\"></script>")
+    require(contains(policy, "script-src") == loads && (!loads || contains(policy,
+        "script-src 'self'")), "only a page that loads the copy script may allow script-src 'self'")
 }
 
 /// bug: one call site that pushes an untrusted field or source line raw (stored XSS), a doc
 /// renderer that adds markup before escaping, a bidi control that survives into a page, or CSS
-/// edited without its pinned CSP hash so every page renders unstyled.
+/// edited without its pinned CSP hash so every page renders unstyled; a copy script allowed on
+/// a page that never loads it, or a copy button that shows with scripts off.
 /// oracle: the hostile literals escaped by hand, the reader-visible text after the reference
-/// unescaper, the element allowlist above, and SHA-256 over the served <style> bytes.
+/// unescaper, the element allowlist above, SHA-256 over the served <style> bytes, and the brief's
+/// rule that only the package page's install snippet carries the copy script.
 @test
 fn web_hostile_fields_render_inert(parent: Dir, clock: Clock, random: Random, tasks: Tasks) ->
     Result[(), String] waits {
@@ -471,6 +481,11 @@ fn check_hostile(reply: directory_web.Reply, page: String, path: String, query: 
     require(field_value(reply, "cache-control") == "no-store", cat2(page, " may be cached"))?
     inert(reply.body, page)?
     csp_matches(reply)?
+    // Only the package page has a copy button, and it ships hidden until the script runs.
+    let package = std.string.starts_with(path, "/p/") && !contains(path, "/src/")
+    require(contains(reply.body, "<script src=\"/p/copy.js\">") == package && contains(reply.body,
+        "<button type=\"button\" class=\"copy\" hidden>") == package, cat2(page,
+        " has the copy script where it should not, or a copy button visible without it"))?
     let seen = visible(reply.body)?
     if path == "/search" && query != "q=alert" {
         require(contains(reply.body, "value=\"&quot;&gt;&lt;svg onload=1&gt;\""),

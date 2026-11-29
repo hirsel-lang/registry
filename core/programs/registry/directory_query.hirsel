@@ -160,10 +160,10 @@ pub fn allows(doc: directory_facts.Document, q: SearchArgs) -> bool {
         None => "active",
     }
     if wanted == "advisory" {
-        if map.len(doc.advisories) == 0 || doc.lifecycle == "takedown" {
+        if map.len(doc.advisories) == 0 || pending.taken_down(doc.lifecycle) {
             return false
         }
-    } else if doc.lifecycle != wanted {
+    } else if pending.lifecycle_tag(doc.lifecycle) != wanted {
         return false
     }
     if let Some(scope) = view q.scope {
@@ -210,12 +210,23 @@ pub fn allows(doc: directory_facts.Document, q: SearchArgs) -> bool {
     true
 }
 
+fn lifecycle_fields(mut fields: mcp.rpc.Fields, state: pending.LifecycleState) {
+    mcp.rpc.put(mut fields, "status", pending.quoted(pending.lifecycle_tag(state)))
+    let (reason, message) = match state {
+        Active => return,
+        Retired(r, m) => (view r, view m),
+        TakenDown(r, m) => (view r, view m),
+    }
+    mcp.rpc.put(mut fields, "reason", pending.quoted(reason))
+    mcp.rpc.put(mut fields, "message", pending.quoted(message))
+}
+
 fn summary(root: String, doc: directory_facts.Document) -> String {
     let mut f: mcp.rpc.Fields = map.new()
     mcp.rpc.put(mut f, "root", pending.quoted(root))
     mcp.rpc.put(mut f, "identity", pending.quoted(doc.identity))
     mcp.rpc.put(mut f, "version", pending.quoted(doc.version))
-    mcp.rpc.put(mut f, "status", pending.quoted(doc.lifecycle))
+    lifecycle_fields(mut f, doc.lifecycle)
     mcp.rpc.put(mut f, "authority", if doc.verdict == "kinds" {
         mcp.rpc.typed_json(doc.kinds)
     } else {
@@ -225,12 +236,6 @@ fn summary(root: String, doc: directory_facts.Document) -> String {
     mcp.rpc.put(mut f, "release_index", pending.quoted(pending.decimal(doc.leaf_index)))
     if let Some(source) = view doc.source_commit {
         mcp.rpc.put(mut f, "source_commit", pending.quoted(source))
-    }
-    if let Some(reason) = view doc.reason {
-        mcp.rpc.put(mut f, "reason", pending.quoted(reason))
-    }
-    if let Some(message) = view doc.message {
-        mcp.rpc.put(mut f, "message", pending.quoted(message))
     }
     mcp.rpc.put(mut f, "description", pending.quoted(doc.description))
     mcp.rpc.encode_object(f)
@@ -420,7 +425,7 @@ fn doc_for(tx: store.Tx, tables: directory.Tables, root: String) -> Result[direc
 
 fn facts_for(tx: store.Tx, tables: directory.Tables, root: String) -> Result[directory_facts.Facts,
     String] {
-    if doc_for(tx, tables, root)?.lifecycle == "takedown" {
+    if pending.taken_down(doc_for(tx, tables, root)?.lifecycle) {
         return Error("release taken down")
     }
     match store.fetch(tx, tables.facts, root) {
@@ -553,20 +558,14 @@ pub fn answer(tx: store.Tx, inputs: (directory.Tables, Query)) -> Result[String,
             for root in q.roots {
                 let doc = doc_for(tx, tables, root)?
                 let mut state: mcp.rpc.Fields = map.new()
-                mcp.rpc.put(mut state, "status", pending.quoted(doc.lifecycle))
-                if let Some(reason) = view doc.reason {
-                    mcp.rpc.put(mut state, "reason", pending.quoted(reason))
-                }
-                if let Some(message) = view doc.message {
-                    mcp.rpc.put(mut state, "message", pending.quoted(message))
-                }
+                lifecycle_fields(mut state, doc.lifecycle)
                 mcp.rpc.put(mut state, "osv", mcp.rpc.encode_object(doc.advisories))
                 mcp.rpc.put(mut out, root, mcp.rpc.encode_object(state))
             }
             Ok(mcp.rpc.encode_object(out))
         },
         Source(q) => {
-            if doc_for(tx, tables, q.root)?.lifecycle == "takedown" {
+            if pending.taken_down(doc_for(tx, tables, q.root)?.lifecycle) {
                 return Error("release taken down")
             }
             Ok("null")

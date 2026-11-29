@@ -6,26 +6,76 @@ pub type VersionKey = (String, Rank, String)
 
 pub type EdgeKey = (String, String, Rank, String)
 
-pub type Coverage: codec + send {
-    code: Option[String],
-    symbols: Option[String]
-}
+pub type Outcomes = Map[directory_index.Tab, directory_index.RootCoverage]
+
+type Group = (directory_index.Tab, directory_index.RootCoverage)
 
 pub type State: shareable + send {
     versions: store.Table[VersionKey, directory_graph.Link],
     active_edges: store.Table[EdgeKey, directory_graph.Link],
     current: store.Table[String, directory_graph.Link],
-    root_coverage: store.Table[String, Coverage],
+    root_coverage: store.Table[String, Outcomes],
+    coverage: store.Aggregate[(directory_index.Tab, directory_index.RootCoverage)],
     dirty_roots: store.Table[String, u64],
     dirty_identities: store.Table[String, u64]
 }
 
+fn coverage_group(_root: String, outcomes: Outcomes) -> Result[List[(Group, u64)], Capacity] {
+    let mut groups: List[(Group, u64)] = list.new()
+    for (tab, outcome) in outcomes {
+        list.push(mut groups, ((tab, clone(outcome)), 0u64))
+    }
+    Ok(take groups)
+}
+
+// Order each tab's indexed group before its exclusion reasons.
+fn put_group(group: Group, out: std.codec.KeySink) {
+    match group.0 {
+        Code => std.key_sink.write_bool(false, out),
+        Symbols => std.key_sink.write_bool(true, out)
+    }
+    match group.1 {
+        Indexed => std.key_sink.write_bool(false, out),
+        Omitted(reason) => {
+            std.key_sink.write_bool(true, out)
+            std.key_sink.write_string(reason.label, out)
+        },
+    }
+}
+
+fn read_group(raw: Bytes, mut at: u64) -> Result[Group, std.codec.DecodeError] {
+    let tab: directory_index.Tab = if std.codec.take_key_bool(raw, mut at)? {
+        Symbols
+    } else {
+        Code
+    }
+    let outcome: directory_index.RootCoverage = if std.codec.take_key_bool(raw, mut at)? {
+        Omitted(directory_index.Reason(label: std.codec.take_key_string(raw, mut at)?))
+    } else {
+        Indexed
+    }
+    Ok((tab, take outcome))
+}
+
+fn group_schema(mut schema: std.codec.Schema) -> Result[(), std.codec.EncodeError] {
+    std.codec.schema_tuple(mut schema, 3)?
+    std.codec.schema_bool(mut schema)
+    std.codec.schema_bool(mut schema)
+    std.codec.schema_string(mut schema)
+    Ok(())
+}
+
 pub fn declare(mut decl: store.Declare) -> Result[State, store.Error] {
+    let mut roots = store.declare_table(mut decl, "root_coverage", std.codec.key_string(),
+        (std.codec.of() : std.codec.Codec[Outcomes]))?
+    let coverage = store.aggregate(mut decl, mut roots, "coverage", code.describe(coverage_group),
+        std.codec.key_make(code.describe(put_group), code.describe(read_group), code.describe(
+        group_schema)))?
     Ok(State(versions: directory_index.table(mut decl, "active_versions")?,
         active_edges: directory_index.table(mut decl, "active_edges")?,
-        current: directory_index.table(mut decl, "current")?, root_coverage: directory_index.table(
-        mut decl, "root_coverage")?, dirty_roots: directory_index.table(mut decl, "dirty_roots")?,
-        dirty_identities: directory_index.table(mut decl, "dirty_identities")?))
+        current: directory_index.table(mut decl, "current")?, root_coverage: store.finish(mut decl,
+        take roots)?, coverage: take coverage, dirty_roots: directory_index.table(mut decl,
+        "dirty_roots")?, dirty_identities: directory_index.table(mut decl, "dirty_identities")?))
 }
 
 pub fn rank(version: String) -> Result[Rank, store.Error] {
@@ -37,10 +87,9 @@ pub fn rank(version: String) -> Result[Rank, store.Error] {
 pub fn changed(mut tx: store.Tx, tables: directory.Tables, root: String,
     doc: directory_facts.Document) -> Result[(), store.Error] {
     let key: VersionKey = (clone(doc.identity), rank(doc.version)?, clone(root))
-    if doc.lifecycle == "active" {
+    if doc.lifecycle == Active {
         store.put(mut tx, tables.graph.versions, take key, directory_graph.Link(identity: clone(
-            doc.identity), version: clone(doc.version), root: clone(root),
-            package_url: directory_graph.package_url(doc.identity, Some(clone(doc.version)))))?
+            doc.identity), version: clone(doc.version), root: clone(root)))?
     } else {
         let _ = store.delete(mut tx, tables.graph.versions, key)?
     }
@@ -62,23 +111,10 @@ fn member(mut tx: store.Tx, tables: directory.Tables, target: String, link: dire
             (std.codec.key_of() : std.codec.Key[(String, String)]))?
         store.next_in(tx, mut cursor)?
     }
-    let prior = store.fetch(tx, tables.used_by, pair)?
-    let count = match store.fetch(tx, tables.used_count, target)? {
-        Some(n) => n,
-        None => 0u64,
-    }
     if let Some((_, take winner)) = take best {
         store.put(mut tx, tables.used_by, take pair, take winner)?
-        if let None = prior {
-            store.put(mut tx, tables.used_count, clone(target), count + 1)?
-        }
-    } else if let Some(_) = prior {
+    } else {
         let _ = store.delete(mut tx, tables.used_by, pair)?
-        if count == 1 {
-            let _ = store.delete(mut tx, tables.used_count, target)?
-        } else {
-            store.put(mut tx, tables.used_count, clone(target), count - 1)?
-        }
     }
     Ok(())
 }
@@ -104,7 +140,6 @@ fn put_edges(mut tx: store.Tx, batch: Chunk) -> Result[(), store.Error] {
     }
     let next = batch.first + list.len(batch.edges)
     if next == batch.total {
-        store.put(mut tx, tables.edge_count, clone(batch.link.root), next)?
         let _ = store.delete(mut tx, tables.graph.dirty_roots, batch.link.root)?
     } else {
         store.put(mut tx, tables.graph.dirty_roots, clone(batch.link.root), next)?
@@ -131,8 +166,7 @@ pub fn reconcile(mut db: store.Db, tables: directory.Tables, reader: store.Reade
         }
         let bindings = directory_graph.bindings(facts.bindings) ?=> |s| Input(take s)
         let link = directory_graph.Link(identity: clone(doc.identity), version: clone(doc.version),
-            root: clone(root), package_url: directory_graph.package_url(doc.identity, Some(clone(
-            doc.version))))
+            root: clone(root))
         let mut pos = start
         loop {
             let mut edges: List[directory_graph.Recorded] = list.new()
@@ -140,20 +174,20 @@ pub fn reconcile(mut db: store.Db, tables: directory.Tables, reader: store.Reade
             // Each binding can update five tables and reserve a progress row.
             while pos < list.len(bindings) && list.len(edges) < 24 {
                 let edge = view bindings[pos]
-                let declared: Option[List[String]] = if let Some(grants) = view facts.ceilings {
-                    match map.get(grants, edge.alias) {
-                        Some(kinds) => Some(clone(kinds)),
-                        None => None,
-                    }
+                let declared: List[String] = if edge.tag == "toolchain" {
+                    list.new()
                 } else {
-                    None
+                    let Some(kinds) = map.get(facts.ceilings, edge.alias) else {
+                        return Error(Incomplete)
+                    }
+                    clone(kinds)
                 }
                 list.push(mut edges, directory_graph.Recorded(binding: clone(edge),
                     declared: take declared))
                 pos += 1
             }
             let batch = Chunk(tables: store.copy_env(tables), link: clone(link),
-                active: doc.lifecycle == "active", total: list.len(bindings), first: first,
+                active: doc.lifecycle == Active, total: list.len(bindings), first: first,
                 edges: take edges)
             match store.run(mut db, Some(50000000), take batch, put_edges) {
                 Ok(Committed(_)) => {},

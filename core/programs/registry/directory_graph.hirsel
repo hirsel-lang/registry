@@ -61,6 +61,12 @@ pub fn bindings(raw: String) -> Result[List[Binding], String] {
 pub type Link: codec + send {
     identity: String,
     version: String,
+    root: String
+}
+
+pub type PackageLink: codec + send {
+    identity: String,
+    version: String,
     root: String,
     package_url: String
 }
@@ -78,7 +84,7 @@ pub fn package_url(id: String, version: Option[String]) -> String {
 pub type Edge: send {
     binding: Binding,
     tested_version: Option[String],
-    tested_status: Option[String],
+    tested_status: Option[pending.LifecycleState],
     package_url: Option[String],
     pinned_url: Option[String]
 }
@@ -87,7 +93,7 @@ pub fn resolve(tx: store.Tx, tables: directory.Tables, edge: Binding) -> Result[
     let mut url: Option[String] = None
     let mut pinned: Option[String] = None
     let mut version: Option[String] = None
-    let mut status: Option[String] = None
+    let mut status: Option[pending.LifecycleState] = None
     if let Some(root) = view edge.tested_root {
         url = Some(package_url(edge.identity, None))
         let found = store.fetch(tx, tables.docs, root) ?=> |_| "target lookup failed"
@@ -105,7 +111,7 @@ pub fn resolve(tx: store.Tx, tables: directory.Tables, edge: Binding) -> Result[
 }
 
 /// A log head a cursor was issued at. A record, not a tuple: std.json has no tuples.
-pub type Head: codec + send {
+pub type Head: key + codec + send {
     size: u64,
     hash: String
 }
@@ -140,18 +146,22 @@ pub fn cursor(raw: Option[String], tool: String, target: String) -> Result[Optio
     Ok(Some(take c))
 }
 
-fn head(tx: store.Tx, tables: directory.Tables, tag: u8) -> Result[Head, String] {
+pub fn empty_head() -> Head {
+    Head(size: 0, hash: pending.hash_to_hex(tlog.empty_root()))
+}
+
+fn head(tx: store.Tx, tables: directory.Tables, tag: checkpoint.LogKind) -> Result[Head, String] {
     let value = store.fetch(tx, tables.heads, tag) ?=> |_| "checkpoint lookup failed"
     match take value {
-        Some((size, take hash)) => Ok(Head(size, hash: take hash)),
-        None => Ok(Head(size: 0, hash: pending.hash_to_hex(tlog.empty_root()))),
+        Some(h) => Ok(take h),
+        None => Ok(empty_head()),
     }
 }
 
 fn continuation(tx: store.Tx, tables: directory.Tables, tool: String, target: String, after: Option[
     String]) -> Result[Cursor, String] {
-    let mut c = Cursor(tool: clone(tool), target: clone(target), release_head: head(tx, tables, 0)?,
-        status_head: head(tx, tables, 1)?, last: "")
+    let mut c = Cursor(tool: clone(tool), target: clone(target), release_head: head(tx, tables,
+        Release)?, status_head: head(tx, tables, Status)?, last: "")
     if let Some(previous) = cursor(after, tool, target)? {
         if c.release_head.size != previous.release_head.size || c.release_head.hash !=
             previous.release_head.hash || c.status_head.size != previous.status_head.size ||
@@ -176,7 +186,7 @@ pub fn page_limit(requested: Option[u64]) -> Result[u64, String] {
 
 pub type Recorded: codec + send {
     binding: Binding,
-    declared: Option[List[String]]
+    declared: List[String]
 }
 
 pub type ForwardPage: send {
@@ -184,14 +194,14 @@ pub type ForwardPage: send {
     version: String,
     root: String,
     total: u64,
-    bindings: List[(Edge, Option[List[String]])],
+    bindings: List[(Edge, List[String])],
     next: Option[String]
 }
 
 pub type ReversePage: codec + send {
     identity: String,
     total: u64,
-    dependents: List[Link],
+    dependents: List[PackageLink],
     next: Option[String]
 }
 
@@ -205,16 +215,17 @@ pub fn dependencies(tx: store.Tx, tables: directory.Tables, q: directory_query.D
     let Some(doc) = store.fetch(tx, tables.docs, q.root) ?=> |_| "release lookup failed" else {
         return Error("unknown release root")
     }
-    if doc.lifecycle == "takedown" {
+    if pending.taken_down(doc.lifecycle) {
         return Error("release taken down")
     }
-    let total = store.fetch(tx, tables.edge_count, q.root) ?=> |_| "binding count unavailable"
-    let Some(count) = total else {
+    if let Some(_) = store.fetch(tx, tables.graph.dirty_roots,
+        q.root) ?=> |_| "binding count unavailable" {
         return Error("binding count unavailable")
     }
+    let count = store.totals(tx, tables.edge_count, q.root) ?=> |_| "binding count unavailable"
     let mut it = store.range(tx, tables.edges, Excluded((clone(q.root), clone(c.last))),
         Unbounded) ?=> |_| "binding lookup failed"
-    let mut bindings_page: List[(Edge, Option[List[String]])] = list.new()
+    let mut bindings_page: List[(Edge, List[String])] = list.new()
     let mut more: Option[String] = None
     let mut size = 0u64
     while let Some((key, entry)) = store.next_in(tx, mut it) ?=> |_| "binding lookup failed" {
@@ -240,7 +251,7 @@ pub fn dependencies(tx: store.Tx, tables: directory.Tables, q: directory_query.D
         list.push(mut bindings_page, (take item, clone(entry.declared)))
     }
     Ok(ForwardPage(identity: clone(doc.identity), version: clone(doc.version), root: clone(q.root),
-        total: count, bindings: take bindings_page, next: take more))
+        total: count.count, bindings: take bindings_page, next: take more))
 }
 
 fn nullable(value: Option[String]) -> String {
@@ -250,25 +261,26 @@ fn nullable(value: Option[String]) -> String {
     }
 }
 
-pub fn edge_json(edge: Edge, declared: Option[List[String]]) -> String {
+pub fn edge_json(edge: Edge, declared: List[String]) -> String {
     let mut fields: mcp.rpc.Fields = map.new()
     mcp.rpc.put(mut fields, "alias", pending.quoted(edge.binding.alias))
     mcp.rpc.put(mut fields, "identity", pending.quoted(edge.binding.identity))
     mcp.rpc.put(mut fields, "tag", pending.quoted(edge.binding.tag))
     mcp.rpc.put(mut fields, "tested_root", nullable(edge.binding.tested_root))
     mcp.rpc.put(mut fields, "tested_version", nullable(edge.tested_version))
-    mcp.rpc.put(mut fields, "tested_status", nullable(edge.tested_status))
+    mcp.rpc.put(mut fields, "tested_status", match view edge.tested_status {
+        Some(state) => pending.quoted(pending.lifecycle_tag(state)),
+        None => "null"
+    })
     mcp.rpc.put(mut fields, "floor_version", nullable(edge.binding.floor_version))
     mcp.rpc.put(mut fields, "package_url", nullable(edge.package_url))
     mcp.rpc.put(mut fields, "pinned_url", nullable(edge.pinned_url))
     let mut ceiling: mcp.rpc.Fields = map.new()
     if edge.binding.tag == "toolchain" {
         mcp.rpc.put(mut ceiling, "state", "\"toolchain\"")
-    } else if let Some(kinds) = declared {
-        mcp.rpc.put(mut ceiling, "state", "\"declared\"")
-        mcp.rpc.put(mut ceiling, "kinds", mcp.rpc.typed_json(kinds))
     } else {
-        mcp.rpc.put(mut ceiling, "state", "\"unrecorded\"")
+        mcp.rpc.put(mut ceiling, "state", "\"declared\"")
+        mcp.rpc.put(mut ceiling, "kinds", mcp.rpc.typed_json(declared))
     }
     mcp.rpc.put(mut fields, "ceiling", mcp.rpc.encode_object(ceiling))
     mcp.rpc.encode_object(fields)
@@ -281,17 +293,20 @@ pub fn dependents(tx: store.Tx, tables: directory.Tables, q: directory_query.Dep
         return Error("invalid registry identity")
     }
     let mut c = continuation(tx, tables, "dependents", q.identity, q.after)?
-    let total = store.fetch(tx, tables.used_count, q.identity) ?=> |_| "dependent count unavailable"
+    let total = store.totals(tx, tables.used_count,
+        q.identity) ?=> |_| "dependent count unavailable"
     let mut it = store.range(tx, tables.used_by, Excluded((clone(q.identity), clone(c.last))),
         Unbounded) ?=> |_| "dependent lookup failed"
-    let mut links: List[Link] = list.new()
+    let mut links: List[PackageLink] = list.new()
     let mut more: Option[String] = None
     let mut size = 0u64
     while let Some((key, row)) = store.next_in(tx, mut it) ?=> |_| "dependent lookup failed" {
         if key.0 != q.identity {
             break
         }
-        let cost = string.byte_len(pending.quoted(mcp.rpc.typed_json(row))) + 1
+        let link = PackageLink(identity: clone(row.identity), version: clone(row.version),
+            root: clone(row.root), package_url: package_url(row.identity, Some(clone(row.version))))
+        let cost = string.byte_len(pending.quoted(mcp.rpc.typed_json(link))) + 1
         if list.len(links) == limit || cost > 188416 - size {
             if size == 0 {
                 return Error("dependent exceeds reply limit")
@@ -301,10 +316,8 @@ pub fn dependents(tx: store.Tx, tables: directory.Tables, q: directory_query.Dep
         }
         size += cost
         c.last = clone(key.1)
-        list.push(mut links, take row)
+        list.push(mut links, take link)
     }
-    Ok(ReversePage(identity: clone(q.identity), total: match total {
-        Some(n) => n,
-        None => 0u64
-    }, dependents: take links, next: take more))
+    Ok(ReversePage(identity: clone(q.identity), total: total.count, dependents: take links,
+        next: take more))
 }

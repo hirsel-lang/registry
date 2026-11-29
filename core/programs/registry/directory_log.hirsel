@@ -1,5 +1,5 @@
 pub type History: send {
-    logs: List[tlog.Log],
+    logs: commit.Logs[tlog.Log],
     folded: pending.Fold
 }
 
@@ -12,10 +12,8 @@ pub type Trust: send {
 }
 
 pub fn empty() -> History {
-    let mut logs: List[tlog.Log] = list.new()
-    list.push(mut logs, tlog.empty())
-    list.push(mut logs, tlog.empty())
-    History(logs: take logs, folded: pending.empty_fold())
+    History(logs: commit.Logs(release: tlog.empty(), status: tlog.empty()),
+        folded: pending.empty_fold())
 }
 
 pub fn status_root(raw: Bytes) -> Result[String, String] {
@@ -52,15 +50,7 @@ fn append_suffix(mut log: tlog.Log, folded: pending.Fold, kind: checkpoint.LogKi
             let result = match kind {
                 Release => pending.fold_release(mut delta, folded.scopes, folded.labels, n, n + 1,
                     raw),
-                Status => {
-                    let root = status_root(raw)?
-                    if !map.contains(delta.statuses, root) {
-                        if let Some(prior) = map.get(folded.statuses, root) {
-                            map.insert(mut delta.statuses, clone(root), clone(prior))
-                        }
-                    }
-                    pending.fold_status(mut delta, folded.statuses, n, n + 1, raw)
-                },
+                Status => pending.fold_status(mut delta, folded.statuses, n, n + 1, raw),
             }
             if let Error(_) = result {
                 return Error("invalid committed event")
@@ -115,28 +105,24 @@ pub fn advance(mut history: History, trust: Trust, kind: checkpoint.LogKind, now
     get: scoped fn(String, u64) -> Result[Bytes, String] waits) -> Result[(), String] waits {
     let raw = get(checkpoint.checkpoint_key(kind), tlog.note.MAX_NOTE_BYTES)?
     let head = verified_head(trust, kind, now, take raw)?
-    let index = commit.log_index(kind)
-    let start = tlog.size(history.logs[index])
-    let delta = match append_suffix(mut history.logs[index], history.folded, kind, head, get) {
-        Ok(d) => take d,
+    match kind {
+        Release => advance_log(mut history.logs.release, mut history.folded, kind, head, get),
+        Status => advance_log(mut history.logs.status, mut history.folded, kind, head, get),
+    }
+}
+
+fn advance_log(mut log: tlog.Log, mut folded: pending.Fold, kind: checkpoint.LogKind,
+    head: tlog.note.SignedHead, get: scoped fn(String, u64) -> Result[Bytes, String] waits) ->
+    Result[(), String] waits {
+    let start = tlog.size(log)
+    match append_suffix(mut log, folded, kind, head, get) {
+        Ok(delta) => {
+            pending.apply_fold(mut folded, take delta)
+        },
         Error(e) => {
-            tlog.truncate(mut history.logs[index], start)
+            tlog.truncate(mut log, start)
             return Error(take e)
         },
-    }
-    let pending.Fold(scopes: take scopes, labels: take labels, roots: take roots,
-        statuses: take statuses, ..) = take delta
-    for take (key, value) in take scopes {
-        map.insert(mut history.folded.scopes, take key, take value)
-    }
-    for take (key, value) in take labels {
-        map.insert(mut history.folded.labels, take key, take value)
-    }
-    for take (key, value) in take roots {
-        map.insert(mut history.folded.roots, take key, take value)
-    }
-    for take (key, value) in take statuses {
-        map.insert(mut history.folded.statuses, take key, take value)
     }
     Ok(())
 }

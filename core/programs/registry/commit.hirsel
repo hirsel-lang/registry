@@ -70,63 +70,59 @@ pub type LogState: send {
     witness_sizes: List[u64],
 }
 
-pub fn log_index(kind: checkpoint.LogKind) -> u64 {
+pub type Logs[T]: send {
+    release: T,
+    status: T
+}
+
+pub fn selected[T](logs: Logs[T], kind: checkpoint.LogKind) -> View[T] in logs {
     match kind {
-        Release => 0,
-        Status => 1,
+        Release => view logs.release,
+        Status => view logs.status,
     }
 }
 
 pub type Sequencer: send {
     profile: policy.Bound,
-    logs: List[LogState],
+    logs: Logs[LogState],
     registry_origin: String,
     legal_key: Bytes,
-    scopes: Map[String, pending.ScopeRecord],
-    labels: Map[String, pending.ReleaseRecord],
-    releases_by_root: Map[String, pending.ReleaseRecord],
-    release_by_intent: Map[String, (u64, u64, Option[String])],
-    statuses: Map[String, pending.RootStatus],
-    status_by_intent: Map[String, (u64, u64, String)],
+    folded: pending.Fold,
 }
 
 pub fn new(profile: policy.Bound, take release_cfg: checkpoint.LogConfig,
     take status_cfg: checkpoint.LogConfig, take registry_origin: String, take legal_key: Bytes) ->
     Sequencer {
-    let mut logs: List[LogState] = list.with_capacity(2)
-    list.push(mut logs, LogState(cfg: take release_cfg, log: tlog.empty(),
-        witness_sizes: list.new()))
-    list.push(mut logs, LogState(cfg: take status_cfg, log: tlog.empty(),
+    let logs = Logs(release: LogState(cfg: take release_cfg, log: tlog.empty(),
+        witness_sizes: list.new()), status: LogState(cfg: take status_cfg, log: tlog.empty(),
         witness_sizes: list.new()))
     Sequencer(profile, logs: take logs, registry_origin: take registry_origin,
-        legal_key: take legal_key, scopes: map.new(), labels: map.new(),
-        releases_by_root: map.new(), release_by_intent: map.new(), statuses: map.new(),
-        status_by_intent: map.new())
+        legal_key: take legal_key, folded: pending.empty_fold())
 }
 
 pub fn scope_state(seq: Sequencer, scope: String) -> Option[pending.ScopeRecord] {
-    match map.get(seq.scopes, scope) {
+    match map.get(seq.folded.scopes, scope) {
         Some(rec) => Some(clone(rec)),
         None => None,
     }
 }
 
 pub fn release_for_root(seq: Sequencer, root: String) -> Option[pending.ReleaseRecord] {
-    match map.get(seq.releases_by_root, root) {
+    match map.get(seq.folded.roots, root) {
         Some(rec) => Some(clone(rec)),
         None => None,
     }
 }
 
 pub fn root_status(seq: Sequencer, root: String) -> Option[pending.RootStatus] {
-    match map.get(seq.statuses, root) {
+    match map.get(seq.folded.statuses, root) {
         Some(st) => Some(clone(st)),
         None => None,
     }
 }
 
 pub fn lookup_takedown(seq: Sequencer, root: String) -> Option[(String, String)] {
-    if let Some(st) = map.get(seq.statuses, root) {
+    if let Some(st) = map.get(seq.folded.statuses, root) {
         if let TakenDown(reason, message) = view st.state {
             return Some((string.from(reason), string.from(message)))
         }
@@ -167,30 +163,31 @@ fn map_cp_err(take e: checkpoint.CheckpointError) -> Error {
     }
 }
 
-fn stage_entry(mut delta: pending.Fold, seq: Sequencer, kind: checkpoint.LogKind, index: u64,
+fn stage_entry(mut delta: pending.Fold, folded: pending.Fold, kind: checkpoint.LogKind, index: u64,
     head_size: u64, raw: Bytes) -> Result[(), Error] {
-    let folded = match kind {
-        Release => pending.fold_release(mut delta, seq.scopes, seq.labels, index, head_size, raw),
-        Status => pending.fold_status(mut delta, seq.statuses, index, head_size, raw),
+    let result = match kind {
+        Release => pending.fold_release(mut delta, folded.scopes, folded.labels, index, head_size,
+            raw),
+        Status => pending.fold_status(mut delta, folded.statuses, index, head_size, raw),
     }
-    match folded {
+    match result {
         Ok(()) => Ok(()),
         Error(_) => Error(IntegrityFailure),
     }
 }
 
-fn take_log(mut seq: Sequencer, kind: checkpoint.LogKind) -> tlog.Log {
-    replace(mut seq.logs[log_index(kind)].log, tlog.empty())
-}
-
-fn restore_log(mut seq: Sequencer, kind: checkpoint.LogKind, take log: tlog.Log) {
-    seq.logs[log_index(kind)].log = take log
-}
-
 fn sync_one_log(mut seq: Sequencer, mut client: std.object.Client, kind: checkpoint.LogKind,
     deadline_ns: u64) -> Result[Option[checkpoint.CurrentCheckpoint], Error] waits {
-    let current_opt = checkpoint.read_checkpoint(mut client, seq.logs[log_index(kind)].cfg,
-        deadline_ns)
+    match kind {
+        Release => sync_log(mut seq.logs.release, mut seq.folded, mut client, deadline_ns),
+        Status => sync_log(mut seq.logs.status, mut seq.folded, mut client, deadline_ns),
+    }
+}
+
+fn sync_log(mut state: LogState, mut folded: pending.Fold, mut client: std.object.Client,
+    deadline_ns: u64) -> Result[Option[checkpoint.CurrentCheckpoint], Error] waits {
+    let kind = state.cfg.kind
+    let current_opt = checkpoint.read_checkpoint(mut client, state.cfg, deadline_ns)
     let current = match take current_opt {
         Ok(Some(take c)) => take c,
         Ok(None) => return Ok(None),
@@ -198,12 +195,12 @@ fn sync_one_log(mut seq: Sequencer, mut client: std.object.Client, kind: checkpo
     }
     let target_size = tlog.note.tree_size(current.head)
     let target_root = tlog.note.tree_root(current.head)
-    let local_size = tlog.size(seq.logs[log_index(kind)].log)
+    let local_size = tlog.size(state.log)
     if target_size < local_size {
         return Error(IntegrityFailure)
     }
     if target_size == local_size {
-        let local_root = option.unwrap(tlog.root_at(seq.logs[log_index(kind)].log, local_size))
+        let local_root = option.unwrap(tlog.root_at(state.log, local_size))
         if local_root != target_root {
             return Error(IntegrityFailure)
         }
@@ -214,27 +211,22 @@ fn sync_one_log(mut seq: Sequencer, mut client: std.object.Client, kind: checkpo
         Ok(take list_e) => take list_e,
         Error(take e) => return Error(map_cp_err(take e)),
     }
-    let mut cand = take_log(mut seq, kind)
-    let staged = stage_replay(seq, mut client, kind, mut cand, added, target_size, target_root,
-        deadline_ns)
-    match take staged {
-        Ok(take delta) => pending.apply_fold(mut seq, take delta),
-        Error(take e) => {
-            tlog.truncate(mut cand, local_size)
-            restore_log(mut seq, kind, take cand)
+    match stage_replay(folded, state.cfg, mut client, kind, mut state.log, added, target_size,
+        target_root, deadline_ns) {
+        Ok(delta) => pending.apply_fold(mut folded, take delta),
+        Error(e) => {
+            tlog.truncate(mut state.log, local_size)
             return Error(take e)
         },
     }
-    restore_log(mut seq, kind, take cand)
     Ok(Some(take current))
 }
 
-fn stage_replay(seq: Sequencer, mut client: std.object.Client, kind: checkpoint.LogKind,
-    mut cand: tlog.Log, added: List[Bytes], target: u64, root: tlog.Hash, deadline_ns: u64) ->
-    Result[pending.Fold, Error] waits {
+fn stage_replay(folded: pending.Fold, cfg: checkpoint.LogConfig, mut client: std.object.Client,
+    kind: checkpoint.LogKind, mut cand: tlog.Log, added: List[Bytes], target: u64, root: tlog.Hash,
+    deadline_ns: u64) -> Result[pending.Fold, Error] waits {
     let start = tlog.size(cand)
     let mut delta = pending.empty_fold()
-    let cfg = view seq.logs[log_index(kind)].cfg
     while tlog.size(cand) < target {
         let n = tlog.size(cand)
         let proposal = match checkpoint.read_pending(mut client, cfg, n, option.unwrap(tlog.root_at(
@@ -253,7 +245,7 @@ fn stage_replay(seq: Sequencer, mut client: std.object.Client, kind: checkpoint.
             if e != added[index - start] {
                 return Error(IntegrityFailure)
             }
-            stage_entry(mut delta, seq, kind, index, end, e)?
+            stage_entry(mut delta, folded, kind, index, end, e)?
             if let Error(_) = tlog.append(mut cand, clone(e)) {
                 return Error(IntegrityFailure)
             }
@@ -288,14 +280,17 @@ pub fn init_genesis(mut seq: Sequencer, mut client: std.object.Client, random: R
     deadline_ns: u64, now_seconds: scoped fn() -> u64, post_witness: scoped fn(checkpoint.LogKind,
     u64, String, String) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[
     (), Error] waits {
-    for idx in 0u64 .. list.len(seq.logs) {
-        let kind = seq.logs[idx].cfg.kind
-        let _ = result.map_err(genesis_for_log(mut client, mut seq.logs[idx], random, deadline_ns,
+    let genesis = scoped fn(mut state: LogState) -> Result[(), Error] waits {
+        let kind = state.cfg.kind
+        let _ = result.map_err(genesis_for_log(mut client, mut state, random, deadline_ns,
             now_seconds, scoped fn(i: u64, p: String, b: String) -> Result[
             tlog.witness.HttpResponse, tlog.witness.Error] waits {
             post_witness(kind, i, p, b)
         }), map_cp_err)?
+        Ok(())
     }
+    genesis(mut seq.logs.release)?
+    genesis(mut seq.logs.status)?
     let _ = sync_release(mut seq, mut client, deadline_ns)?
     let _ = sync_status(mut seq, mut client, deadline_ns)?
     Ok(())
@@ -339,16 +334,23 @@ fn finish_winning_batch(mut seq: Sequencer, mut client: std.object.Client, kind:
     let new_size = old_size + list.len(entries)
     let mut delta = pending.empty_fold()
     for i in 0u64 .. list.len(entries) {
-        stage_entry(mut delta, seq, kind, old_size + i, new_size, entries[i])?
+        stage_entry(mut delta, seq.folded, kind, old_size + i, new_size, entries[i])?
     }
-    let published = publish_staged(mut client, mut seq.logs[log_index(kind)], take parent_in,
-        entries, random, deadline_ns, now_seconds, post_witness, on_step)
-    if let Ok(CommittedBatch(_)) = view published {
-        pending.apply_fold(mut seq, take delta)
-    } else {
-        tlog.truncate(mut seq.logs[log_index(kind)].log, old_size)
+    let publish = scoped fn(mut state: LogState, take parent: checkpoint.CurrentCheckpoint) ->
+        Result[FinishOutcome, Error] waits {
+        let result = publish_staged(mut client, mut state, take parent, entries, random,
+            deadline_ns, now_seconds, post_witness, on_step)
+        if let Ok(CommittedBatch(_)) = view result {} else {
+            tlog.truncate(mut state.log, old_size)
+        }
+        take result
+    }
+    let published = match kind {
+        Release => publish(mut seq.logs.release, take parent_in),
+        Status => publish(mut seq.logs.status, take parent_in),
     }
     if let Ok(CommittedBatch(_)) = view published {
+        pending.apply_fold(mut seq.folded, take delta)
         on_step(AfterCheckpointCasBeforeReply)?
     }
     if let Ok(AdvancedElsewhere) = view published {
@@ -491,7 +493,7 @@ fn propose_and_finish(mut seq: Sequencer, mut client: std.object.Client, kind: c
     StepPoint) -> Result[(), Error]) -> Result[FinishOutcome, Error] waits {
     let n = tlog.note.tree_size(parent.head)
     let parent_hash_hex = pending.hash_to_hex(tlog.note.tree_root(parent.head))
-    let origin = string.from(seq.logs[log_index(kind)].cfg.origin)
+    let origin = string.from(selected(seq.logs, kind).cfg.origin)
     let Ok(proposal_bytes) = pending.encode_proposal(origin, n, parent_hash_hex, my_batch) else {
         return Error(InvalidInput)
     }
@@ -522,14 +524,14 @@ fn propose_and_finish(mut seq: Sequencer, mut client: std.object.Client, kind: c
 fn check_release_included(seq: Sequencer, identity: String, version: String, root: String,
     intent: String, checkpoint_wire: String) -> Result[Option[Receipt], Error] {
     let lkey = pending.label_key_str(identity, version)
-    if let Some(rec) = map.get(seq.labels, lkey) {
-        let Some((index, _, _)) = map.get(seq.release_by_intent, intent) else {
+    if let Some(rec) = map.get(seq.folded.labels, lkey) {
+        let Some((index, _, _)) = map.get(seq.folded.release_intents, intent) else {
             return Error(LabelConflict)
         }
         if rec.root != root || rec.leaf_index != index {
             return Error(LabelConflict)
         }
-        return Ok(Some(Receipt(origin: string.from(seq.logs[0u64].cfg.origin),
+        return Ok(Some(Receipt(origin: string.from(seq.logs.release.cfg.origin),
             leaf_index: rec.leaf_index, head_size: rec.head_size, root: Some(string.from(rec.root)),
             checkpoint_wire: string.from(checkpoint_wire))))
     }
@@ -538,10 +540,11 @@ fn check_release_included(seq: Sequencer, identity: String, version: String, roo
 
 fn check_intent_included(seq: Sequencer, intent_digest: String, checkpoint_wire: String) -> Option[
     Receipt] {
-    if let Some((leaf_index, head_size, root_opt)) = map.get(seq.release_by_intent, intent_digest) {
-        return Some(Receipt(origin: string.from(seq.logs[0u64].cfg.origin), leaf_index: leaf_index,
-            head_size: head_size, root: clone(root_opt), checkpoint_wire: string.from(
-            checkpoint_wire)))
+    if let Some((leaf_index, head_size, root_opt)) = map.get(seq.folded.release_intents,
+        intent_digest) {
+        return Some(Receipt(origin: string.from(seq.logs.release.cfg.origin),
+            leaf_index: leaf_index, head_size: head_size, root: clone(root_opt),
+            checkpoint_wire: string.from(checkpoint_wire)))
     }
     None
 }
@@ -549,8 +552,8 @@ fn check_intent_included(seq: Sequencer, intent_digest: String, checkpoint_wire:
 fn check_status_included(seq: Sequencer, intent_digest: String, prev: Option[String],
     checkpoint_wire: String) -> Option[Receipt] {
     let skey = pending.status_intent_key(intent_digest, prev)
-    if let Some((leaf_index, head_size, root)) = map.get(seq.status_by_intent, skey) {
-        return Some(Receipt(origin: string.from(seq.logs[1u64].cfg.origin), leaf_index: leaf_index,
+    if let Some((leaf_index, head_size, root)) = map.get(seq.folded.status_intents, skey) {
+        return Some(Receipt(origin: string.from(seq.logs.status.cfg.origin), leaf_index: leaf_index,
             head_size: head_size, root: Some(string.from(root)), checkpoint_wire: string.from(
             checkpoint_wire)))
     }
@@ -600,7 +603,7 @@ pub fn commit_publish_with_hook(mut seq: Sequencer, mut client: std.object.Clien
     if let Some(_) = lookup_takedown(seq, req.root) {
         return Error(TakenDown)
     }
-    if let Some(scope_rec) = map.get(seq.scopes, req.scope) {
+    if let Some(scope_rec) = map.get(seq.folded.scopes, req.scope) {
         if req.generation == 0 || req.scope_bind_entry != None {
             return Error(EnrollmentConflict)
         }
@@ -714,7 +717,7 @@ pub fn commit_publish_with_hook(mut seq: Sequencer, mut client: std.object.Clien
         recheck(tlog.note.tree_size(parent.head))?
         let mut my_batch: List[Bytes] = list.new()
         {
-            if let Some(scope_rec) = map.get(seq.scopes, req.scope) {
+            if let Some(scope_rec) = map.get(seq.folded.scopes, req.scope) {
                 if req.generation == 0 {
                     return Error(NeedsReadmission)
                 }
@@ -760,7 +763,7 @@ pub fn commit_publish(mut seq: Sequencer, mut client: std.object.Client, req: Pu
 }
 
 fn rebind_authority(seq: Sequencer, req: RebindRequest) -> Result[(), Error] {
-    let Some(rec) = map.get(seq.scopes, req.scope) else {
+    let Some(rec) = map.get(seq.folded.scopes, req.scope) else {
         return Error(StaleGeneration)
     }
     if rec.generation != req.old_generation || rec.generation == 18446744073709551615u64 {
@@ -835,7 +838,7 @@ pub fn commit_rebind(mut seq: Sequencer, mut client: std.object.Client, req: Reb
 
 fn validate_status_transition(seq: Sequencer, entry: pending.StatusEntry, req: StatusRequest) ->
     Result[(), Error] {
-    let Some(rel) = map.get(seq.releases_by_root, req.root) else {
+    let Some(rel) = map.get(seq.folded.roots, req.root) else {
         return Error(UnknownRoot)
     }
     if rel.scope != req.scope {
@@ -848,7 +851,7 @@ fn validate_status_transition(seq: Sequencer, entry: pending.StatusEntry, req: S
             }
         },
         Scope(generation, signer) => {
-            let Some(rec) = map.get(seq.scopes, rel.scope) else {
+            let Some(rec) = map.get(seq.folded.scopes, rel.scope) else {
                 return Error(StaleGeneration)
             }
             if rec.generation != generation {
@@ -859,7 +862,7 @@ fn validate_status_transition(seq: Sequencer, entry: pending.StatusEntry, req: S
             }
         },
     }
-    let current_state: pending.LifecycleState = match map.get(seq.statuses, req.root) {
+    let current_state: pending.LifecycleState = match map.get(seq.folded.statuses, req.root) {
         Some(st) => {
             if req.previous_event != Some(string.from(st.last_leaf_hash)) {
                 return Error(PredecessorConflict)
@@ -914,7 +917,7 @@ pub fn reconcile_takedowns(mut seq: Sequencer, mut client: std.object.Client, de
     let _ = sync_status(mut seq, mut client, deadline_ns)?
     let mut cleaned: u64 = 0
     let mut roots: List[String] = list.new()
-    for (root, st) in seq.statuses {
+    for (root, st) in seq.folded.statuses {
         if let TakenDown(_, _) = view st.state {
             list.push(mut roots, string.from(root))
         }
@@ -1049,7 +1052,8 @@ fn help_pending_at(mut seq: Sequencer, mut client: std.object.Client, kind: chec
     tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[bool, Error] waits {
     let n = tlog.note.tree_size(parent.head)
     let winner = {
-        let cfg = view seq.logs[log_index(kind)].cfg
+        let state = selected(seq.logs, kind)
+        let cfg = view state.cfg
         result.map_err(checkpoint.read_pending(mut client, cfg, n, tlog.note.tree_root(parent.head),
             deadline_ns), map_cp_err)?
     }
@@ -1077,11 +1081,17 @@ pub fn heartbeat(mut seq: Sequencer, mut client: std.object.Client, kind: checkp
         }
         let size = tlog.note.tree_size(current.head)
         let root = tlog.note.tree_root(current.head)
-        let observed = witness_for_log(mut seq.logs[log_index(kind)], size, root, random,
-            now_seconds, post_witness, scoped fn(_i: u64) -> Result[(),
-            checkpoint.CheckpointError] {
-            Ok(())
-        })
+        let witness = scoped fn(mut state: LogState) -> Result[tlog.note.SignedHead,
+            checkpoint.CheckpointError] waits {
+            witness_for_log(mut state, size, root, random, now_seconds, post_witness, scoped fn(
+                _i: u64) -> Result[(), checkpoint.CheckpointError] {
+                Ok(())
+            })
+        }
+        let observed = match kind {
+            Release => witness(mut seq.logs.release),
+            Status => witness(mut seq.logs.status)
+        }
         let witnessed = match take observed {
             Ok(take h) => take h,
             Error(WitnessAhead(_)) => {
@@ -1127,7 +1137,7 @@ pub fn heartbeat(mut seq: Sequencer, mut client: std.object.Client, kind: checkp
                 return Error(IntegrityFailure)
             }
             if latest.etag != current.etag {
-                let is_fresh = checkpoint.cosignatures_fresh(seq.logs[log_index(kind)].cfg,
+                let is_fresh = checkpoint.cosignatures_fresh(selected(seq.logs, kind).cfg,
                     latest.head, now_seconds())
                 if is_fresh {
                     return Ok(take latest)

@@ -41,7 +41,24 @@ pub type StatusEntry: send = Retire(String, Option[String], String, String, u64,
     String, String, u64, AuthFields) | Takedown(String, Option[String], String, String, u64,
     AuthFields)
 
-pub type LifecycleState: key + send = Active | Retired(String, String) | TakenDown(String, String)
+pub type LifecycleState: key + codec + send = Active | Retired(String, String) | TakenDown(String,
+    String)
+
+pub fn lifecycle_tag(state: LifecycleState) -> String {
+    match state {
+        Active => "active",
+        Retired(_, _) => "retired",
+        TakenDown(_, _) => "takedown",
+    }
+}
+
+pub fn taken_down(state: LifecycleState) -> bool {
+    if let TakenDown(_, _) = state {
+        true
+    } else {
+        false
+    }
+}
 
 pub type ScopeRecord: send {
     generation: u64,
@@ -776,26 +793,26 @@ pub fn fold_status(mut delta: Fold, statuses: Map[String, RootStatus], index: u6
     Ok(())
 }
 
-pub fn apply_fold(mut seq: commit.Sequencer, take delta: Fold) {
+pub fn apply_fold(mut folded: Fold, take delta: Fold) {
     let Fold(scopes: take scopes, labels: take labels, roots: take roots,
         release_intents: take releases, statuses: take statuses, status_intents: take events) =
         take delta
     for take (k, v) in take scopes {
-        map.insert(mut seq.scopes, take k, take v)
+        map.insert(mut folded.scopes, take k, take v)
     }
     for take (k, v) in take labels {
-        map.insert(mut seq.labels, take k, take v)
+        map.insert(mut folded.labels, take k, take v)
     }
     for take (k, v) in take roots {
-        if !map.contains(seq.releases_by_root, k) {
-            map.insert(mut seq.releases_by_root, take k, take v)
+        if !map.contains(folded.roots, k) {
+            map.insert(mut folded.roots, take k, take v)
         }
     }
     for take (k, v) in take releases {
-        map.insert(mut seq.release_by_intent, take k, take v)
+        map.insert(mut folded.release_intents, take k, take v)
     }
     for take (k, changed) in take statuses {
-        let mut merged = match map.remove(mut seq.statuses, k) {
+        let mut merged = match map.remove(mut folded.statuses, k) {
             Some(take prior) => take prior,
             None => RootStatus(last_leaf_hash: string.new(), state: Active, advisories: map.new()),
         }
@@ -806,9 +823,9 @@ pub fn apply_fold(mut seq: commit.Sequencer, take delta: Fold) {
         for take (id, digest) in take advisories {
             map.insert(mut merged.advisories, take id, take digest)
         }
-        map.insert(mut seq.statuses, take k, take merged)
+        map.insert(mut folded.statuses, take k, take merged)
     }
     for take (k, v) in take events {
-        map.insert(mut seq.status_by_intent, take k, take v)
+        map.insert(mut folded.status_intents, take k, take v)
     }
 }

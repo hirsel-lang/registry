@@ -74,6 +74,46 @@ fn long_export_round_trip() -> Result[(), String] {
     Ok(())
 }
 
+fn checked_coverage(db: store.Db, tables: directory.Tables, tab: directory_index.Tab) -> Result[
+    directory_index.Coverage, String] waits {
+    let name = match tab {
+        Code => "code_search",
+        Symbols => "symbol_search"
+    }
+    let fields = directory_facts.object(read_query(db, tables, name, "{\"query\":\"monitor\"}")?)?
+    let format: std.json.Format[directory_index.Coverage] = result.unwrap(std.json.interop())
+    let rendered = std.json.from_string(format, directory_facts.member(fields, "coverage")?,
+        65536) ?=> |_| "invalid coverage reply"
+    let reader = store.reader(db, 0) ?=> |_| "cannot read coverage rows"
+    let mut rows = store.scan(reader, store.snapshot(db), tables.graph.root_coverage, Unbounded,
+        Unbounded) ?=> |_| "cannot scan coverage rows"
+    let mut eligible = 0u64
+    let mut indexed = 0u64
+    let mut reasons: Map[String, u64] = map.new()
+    while let Some((_, outcomes)) = store.next(reader,
+        mut rows) ?=> |_| "cannot read coverage row" {
+        let Some(outcome) = map.get(outcomes, tab) else {
+            return Error("root lacks tab coverage")
+        }
+        eligible += 1
+        match outcome {
+            Indexed => {
+                indexed += 1
+            },
+            Omitted(reason) => {
+                map.update_or_insert(mut reasons, clone(reason.label), 0u64, scoped fn(mut n: u64) {
+                    n += 1
+                })
+            },
+        }
+    }
+    require(rendered.eligible_roots == eligible && rendered.indexed_roots == indexed &&
+        rendered.excluded_roots == eligible - indexed && rendered.complete == (eligible ==
+        indexed) && mcp.rpc.typed_json(rendered.reasons) == mcp.rpc.typed_json(reasons),
+        "rendered coverage disagrees with per-root rows")?
+    Ok(take rendered)
+}
+
 @test
 fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock, tasks: Tasks,
     random: Random, n: Net, out: Stdout) -> Result[(), String] waits {
@@ -114,10 +154,7 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
         witnesses.a.clock_s, None) ?=> |e| cat2("initial replay: ", e))
     require(list.len(loaded) == 2, "one frame read per current root")?
     let initial_reader = store.reader(db, 0) ?=> |_| "cannot inspect rebuilt coverage"
-    let Some(initial) = store.get(initial_reader, store.snapshot(db), tables.index.coverage,
-        "code") ?=> |_| "cannot inspect rebuilt coverage" else {
-        return Error("replay did not index the two current archives")
-    }
+    let initial = checked_coverage(db, tables, Code)?
     require(initial.eligible_roots == 2 && initial.indexed_roots == 2 && initial.complete,
         "incomplete initial index")?
     typed_fixture(mut db, tables, roots, source_compiler)?
@@ -140,11 +177,9 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
     require(list.len((refresh_bucket(source_compiler, mut db, tables, mut history, mut c,
         witnesses.a.clock_s, None) ?=> |e| cat2("oversize winner: ", e))) == 1,
         "oversize winner read count")?
-    for tab in["code", "symbols"] {
-        let Some(partial) = store.get(initial_reader, store.snapshot(db), tables.index.coverage,
-            tab) ?=> |_| "cannot read exclusion" else {
-            return Error("missing exclusion coverage")
-        }
+    let tabs: Inline[directory_index.Tab, 2] =[Code, Symbols]
+    for tab in tabs {
+        let partial = checked_coverage(db, tables, tab)?
         let Some(count) = map.get(partial.reasons, "line bytes") else {
             return Error("missing line-byte exclusion")
         }
@@ -181,8 +216,8 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
     let _ = refresh_bucket(source_compiler, mut db, tables, mut history, mut c, witnesses.a.clock_s,
         None)?
     let forward = read_query(db, tables, "dependencies", fixture_args(legacy_root))?
-    require(std.string.find(forward, 0, "\"state\":\"unrecorded\"") != None && std.string.find(
-        forward, 0, "\"tag\":\"exact\"") != None, "v1 exact edge gained a grant")?
+    require(std.string.find(forward, 0, "\"state\":\"declared\"") != None && std.string.find(
+        forward, 0, "\"tag\":\"exact\"") != None, "exact binding lost its declared ceiling")?
     let first_page = read_query(db, tables, "dependents",
         "{\"identity\":\"acme.dev/codec@1\",\"limit\":1}")?
     let fields = directory_facts.object(first_page)?
@@ -220,8 +255,9 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
         witnesses.a.clock_s, Some(clone(old_frame))) {
         return Error("missing promoted frame published a complete projection")
     }
-    require((store.get(initial_reader, store.snapshot(db), tables.ready,
-        0) ?=> |_| "read readiness") == Some(false), "interrupted rebuild remained ready")?
+    require((store.cell_get(initial_reader, store.snapshot(db),
+        tables.ready) ?=> |_| "read readiness") == Some(false),
+        "interrupted rebuild remained ready")?
     let retry = (refresh_bucket(source_compiler, mut db, tables, mut history, mut c,
         witnesses.a.clock_s, None) ?=> |e| cat2("resume codec: ", e))
     require(list.len(retry) == 1 && retry[0] == old_frame, "failed promotion did not resume")?
@@ -331,6 +367,24 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
     let newer = static.serve_get(mut seq, mut c, "/status/checkpoint", DEADLINE)
     require(newer.status == 200 && newer.body != status_page.body,
         "takedown did not advance signed checkpoint")?
+    let mut obsolete = discovery_publish(source_compiler, latency_archive("acme.dev/obsolete@1", 0,
+        "obsolete", 1, true), None, false, false)?
+    let old_intent = cat3(
+        "[\"hirsel-intent-v1\",\"https://pkg.example\",\"publish\",\"acme.dev\",\"1\",",
+        pending.quoted(obsolete.root),
+        ",[\"acme.dev/obsolete@1\",\"1.0.0\",\"fixture\",null,null]]")
+    obsolete.intent_digest = registry_auth.digest(old_intent)
+    obsolete.evidence[1] = commit.EvidenceInput(digest: clone(obsolete.intent_digest),
+        data: string.into_bytes(take old_intent))
+    obsolete.release_entry = make_release_entry(obsolete.identity, obsolete.version, obsolete.root,
+        1, obsolete.evidence[0].digest, 1730000041, SUB_A, obsolete.intent_digest)
+    let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take obsolete, None, random))
+    match refresh_bucket(source_compiler, mut rebuilt, rebound, mut empty, mut c,
+        witnesses.a.clock_s, None) {
+        Error(e) if e == "invalid publish intent" => {},
+        _ => return Error(
+            "directory replay accepted a five-field publish body or failed elsewhere"),
+    }
     let _ = take c
     let _ = finish_bucket(take bucket)
     let (stop, stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
@@ -387,11 +441,11 @@ fn directory_search_latency(worker: Compiler, parent: Dir, clock: Clock, random:
         let digest: String = clone(checked.facts_digest)
         map.insert(mut sidecars, clone(digest), clone(checked.facts_bytes))
         map.insert(mut archives, clone(root), std.zstd.encode(content, 1))
-        let wire = fixture_intent(id, version, root, false, false)
+        let wire = fixture_intent(id, version, root, false, "[]")
         let intent_digest = pending.sha256_hex(wire)
         map.insert(mut sidecars, clone(intent_digest), take wire)
-        let _ = result.unwrap(tlog.append(mut history.logs[0], make_release_entry(id, version, root,
-            1, digest, 1730000000 + i, SUB_A, intent_digest)))
+        let _ = result.unwrap(tlog.append(mut history.logs.release, make_release_entry(id, version,
+            root, 1, digest, 1730000000 + i, SUB_A, intent_digest)))
     }
     let result_replay = directory.replay(mut db, tables, history, "https://pkg.example", scoped fn(
         hash: String, cap: u64) -> Result[Bytes, String] {

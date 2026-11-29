@@ -7,7 +7,7 @@ pub type Export: codec + send {
 }
 
 pub type Facts: codec + send {
-    ceilings: Option[Map[String, List[String]]],
+    ceilings: Map[String, List[String]],
     authority: String,
     bindings: String,
     exports: List[Export]
@@ -28,9 +28,7 @@ pub type Document: codec + send {
     reached: List[String],
     verdict: String,
     kinds: List[String],
-    lifecycle: String,
-    reason: Option[String],
-    message: Option[String],
+    lifecycle: pending.LifecycleState,
     advisories: Map[String, String]
 }
 
@@ -98,8 +96,8 @@ fn add_word(mut out: String, value: String) {
     string.push(mut out, value)
 }
 
-pub fn decode(release: pending.ReleaseFields, index: u64, data: Bytes) -> Result[(Document, Facts),
-    String] {
+pub fn decode(release: pending.ReleaseFields, index: u64, data: Bytes, intent: Bytes,
+    origin: String) -> Result[(Document, Facts), String] {
     if pending.sha256_hex(data) != release.facts_digest {
         return Error("checked-library sidecar digest mismatch")
     }
@@ -182,15 +180,14 @@ pub fn decode(release: pending.ReleaseFields, index: u64, data: Bytes) -> Result
         release.source_commit), description: clone(release.description), search_text: release_terms(
         words), signatures: take signatures, dependencies: take deps,
         dependency_ids: take dependency_ids, reached: take reached, verdict: take verdict,
-        kinds: take kinds, lifecycle: "active", reason: None, message: None, advisories: map.new()),
-        Facts(ceilings: None, authority: take authority, bindings: take bindings,
+        kinds: take kinds, lifecycle: Active, advisories: map.new()), Facts(ceilings: allowances(
+        intent, release, origin, bindings)?, authority: take authority, bindings: take bindings,
         exports: take exports)))
 }
 
 // The signed release leaf authenticates the digest of the original intent.
-// A historical five-field publish body carries no per-alias declaration.
-pub fn allowances(data: Bytes, release: pending.ReleaseFields, origin: String, checked: String) ->
-    Result[Option[Map[String, List[String]]], String] {
+fn allowances(data: Bytes, release: pending.ReleaseFields, origin: String, checked: String) ->
+    Result[Map[String, List[String]], String] {
     if pending.sha256_hex(data) != release.auth.intent_digest {
         return Error("publish intent digest mismatch")
     }
@@ -208,9 +205,7 @@ pub fn allowances(data: Bytes, release: pending.ReleaseFields, origin: String, c
         publication.source_commit != release.source_commit {
         return Error("publish intent disagrees with release")
     }
-    let Some(ceilings) = view publication.ceilings else {
-        return Ok(None)
-    }
+    let ceilings = view publication.ceilings
     let mut grants: Map[String, List[String]] = map.new()
     let mut at = 0u64
     for binding in directory_graph.bindings(checked)? {
@@ -226,5 +221,5 @@ pub fn allowances(data: Bytes, release: pending.ReleaseFields, origin: String, c
     if at != list.len(ceilings) {
         return Error("binding allowance alias mismatch")
     }
-    Ok(Some(take grants))
+    Ok(take grants)
 }

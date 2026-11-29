@@ -21,12 +21,32 @@ pub fn window(page_arg: Option[u64], limit_arg: Option[u64]) -> Result[Window, S
     Ok(Window(page: page, start: stop - limit, stop: stop, want: order.min(100u64, stop + 1)))
 }
 
-fn coverage(tx: store.Tx, index: directory_index.Index, tab: String) -> Result[
+fn coverage(tx: store.Tx, tables: directory.Tables, tab: directory_index.Tab) -> Result[
     directory_index.Coverage, String] {
-    let Some(row) = store.fetch(tx, index.coverage, tab) ?=> |_| "coverage unavailable" else {
+    if (store.cell_fetch(tx, tables.ready) ?=> |_| "coverage unavailable") != Some(true) {
         return Error("coverage unavailable")
     }
-    Ok(take row)
+    let mut groups = store.group_range(tx, tables.graph.coverage, Included((tab, Indexed)),
+        Unbounded) ?=> |_| "coverage unavailable"
+    let mut indexed = 0u64
+    let mut excluded = 0u64
+    let mut reasons: Map[String, u64] = map.new()
+    while let Some((key, total)) = store.next_group(mut groups) ?=> |_| "coverage unavailable" {
+        if key.0 != tab {
+            break
+        }
+        match view key.1 {
+            Indexed => {
+                indexed = total.count
+            },
+            Omitted(reason) => {
+                map.insert(mut reasons, clone(reason.label), total.count)
+                excluded += total.count
+            },
+        }
+    }
+    Ok(directory_index.Coverage(eligible_roots: indexed + excluded, indexed_roots: indexed,
+        excluded_roots: excluded, complete: excluded == 0, reasons: take reasons))
 }
 
 fn source_block(tx: store.Tx, index: directory_index.Index, key: directory_index.LineKey, n: u64) ->
@@ -109,7 +129,7 @@ pub fn code_search_in(tx: store.Tx, tables: directory.Tables, q: directory_query
     root: Option[String]) -> Result[directory_index.Hits[directory_index.CodeHit], String] {
     let page = window(q.page, q.limit)?
     let wanted = directory_code.query(q.query)?
-    let info = coverage(tx, tables.index, "code")?
+    let info = coverage(tx, tables, Code)?
     let hits = search.query_rarest(tx, tables.index.code_text, directory_code.terms(wanted),
         page.want, search.defaults(), scoped fn(key: directory_index.LineKey) -> Result[
         search.Membership, store.Error] {
@@ -251,7 +271,7 @@ pub fn symbol_search_in(tx: store.Tx, tables: directory.Tables, q: directory_que
     }
     let words = directory_code.query(q.query)?
     let folded = std.string.case_fold(std.string.trim_ascii(q.query))
-    let info = coverage(tx, tables.index, "symbols")?
+    let info = coverage(tx, tables, Symbols)?
     let mut hits: List[directory_index.SymbolHit] = list.new()
     if folded != "" {
         equality_band(tx, tables.index.names, q, root, folded, 0, page.want,

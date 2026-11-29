@@ -124,15 +124,15 @@ fn web_root_negotiation() -> Result[(), String] {
 }
 
 // Fixture rows written straight into a Directory projection.
-fn web_doc(identity: String, version: String, leaf: u64, lifecycle: String, description: String) ->
-    directory_facts.Document {
+fn web_doc(identity: String, version: String, leaf: u64, lifecycle: pending.LifecycleState,
+    description: String) -> directory_facts.Document {
     let scope = option.unwrap(registry_auth.scope_of_identity(identity))
     directory_facts.Document(identity: string.from(identity), version: string.from(version),
         scope: take scope, published: 1764374400 + leaf * 86400, leaf_index: leaf,
         source_commit: None, description: string.from(description), search_text: cat3(identity, " ",
         description), signatures: list.new(), dependencies: list.new(), dependency_ids: list.new(),
-        reached: list.new(), verdict: "pure", kinds: list.new(), lifecycle: string.from(lifecycle),
-        reason: None, message: None, advisories: map.new())
+        reached: list.new(), verdict: "pure", kinds: list.new(), lifecycle: clone(lifecycle),
+        advisories: map.new())
 }
 
 fn web_export(module_path: String, name: String, signature: String, doc: String) ->
@@ -150,7 +150,8 @@ fn anchor_of(definition: String) -> String {
 }
 
 fn web_facts(take exports: List[directory_facts.Export]) -> directory_facts.Facts {
-    directory_facts.Facts(ceilings: None, authority: "{}", bindings: "[]", exports: take exports)
+    directory_facts.Facts(ceilings: map.new(), authority: "{}", bindings: "[]",
+        exports: take exports)
 }
 
 // One release with its indexed source files and, for the identity, how many
@@ -203,15 +204,14 @@ fn put_web_rows(mut tx: store.Tx, batch: (directory.Tables, List[WebRow])) -> Re
         store.put(mut tx, tables.facts, clone(row.root), clone(row.facts))?
         // The rows graph reconciliation keeps for an active release's dependencies.
         for target in row.doc.dependency_ids {
-            if row.doc.lifecycle != "active" {
+            if row.doc.lifecycle != Active {
                 break
             }
             let key: directory_graph_index.EdgeKey = (clone(target), clone(row.doc.identity),
                 directory_graph_index.rank(row.doc.version)?, clone(row.root))
             store.put(mut tx, tables.graph.active_edges, take key, directory_graph.Link(
                 identity: clone(row.doc.identity), version: clone(row.doc.version), root: clone(
-                row.root), package_url: directory_graph.package_url(row.doc.identity, Some(clone(
-                row.doc.version)))))?
+                row.root)))?
         }
         for i in 0u64 .. list.len(row.files) {
             let (path, text) = view row.files[i]
@@ -226,10 +226,9 @@ fn put_web_rows(mut tx: store.Tx, batch: (directory.Tables, List[WebRow])) -> Re
             for n in 0u64 .. row.users {
                 let id = user_identity(n)
                 let link = directory_graph.Link(identity: clone(id), version: "1.0.0", root: clone(
-                    row.root), package_url: cat2("/p/", id))
+                    row.root))
                 store.put(mut tx, tables.used_by, (clone(row.doc.identity), take id), take link)?
             }
-            store.put(mut tx, tables.used_count, clone(row.doc.identity), row.users)?
         }
     }
     Ok(())
@@ -462,15 +461,14 @@ fn csp_matches(reply: directory_web.Reply) -> Result[(), String] {
 fn web_hostile_fields_render_inert(parent: Dir, clock: Clock, random: Random, tasks: Tasks) ->
     Result[(), String] waits {
     let mut rows: List[WebRow] = list.new()
-    let mut retired = web_doc("acme.dev/evil@1", "1.0.0", 0, "retired", HOSTILE_DESCRIPTION)
-    retired.reason = Some("<script>reason</script>")
-    retired.message = Some("<img src=x>")
+    let mut retired = web_doc("acme.dev/evil@1", "1.0.0", 0, Retired("<script>reason</script>",
+        "<img src=x>"), HOSTILE_DESCRIPTION)
     map.insert(mut retired.advisories, "OSV-<b>1</b>", "{\"summary\":\"<img src=x>\"}")
     let mut exports: List[directory_facts.Export] = list.new()
     list.push(mut exports, web_export("evil/a&b", "f", HOSTILE_SIGNATURE, HOSTILE_DOC))
     list.push(mut rows, web_file(web_row(take retired, web_facts(clone(exports))), "evil.hirsel",
         HOSTILE_SOURCE))
-    list.push(mut rows, web_file(web_row(web_doc("acme.dev/evil@1", "1.1.0", 1, "active",
+    list.push(mut rows, web_file(web_row(web_doc("acme.dev/evil@1", "1.1.0", 1, Active,
         HOSTILE_DESCRIPTION), web_facts(take exports)), "evil.hirsel", HOSTILE_SOURCE))
     let w = web_db(parent, clock, random, tasks, take rows)
     let mut q = string.from("q=")
@@ -577,18 +575,17 @@ fn no_preview(reply: directory_web.Reply, page: String) -> Result[(), String] {
 fn web_package_states(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(),
     String] waits {
     let mut rows: List[WebRow] = list.new()
-    list.push(mut rows, web_row(web_doc("acme.dev/codec@1", "1.8.0", 0, "retired", "Codecs"),
+    list.push(mut rows, web_row(web_doc("acme.dev/codec@1", "1.8.0", 0, Retired("deprecated", ""),
+        "Codecs"), web_facts(list.new())))
+    list.push(mut rows, web_row(web_doc("acme.dev/codec@1", "1.9.0", 1, Active, "Previous source"),
         web_facts(list.new())))
-    list.push(mut rows, web_row(web_doc("acme.dev/codec@1", "1.9.0", 1, "active",
-        "Previous source"), web_facts(list.new())))
-    list.push(mut rows, web_row(web_doc("acme.dev/codec@1", "1.10.0", 2, "active", "Codecs"),
+    list.push(mut rows, web_row(web_doc("acme.dev/codec@1", "1.10.0", 2, Active, "Codecs"),
         web_facts(list.new())))
-    list.push(mut rows, web_row(web_doc("acme.dev/codec@1", "2.0.0-rc.1", 3, "active", "Codecs"),
+    list.push(mut rows, web_row(web_doc("acme.dev/codec@1", "2.0.0-rc.1", 3, Active, "Codecs"),
         web_facts(list.new())))
-    let mut gone = web_doc("acme.dev/gone@1", "1.0.0", 4, "takedown", "Gone")
-    gone.reason = Some("legal")
+    let gone = web_doc("acme.dev/gone@1", "1.0.0", 4, TakenDown("legal", ""), "Gone")
     list.push(mut rows, web_row(take gone, web_facts(list.new())))
-    let mut vuln = web_doc("acme.dev/vuln@1", "1.0.0", 5, "active", "Vulnerable")
+    let mut vuln = web_doc("acme.dev/vuln@1", "1.0.0", 5, Active, "Vulnerable")
     map.insert(mut vuln.advisories, "OSV-2026-1", "{\"summary\":\"Overflow in parse\"}")
     list.push(mut rows, web_row(take vuln, web_facts(list.new())))
     let mut many: List[directory_facts.Export] = list.new()
@@ -606,7 +603,7 @@ fn web_package_states(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -
         }
         list.push(mut many, web_export("big/a", name, sig, long_doc))
     }
-    list.push(mut rows, web_row(web_doc("acme.dev/big@1", "1.0.0", 6, "active", "Big"), web_facts(
+    list.push(mut rows, web_row(web_doc("acme.dev/big@1", "1.0.0", 6, Active, "Big"), web_facts(
         take many)))
     let mut short: List[directory_facts.Export] = list.new()
     for i in 0u64 .. 320 {
@@ -614,7 +611,7 @@ fn web_package_states(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -
         string.push_u64(mut name, i)
         list.push(mut short, web_export("wide/a", name, cat3("pub fn ", name, "() -> u64"), ""))
     }
-    list.push(mut rows, web_row(web_doc("acme.dev/wide@1", "1.0.0", 7, "active", "Wide"), web_facts(
+    list.push(mut rows, web_row(web_doc("acme.dev/wide@1", "1.0.0", 7, Active, "Wide"), web_facts(
         take short)))
     let w = web_db(parent, clock, random, tasks, take rows)
     let checked = check_states(w)
@@ -800,7 +797,7 @@ fn href_of(body: String, rel: String) -> Result[String, String] {
 fn web_source_viewer(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(),
     String] waits {
     let mut rows: List[WebRow] = list.new()
-    let mut row = web_row(web_doc("acme.dev/src@1", "1.0.0", 0, "active", "Source"), web_facts(
+    let mut row = web_row(web_doc("acme.dev/src@1", "1.0.0", 0, Active, "Source"), web_facts(
         list.new()))
     add_file(mut row, "a.hirsel", numbered(400, "1"))
     let mut long_line = string.from("let wide = \"")
@@ -829,9 +826,9 @@ fn web_source_viewer(parent: Dir, clock: Clock, random: Random, tasks: Tasks) ->
         add_file(mut row, path, "let x = 1\n")
     }
     list.push(mut rows, take row)
-    list.push(mut rows, web_row(web_doc("acme.dev/src@1", "1.1.0", 1, "retired", "Source"),
-        web_facts(list.new())))
-    list.push(mut rows, web_row(web_doc("acme.dev/bare@1", "1.0.0", 2, "active", "Bare"), web_facts(
+    list.push(mut rows, web_row(web_doc("acme.dev/src@1", "1.1.0", 1, Retired("deprecated", ""),
+        "Source"), web_facts(list.new())))
+    list.push(mut rows, web_row(web_doc("acme.dev/bare@1", "1.0.0", 2, Active, "Bare"), web_facts(
         list.new())))
     let w = web_db(parent, clock, random, tasks, take rows)
     let checked = check_viewer(w)
@@ -924,9 +921,9 @@ fn check_viewer(w: WebDb) -> Result[(), String] waits {
 fn web_graph_pages(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(),
     String] waits {
     let mut rows: List[WebRow] = list.new()
-    list.push(mut rows, web_row(web_doc("acme.dev/core@1", "1.0.0", 0, "active", "Core"), web_facts(
+    list.push(mut rows, web_row(web_doc("acme.dev/core@1", "1.0.0", 0, Active, "Core"), web_facts(
         list.new())))
-    let mut current = web_row(web_doc("acme.dev/core@1", "1.1.0", 1, "active", "Core"), web_facts(
+    let mut current = web_row(web_doc("acme.dev/core@1", "1.1.0", 1, Active, "Core"), web_facts(
         list.new()))
     current.users = 25
     list.push(mut rows, take current)
@@ -986,7 +983,7 @@ fn web_search_tabs(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> R
         }
         string.push_u64(mut id, i)
         string.push(mut id, "@1")
-        let mut doc = web_doc(id, "1.0.0", i, "active", "Widget parts")
+        let mut doc = web_doc(id, "1.0.0", i, Active, "Widget parts")
         if i == 3 {
             doc.verdict = "kinds"
             list.push(mut doc.kinds, "Net")

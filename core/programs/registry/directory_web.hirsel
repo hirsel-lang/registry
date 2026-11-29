@@ -1326,26 +1326,21 @@ fn browse_source(mut d: directory_html.Doc, tx: store.Tx, tables: directory.Tabl
     Ok(())
 }
 
-fn ceiling(mut d: directory_html.Doc, edge: directory_graph.Edge, declared: Option[List[String]]) {
+fn ceiling(mut d: directory_html.Doc, edge: directory_graph.Edge, declared: List[String]) {
     directory_html.mark(mut d, "<span class=\"ver\">")
     if edge.binding.tag == "toolchain" {
         directory_html.mark(mut d, "Toolchain trust")
-    } else if let Some(kinds) = view declared {
-        if list.len(kinds) == 0 {
-            directory_html.mark(mut d, "Granted ceiling: pure ([])")
-        } else {
-            directory_html.mark(mut d, "Granted ceiling: [")
-            directory_html.put(mut d, std.string.join(kinds, ", "))
-            directory_html.mark(mut d, "]")
-        }
+    } else if list.len(declared) == 0 {
+        directory_html.mark(mut d, "Granted ceiling: pure ([])")
     } else {
-        directory_html.mark(mut d, "Granted ceiling: not recorded")
+        directory_html.mark(mut d, "Granted ceiling: [")
+        directory_html.put(mut d, std.string.join(declared, ", "))
+        directory_html.mark(mut d, "]")
     }
     directory_html.mark(mut d, "</span>")
 }
 
-fn dependency_row(mut d: directory_html.Doc, edge: directory_graph.Edge, declared: Option[List[
-    String]]) {
+fn dependency_row(mut d: directory_html.Doc, edge: directory_graph.Edge, declared: List[String]) {
     let b = view edge.binding
     directory_html.mark(mut d, "<li><code>")
     directory_html.put(mut d, b.alias)
@@ -1367,7 +1362,10 @@ fn dependency_row(mut d: directory_html.Doc, edge: directory_graph.Edge, declare
     }
     if let Some(tested) = view edge.tested_version {
         directory_html.mark(mut d, " · tested ")
-        let gone = edge.tested_status == Some("takedown")
+        let gone = match view edge.tested_status {
+            Some(s) => pending.taken_down(s),
+            None => false
+        }
         match view edge.pinned_url {
             Some(url) if !gone => {
                 directory_html.mark(mut d, "<a")
@@ -1379,9 +1377,9 @@ fn dependency_row(mut d: directory_html.Doc, edge: directory_graph.Edge, declare
             _ => directory_html.put(mut d, tested),
         }
         if let Some(status) = view edge.tested_status {
-            if status != "active" {
+            if status != Active {
                 directory_html.mark(mut d, " (")
-                directory_html.put(mut d, status)
+                directory_html.put(mut d, pending.lifecycle_tag(status))
                 directory_html.mark(mut d, ")")
             }
         }
@@ -1520,11 +1518,9 @@ fn taken_down(site: Site, doc: directory_facts.Document, canonical: String) -> d
     let mut d = directory_html.open(410, doc.identity, "Taken down", site.origin, canonical)
     package_hero(mut d, doc)
     directory_html.mark(mut d, "  </div>\n  <p class=\"note alert\"><strong>Taken down</strong> ")
-    if let Some(reason) = view doc.reason {
+    if let TakenDown(reason, message) = view doc.lifecycle {
         directory_html.put(mut d, reason)
         directory_html.mark(mut d, ". ")
-    }
-    if let Some(message) = view doc.message {
         directory_html.put(mut d, message)
     }
     directory_html.mark(mut d, "</p>\n")
@@ -1532,19 +1528,14 @@ fn taken_down(site: Site, doc: directory_facts.Document, canonical: String) -> d
 }
 
 fn retired_note(mut d: directory_html.Doc, doc: directory_facts.Document) {
-    if doc.lifecycle != "retired" {
+    let Retired(reason, message) = view doc.lifecycle else {
         return
     }
     directory_html.mark(mut d, "  <p class=\"note\">Retired")
-    if let Some(reason) = view doc.reason {
-        directory_html.mark(mut d, ": ")
-        directory_html.put(mut d, reason)
-    }
-    directory_html.mark(mut d, ".")
-    if let Some(message) = view doc.message {
-        directory_html.mark(mut d, " ")
-        directory_html.put(mut d, message)
-    }
+    directory_html.mark(mut d, ": ")
+    directory_html.put(mut d, reason)
+    directory_html.mark(mut d, ". ")
+    directory_html.put(mut d, message)
     directory_html.mark(mut d, "</p>\n")
 }
 
@@ -1617,7 +1608,7 @@ fn package(tx: store.Tx, tables: directory.Tables, site: Site, name: String, maj
     let content_root = view rows[selected].0
     let doc = view rows[selected].1
     let mut canonical = directory_graph.package_url(identity, clone(version))
-    if doc.lifecycle == "takedown" {
+    if pending.taken_down(doc.lifecycle) {
         return Ok(taken_down(site, doc, canonical))
     }
     if let Error(_) = directory_graph.cursor(deps, "dependencies", content_root) {
@@ -1827,7 +1818,7 @@ fn source(tx: store.Tx, tables: directory.Tables, site: Site, identity: String, 
     }
     let content = view rows[selected].0
     let doc = view rows[selected].1
-    if doc.lifecycle == "takedown" {
+    if pending.taken_down(doc.lifecycle) {
         return Ok(taken_down(site, doc, directory_graph.package_url(identity, clone(version))))
     }
     let listing = match directory_hits.files(tx, tables.index, content, first, Some(string.from(
@@ -1915,7 +1906,7 @@ fn dependents_page(tx: store.Tx, tables: directory.Tables, site: Site, identity:
     }
     let doc = view rows[selected].1
     let canonical = dependents_url(identity)
-    if doc.lifecycle == "takedown" {
+    if pending.taken_down(doc.lifecycle) {
         return Ok(taken_down(site, doc, canonical))
     }
     if let Error(_) = directory_graph.cursor(after, "dependents", identity) {

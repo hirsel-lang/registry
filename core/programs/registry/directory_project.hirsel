@@ -283,58 +283,26 @@ fn drop_code(mut db: store.Db, idx: directory_index.Index, root: String,
     erase(mut db, idx.files, root, control)
 }
 
-pub fn empty_coverage() -> directory_index.Coverage {
-    directory_index.Coverage(eligible_roots: 0, indexed_roots: 0, excluded_roots: 0, complete: true,
-        reasons: map.new())
-}
-
-fn account(mut tx: store.Tx, idx: directory_index.Index, tab: String, reason: Option[String],
-    add: bool) -> Result[(), store.Error] {
-    let mut c = match store.fetch(tx, idx.coverage, tab)? {
-        Some(previous) => take previous,
-        None => empty_coverage(),
+fn outcome(reason: Option[String]) -> directory_index.RootCoverage {
+    match reason {
+        None => Indexed,
+        Some(label) => Omitted(directory_index.Reason(label: clone(label))),
     }
-    if add {
-        c.eligible_roots += 1
-    } else {
-        c.eligible_roots -= 1
-    }
-    if let Some(label) = view reason {
-        let old: u64 = match map.get(c.reasons, label) {
-            Some(n) => n + 0u64,
-            None => 0u64
-        }
-        if add {
-            c.excluded_roots += 1
-            map.insert(mut c.reasons, clone(label), old + 1)
-        } else {
-            c.excluded_roots -= 1
-            if old == 1 {
-                let _ = map.remove(mut c.reasons, label)
-            } else {
-                map.insert(mut c.reasons, clone(label), old - 1)
-            }
-        }
-    } else if add {
-        c.indexed_roots += 1
-    } else {
-        c.indexed_roots -= 1
-    }
-    c.complete = c.excluded_roots == 0
-    store.put(mut tx, idx.coverage, clone(tab), take c)
 }
 
 type Finish: send {
     tables: directory.Tables,
     identity: String,
     root: String,
-    coverage: directory_graph_index.Coverage
+    code: directory_index.RootCoverage,
+    symbols: directory_index.RootCoverage
 }
 
 fn finish(mut tx: store.Tx, env: Finish) -> Result[(), store.Error] {
-    account(mut tx, env.tables.index, "code", env.coverage.code, true)?
-    account(mut tx, env.tables.index, "symbols", env.coverage.symbols, true)?
-    store.put(mut tx, env.tables.graph.root_coverage, clone(env.root), clone(env.coverage))?
+    let mut outcomes: directory_graph_index.Outcomes = map.new()
+    map.insert(mut outcomes, Code, clone(env.code))
+    map.insert(mut outcomes, Symbols, clone(env.symbols))
+    store.put(mut tx, env.tables.graph.root_coverage, clone(env.root), take outcomes)?
     let _ = store.delete(mut tx, env.tables.graph.dirty_identities, env.identity)?
     Ok(())
 }
@@ -342,11 +310,7 @@ fn finish(mut tx: store.Tx, env: Finish) -> Result[(), store.Error] {
 fn invalidate(mut tx: store.Tx, env: (directory.Tables, String, String)) -> Result[(),
     store.Error] {
     let t = view env.0
-    if let Some(c) = store.fetch(tx, t.graph.root_coverage, env.2)? {
-        account(mut tx, t.index, "code", c.code, false)?
-        account(mut tx, t.index, "symbols", c.symbols, false)?
-        let _ = store.delete(mut tx, t.graph.root_coverage, env.2)?
-    }
+    let _ = store.delete(mut tx, t.graph.root_coverage, env.2)?
     store.put(mut tx, t.graph.dirty_identities, clone(env.1), 0u64)
 }
 
@@ -513,9 +477,8 @@ pub fn reconcile(mut db: store.Db, tables: directory.Tables, reader: store.Reade
         }
         let result = loader(link.root)?
         control(Inventory)?
-        let coverage = match take result {
-            Refused(s) => directory_graph_index.Coverage(code: Some(clone(s)), symbols: Some(
-                take s)),
+        let (code, symbols): (Option[String], Option[String]) = match take result {
+            Refused(s) => (Some(clone(s)), Some(take s)),
             Members(items) => {
                 let (next, code) = build_tab(mut db, tables, id, link.root, 0, start, false,
                     control, scoped fn(write_row: YieldRow) -> Result[(), String] waits {
@@ -525,12 +488,12 @@ pub fn reconcile(mut db: store.Db, tables: directory.Tables, reader: store.Reade
                     control, scoped fn(write_row: YieldRow) -> Result[(), String] waits {
                     symbol_rows(link.root, doc, facts, items, write_row)
                 })?
-                directory_graph_index.Coverage(code: take code, symbols: take symbols)
+                (take code, take symbols)
             },
         }
         let Ok(Committed(_)) = store.run(mut db, Some(50000000), Finish(tables: store.copy_env(
-            tables), identity: take id, root: clone(link.root), coverage: take coverage),
-            finish) else {
+            tables), identity: take id, root: clone(link.root), code: outcome(code),
+            symbols: outcome(symbols)), finish) else {
             return Error("cannot publish index coverage")
         }
     }

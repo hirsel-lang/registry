@@ -107,7 +107,7 @@ pub fn public_origin(profile: policy.Bound, config: Dir) -> Result[String, Strin
 }
 
 pub fn fresh_status(cl: std.http_client.Client, cfg: Settings, pins: directory_log.Trust,
-    clock: Clock) -> Result[(u64, String), String] waits {
+    clock: Clock) -> Result[directory_graph.Head, String] waits {
     let mut url = match cfg.writer_port {
         Some(port) => {
             let mut local_url = string.from("http://127.0.0.1:")
@@ -156,7 +156,8 @@ pub fn fresh_status(cl: std.http_client.Client, cfg: Settings, pins: directory_l
         }
     }
     let verified = directory_log.verified_head(pins, Status, host.wall_ms(clock) / 1000, take raw)?
-    Ok((tlog.note.tree_size(verified), pending.hash_to_hex(tlog.note.tree_root(verified))))
+    Ok(directory_graph.Head(size: tlog.note.tree_size(verified), hash: pending.hash_to_hex(
+        tlog.note.tree_root(verified))))
 }
 
 pub fn refresh(profile: policy.Bound, c: Compiler, mut db: store.Db, tables: directory.Tables,
@@ -273,13 +274,13 @@ fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
     }
     loop {
         let now = host.wall_ms(job.clock) / 1000
-        let old = (tlog.size(history.logs[0]), tlog.size(history.logs[1]))
+        let old = (tlog.size(history.logs.release), tlog.size(history.logs.status))
         let synced = directory_log.advance(mut history, job.pins, Status, now, get)
         let advanced = match take synced {
             Ok(()) => directory_log.advance(mut history, job.pins, Release, now, get),
             Error(e) => Error(take e),
         }
-        let advanced_pair = old != (tlog.size(history.logs[0]), tlog.size(history.logs[1]))
+        let advanced_pair = old != (tlog.size(history.logs.release), tlog.size(history.logs.status))
         let mut superseded = false
         let work = match take advanced {
             Ok(()) => {
@@ -408,7 +409,7 @@ pub fn main(argv: Args, c: Compiler, n: Net, clock: Clock, tasks: Tasks, random:
                         compiler_source(c, content, path, limit)
                     })
                     directory_service.fenced(v.reader, v.snapshot, v.tables, take prepared,
-                        scoped fn() -> Result[(u64, String), String] waits {
+                        scoped fn() -> Result[directory_graph.Head, String] waits {
                         fresh_status(std.http_client.handle(pool), cfg, pins, clock)
                     }, scoped fn() {
                         let _ = channel.try_send(wake, ())

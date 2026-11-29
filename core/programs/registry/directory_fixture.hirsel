@@ -83,11 +83,10 @@ fn fixture_extract(data: Bytes, path: String, limit: u64) -> Result[String, mcp_
     Ok(string.from(OLD_SOURCE))
 }
 
-fn fixture_intent(id: String, version: String, root: String, first: bool, with_dep: bool) -> Bytes {
+fn fixture_intent(id: String, version: String, root: String, first: bool, ceilings: String) ->
+    Bytes {
     let mut fields: List[String] = list.new()
-    if with_dep {
-        list.push(mut fields, "\"publish-v2\"")
-    }
+    list.push(mut fields, "\"publish-v2\"")
     list.push(mut fields, pending.quoted(id))
     list.push(mut fields, pending.quoted(version))
     list.push(mut fields, "\"fixture\"")
@@ -97,9 +96,7 @@ fn fixture_intent(id: String, version: String, root: String, first: bool, with_d
     } else {
         string.from("null")
     })
-    if with_dep {
-        list.push(mut fields, "[[\"codec\",[\"Clock\",\"Net\"]],[\"other\",[]]]")
-    }
+    list.push(mut fields, clone(ceilings))
     let mut intent = string.from(
         "[\"hirsel-intent-v1\",\"https://pkg.example\",\"publish\",\"acme.dev\",")
     string.push(mut intent, if first {
@@ -147,7 +144,14 @@ fn discovery_publish(c: Compiler, content: Bytes, target: Option[String], first:
     let data: Bytes = clone(checked.facts_bytes)
     let digest = pending.sha256_hex(data)
     req.evidence[0] = commit.EvidenceInput(digest: clone(digest), data: take data)
-    let wire = fixture_intent(id, version, req.root, first, recorded)
+    let ceilings = if recorded {
+        "[[\"codec\",[\"Clock\",\"Net\"]],[\"other\",[]]]"
+    } else if let Some(_) = target {
+        "[[\"codec\",[]]]"
+    } else {
+        "[]"
+    }
+    let wire = fixture_intent(id, version, req.root, first, ceilings)
     req.intent_digest = pending.sha256_hex(wire)
     req.evidence[1] = commit.EvidenceInput(digest: clone(req.intent_digest), data: take wire)
     req.release_entry = make_release_entry(id, version, req.root, 1, digest, 1730000000, SUB_A,
@@ -207,7 +211,7 @@ fn interrupted(worker: Compiler, mut db: store.Db, tables: directory.Tables,
         Ok(_) => return Error("replay never reached the interrupted phase"),
     }
     let reader = store.reader(db, 0) ?=> |_| "interrupted reader"
-    require((store.get(reader, store.snapshot(db), tables.ready, 0) ?=> |_| "read readiness") !=
+    require((store.cell_get(reader, store.snapshot(db), tables.ready) ?=> |_| "read readiness") !=
         Some(true), "interrupted replay remained ready")
 }
 
@@ -396,9 +400,7 @@ fn checked_queries(tx: store.Tx, env: (directory.Tables, SearchFixture)) -> Resu
         deps.bindings[0].0 .binding.floor_version == Some("1.0.0") &&
         deps.bindings[0].0 .tested_version == Some("1.0.0") &&
         deps.bindings[0].0 .binding.tested_root == Some(clone(data.old)), "resolved floor binding")?
-    let Some(grants) = view deps.bindings[0].1 else {
-        return Error("missing declared allowance")
-    }
+    let grants = view deps.bindings[0].1
     require(list.len(grants) == 2 && grants[0] == "Clock" && grants[1] == "Net",
         "declared allowance was lost")?
     let first = directory_graph.dependencies(tx, tables, directory_query.DependenciesArgs(
@@ -410,9 +412,7 @@ fn checked_queries(tx: store.Tx, env: (directory.Tables, SearchFixture)) -> Resu
     }
     let second = directory_graph.dependencies(tx, tables, directory_query.DependenciesArgs(
         root: clone(data.reader), after: Some(clone(after)), limit: Some(1)))?
-    let Some(empty) = view second.bindings[0].1 else {
-        return Error("explicit empty grant became unrecorded")
-    }
+    let empty = view second.bindings[0].1
     require(second.bindings[0].0 .binding.alias == "other" && list.len(empty) == 0,
         "second alias ceiling")?
     let Some(last) = view second.next else {

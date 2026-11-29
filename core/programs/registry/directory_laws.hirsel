@@ -103,7 +103,16 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take first, None, random))
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take second, None, random))
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take third, None, random))
-    refresh_bucket(mut db, tables, mut history, mut c, witnesses.a.clock_s)?
+    let loaded = refresh_bucket(source_compiler, mut db, tables, mut history, mut c,
+        witnesses.a.clock_s, None)?
+    require(list.len(loaded) == 2, "one frame read per current root")?
+    let initial_reader = store.reader(db, 0) ?=> |_| "cannot inspect rebuilt coverage"
+    let Some(initial) = store.get(initial_reader, store.snapshot(db), tables.index.coverage,
+        "code") ?=> |_| "cannot inspect rebuilt coverage" else {
+        return Error("replay did not index the two current archives")
+    }
+    require(initial.eligible_roots == 2 && initial.indexed_roots == 2 && initial.complete,
+        "incomplete initial index")?
     typed_fixture(mut db, tables, roots, source_compiler)?
     let hits = hit_roots(read_query(db, tables, "search", "{\"query\":\"quartz\"}")?)
     require(list.len(hits) == 2 && hits[0] == roots.old && hits[1] == roots.reader,
@@ -113,6 +122,29 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
     require(list.len(pure) == 1 && pure[0] == roots.old, "authority ceiling admitted Net")?
     require(read_query(db, tables, "search", "{\"query\":\"quartz\",\"scope\":\"outside.dev\"}")? ==
         "[]", "scope filter leaked")?
+    let parent_head = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut c, DEADLINE)))
+    let promoted = signed_status(roots.latest, None, Retire("deprecated", "testing promotion"),
+        parent_head, 1730000001, random)
+    let _ = result.unwrap(do_status(mut seq, mut c, mut witnesses, take promoted, None, random))
+    let old_frame = cat3("c/", roots.old, ".zst")
+    if let Ok(_) = refresh_bucket(source_compiler, mut db, tables, mut history, mut c,
+        witnesses.a.clock_s, Some(clone(old_frame))) {
+        return Error("missing promoted frame published a complete projection")
+    }
+    require((store.get(initial_reader, store.snapshot(db), tables.ready,
+        0) ?=> |_| "read readiness") == Some(false), "interrupted rebuild remained ready")?
+    let retry = refresh_bucket(source_compiler, mut db, tables, mut history, mut c,
+        witnesses.a.clock_s, None)?
+    require(list.len(retry) == 1 && retry[0] == old_frame, "failed promotion did not resume")?
+    let parent_head2 = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut c, DEADLINE)))
+    let prior = option.unwrap(commit.root_status(seq, roots.latest))
+    let restored = signed_status(roots.latest, Some(clone(prior.last_leaf_hash)), Reinstate(
+        "fixed"), parent_head2, 1730000002, random)
+    let _ = result.unwrap(do_status(mut seq, mut c, mut witnesses, take restored, None, random))
+    let restored_frames = refresh_bucket(source_compiler, mut db, tables, mut history, mut c,
+        witnesses.a.clock_s, None)?
+    require(list.len(restored_frames) == 1 && restored_frames[0] == cat3("c/", roots.latest,
+        ".zst"), "reinstatement did not rebuild the stable winner")?
     let parent0 = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut c, DEADLINE)))
     let document =
         "{\"affected\":[{\"package\":{\"ecosystem\":\"Hirsel\",\"name\":\"acme.dev/codec\"},\"versions\":[\"1.0.0\"]}],\"id\":\"OSV-1\",\"modified\":\"2024-02-29T00:00:00Z\"}"
@@ -122,7 +154,8 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
     list.push(mut advice.evidence, commit.EvidenceInput(digest: take digest, data: clone(
         string.as_bytes(document))))
     let _ = result.unwrap(do_status(mut seq, mut c, mut witnesses, take advice, None, random))
-    refresh_bucket(mut db, tables, mut history, mut c, witnesses.a.clock_s)?
+    require(list.len(refresh_bucket(source_compiler, mut db, tables, mut history, mut c,
+        witnesses.a.clock_s, None)?) == 0, "advisory caused a frame read")?
     let previous = option.unwrap(commit.root_status(seq, roots.old))
     let parent1 = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut c, DEADLINE)))
     let retire = signed_status(roots.old, Some(clone(previous.last_leaf_hash)), Retire("deprecated",
@@ -132,7 +165,8 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
     let removal = signed_status(roots.reader, None, Takedown("dmca", "order"), parent2, 1730000030,
         random)
     let _ = result.unwrap(do_status(mut seq, mut c, mut witnesses, take removal, None, random))
-    refresh_bucket(mut db, tables, mut history, mut c, witnesses.a.clock_s)?
+    require(list.len(refresh_bucket(source_compiler, mut db, tables, mut history, mut c,
+        witnesses.a.clock_s, None)?) == 0, "removed root caused a frame read")?
     let before = sample_answers(db, tables, roots)?
     result.unwrap(store.close(take db))
     result.unwrap(std.dir.remove_all(parent, live_name))
@@ -144,7 +178,10 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
         true)), clock, random, options))
     let rebound = result.unwrap(store.bind_declaration(mut rebuilt, Migrate, directory.schema))
     let mut empty = directory_log.empty()
-    refresh_bucket(mut rebuilt, rebound, mut empty, mut c, witnesses.a.clock_s)?
+    let cold_frames = refresh_bucket(source_compiler, mut rebuilt, rebound, mut empty, mut c,
+        witnesses.a.clock_s, Some(cat3("c/", roots.reader, ".zst")))?
+    require(list.len(cold_frames) == 1 && cold_frames[0] == cat3("c/", roots.latest, ".zst"),
+        "cold replay read a non-current root")?
     require(before == sample_answers(rebuilt, rebound, roots)?,
         "cold bucket replay changed query bytes")?
     let (_, frame) = result.unwrap(checkpoint.fetch_object(mut c, cat3("c/", roots.old, ".zst"),
@@ -172,16 +209,17 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
 // Time the public search request decoder, snapshot look, BM25 filter and JSON
 // encoding together. Setup and log replay occur before the first clock read.
 @test
-fn directory_search_latency(parent: Dir, clock: Clock, random: Random, tasks: Tasks, out: Stdout) ->
-    Result[(), String] waits {
+fn directory_search_latency(worker: Compiler, parent: Dir, clock: Clock, random: Random,
+    tasks: Tasks, out: Stdout) -> Result[(), String] waits {
     let mut name = string.from("registry-search-")
     string.reserve(mut name, 32)
     let destination = result.unwrap(host.mkdtemp(parent, mut name))
-    let options = store.writer_opening(Directory, 2147483648u64, store.default_settings())
+    let options = directory.opening()
     let mut db = result.unwrap(store.open(tasks, destination, clock, random, options))
     let tables = result.unwrap(store.bind_declaration(mut db, Migrate, directory.schema))
     let mut history = directory_log.empty()
     let mut sidecars: Map[String, Bytes] = map.new()
+    let mut archives: Map[String, Bytes] = map.new()
     let topics: Inline[String, 8] =["decimal currency accounting", "bounded ring queue",
         "codec image pixel", "geo coordinates tile", "matrix tensor linear",
         "search ranking postings", "time calendar dates", "geometry mesh normals"]
@@ -192,11 +230,14 @@ fn directory_search_latency(parent: Dir, clock: Clock, random: Random, tasks: Ta
         } else {
             "1.1.0"
         }
-        let root = pending.library_root(string.as_bytes(cat3(id, ":", version)))
-        let fact = fixture_sidecar(root, id, version, "", topics[(i / 2) % 8], 2 + i % 5, i % 6 ==
-            0)
-        let digest = registry_auth.digest(fact)
-        map.insert(mut sidecars, clone(digest), string.into_bytes(take fact))
+        let content = latency_archive(id, i % 2, topics[(i / 2) % 8], 2 + i % 5, i % 6 != 0)
+        let root = pending.library_root(content)
+        let checked = compiler.check_library(worker, compiler.CheckLibrary(root: clone(root),
+            content: clone(content), closure: list.new(),
+            history: list.new())) ?=> |_| "latency fixture archive failed compiler check"
+        let digest: String = clone(checked.facts_digest)
+        map.insert(mut sidecars, clone(digest), clone(checked.facts_bytes))
+        map.insert(mut archives, clone(root), std.zstd.encode(content, 1))
         let _ = result.unwrap(tlog.append(mut history.logs[0], make_release_entry(id, version, root,
             1, digest, 1730000000 + i, SUB_A, digest)))
     }
@@ -206,6 +247,11 @@ fn directory_search_latency(parent: Dir, clock: Clock, random: Random, tasks: Ta
             return Error("missing fixture evidence")
         }
         Ok(clone(data))
+    }, scoped fn(root: String) -> Result[directory_project.Load, String] waits {
+        let Some(frame) = map.get(archives, root) else {
+            return Error("unknown latency fixture frame")
+        }
+        directory_project.load(worker, policy.defaults(), root, clone(frame))
     })
     if let Error(_) = result_replay {
         return Error("latency fixture replay failed")

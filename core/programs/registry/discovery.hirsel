@@ -100,9 +100,9 @@ pub fn public_origin(profile: policy.Bound, config: Dir) -> Result[String, Strin
     Ok(clone(cfg.origin))
 }
 
-pub fn refresh(mut db: store.Db, tables: directory.Tables, mut history: directory_log.History,
-    pins: directory_log.Trust, now: u64, get: scoped fn(String, u64) -> Result[Bytes,
-    String] waits) -> Result[(), String] waits {
+pub fn refresh(profile: policy.Bound, c: Compiler, mut db: store.Db, tables: directory.Tables,
+    mut history: directory_log.History, pins: directory_log.Trust, now: u64, get: scoped fn(String,
+    u64) -> Result[Bytes, String] waits) -> Result[(), String] waits {
     directory_log.advance(mut history, pins, Status, now, get)?
     directory_log.advance(mut history, pins, Release, now, get)?
     match directory.replay(mut db, tables, history, scoped fn(digest: String, limit: u64) -> Result[
@@ -110,6 +110,12 @@ pub fn refresh(mut db: store.Db, tables: directory.Tables, mut history: director
         let mut key = string.from("e/")
         string.push(mut key, digest)
         get(key, limit)
+    }, scoped fn(root: String) -> Result[directory_project.Load, String] waits {
+        let mut key = string.from("c/")
+        string.push(mut key, root)
+        string.push(mut key, ".zst")
+        let data = get(key, policy.upload_frame_bytes(profile))?
+        directory_project.load(c, profile, root, take data)
     }) {
         Ok(()) => Ok(()),
         Error(Input(e)) => Error(take e),
@@ -216,8 +222,8 @@ pub fn main(argv: Args, c: Compiler, n: Net, clock: Clock, tasks: Tasks, random:
     let mut next = 0u64
     loop {
         if host.mono_ns(clock) >= next {
-            match refresh(mut db, tables, mut history, pins, host.wall_ms(clock) / 1000, scoped fn(
-                key: String, limit: u64) -> Result[Bytes, String] waits {
+            match refresh(profile, c, mut db, tables, mut history, pins, host.wall_ms(clock) / 1000,
+                scoped fn(key: String, limit: u64) -> Result[Bytes, String] waits {
                 fetch(std.http_client.handle(pool), cfg.origin, key, limit, clock)
             }) {
                 Ok(()) => {

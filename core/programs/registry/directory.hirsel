@@ -1,4 +1,5 @@
 pub type Tables: shareable + send {
+    graph: directory_graph_index.State,
     index: directory_index.Index,
     edges: store.Table[(String, String), directory_graph.Recorded],
     edge_count: store.Table[String, u64],
@@ -51,19 +52,20 @@ pub fn schema(mut decl: store.Declare) -> Result[Tables, store.Error] {
         (std.codec.of() : std.codec.Codec[bool]))?
     let heads = store.declare_table(mut decl, "heads", std.codec.key_u8(),
         (std.codec.of() : std.codec.Codec[(u64, String)]))?
-    Ok(Tables(index: directory_index.declare(mut decl)?, edges: directory_index.table(mut decl,
-        "edges")?, edge_count: directory_index.table(mut decl, "edge_count")?,
-        used_by: directory_index.table(mut decl, "used_by")?, used_count: directory_index.table(
-        mut decl, "used_count")?, docs: store.finish(mut decl, take docs)?, facts: store.finish(
-        mut decl, take facts)?, text_index: take text_index, identities: take identities,
-        dependents: take dependents, recent: take recent, ready: store.finish(mut decl,
-        take ready)?, heads: store.finish(mut decl, take heads)?))
+    Ok(Tables(graph: directory_graph_index.declare(mut decl)?, index: directory_index.declare(
+        mut decl)?, edges: directory_index.table(mut decl, "edges")?,
+        edge_count: directory_index.table(mut decl, "edge_count")?, used_by: directory_index.table(
+        mut decl, "used_by")?, used_count: directory_index.table(mut decl, "used_count")?,
+        docs: store.finish(mut decl, take docs)?, facts: store.finish(mut decl, take facts)?,
+        text_index: take text_index, identities: take identities, dependents: take dependents,
+        recent: take recent, ready: store.finish(mut decl, take ready)?, heads: store.finish(
+        mut decl, take heads)?))
 }
 
 pub type Error = Database(store.Error) | Input(String) | Incomplete
 
-type Change = Published(String, directory_facts.Document, directory_facts.Facts) | Disposition(
-    String, String, Option[String], Option[String], Map[String, String])
+type Change: codec + send = Published(String, directory_facts.Document, directory_facts.Facts)
+    | Disposition(String, String, Option[String], Option[String], Map[String, String])
 
 fn apply(mut tx: store.Tx, batch: (Tables, List[Change], u8, u64, String)) -> Result[(),
     store.Error] {
@@ -71,6 +73,7 @@ fn apply(mut tx: store.Tx, batch: (Tables, List[Change], u8, u64, String)) -> Re
     for change in batch.1 {
         match change {
             Published(root, row, facts) => {
+                directory_graph_index.changed(mut tx, tables, root, row)?
                 store.put(mut tx, tables.docs, clone(root), clone(row))?
                 store.put(mut tx, tables.facts, clone(root), clone(facts))?
             },
@@ -79,10 +82,14 @@ fn apply(mut tx: store.Tx, batch: (Tables, List[Change], u8, u64, String)) -> Re
                     return Error(MigrationFault)
                 }
                 let mut row = take old
+                let changed = row.lifecycle != lifecycle
                 row.lifecycle = clone(lifecycle)
                 row.reason = clone(reason)
                 row.message = clone(message)
                 row.advisories = clone(advisories)
+                if changed {
+                    directory_graph_index.changed(mut tx, tables, root, row)?
+                }
                 store.put(mut tx, tables.docs, clone(root), take row)?
             },
         }
@@ -126,10 +133,22 @@ fn status_change(folded: pending.Fold, raw: Bytes, evidence: scoped fn(String, u
     Ok(Disposition(take root, take state, take reason, take message, take active))
 }
 
+fn commit_metadata(mut db: store.Db, tables: Tables, log: tlog.Log, slot: u8, at: u64,
+    take changes: List[Change]) -> Result[(), Error] waits {
+    let hash = pending.hash_to_hex(option.unwrap(tlog.root_at(log, at)))
+    match store.run(mut db, Some(50000000), (store.copy_env(tables), take changes, slot, at,
+        take hash), apply) {
+        Ok(Committed(_)) => Ok(()),
+        Error(e) => Error(Database(take e)),
+        _ => Error(Incomplete),
+    }
+}
+
 // The caller supplies the verified Phase 1 log pair. Each transaction advances
 // its log position alongside the rows. Serve a snapshot only after both finish.
 pub fn replay(mut db: store.Db, tables: Tables, history: directory_log.History, evidence: scoped fn(
-    String, u64) -> Result[Bytes, String] waits) -> Result[(), Error] waits {
+    String, u64) -> Result[Bytes, String] waits, loader: directory_project.Loader) -> Result[(),
+    Error] waits {
     let Ok(reader) = store.reader(db, 0) else {
         return Error(Incomplete)
     }
@@ -150,48 +169,56 @@ pub fn replay(mut db: store.Db, tables: Tables, history: directory_log.History, 
             Ok(None) => {},
             Error(e) => return Error(Database(take e)),
         }
+        let mut batch: List[Change] = list.new()
+        let mut size = 0u64
+        let mut committed = at
         while at < tlog.size(log) {
-            let mut batch: List[Change] = list.new()
-            let mut size = 0u64
-            while at < tlog.size(log) && list.len(batch) < 128 && size < 1048576 {
-                let Some(raw) = tlog.entry_at(log, at) else {
-                    return Error(Incomplete)
-                }
-                at += 1
-                if slot == 1 {
-                    list.push(mut batch, status_change(history.folded, raw, evidence)?)
-                    continue
-                }
+            let Some(raw) = tlog.entry_at(log, at) else {
+                return Error(Incomplete)
+            }
+            let item: Change = if slot == 1 {
+                status_change(history.folded, raw, evidence)?
+            } else {
                 let Ok(event) = pending.decode_release_entry(raw) else {
                     return Error(Incomplete)
                 }
-                if let Release(row) = take event {
-                    let data = match evidence(row.facts_digest, 67108864) {
-                        Ok(value) => take value,
-                        Error(e) => return Error(Input(take e)),
-                    }
-                    size += list.len(data)
-                    let (doc, facts) = match directory_facts.decode(row, at - 1, data) {
-                        Ok(pair) => take pair,
-                        Error(e) => return Error(Input(take e)),
-                    }
-                    list.push(mut batch, Published(clone(row.root), take doc, take facts))
+                let Release(row) = take event else {
+                    at += 1
+                    continue
                 }
+                let data = evidence(row.facts_digest, 67108864) ?=> |e| Input(take e)
+                let (doc, facts) = directory_facts.decode(row, at, data) ?=> |e| Input(take e)
+                Published(clone(row.root), take doc, take facts)
             }
-            let hash = pending.hash_to_hex(option.unwrap(tlog.root_at(log, at)))
-            match store.run(mut db, None, (store.copy_env(tables), take batch, slot, at, take hash),
-                apply) {
-                Ok(Committed(_)) => {},
-                Error(e) => return Error(Database(take e)),
-                _ => return Error(Incomplete),
+            let cost = std.codec.encoded_len((std.codec.of() : std.codec.Codec[Change]),
+                item) ?=> |_| Incomplete
+            if cost > 1048576 {
+                return Error(Input("release metadata exceeds transaction input budget"))
             }
+            // Each release updates up to five metadata rows, plus the shared heads.
+            if list.len(batch) == 24 || size + cost > 1048576 {
+                commit_metadata(mut db, tables, log, slot, at, replace(mut batch, list.new()))?
+                committed = at
+                size = 0
+            }
+            list.push(mut batch, take item)
+            size += cost
+            at += 1
+        }
+        if committed != at {
+            commit_metadata(mut db, tables, log, slot, at, take batch)?
         }
     }
-    loop {
-        match store.project_step(mut db, "text", store.Limits(rows: 128, byte_limit: 1048576)) {
-            Ok(Idle) => break,
-            Ok(_) => {},
-            Error(_) => return Error(Incomplete),
+    directory_graph_index.reconcile(mut db, tables, reader)?
+    directory_project.reconcile(mut db, tables, reader, loader) ?=> |e| Input(take e)
+    for projection in["text", "code_text", "symbol_text", "symbol_grams"] {
+        loop {
+            match store.project_step(mut db, projection, store.Limits(rows: 128,
+                byte_limit: 1048576)) {
+                Ok(Idle) => break,
+                Ok(_) => {},
+                Error(_) => return Error(Incomplete),
+            }
         }
     }
     match store.get(reader, store.snapshot(db), tables.ready, 0) {
@@ -199,9 +226,15 @@ pub fn replay(mut db: store.Db, tables: Tables, history: directory_log.History, 
         Error(e) => return Error(Database(take e)),
         _ => {},
     }
-    match store.run(mut db, None, store.copy_env(tables.ready), fn(mut tx, table) -> Result[(),
+    match store.run(mut db, Some(50000000), store.copy_env(tables), fn(mut tx, t) -> Result[(),
         store.Error] {
-        store.put(mut tx, table, 0u8, true)
+        for tab in["code", "symbols"] {
+            if let None = store.fetch(tx, t.index.coverage, tab)? {
+                store.put(mut tx, t.index.coverage, string.from(tab),
+                    directory_project.empty_coverage())?
+            }
+        }
+        store.put(mut tx, t.ready, 0u8, true)
     }) {
         Ok(Committed(_)) => Ok(()),
         Error(e) => Error(Database(take e)),
@@ -210,7 +243,7 @@ pub fn replay(mut db: store.Db, tables: Tables, history: directory_log.History, 
 }
 
 // Schema and analyzer revisions select the disposable Directory beneath the grant.
-const GENERATION: String = "registry-search-v2"
+const GENERATION: String = "registry-search-v3"
 
 pub fn generation(parent: Dir, writer: bool) -> Result[Dir, IoError] waits {
     if writer {

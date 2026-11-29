@@ -176,6 +176,37 @@ fn pre_order(a: Bytes, sa: Shape, b: Bytes, sb: Shape) -> Order {
     order.compare(i < sa.pre_end, j < sb.pre_end)
 }
 
+/// Produces a bytewise ordering key for SemVer precedence. Build metadata
+/// does not participate. Lengths precede numeric fields to compare unbounded
+/// digit sequences without converting them to machine integers.
+pub fn precedence_key(v: Version) -> Bytes {
+    let raw = string.as_bytes(v.text)
+    let mut key: Bytes = list.new()
+    for (start, end) in v.shape.core {
+        list.put_word_be(mut key, (int.narrow(end - start) : u16))
+        list.append(mut key, list.slice(raw, start, end))
+    }
+    if !has_pre(v.shape) {
+        list.push(mut key, 1)
+        return take key
+    }
+    list.push(mut key, 0)
+    let mut i = v.shape.pre_start
+    while i < v.shape.pre_end {
+        let (end, numeric) = identifier(raw, i, v.shape.pre_end)
+        if numeric {
+            list.push(mut key, 1)
+            list.put_word_be(mut key, (int.narrow(end - i) : u16))
+        } else {
+            list.push(mut key, 2)
+        }
+        list.append(mut key, list.slice(raw, i, end))
+        list.push(mut key, 0)
+        i = end + 1
+    }
+    take key
+}
+
 /// Compares precedence per SemVer 2.0.0 §11, ignoring build metadata.
 /// Alloc: nothing. Cost: O(bytes compared).
 pub fn ordered(a: Version, b: Version) -> Order {

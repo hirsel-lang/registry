@@ -62,55 +62,6 @@ fn fixture_extract(data: Bytes, path: String, limit: u64) -> Result[String, mcp_
     Ok(string.from(OLD_SOURCE))
 }
 
-fn fixture_sidecar(root: String, id: String, version: String, binding: String, doc: String,
-    exports: u64, net: bool) -> String {
-    let mut items: List[String] = list.new()
-    let mut reached: mcp.rpc.Fields = map.new()
-    for i in 0u64 .. exports {
-        let name = if i == 0 {
-            string.from("one")
-        } else {
-            cat2("count_", pending.decimal(i))
-        }
-        let mut item: mcp.rpc.Fields = map.new()
-        mcp.rpc.put(mut item, "definition", pending.quoted(cat3(id, "/leaf/", name)))
-        mcp.rpc.put(mut item, "doc", pending.quoted(doc))
-        mcp.rpc.put(mut item, "kind", "\"function\"")
-        mcp.rpc.put(mut item, "name", pending.quoted(name))
-        mcp.rpc.put(mut item, "signature", pending.quoted(cat3("pub fn ", name, if net {
-            "(n: Net) -> u64"
-        } else {
-            "() -> u64"
-        })))
-        list.push(mut items, mcp.rpc.encode_object(item))
-        mcp.rpc.put(mut reached, cat2("leaf/", name), if net {
-            "{\"contained\":[],\"kinds\":[\"Net\"],\"provided\":[],\"unresolved\":null}"
-        } else {
-            "{\"contained\":[],\"kinds\":[],\"provided\":[],\"unresolved\":null}"
-        })
-    }
-    let Some((name, _)) = std.string.split_once(id, "@") else {
-        fail("invalid fixture identity")
-    }
-    let card = cat3("{\"carried\":{},\"reached\":", mcp.rpc.encode_object(reached), if net {
-        ",\"verdict\":[\"Net\"]}"
-    } else {
-        ",\"verdict\":\"pure\"}"
-    })
-    let bindings = if binding == "" {
-        string.from("[]")
-    } else {
-        cat3("[[\"codec\",\"acme.dev/codec@1\",\"floor\",", pending.quoted(binding), ",\"1.0.0\"]]")
-    }
-    let header = cat3("{\"charge\":\"charge-v1\",\"identity\":", pending.quoted(id), cat3(
-        ",\"version\":", pending.quoted(version), "}"))
-    let api = cat3("{\"modules\":[{\"extends_core\":false,\"items\":", admit.array(items), cat3(
-        ",\"path\":[\"leaf\"]}],\"package\":{\"name\":", pending.quoted(name),
-        ",\"version\":\"1\"},\"version\":1}"))
-    cat3("{\"authority\":", card, cat3(",\"bindings\":", bindings, cat3(",\"header\":", header,
-        cat3(",\"interface\":", api, cat3(",\"root\":", pending.quoted(root), "}")))))
-}
-
 fn discovery_publish(c: Compiler, content: Bytes, target: Option[String], first: bool) -> Result[
     commit.PublishRequest, String] waits {
     let mut closure: List[compiler.LibraryEntry] = list.new()
@@ -155,15 +106,24 @@ fn discovery_trust() -> directory_log.Trust {
         STATUS_VKEY)), witnesses: take witnesses)
 }
 
-fn refresh_bucket(mut db: store.Db, tables: directory.Tables, mut history: directory_log.History,
-    mut client: std.object.Client, now: u64) -> Result[(), String] waits {
-    discovery.refresh(mut db, tables, mut history, discovery_trust(), now, scoped fn(key: String,
-        limit: u64) -> Result[Bytes, String] waits {
+fn refresh_bucket(worker: Compiler, mut db: store.Db, tables: directory.Tables,
+    mut history: directory_log.History, mut client: std.object.Client, now: u64, denied: Option[
+    String]) -> Result[List[String], String] waits {
+    let mut frames: List[String] = list.new()
+    discovery.refresh(policy.defaults(), worker, mut db, tables, mut history, discovery_trust(),
+        now, scoped fn(key: String, limit: u64) -> Result[Bytes, String] waits {
+        if std.string.starts_with(key, "c/") {
+            if denied == Some(clone(key)) {
+                return Error("fixture frame unavailable")
+            }
+            list.push(mut frames, clone(key))
+        }
         match checkpoint.fetch_object(mut client, key, 65536, limit, DEADLINE) {
             Ok((_, data)) => Ok(take data),
             Error(_) => Error(cat2("missing bucket key ", key)),
         }
-    })
+    })?
+    Ok(take frames)
 }
 
 fn read_query(db: store.Db, tables: directory.Tables, name: String, args: String) -> Result[String,
@@ -234,84 +194,10 @@ fn sample_answers(db: store.Db, tables: directory.Tables, roots: SampleRoots) ->
     Ok(take outputs)
 }
 
-// Drive the shared typed readers against known rows from the verified 1.1.0
-// archive. Replay laws exercise how the writer obtains these rows.
 type SearchFixture: send {
     root: String,
     reader: String,
-    old: String,
-    helpers: String
-}
-
-fn fixture_index(mut tx: store.Tx, env: (directory.Tables, SearchFixture)) -> Result[(),
-    store.Error] {
-    let tables = view env.0
-    let data = view env.1
-    let idx = view tables.index
-    let source = view data.helpers
-    let positions = directory_source.lines(source, 150000) ?=> |_| MigrationFault
-    let mut offsets: List[directory_source.Span] = list.new()
-    for line in positions {
-        list.push(mut offsets, clone(line.span))
-        let text = string.slice(source, line.span.start, line.span.end)
-        store.put(mut tx, idx.lines, (clone(data.root), 0u64, line.number), directory_index.Code(
-            block_number: 0, lexical: directory_code.terms(directory_code.atoms(text, true)),
-            window: line.window))?
-    }
-    store.put(mut tx, idx.files, (clone(data.root), 0u64), directory_source.File(ordinal: 0,
-        path: "helpers.hirsel", module_path: "leaf", byte_count: string.byte_len(source),
-        lines: list.len(positions)))?
-    store.put(mut tx, idx.blocks, (clone(data.root), 0u64, 0u64), directory_index.Block(
-        first_line: 1, text: clone(source), offsets: take offsets))?
-    let Some(facts) = store.fetch(tx, tables.facts, data.root)? else {
-        return Error(MigrationFault)
-    }
-    for export in facts.exports {
-        if export.name != "one" {
-            continue
-        }
-        let def = view export.definition
-        let loc = if export.module_path == "other" {
-            Some(directory_index.Location(path: "other.hirsel", line: 1,
-                source_url: "/p/acme.dev/codec@1/1.1.0/src/other.hirsel#L1"))
-        } else {
-            Some(directory_index.Location(path: "leaf.hirsel", line: 2,
-                source_url: "/p/acme.dev/codec@1/1.1.0/src/leaf.hirsel#L2"))
-        }
-        let hit = directory_index.SymbolHit(identity: "acme.dev/codec@1", version: "1.1.0",
-            root: clone(data.root), module: clone(export.module_path), name: clone(export.name),
-            definition: clone(def), signature: clone(export.signature), package_authority: "pure",
-            api_url: directory_api.api_url("acme.dev/codec@1", None, 1,
-            directory_source.symbol_anchor(def)), location: take loc)
-        let mut lexical = directory_code.terms(directory_code.atoms(export.signature, true))
-        string.push(mut lexical, " fnshape")
-        let (grams, _) = directory_hits.grams(export.signature, true,
-            2000000) ?=> |_| MigrationFault
-        store.put(mut tx, idx.symbols, (clone(data.root), clone(def)), directory_index.Symbol(
-            hit: take hit, lexical: take lexical, grams: take grams, doc: "", kind: "function",
-            pure: true, reached: list.new()))?
-    }
-    let mut reasons: Map[String, u64] = map.new()
-    map.insert(mut reasons, "file bytes", 1u64)
-    let info = directory_index.Coverage(eligible_roots: 2, indexed_roots: 1, excluded_roots: 1,
-        complete: false, reasons: reasons)
-    for tab in["code", "symbols"] {
-        store.put(mut tx, idx.coverage, string.from(tab), clone(info))?
-    }
-    let Some(reader_facts) = store.fetch(tx, tables.facts, data.reader)? else {
-        return Error(MigrationFault)
-    }
-    let edges = directory_graph.bindings(reader_facts.bindings) ?=> |_| MigrationFault
-    for binding in edges {
-        store.put(mut tx, tables.edges, (clone(data.reader), clone(binding.alias)),
-            directory_graph.Recorded(binding: clone(binding), declared: None))?
-    }
-    store.put(mut tx, tables.edge_count, clone(data.reader), list.len(edges))?
-    let link = directory_graph.Link(identity: "acme.dev/reader@1", version: "1.0.0", root: clone(
-        data.reader), package_url: "/p/acme.dev/reader@1/1.0.0")
-    store.put(mut tx, tables.used_by, (string.from("acme.dev/codec@1"), clone(link.identity)),
-        take link)?
-    store.put(mut tx, tables.used_count, string.from("acme.dev/codec@1"), 1u64)
+    old: String
 }
 
 fn checked_queries(tx: store.Tx, env: (directory.Tables, SearchFixture)) -> Result[(), String] {
@@ -320,23 +206,29 @@ fn checked_queries(tx: store.Tx, env: (directory.Tables, SearchFixture)) -> Resu
     for (q, number, byte, column) in[("store.look", 1u64, 3u64, 4u64), ("server", 1u64, 28u64,
         29u64), ("source", 2u64, 8u64, 9u64), ("->", 2u64, 17u64, 18u64)] {
         let page = directory_hits.code_search(tx, tables, directory_query.CodeArgs(
-            query: string.from(q), page: None, limit: Some(1)))?
-        require(list.len(page.hits) == 1, cat2("code hit count for ", q))?
-        let hit = view page.hits[0]
-        require(hit.root == data.root && hit.path == "helpers.hirsel" && hit.line == number &&
-            hit.column == column && list.len(hit.context) == order.min(3u64, number + 1) &&
-            hit.context[number - 1].matches[0].start == byte, cat2("code location for ", q))?
+            query: string.from(q), page: None, limit: Some(100)))?
+        let mut found = false
+        for hit in page.hits {
+            if hit.root != data.root || hit.path != "helpers.hirsel" || hit.line != number {
+                continue
+            }
+            found = true
+            require(hit.column == column && list.len(hit.context) == order.min(3u64, number + 1) &&
+                hit.context[number - 1].matches[0].start == byte, cat2("code location for ", q))?
+        }
+        require(found, cat2("missing code hit for ", q))?
     }
     let absent = directory_hits.code_search(tx, tables, directory_query.CodeArgs(
         query: "store read_source", page: None, limit: None))?
-    require(list.len(absent.hits) == 0 && !absent.coverage.complete &&
-        absent.coverage.excluded_roots == 1, "cross-line terms or missing coverage")?
+    require(list.len(absent.hits) == 0 && absent.coverage.complete &&
+        absent.coverage.indexed_roots == 2 && absent.coverage.excluded_roots == 0,
+        "cross-line terms or missing coverage")?
     let files = directory_hits.files(tx, tables.index, data.root, 0, Some(
         "helpers.hirsel")) ?=> |_| "inventory lookup"
     let Some(selected) = view files.selected else {
         return Error("selected source missing")
     }
-    require(list.len(files.entries) == 1 && selected.module_path == "leaf", "source inventory")?
+    require(list.len(files.entries) == 3 && selected.module_path == "leaf", "source inventory")?
     let exact = directory_hits.symbol_search(tx, tables, directory_query.SymbolArgs(query: "one",
         pure_only: Some(true), authority: None, page: None, limit: None))?
     require(list.len(exact.hits) == 2 && exact.hits[0].module == "leaf" && exact.hits[1].module ==
@@ -421,8 +313,6 @@ fn typed_fixture(mut db: store.Db, tables: directory.Tables, roots: SampleRoots,
     require(historical.sidebar.total == 3 && list.len(historical.sidebar.files) == 2 &&
         historical.source == inventory[0].source && historical.previous == None &&
         historical.next == None, "historical sidebar or source window")?
-    let helper = compiler.read_source(worker, data, "helpers.hirsel",
-        1048576) ?=> |_| "cannot read helper fixture"
     let other = compiler.read_source(worker, data, "other.hirsel",
         1048576) ?=> |_| "cannot read other fixture"
     let file = directory_source.File(ordinal: 2, path: "other.hirsel", module_path: "other",
@@ -432,11 +322,7 @@ fn typed_fixture(mut db: store.Db, tables: directory.Tables, roots: SampleRoots,
         "pub fn one(input: Bytes) -> Result[u64, ()] { Ok(list.len(input)) }" &&
         shown.next_window == None, "unterminated final source line")?
     let fixture = SearchFixture(root: clone(roots.latest), reader: clone(roots.reader), old: clone(
-        roots.old), helpers: take helper)
-    let Ok(Committed(_)) = store.run(mut db, Some(50000000), (store.copy_env(tables),
-        store.copy_env(fixture)), fixture_index) else {
-        return Error("fixture index write failed")
-    }
+        roots.old))
     let r = store.reader(db, 0) ?=> |_| "fixture reader"
     let Ok(Seen(seen)) = store.look(r, store.snapshot(db), Some(50000000), (store.copy_env(tables),
         take fixture), checked_queries) else {
@@ -444,4 +330,34 @@ fn typed_fixture(mut db: store.Db, tables: directory.Tables, roots: SampleRoots,
     }
     let store.Seen(value: take value, ..) = take seen
     take value
+}
+
+fn latency_archive(identity: String, minor: u64, topic: String, exports: u64, pure: bool) -> Bytes {
+    let Some((name, _)) = std.string.split_once(identity, "@") else {
+        fail("fixture identity")
+    }
+    let mut archive: Bytes = list.new()
+    list.push(mut archive, 3)
+    list.push(mut archive, int.narrow(string.byte_len(name)))
+    list.append(mut archive, string.as_bytes(name))
+    list.push(mut archive, 1)
+    list.push(mut archive, int.narrow(minor))
+    list.append(mut archive, b"\x00\x00\x09charge-v1\x00\x01")
+    let mut source = string.from("/// ")
+    string.push(mut source, topic)
+    string.push(mut source, "\n")
+    if pure {
+        string.push(mut source, "pub fn one() -> u64 { 1 }\n")
+    } else {
+        string.push(mut source,
+            "pub fn one(n: Net, addr: Addr) -> u64 waits { let _ = host.listen(n, addr, 1); 1 }\n")
+    }
+    for i in 1u64 .. exports {
+        string.push(mut source, "pub fn count_")
+        string.push_u64(mut source, i)
+        string.push(mut source, "() -> u64 { 1 }\n")
+    }
+    fixture_member(mut archive, "leaf.hirsel", "leaf", source)
+    list.push(mut archive, 0)
+    take archive
 }

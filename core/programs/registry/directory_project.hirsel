@@ -1,0 +1,532 @@
+pub type SourceRow: send = FileRow(directory_source.File) | BlockRow(u64, u64,
+    directory_index.Block) | CodeRow(u64, u64, directory_index.Code) | SymbolRow(
+    directory_index.Symbol)
+
+pub type YieldRow = scoped fn(take SourceRow, u64) -> Result[(), String] waits
+
+type SourceKey = (String, String, String)
+
+type LocationMap = Map[SourceKey, Option[directory_index.Location]]
+
+fn join_locations(mut locations: LocationMap, identity: String, version: String,
+    member: compiler.IndexedMember, metadata: directory_source.File, lines: List[
+    directory_source.Line]) -> Result[(), String] {
+    let mut at = 0u64
+    for d in member.declarations {
+        while at < list.len(lines) && d.offset >= lines[at].span.end {
+            at += 1
+        }
+        if at == list.len(lines) || d.offset < lines[at].span.start {
+            return Error("declaration outside member")
+        }
+        let key: SourceKey = (clone(metadata.module_path), clone(d.kind), clone(d.name))
+        let line = view lines[at]
+        let location: Option[directory_index.Location] = if map.contains(locations, key) {
+            None
+        } else {
+            Some(directory_index.Location(path: clone(metadata.path), line: line.number,
+                source_url: directory_source.source_url(identity, version, metadata.path,
+                line.number, line.window)?))
+        }
+        map.insert(mut locations, take key, take location)
+    }
+    Ok(())
+}
+
+fn file_info(member: compiler.IndexedMember) -> directory_source.File {
+    directory_source.File(ordinal: member.file.ordinal, path: clone(member.file.path),
+        module_path: std.string.join(member.file.modules, "/"), byte_count: member.file.byte_count,
+        lines: member.file.lines)
+}
+
+fn source_rows(inventory: List[compiler.IndexedMember], write_row: YieldRow) -> Result[(),
+    String] waits {
+    let mut remaining = directory_source.MAX_ATOMS
+    for member in inventory {
+        let file = file_info(member)
+        let positions = directory_source.lines(member.source, directory_source.MAX_LINES)?
+        write_row(FileRow(clone(file)), string.byte_len(file.path) + string.byte_len(
+            file.module_path) + 128)?
+        let mut at = 0u64
+        let mut block_number = 0u64
+        while at < list.len(positions) {
+            let first = at
+            let start = positions[first].span.start
+            let mut end = start
+            let mut offsets: List[directory_source.Span] = list.new()
+            while at < list.len(positions) {
+                let line = view positions[at]
+                let next = if at + 1 < list.len(positions) {
+                    positions[at + 1].span.start
+                } else {
+                    file.byte_count
+                }
+                if next - start > 32768 {
+                    break
+                }
+                list.push(mut offsets, directory_source.Span(start: line.span.start - start,
+                    end: line.span.end - start))
+                let text = string.slice(member.source, line.span.start, line.span.end)
+                let atoms = directory_code.atoms(text, true)
+                let count = list.len(atoms)
+                if count > remaining {
+                    return Error("code atoms")
+                }
+                remaining -= count
+                if count != 0 {
+                    let lexical = directory_code.terms(atoms)
+                    let cost = string.byte_len(lexical) + 128
+                    write_row(CodeRow(file.ordinal, line.number, directory_index.Code(
+                        block_number: block_number, lexical: take lexical, window: line.window)),
+                        cost)?
+                }
+                at += 1
+                end = next
+            }
+            let cost = end - start + list.len(offsets) * 16 + 128
+            write_row(BlockRow(file.ordinal, block_number, directory_index.Block(first_line: first +
+                1, text: string.from(string.slice(member.source, start, end)),
+                offsets: take offsets)), cost)?
+            block_number += 1
+        }
+    }
+    Ok(())
+}
+
+fn append_terms(mut lexical: String, mut remaining: u64, text: String) -> Result[(), String] {
+    if string.byte_len(text) > 1048576 {
+        return Error("symbol field bytes")
+    }
+    let atoms = directory_code.atoms(text, true)
+    if list.len(atoms) > remaining {
+        return Error("symbol terms")
+    }
+    remaining -= list.len(atoms)
+    string.push(mut lexical, directory_code.terms(atoms))
+    Ok(())
+}
+
+fn symbol_rows(root: String, doc: directory_facts.Document, facts: directory_facts.Facts,
+    inventory: List[compiler.IndexedMember], write_row: YieldRow) -> Result[(), String] waits {
+    if list.len(facts.exports) > directory_source.MAX_EXPORTS {
+        return Error("exports")
+    }
+    let mut locations: LocationMap = map.new()
+    for member in inventory {
+        if list.len(member.declarations) > 0 {
+            let positions = directory_source.lines(member.source, directory_source.MAX_LINES)?
+            join_locations(mut locations, doc.identity, doc.version, member, file_info(member),
+                positions)?
+        }
+    }
+    let mut remaining = directory_source.MAX_SYMBOL_TERMS
+    let mut windows = directory_api.partition()
+    for export in facts.exports {
+        if string.byte_len(export.signature) > directory_source.MAX_SIGNATURE {
+            return Error("signature bytes")
+        }
+        let fields = directory_facts.object(export.item)?
+        let kind = directory_facts.text(fields, "kind")?
+        let doc_text = match mcp.rpc.field_text(fields, "doc") {
+            Some(s) => take s,
+            None => string.new()
+        }
+        let entry = directory_api.preview(export)
+        let window = directory_api.place(mut windows, entry)
+        let key: SourceKey = (clone(export.module_path), clone(kind), clone(export.name))
+        let pos: Option[directory_index.Location] = match map.get(locations, key) {
+            Some(loc) => clone(loc),
+            None => None
+        }
+        let mut lexical = string.new()
+        append_terms(mut lexical, mut remaining, export.definition)?
+        append_terms(mut lexical, mut remaining, export.name)?
+        append_terms(mut lexical, mut remaining, doc_text)?
+        append_terms(mut lexical, mut remaining, export.signature)?
+        if kind == "function" {
+            if remaining == 0 {
+                return Error("symbol terms")
+            }
+            remaining -= 1
+            string.push(mut lexical, " fnshape")
+        }
+        let (grams, used) = directory_hits.grams(export.signature, true, remaining)?
+        remaining -= used
+        let authority = if doc.verdict == "kinds" {
+            std.string.join(doc.kinds, ", ")
+        } else {
+            clone(doc.verdict)
+        }
+        let hit = directory_index.SymbolHit(identity: clone(doc.identity), version: clone(
+            doc.version), root: clone(root), module: clone(export.module_path), name: clone(
+            export.name), definition: clone(export.definition), signature: clone(export.signature),
+            package_authority: take authority, api_url: directory_api.api_url(doc.identity, Some(
+            clone(doc.version)), window, entry.anchor), location: take pos)
+        let row = directory_index.Symbol(hit: take hit, lexical: take lexical, grams: take grams,
+            doc: take doc_text, kind: take kind, pure: doc.verdict == "pure", reached: clone(
+            doc.reached))
+        let cost = std.codec.encoded_len((std.codec.of() : std.codec.Codec[directory_index.Symbol]),
+            row) ?=> |_| "index row bytes"
+        let row_key: (String, String) = (clone(root), clone(row.hit.definition))
+        let key_bytes = std.codec.encoded_key_len((std.codec.key_of() : std.codec.Key[(String,
+            String)]), row_key)
+        write_row(SymbolRow(take row), cost + key_bytes)?
+    }
+    Ok(())
+}
+
+pub type Load = Members(List[compiler.IndexedMember]) | Refused(String)
+
+pub type Loader = scoped fn(String) -> Result[Load, String] waits
+
+pub fn load(c: Compiler, profile: policy.Bound, root: String, take compressed: Bytes) -> Result[
+    Load, String] waits {
+    let raw = pending.verified_content(profile, compressed, root, policy.upload_frame_bytes(
+        profile), policy.check_raw_bytes(profile)) ?=> |_| "invalid registry frame"
+    let _ = take compressed
+    let bounds = compiler.IndexBounds(files: directory_source.MAX_FILES,
+        byte_count: directory_source.MAX_LIBRARY, file_bytes: directory_source.MAX_FILE,
+        lines: directory_source.MAX_LINES, line_bytes: directory_source.MAX_LINE,
+        exports: directory_source.MAX_EXPORTS, output_bytes: 16777216)
+    match compiler.index_release(c, raw, bounds) {
+        Ok(value) => Ok(Members(take value)),
+        Error(IndexLimit(reason)) => Ok(Refused(match reason {
+            Files => "file count",
+            LibraryBytes => "source bytes",
+            FileBytes => "file bytes",
+            Lines => "line count",
+            LineBytes => "line bytes",
+            Exports => "exports",
+        })),
+        Error(Limit(Output)) => Ok(Refused("inventory bytes")),
+        Error(MalformedArchive) => Ok(Refused("invalid archive")),
+        Error(_) => Error("source inventory unavailable"),
+    }
+}
+
+type Batch: send {
+    identity: String,
+    root: String,
+    next: u64,
+    rows: List[SourceRow]
+}
+
+fn store_rows(mut tx: store.Tx, env: (directory.Tables, Batch)) -> Result[(), store.Error] {
+    let tables = view env.0
+    let batch = view env.1
+    let idx = view tables.index
+    for row in batch.rows {
+        match row {
+            FileRow(file) => store.put(mut tx, idx.files, (clone(batch.root), file.ordinal), clone(
+                file))?,
+            BlockRow(ordinal, number, block) => store.put(mut tx, idx.blocks, (clone(batch.root),
+                ordinal, number), clone(block))?,
+            CodeRow(ordinal, line, code) => store.put(mut tx, idx.lines, (clone(batch.root),
+                ordinal, line), clone(code))?,
+            SymbolRow(symbol) => store.put(mut tx, idx.symbols, (clone(batch.root), clone(
+                symbol.hit.definition)), clone(symbol))?,
+        }
+    }
+    store.put(mut tx, tables.graph.dirty_identities, clone(batch.identity), batch.next)
+}
+
+fn flush(mut db: store.Db, tables: directory.Tables, identity: String, root: String, next: u64,
+    take rows: List[SourceRow]) -> Result[(), String] waits {
+    let batch = Batch(identity: clone(identity), root: clone(root), next: next, rows: take rows)
+    let Ok(Committed(_)) = store.run(mut db, Some(50000000), (store.copy_env(tables), take batch),
+        store_rows) else {
+        return Error("source batch unavailable")
+    }
+    Ok(())
+}
+
+// Source rows are disposable while incomplete. Delete a bounded page before
+// advancing the current winner. A restart resumes the same root prefix.
+fn erase[K: key, V: codec + send](mut db: store.Db, table: store.Table[K, V], root: String) ->
+    Result[(), String] waits {
+    loop {
+        let input: (store.Table[K, V], String) = (store.copy_env(table), clone(root))
+        let result = store.run(mut db, Some(50000000), take input, fn(mut tx: store.Tx, env: (
+            store.Table[K, V], String)) -> Result[bool, store.Error] {
+            let keys = {
+                let mut cursor = store.range_prefix(tx, env.0, env.1, std.codec.key_string())?
+                let mut found: List[K] = list.new()
+                while list.len(found) < 120 {
+                    let Some((key, _)) = store.next_in(tx, mut cursor)? else {
+                        break
+                    }
+                    list.push(mut found, take key)
+                }
+                take found
+            }
+            for key in keys {
+                let _ = store.delete(mut tx, env.0, key)?
+            }
+            Ok(list.len(keys) < 120)
+        })
+        match take result {
+            Ok(Committed(done)) => if done.value {
+                return Ok(())
+            },
+            _ => return Error("cannot remove obsolete index rows"),
+        }
+    }
+}
+
+fn drop_code(mut db: store.Db, idx: directory_index.Index, root: String) -> Result[(),
+    String] waits {
+    erase(mut db, idx.lines, root)?
+    erase(mut db, idx.blocks, root)?
+    erase(mut db, idx.files, root)
+}
+
+pub fn empty_coverage() -> directory_index.Coverage {
+    directory_index.Coverage(eligible_roots: 0, indexed_roots: 0, excluded_roots: 0, complete: true,
+        reasons: map.new())
+}
+
+fn account(mut tx: store.Tx, idx: directory_index.Index, tab: String, reason: Option[String],
+    add: bool) -> Result[(), store.Error] {
+    let mut c = match store.fetch(tx, idx.coverage, tab)? {
+        Some(previous) => take previous,
+        None => empty_coverage(),
+    }
+    if add {
+        c.eligible_roots += 1
+    } else {
+        c.eligible_roots -= 1
+    }
+    if let Some(label) = view reason {
+        let old: u64 = match map.get(c.reasons, label) {
+            Some(n) => n + 0u64,
+            None => 0u64
+        }
+        if add {
+            c.excluded_roots += 1
+            map.insert(mut c.reasons, clone(label), old + 1)
+        } else {
+            c.excluded_roots -= 1
+            if old == 1 {
+                let _ = map.remove(mut c.reasons, label)
+            } else {
+                map.insert(mut c.reasons, clone(label), old - 1)
+            }
+        }
+    } else if add {
+        c.indexed_roots += 1
+    } else {
+        c.indexed_roots -= 1
+    }
+    c.complete = c.excluded_roots == 0
+    store.put(mut tx, idx.coverage, clone(tab), take c)
+}
+
+type Finish: send {
+    tables: directory.Tables,
+    identity: String,
+    root: String,
+    coverage: directory_graph_index.Coverage
+}
+
+fn finish(mut tx: store.Tx, env: Finish) -> Result[(), store.Error] {
+    account(mut tx, env.tables.index, "code", env.coverage.code, true)?
+    account(mut tx, env.tables.index, "symbols", env.coverage.symbols, true)?
+    store.put(mut tx, env.tables.graph.root_coverage, clone(env.root), clone(env.coverage))?
+    let _ = store.delete(mut tx, env.tables.graph.dirty_identities, env.identity)?
+    Ok(())
+}
+
+fn invalidate(mut tx: store.Tx, env: (directory.Tables, String, String)) -> Result[(),
+    store.Error] {
+    let t = view env.0
+    if let Some(c) = store.fetch(tx, t.graph.root_coverage, env.2)? {
+        account(mut tx, t.index, "code", c.code, false)?
+        account(mut tx, t.index, "symbols", c.symbols, false)?
+        let _ = store.delete(mut tx, t.graph.root_coverage, env.2)?
+    }
+    store.put(mut tx, t.graph.dirty_identities, clone(env.1), 0u64)
+}
+
+fn change(mut tx: store.Tx, env: (directory.Tables, String, Option[directory_graph.Link])) ->
+    Result[(), store.Error] {
+    let t = view env.0
+    if let Some(link) = view env.2 {
+        store.put(mut tx, t.graph.current, clone(env.1), clone(link))?
+        store.put(mut tx, t.graph.dirty_identities, clone(env.1), 0u64)?
+    } else {
+        let _ = store.delete(mut tx, t.graph.current, env.1)?
+        let _ = store.delete(mut tx, t.graph.dirty_identities, env.1)?
+    }
+    Ok(())
+}
+
+fn plan(tx: store.Tx, tables: directory.Tables) -> Result[Option[(String, u64, Option[String],
+    Option[directory_graph.Link], bool)], store.Error] {
+    let mut dirty = store.range(tx, tables.graph.dirty_identities, Unbounded, Unbounded)?
+    let Some((identity, next)) = store.next_in(tx, mut dirty)? else {
+        return Ok(None)
+    }
+    let prior: Option[String] = match store.fetch(tx, tables.graph.current, identity)? {
+        Some(row) => Some(clone(row.root)),
+        None => None,
+    }
+    let mut cursor = store.range_prefix(tx, tables.graph.versions, identity,
+        std.codec.key_string())?
+    let best = match store.next_in(tx, mut cursor)? {
+        Some((_, take link)) => Some(take link),
+        None => None
+    }
+    let same = match view best {
+        Some(link) => prior == Some(clone(link.root)),
+        None => false
+    }
+    let done = if same {
+        let Some(root) = view prior else {
+            return Error(MigrationFault)
+        }
+        match store.fetch(tx, tables.graph.root_coverage, root)? {
+            Some(_) => true,
+            None => false
+        }
+    } else {
+        false
+    }
+    Ok(Some((take identity, next, take prior, take best, done)))
+}
+
+fn build_tab(mut db: store.Db, tables: directory.Tables, id: String, root: String, first: u64,
+    start: u64, symbols: bool, prepare: scoped fn(YieldRow) -> Result[(), String] waits) -> Result[(
+    u64, Option[String]), String] waits {
+    let mut next = first
+    let mut size = 0u64
+    let mut rows: List[SourceRow] = list.new()
+    let mut unavailable = false
+    let write_row: YieldRow = scoped fn(take row: SourceRow, cost: u64) -> Result[(),
+        String] waits {
+        if cost > 1048576 {
+            return Error("index row bytes")
+        }
+        if next >= start {
+            if list.len(rows) >= 120 || size + cost > 1048576 {
+                let batch = replace(mut rows, list.new())
+                if let Error(e) = flush(mut db, tables, id, root, next, take batch) {
+                    unavailable = true
+                    return Error(take e)
+                }
+                size = 0
+            }
+            list.push(mut rows, take row)
+            size += cost
+        }
+        next += 1
+        Ok(())
+    }
+    let handled = (bound bytes 33554432 {
+        prepare(write_row)
+    }) ?=> |_| "index preparation exceeds its memory allowance"
+    match take handled {
+        Error(e) => {
+            if unavailable {
+                return Error(take e)
+            }
+            if symbols {
+                erase(mut db, tables.index.symbols, root)?
+            } else {
+                drop_code(mut db, tables.index, root)?
+            }
+            Ok((next, Some(take e)))
+        },
+        Ok(()) => {
+            if list.len(rows) > 0 {
+                flush(mut db, tables, id, root, next, take rows)?
+            }
+            Ok((next, None))
+        },
+    }
+}
+
+pub fn reconcile(mut db: store.Db, tables: directory.Tables, reader: store.Reader,
+    loader: Loader) -> Result[(), String] waits {
+    loop {
+        let snapshot = store.snapshot(db)
+        let Ok(Seen(answer)) = store.look(reader, snapshot, Some(50000000), store.copy_env(tables),
+            plan) else {
+            return Error("cannot select index winner")
+        }
+        let store.Seen(value: take value, ..) = take answer
+        let Some((id, cursor, prior, best, done)) =
+            value ?=> |_| "cannot read dirty identities" else {
+            return Ok(())
+        }
+        if done {
+            let input: (store.Table[String, u64], String) = (store.copy_env(
+                tables.graph.dirty_identities), clone(id))
+            let Ok(Committed(_)) = store.run(mut db, Some(50000000), take input, fn(
+                mut tx: store.Tx, env: (store.Table[String, u64], String)) -> Result[bool,
+                store.Error] {
+                store.delete(mut tx, env.0, env.1)
+            }) else {
+                return Error("cannot finish unchanged winner")
+            }
+            continue
+        }
+        let same = match view best {
+            Some(link) => prior == Some(clone(link.root)),
+            None => false
+        }
+        if !same {
+            if let Some(old) = view prior {
+                let removing: (directory.Tables, String, String) = (store.copy_env(tables), clone(
+                    id), clone(old))
+                let Ok(Committed(_)) = store.run(mut db, Some(50000000), take removing,
+                    invalidate) else {
+                    return Error("cannot invalidate previous winner")
+                }
+                drop_code(mut db, tables.index, old)?
+                erase(mut db, tables.index.symbols, old)?
+            }
+            let input: (directory.Tables, String, Option[directory_graph.Link]) = (store.copy_env(
+                tables), clone(id), clone(best))
+            let Ok(Committed(_)) = store.run(mut db, Some(50000000), take input, change) else {
+                return Error("cannot change index winner")
+            }
+        }
+        let Some(link) = view best else {
+            continue
+        }
+        let start = if same {
+            cursor
+        } else {
+            0u64
+        }
+        let Some(doc) = store.get(reader, snapshot, tables.docs,
+            link.root) ?=> |_| "missing document" else {
+            return Error("missing document")
+        }
+        let Some(facts) = store.get(reader, snapshot, tables.facts,
+            link.root) ?=> |_| "missing facts" else {
+            return Error("missing facts")
+        }
+        let result = loader(link.root)?
+        let coverage = match take result {
+            Refused(s) => directory_graph_index.Coverage(code: Some(clone(s)), symbols: Some(
+                take s)),
+            Members(items) => {
+                let (next, code) = build_tab(mut db, tables, id, link.root, 0, start, false,
+                    scoped fn(write_row: YieldRow) -> Result[(), String] waits {
+                    source_rows(items, write_row)
+                })?
+                let (_, symbols) = build_tab(mut db, tables, id, link.root, next, start, true,
+                    scoped fn(write_row: YieldRow) -> Result[(), String] waits {
+                    symbol_rows(link.root, doc, facts, items, write_row)
+                })?
+                directory_graph_index.Coverage(code: take code, symbols: take symbols)
+            },
+        }
+        let Ok(Committed(_)) = store.run(mut db, Some(50000000), Finish(tables: store.copy_env(
+            tables), identity: take id, root: clone(link.root), coverage: take coverage),
+            finish) else {
+            return Error("cannot publish index coverage")
+        }
+    }
+}

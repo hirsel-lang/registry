@@ -101,12 +101,23 @@ fn code_hit(tx: store.Tx, tables: directory.Tables, key: directory_index.LineKey
 
 pub fn code_search(tx: store.Tx, tables: directory.Tables, q: directory_query.CodeArgs) -> Result[
     directory_index.Hits[directory_index.CodeHit], String] {
+    code_search_in(tx, tables, q, None)
+}
+
+/// code_search over one release's lines when root names its content root.
+pub fn code_search_in(tx: store.Tx, tables: directory.Tables, q: directory_query.CodeArgs,
+    root: Option[String]) -> Result[directory_index.Hits[directory_index.CodeHit], String] {
     let page = window(q.page, q.limit)?
     let wanted = directory_code.query(q.query)?
     let info = coverage(tx, tables.index, "code")?
     let hits = search.query_groups(tx, tables.index.code_text, directory_code.terms(wanted),
         page.want, search.defaults(), scoped fn(key: directory_index.LineKey) -> Result[
         search.Membership, store.Error] {
+        if let Some(r) = view root {
+            if key.0 != r {
+                return Ok(Excluded)
+            }
+        }
         let Some(row) = store.fetch(tx, tables.index.lines, key)? else {
             return Error(NotFound)
         }
@@ -126,7 +137,13 @@ pub fn code_search(tx: store.Tx, tables: directory.Tables, q: directory_query.Co
         page.stop, coverage: take info))
 }
 
-fn eligible(row: directory_index.Symbol, q: directory_query.SymbolArgs) -> bool {
+fn eligible(row: directory_index.Symbol, q: directory_query.SymbolArgs, root: Option[String]) ->
+    bool {
+    if let Some(r) = view root {
+        if row.hit.root != r {
+            return false
+        }
+    }
     if q.pure_only == Some(true) && !row.pure {
         return false
     }
@@ -172,14 +189,15 @@ fn lexical_match(row: directory_index.Symbol, terms: List[directory_code.Atom]) 
 }
 
 fn equality_band(tx: store.Tx, ix: store.Index[(String, String), directory_index.SymbolKey,
-    directory_index.Symbol, ()], q: directory_query.SymbolArgs, folded: String, band: u8, k: u64,
-    mut hits: List[directory_index.SymbolHit]) -> Result[(), store.Error] {
+    directory_index.Symbol, ()], q: directory_query.SymbolArgs, root: Option[String],
+    folded: String, band: u8, k: u64, mut hits: List[directory_index.SymbolHit]) -> Result[(),
+    store.Error] {
     let mut cursor = store.lookup_prefix(tx, ix, folded, std.codec.key_string())?
     while list.len(hits) < k {
         let Some((_, row)) = store.next_indexed(mut cursor)? else {
             break
         }
-        if eligible(row, q) && rank_band(row, folded) == band {
+        if eligible(row, q, root) && rank_band(row, folded) == band {
             list.push(mut hits, clone(row.hit))
         }
     }
@@ -219,6 +237,12 @@ pub fn grams(text: String, inventory: bool, remaining: u64) -> Result[(String, u
 
 pub fn symbol_search(tx: store.Tx, tables: directory.Tables, q: directory_query.SymbolArgs) ->
     Result[directory_index.Hits[directory_index.SymbolHit], String] {
+    symbol_search_in(tx, tables, q, None)
+}
+
+/// symbol_search over one release's exports when root names its content root.
+pub fn symbol_search_in(tx: store.Tx, tables: directory.Tables, q: directory_query.SymbolArgs,
+    root: Option[String]) -> Result[directory_index.Hits[directory_index.SymbolHit], String] {
     let page = window(q.page, q.limit)?
     if let Some(kind) = view q.authority {
         if !registry_auth.authority_kind(kind) {
@@ -230,9 +254,9 @@ pub fn symbol_search(tx: store.Tx, tables: directory.Tables, q: directory_query.
     let info = coverage(tx, tables.index, "symbols")?
     let mut hits: List[directory_index.SymbolHit] = list.new()
     if folded != "" {
-        equality_band(tx, tables.index.names, q, folded, 0, page.want,
+        equality_band(tx, tables.index.names, q, root, folded, 0, page.want,
             mut hits) ?=> |_| "symbol name lookup failed"
-        equality_band(tx, tables.index.definitions, q, folded, 1, page.want,
+        equality_band(tx, tables.index.definitions, q, root, folded, 1, page.want,
             mut hits) ?=> |_| "qualified name lookup failed"
     }
     let structural = std.string.find(folded, 0, "->") != None
@@ -247,7 +271,7 @@ pub fn symbol_search(tx: store.Tx, tables: directory.Tables, q: directory_query.
             let Some(row) = store.fetch(tx, tables.index.symbols, key)? else {
                 return Error(NotFound)
             }
-            if rank_band(row, folded) != 2 || !eligible(row, q) {
+            if rank_band(row, folded) != 2 || !eligible(row, q, root) {
                 return Ok(Excluded)
             }
             if structural {
@@ -275,8 +299,9 @@ pub fn symbol_search(tx: store.Tx, tables: directory.Tables, q: directory_query.
             let Some(row) = store.fetch(tx, tables.index.symbols, key)? else {
                 return Error(NotFound)
             }
-            if eligible(row, q) && rank_band(row, folded) == 2 && !lexical_match(row, words) &&
-                std.string.find(std.string.case_fold(row.hit.signature), 0, folded) != None {
+            if eligible(row, q, root) && rank_band(row, folded) == 2 && !lexical_match(row,
+                words) && std.string.find(std.string.case_fold(row.hit.signature), 0, folded) !=
+                None {
                 return Ok(Individual)
             }
             Ok(Excluded)

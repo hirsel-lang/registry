@@ -1,6 +1,19 @@
 // Laws for the human-readable Directory view (directory_web, directory_html).
+const WEB_RELEASE_KEY: String =
+    "pkg.hirsel.ai/log+68717913+AddamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea"
+
+const WEB_STATUS_KEY: String =
+    "pkg.hirsel.ai/status+419b7d2c+AT1AF8PoQ4lakrcKp00bfrycmCzPLsSWjMDNVfEq9GYM"
+
+const WEB_LEGAL_KEY: String = "rwdIgW0t0iNMEmbGMP1ITHVmJQVikWfmpSF89kgMimA="
+
+fn site_in(mode: String) -> directory_web.Site {
+    directory_web.Site(origin: "https://pkg.hirsel.ai", mode: string.from(mode),
+        release_key: WEB_RELEASE_KEY, status_key: WEB_STATUS_KEY, legal_key: WEB_LEGAL_KEY)
+}
+
 fn web_site() -> directory_web.Site {
-    directory_web.Site(origin: "https://pkg.hirsel.ai", mode: "preview")
+    site_in("preview")
 }
 
 // A reference unescaper for the five entities text() writes.
@@ -246,16 +259,16 @@ fn web_close(parent: Dir, take w: WebDb) waits {
 
 // One GET through the same parse, dispatcher and header path the HTTP front uses.
 fn web_get(w: WebDb, path: String, query: String) -> directory_web.Reply waits {
-    page_get(w.db, w.tables, path, query)
+    page_get(w.db, w.tables, web_site(), path, query)
 }
 
-fn page_get(db: store.Db, tables: directory.Tables, path: String, query: String) ->
-    directory_web.Reply waits {
+fn page_get(db: store.Db, tables: directory.Tables, take site: directory_web.Site, path: String,
+    query: String) -> directory_web.Reply waits {
     let html = match directory_web.parse(string.as_bytes(path), string.as_bytes(query)) {
         Ok(page) => {
             let reader = result.unwrap(store.reader(db, 0))
             match directory_service.answer(policy.defaults(), reader, store.snapshot(db), tables,
-                Page(take page, web_site()), scoped fn(_r: String) -> Result[Bytes, String] {
+                Page(take page, site), scoped fn(_r: String) -> Result[Bytes, String] {
                 Error("unexpected frame read")
             }, fixture_extract) {
                 View(h) => take h,
@@ -533,7 +546,8 @@ fn occurrences(s: String, needle: String) -> u64 {
     n
 }
 
-// One preview note, on the homepage only (Sam, 11-29).
+// One preview note, on the homepage only (Sam, 11-29); a preview package page adds only its
+// trust step (Option B).
 fn no_preview(reply: directory_web.Reply, page: String) -> Result[(), String] {
     let mut lower = visible(reply.body)?
     string.make_ascii_lower(mut lower)
@@ -542,10 +556,11 @@ fn no_preview(reply: directory_web.Reply, page: String) -> Result[(), String] {
 
 /// bug: lexicographic version order, a prerelease or takedown chosen as latest, a takedown page
 /// that still offers the release, a malformed path or query reaching the Directory, an API
-/// window that drops an anchor past export 300 or exceeds the page ceiling, or a preview
-/// disclaimer left on a page other than home.
+/// window that drops an anchor past export 300 or exceeds the page ceiling, a footer inside
+/// main, a missing version answered without naming it, a preview package page without its
+/// trust route, or a witnessed page that offers a route or a preview disclaimer.
 /// oracle: SemVer §11 precedence by hand, DESIGN §2 and §5 bounds (300 exports, 512 KiB pages,
-/// sym-<SHA-256> anchors), and the fixture pins.
+/// sym-<SHA-256> anchors), registry.md §5 Route syntax by hand, and the fixture pins.
 @test
 fn web_package_states(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(),
     String] waits {
@@ -607,7 +622,22 @@ fn check_states(w: WebDb) -> Result[(), String] waits {
     no_preview(historical, "search")?
     let latest = web_get(w, "/p/acme.dev/codec@1", "")
     require(latest.status == 200, "the identity page did not answer 200")?
-    no_preview(latest, "the package page")?
+    require(contains(latest.body, "</main>\n<footer class=\"reg-foot\">"),
+        "the footer must follow main, not sit inside it")?
+    // A preview site ships no pins (registry.md §5): the page must hand over the route to
+    // trust before the add, in user_v1 syntax with preview quorum and the site's own keys.
+    require(contains(latest.body, "<h3>Trust this preview registry (once)</h3>") && contains(
+        latest.body,
+        "<pre><code>user_v1.Config(\n    contexts: [],\n    routes: [Route(\n        prefix: Global,\n        url: &quot;https://pkg.hirsel.ai&quot;,\n        release_key: &quot;pkg.hirsel.ai/log+68717913+AddamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea&quot;,\n        status_key: &quot;pkg.hirsel.ai/status+419b7d2c+AT1AF8PoQ4lakrcKp00bfrycmCzPLsSWjMDNVfEq9GYM&quot;,\n        legal_key: &quot;rwdIgW0t0iNMEmbGMP1ITHVmJQVikWfmpSF89kgMimA=&quot;,\n        quorum: Preview,\n    )],\n)</code></pre>") &&
+        contains(latest.body, "<h3>Add the package</h3>"),
+        "a preview package page must give the trust route, then the add")?
+    // A witnessed site is the client's built-in default: the add alone, and no route to paste.
+    let witnessed = page_get(w.db, w.tables, site_in("witnessed"), "/p/acme.dev/codec@1", "")
+    require(witnessed.status == 200 && contains(witnessed.body,
+        "<pre><code>hirsel add acme.dev/codec@1</code></pre>") && !contains(witnessed.body,
+        "user_v1.Config") && !contains(witnessed.body, "config.hcfg"),
+        "a witnessed package page must install with the add alone")?
+    no_preview(witnessed, "the witnessed package page")?
     require(contains(latest.body, "<span class=\"mono\">1.10.0</span>"),
         "the latest of 1.8.0 (retired), 1.9.0, 1.10.0 and 2.0.0-rc.1 must be 1.10.0")?
     require(contains(latest.body, "hirsel add acme.dev/codec@1</code>"),
@@ -641,6 +671,10 @@ fn check_states(w: WebDb) -> Result[(), String] waits {
         require(reply.status == 404 && field_value(reply, "cache-control") == "no-store", cat2(
             "expected an uncached 404 for ", path))?
     }
+    let absent = web_get(w, "/p/acme.dev/codec@1/1.11.0", "")
+    require(absent.status == 404 && contains(absent.body,
+        "acme.dev/codec@1 has no version 1.11.0."),
+        "a missing version must name the identity and the version it lacks")?
     let mut long_q = string.from("q=")
     for _ in 0u64 .. 201 {
         string.push(mut long_q, "a")
@@ -733,8 +767,8 @@ fn href_of(body: String, rel: String) -> Result[String, String] {
 
 /// bug: a source route that decodes before checking its path, a window that loses the line
 /// a fragment names, a file list that drops the selected file, decoration that pushes a page
-/// past the byte ceiling, an over-long line answered as 200, or an unindexed release answered
-/// as missing.
+/// past the byte ceiling, an over-long line answered as 200, an unindexed release answered
+/// as missing, or line numbers left in the tab order with no skip past the source.
 /// oracle: DESIGN §5: 160-line windows starting at window boundaries, 20 files per list page,
 /// the 524288-byte page ceiling, MAX_LINE 16384 and the 400/404/410/413/503 table.
 @test
@@ -797,6 +831,11 @@ fn check_viewer(w: WebDb) -> Result[(), String] waits {
         "window one holds lines 1 to 160, each with its own anchor")?
     require(contains(first.body, "role=\"region\" aria-label=\"Source lines\" tabindex=\"0\""),
         "the code region must take keyboard focus so it can scroll without a pointer")?
+    require(occurrences(first.body, "<a class=\"no\" href=") == 0 && occurrences(first.body,
+        "<a class=\"no\" tabindex=\"-1\" href=\"#L") == 160 && contains(first.body,
+        "<a class=\"skip\" href=\"#after-source\">") && contains(first.body,
+        "<div id=\"after-source\" tabindex=\"-1\"></div>"),
+        "line numbers stay out of the tab order and a skip link passes the source")?
     require(contains(first.body, "<details class=\"drawer\">\n    <summary>Files</summary>"),
         "the narrow layout needs its Files drawer")?
     let later = href_of(first.body, "next")?
@@ -907,7 +946,8 @@ fn check_graph(w: WebDb) -> Result[(), String] waits {
 
 /// bug: a tab switch that keeps a filter its tab rejects, a filter-only search that falls back
 /// to the homepage, a symbol or code search run on a blank query, a pager that counts the
-/// corpus or offers Next with nothing after, or a malformed filter reaching the Directory.
+/// corpus or offers Next with nothing after, a malformed filter reaching the Directory, or a
+/// refusal that drops the reader's tab and query.
 /// oracle: DESIGN §2 browser routes: tab filters, the 400 rules, the blank-query prompt and a
 /// 20-hit page with lookahead inside 100 hits, against 25 seeded packages.
 @test
@@ -965,6 +1005,11 @@ fn check_tabs(w: WebDb) -> Result[(), String] waits {
         let reply = web_get(w, "/search", query)
         require(reply.status == 400, cat2("expected 400 for ", query))?
     }
+    let kept = web_get(w, "/search", "tab=code&q=x%3Cy&pure=1")
+    require(kept.status == 400 && contains(kept.body,
+        "href=\"/search?tab=code&amp;q=x%3Cy\" aria-current=\"page\">Code</a>") && contains(
+        kept.body, "name=\"q\" value=\"x&lt;y\""),
+        "a refused search keeps its tab and query in the form")?
     let by_kind = web_get(w, "/search", "authority=Net")
     require(by_kind.status == 200 && occurrences(by_kind.body, "<li class=\"pkg\">") == 1 &&
         contains(by_kind.body, "widget_03"),

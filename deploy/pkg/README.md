@@ -28,4 +28,6 @@ discovery if sibling allocations consume the reserve. The guest needs ext4
 and loop-device support. If the reservation or mount fails,
 the writer and nginx continue serving and the discovery routes return 503.
 The original flat projection remains on the outer volume. A restart reopens the
-same image and verifies its reservation before mounting it.
+same image, restores its full reservation and verifies it before mounting it. The
+image is created with its inode tables and journal initialized, because lazy
+initialization would punch holes in the reservation through the loop device.

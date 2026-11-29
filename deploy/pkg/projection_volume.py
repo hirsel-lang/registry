@@ -46,8 +46,16 @@ def provision(volume, uid, maximum=MAX_BYTES):
         info = image.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1:
             raise OSError("unexpected projection backing file")
-        if not info.st_size <= info.st_blocks * 512 <= limit:
-            raise OSError("existing projection exceeds its budget or lost its reservation")
+        if info.st_size > limit:
+            raise OSError("existing projection exceeds its budget")
+        # The loop device turns the inner filesystem's zeroing writes into hole punches,
+        # so restore the whole reservation before every mount and then verify it.
+        with image.open("r+b") as handle:
+            os.posix_fallocate(handle.fileno(), 0, info.st_size)
+            os.fsync(handle.fileno())
+        headroom(volume)
+        if not info.st_size <= image.stat().st_blocks * 512 <= limit:
+            raise OSError("cannot restore the complete projection reservation")
     else:
         # Leave room for allocation metadata on the outer filesystem.
         size = (min(limit, spare) - (1 << 20)) // 4096 * 4096
@@ -57,7 +65,10 @@ def provision(volume, uid, maximum=MAX_BYTES):
             with stage.open("xb") as handle:
                 stage.chmod(0o600)
                 os.posix_fallocate(handle.fileno(), 0, size)
-                subprocess.run(["mkfs.ext4", "-q", "-F", "-m", "0", "-E", "nodiscard",
+                # Initialize inode tables and the journal now; lazy initialization
+                # after mount would punch holes in the reservation through the loop device.
+                subprocess.run(["mkfs.ext4", "-q", "-F", "-m", "0", "-E",
+                                "nodiscard,lazy_itable_init=0,lazy_journal_init=0",
                                 str(stage)], check=True)
                 # mkfs may punch holes when zeroing metadata on a regular file.
                 os.posix_fallocate(handle.fileno(), 0, size)
@@ -74,7 +85,7 @@ def provision(volume, uid, maximum=MAX_BYTES):
             os.fsync(directory)
         finally:
             os.close(directory)
-    subprocess.run(["mount", "-t", "ext4", "-o", "loop,nodev,nosuid,noexec,nodiscard",
+    subprocess.run(["mount", "-t", "ext4", "-o", "loop,nodev,nosuid,noexec,nodiscard,noinit_itable",
                     str(image), str(target)], check=True)
     os.chown(target, uid, uid)
     target.chmod(0o700)

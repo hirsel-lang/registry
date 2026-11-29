@@ -73,6 +73,26 @@ pub fn strings(raw: String) -> Result[List[String], String] {
     Ok(take out)
 }
 
+// A digest token is 65 bytes. Every input word that long is encoded, so a
+// literal digest spelling cannot collide with the short, unchanged vocabulary.
+pub fn release_terms(raw: String) -> String {
+    let mut result = string.new()
+    let mut last = 0u64
+    search.visit_words(raw, scoped fn(take word: String, start: u64, end: u64) {
+        if string.byte_len(word) > 64 {
+            string.push(mut result, string.slice(raw, last, start))
+            string.push(mut result, directory_code.term_word(word))
+            string.push(mut result, " ")
+            last = end
+        }
+    })
+    if last == 0 {
+        return clone(raw)
+    }
+    string.push(mut result, string.slice(raw, last, string.byte_len(raw)))
+    take result
+}
+
 fn add_word(mut out: String, value: String) {
     string.push(mut out, " ")
     string.push(mut out, value)
@@ -159,11 +179,12 @@ pub fn decode(release: pending.ReleaseFields, index: u64, data: Bytes) -> Result
     }
     Ok((Document(identity: clone(release.identity), version: clone(release.version),
         scope: take scope, published: release.time, leaf_index: index, source_commit: clone(
-        release.source_commit), description: clone(release.description), search_text: take words,
-        signatures: take signatures, dependencies: take deps, dependency_ids: take dependency_ids,
-        reached: take reached, verdict: take verdict, kinds: take kinds, lifecycle: "active",
-        reason: None, message: None, advisories: map.new()), Facts(ceilings: None,
-        authority: take authority, bindings: take bindings, exports: take exports)))
+        release.source_commit), description: clone(release.description), search_text: release_terms(
+        words), signatures: take signatures, dependencies: take deps,
+        dependency_ids: take dependency_ids, reached: take reached, verdict: take verdict,
+        kinds: take kinds, lifecycle: "active", reason: None, message: None, advisories: map.new()),
+        Facts(ceilings: None, authority: take authority, bindings: take bindings,
+        exports: take exports)))
 }
 
 // The signed release leaf authenticates the digest of the original intent.

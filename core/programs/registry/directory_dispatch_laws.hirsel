@@ -22,16 +22,25 @@ type DiscoveryReader: send {
     snapshot: store.Snapshot,
     tables: directory.Tables,
     frame: Bytes,
-    checkpoint_dir: Dir
+    config: Dir,
+    client: std.http_client.Client,
+    clock: Clock,
+    current_root: String,
+    current_frame: Bytes
 }
 
 fn read_calls(take job: DiscoveryReader) waits {
+    let cfg = result.unwrap(discovery.settings(job.config))
+    let pins = result.unwrap(discovery.trust(policy.defaults(), cfg))
     while let Ok(call) = channel.receive(job.calls) {
         let directory_service.Call(request: take request, reply: take reply) = take call else {
             return
         }
         let value = directory_service.answer(policy.defaults(), job.reader, job.snapshot,
             job.tables, request, scoped fn(root: String) -> Result[Bytes, String] {
+            if root == job.current_root {
+                return Ok(clone(job.current_frame))
+            }
             if root != pending.library_root(fixture_content()) {
                 return Error("wrong frame key")
             }
@@ -45,10 +54,7 @@ fn read_calls(take job: DiscoveryReader) waits {
         })
         let guarded = directory_service.fenced(job.reader, job.snapshot, job.tables, take value,
             scoped fn() -> Result[(u64, String), String] waits {
-            let raw = std.file.read_bounded(job.checkpoint_dir, "checkpoint",
-                tlog.note.MAX_NOTE_BYTES) ?=> |_| "fixture checkpoint unavailable"
-            let head = directory_log.verified_head(discovery_trust(), Status, 1730000040, take raw)?
-            Ok((tlog.note.tree_size(head), pending.hash_to_hex(tlog.note.tree_root(head))))
+            discovery.fresh_status(job.client, cfg, pins, job.clock)
         }, scoped fn() {})
         let _ = channel.try_send(reply, take guarded)
     }
@@ -244,15 +250,80 @@ fn check_json_queries(n: Net, clock: Clock, tasks: Tasks, address: Addr, roots: 
     Ok(())
 }
 
+type LoadReader: send {
+    net: Net,
+    clock: Clock,
+    tasks: Tasks,
+    address: Addr,
+    current: String,
+    index: u64
+}
+
+fn load_reader(take job: LoadReader) -> Result[List[u64], String] waits {
+    let pool = std.http_client.pool(job.net, job.clock, job.tasks, System, std.http_client.limits(
+        1048576)) ?=> |_| "load client"
+    let base = cat3("http://127.0.0.1:", pending.decimal(int.widen(job.address.port)),
+        "/v1/discovery/")
+    let mut samples: List[u64] = list.new()
+    for i in 0u64 .. 25 {
+        let (tool, arguments, positive) = match (i + job.index) % 4 {
+            0u64 => ("code_search", string.from("{\"query\":\"pub\"}"), "#L"),
+            1u64 => ("symbol_search", string.from("{\"query\":\"Bytes -> Result\"}"), "other/one"),
+            2u64 => ("code_search", string.from("{\"query\":\"store.look\"}"), "helpers.hirsel"),
+            _ => ("source", cat3("{\"path\":\"helpers.hirsel\",\"root\":", pending.quoted(
+                job.current), "}"), "HTTPServer"),
+        }
+        let mut body: List[std.http_client.Segment] = list.new()
+        list.push(mut body, Plain(string.into_bytes(take arguments)))
+        let request = std.http_client.Fetch(method: "POST", url: cat2(base, tool),
+            headers: list.new(), body: take body)
+        let mut data: Bytes = list.new()
+        let start = host.mono_ns(job.clock)
+        let head = std.http_client.fetch_all(std.http_client.handle(pool), request, mut data,
+            std.clock.deadline_after_ms(start, 5000)) ?=> |_| "warm-load request failed"
+        let elapsed = host.mono_ns(job.clock) - start
+        let text = string.from_utf8(take data) ?=> |_| "invalid load result"
+        require(std.http_client.status(head) == 200 && std.string.find(text, 0, positive) != None,
+            cat2("wrong warm-load response for ", tool))?
+        list.push(mut samples, elapsed)
+    }
+    Ok(take samples)
+}
+
+fn warm_load(n: Net, c: Clock, tasks: Tasks, address: Addr, current: String, out: Stdout) -> Result[
+    (), String] waits {
+    let mut workers: List[Task[Result[List[u64], String]]] = list.new()
+    for i in 0u64 .. 4 {
+        list.push(mut workers, task.spawn(tasks, bytes 16777216, LoadReader(net: n, clock: c, tasks,
+            address, current: clone(current), index: i), load_reader))
+    }
+    let mut times: List[u64] = list.new()
+    for take worker in take workers {
+        let samples = (task.join(take worker) ?=> |_| "warm-load reader failed")?
+        list.append(mut times, samples)
+    }
+    std.list.sort(mut times, fn(a: u64, b: u64) -> Order {
+        order.compare(a, b)
+    })
+    let _ = stdout.write(out, cat3("100 requests, 4 readers, fenced HTTP p95 ns ", pending.decimal(
+        times[94]), "\n"))
+    require(list.len(times) == 100 && times[94] <= 500000000,
+        "fenced loopback HTTP p95 exceeds 500 ms")
+}
+
 fn dispatch_law(compiler: Compiler, n: Net, c: Clock, random: Random, tasks: Tasks, db: store.Db,
     tables: directory.Tables, roots: SampleRoots, frame: Bytes, out: Stdout, cfg_dir: Dir,
     newer: Bytes) -> Result[(), String] waits {
     let (listener, address) = result.unwrap(host.listen(n, Addr(ip: V4(2130706433), port: 0), 8))
     let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
         channel.new(8)
+    let pool = result.unwrap(std.http_client.pool(n, c, tasks, System, std.http_client.limits(
+        65536)))
     let worker = task.spawn(tasks, bytes 67108864, DiscoveryReader(calls: take from, compiler,
         reader: result.unwrap(store.reader(db, 0)), snapshot: store.snapshot(db),
-        tables: store.copy_env(tables), frame: clone(frame), checkpoint_dir: cfg_dir), read_calls)
+        tables: store.copy_env(tables), frame: clone(frame), config: cfg_dir,
+        client: std.http_client.handle(pool), clock: c, current_root: clone(roots.latest),
+        current_frame: std.zstd.encode(newer_content(), 1)), read_calls)
     let (stop, stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
     let (json_listener, json_address) = result.unwrap(host.listen(n, Addr(ip: V4(2130706433),
         port: 0), 8))
@@ -264,6 +335,7 @@ fn dispatch_law(compiler: Compiler, n: Net, c: Clock, random: Random, tasks: Tas
         requests: take to, stop: take stopping, clock: c, tasks, random), serve_discovery)
     let expected = sample_answers(db, tables, roots)?
     let checked_json = check_json_queries(n, c, tasks, json_address, roots, expected, false)
+    let load = warm_load(n, c, tasks, json_address, roots.latest, out)
     let checked = check_tools(n, c, address, roots, expected, out, cfg_dir, newer)
     let revoked = check_json_queries(n, c, tasks, json_address, roots, expected, true)
     let _ = channel.try_send(end_json, 1u64)
@@ -271,6 +343,7 @@ fn dispatch_law(compiler: Compiler, n: Net, c: Clock, random: Random, tasks: Tas
     let _ = channel.try_send(stop, 1u64)
     let served = task.join(take server)
     let _ = task.join(take worker)
+    (take load)?
     (take checked_json)?
     (take checked)?
     (take revoked)?

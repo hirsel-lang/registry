@@ -86,10 +86,15 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
         "leaf.hirsel", 1024) {} else {
         return Error("malformed C was not refused")
     }
-    let first = discovery_publish(source_compiler, fixture_content(), None, true)?
-    let second = discovery_publish(source_compiler, newer_content(), None, false)?
+    let first = discovery_publish(source_compiler, fixture_content(), None, true, false)?
+    let second = discovery_publish(source_compiler, newer_content(), None, false, false)?
+    let independent = discovery_publish(source_compiler, latency_archive("acme.dev/reader@1", 1,
+        "monitor", 1, false), None, false, false)?
+    let candidate = discovery_publish(source_compiler, reader_prerelease(), None, false, false)?
+    let candidate_root: String = clone(candidate.root)
+    let independent_root: String = clone(independent.root)
     let third = discovery_publish(source_compiler, reader_content(first.root), Some(clone(
-        first.root)), false)?
+        first.root)), false, true)?
     let roots = SampleRoots(old: clone(first.root), latest: clone(second.root), reader: clone(
         third.root))
     let options = directory.opening()
@@ -102,9 +107,11 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
     let mut history = directory_log.empty()
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take first, None, random))
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take second, None, random))
+    let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take independent, None, random))
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take third, None, random))
-    let loaded = refresh_bucket(source_compiler, mut db, tables, mut history, mut c,
-        witnesses.a.clock_s, None)?
+    let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take candidate, None, random))
+    let loaded = (refresh_bucket(source_compiler, mut db, tables, mut history, mut c,
+        witnesses.a.clock_s, None) ?=> |e| cat2("initial replay: ", e))
     require(list.len(loaded) == 2, "one frame read per current root")?
     let initial_reader = store.reader(db, 0) ?=> |_| "cannot inspect rebuilt coverage"
     let Some(initial) = store.get(initial_reader, store.snapshot(db), tables.index.coverage,
@@ -122,6 +129,76 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
     require(list.len(pure) == 1 && pure[0] == roots.old, "authority ceiling admitted Net")?
     require(read_query(db, tables, "search", "{\"query\":\"quartz\",\"scope\":\"outside.dev\"}")? ==
         "[]", "scope filter leaked")?
+    let mut long_doc = string.new()
+    for _ in 0u64 .. 16381 {
+        string.push(mut long_doc, "x")
+    }
+    let over = discovery_publish(source_compiler, latency_archive("acme.dev/reader@1", 2, long_doc,
+        1, true), None, false, false)?
+    let over_root: String = clone(over.root)
+    let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take over, None, random))
+    require(list.len((refresh_bucket(source_compiler, mut db, tables, mut history, mut c,
+        witnesses.a.clock_s, None) ?=> |e| cat2("oversize winner: ", e))) == 1,
+        "oversize winner read count")?
+    for tab in["code", "symbols"] {
+        let Some(partial) = store.get(initial_reader, store.snapshot(db), tables.index.coverage,
+            tab) ?=> |_| "cannot read exclusion" else {
+            return Error("missing exclusion coverage")
+        }
+        let Some(count) = map.get(partial.reasons, "line bytes") else {
+            return Error("missing line-byte exclusion")
+        }
+        require(partial.eligible_roots == 2 && partial.excluded_roots == 1 &&
+            partial.indexed_roots == 1 && !partial.complete && count == 1u64,
+            "wrong deterministic exclusion")?
+    }
+    let metadata = hit_roots(read_query(db, tables, "releases",
+        "{\"identity\":\"acme.dev/reader@1\"}")?)
+    require(list.contains(metadata, over_root), "exclusion hid release metadata")?
+    match read_query(db, tables, "search", cat3("{\"query\":", pending.quoted(long_doc), "}")) {
+        Error(e) if e == "query exceeds 200 bytes" => {},
+        _ => return Error("oversized query did not return an argument refusal"),
+    }
+    let skipped = read_query(db, tables, "code_search", "{\"query\":\"monitor\"}")?
+    require(std.string.find(skipped, 0, "\"hits\":[]") != None,
+        "excluded winner exposed older source")?
+    let legacy = discovery_publish(source_compiler, legacy_content(roots.old), Some(clone(
+        roots.old)), false, false)?
+    let legacy_root: String = clone(legacy.root)
+    let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take legacy, None, random))
+    let _ = refresh_bucket(source_compiler, mut db, tables, mut history, mut c, witnesses.a.clock_s,
+        None)?
+    let forward = read_query(db, tables, "dependencies", fixture_args(legacy_root))?
+    require(std.string.find(forward, 0, "\"state\":\"unrecorded\"") != None && std.string.find(
+        forward, 0, "\"tag\":\"exact\"") != None, "v1 exact edge gained a grant")?
+    let first_page = read_query(db, tables, "dependents",
+        "{\"identity\":\"acme.dev/codec@1\",\"limit\":1}")?
+    let fields = directory_facts.object(first_page)?
+    let after = directory_facts.text(fields, "next")?
+    require(directory_facts.member(fields, "total")? == "2" && std.string.find(first_page, 0,
+        "/p/acme.dev/legacy@1/1.0.0") != None, "first reverse page or count")?
+    let cursor_args = cat3("{\"identity\":\"acme.dev/codec@1\",\"limit\":1,\"after\":",
+        pending.quoted(after), "}")
+    let second_page = read_query(db, tables, "dependents", cursor_args)?
+    require(std.string.find(second_page, 0, "/p/acme.dev/reader@1/1.0.0") != None &&
+        directory_facts.member(directory_facts.object(second_page)?, "next")? == "null",
+        "second reverse page")?
+    let legacy_head = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut c, DEADLINE)))
+    let retire_legacy = signed_status(legacy_root, None, Retire("deprecated", "end legacy"),
+        legacy_head, 1730000001, random)
+    let _ = result.unwrap(do_status(mut seq, mut c, mut witnesses, take retire_legacy, None,
+        random))
+    let bound_head = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut c, DEADLINE)))
+    let retire_over = signed_status(over_root, None, Retire("deprecated", "limit fixture"),
+        bound_head, 1730000001, random)
+    let _ = result.unwrap(do_status(mut seq, mut c, mut witnesses, take retire_over, None, random))
+    require(list.len((refresh_bucket(source_compiler, mut db, tables, mut history, mut c,
+        witnesses.a.clock_s, None) ?=> |e| cat2("restore reader: ", e))) == 1,
+        "retirement failed to restore the eligible winner")?
+    match read_query(db, tables, "dependents", cursor_args) {
+        Error(reason) if reason == "directory heads changed; restart pagination" => {},
+        _ => return Error("reused a continuation after a status change"),
+    }
     let parent_head = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut c, DEADLINE)))
     let promoted = signed_status(roots.latest, None, Retire("deprecated", "testing promotion"),
         parent_head, 1730000001, random)
@@ -133,16 +210,16 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
     }
     require((store.get(initial_reader, store.snapshot(db), tables.ready,
         0) ?=> |_| "read readiness") == Some(false), "interrupted rebuild remained ready")?
-    let retry = refresh_bucket(source_compiler, mut db, tables, mut history, mut c,
-        witnesses.a.clock_s, None)?
+    let retry = (refresh_bucket(source_compiler, mut db, tables, mut history, mut c,
+        witnesses.a.clock_s, None) ?=> |e| cat2("resume codec: ", e))
     require(list.len(retry) == 1 && retry[0] == old_frame, "failed promotion did not resume")?
     let parent_head2 = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut c, DEADLINE)))
     let prior = option.unwrap(commit.root_status(seq, roots.latest))
     let restored = signed_status(roots.latest, Some(clone(prior.last_leaf_hash)), Reinstate(
         "fixed"), parent_head2, 1730000002, random)
     let _ = result.unwrap(do_status(mut seq, mut c, mut witnesses, take restored, None, random))
-    let restored_frames = refresh_bucket(source_compiler, mut db, tables, mut history, mut c,
-        witnesses.a.clock_s, None)?
+    let restored_frames = (refresh_bucket(source_compiler, mut db, tables, mut history, mut c,
+        witnesses.a.clock_s, None) ?=> |e| cat2("reinstate codec: ", e))
     require(list.len(restored_frames) == 1 && restored_frames[0] == cat3("c/", roots.latest,
         ".zst"), "reinstatement did not rebuild the stable winner")?
     let parent0 = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut c, DEADLINE)))
@@ -154,19 +231,34 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
     list.push(mut advice.evidence, commit.EvidenceInput(digest: take digest, data: clone(
         string.as_bytes(document))))
     let _ = result.unwrap(do_status(mut seq, mut c, mut witnesses, take advice, None, random))
-    require(list.len(refresh_bucket(source_compiler, mut db, tables, mut history, mut c,
-        witnesses.a.clock_s, None)?) == 0, "advisory caused a frame read")?
+    require(list.len((refresh_bucket(source_compiler, mut db, tables, mut history, mut c,
+        witnesses.a.clock_s, None) ?=> |e| cat2("advisory: ", e))) == 0,
+        "advisory caused a frame read")?
     let previous = option.unwrap(commit.root_status(seq, roots.old))
     let parent1 = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut c, DEADLINE)))
     let retire = signed_status(roots.old, Some(clone(previous.last_leaf_hash)), Retire("deprecated",
         "use 1.1.0"), parent1, 1730000020, random)
     let _ = result.unwrap(do_status(mut seq, mut c, mut witnesses, take retire, None, random))
+    let retiring = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut c, DEADLINE)))
+    let drop_independent = signed_status(independent_root, None, Retire("deprecated",
+        "end fixture"), retiring, 1730000021, random)
+    let _ = result.unwrap(do_status(mut seq, mut c, mut witnesses, take drop_independent, None,
+        random))
     let parent2 = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut c, DEADLINE)))
     let removal = signed_status(roots.reader, None, Takedown("dmca", "order"), parent2, 1730000030,
         random)
     let _ = result.unwrap(do_status(mut seq, mut c, mut witnesses, take removal, None, random))
-    require(list.len(refresh_bucket(source_compiler, mut db, tables, mut history, mut c,
-        witnesses.a.clock_s, None)?) == 0, "removed root caused a frame read")?
+    let fallback = (refresh_bucket(source_compiler, mut db, tables, mut history, mut c,
+        witnesses.a.clock_s, None) ?=> |e| cat2("promote prerelease: ", e))
+    require(list.len(fallback) == 1 && fallback[0] == cat3("c/", candidate_root, ".zst"),
+        "last active prerelease was not promoted")?
+    let candidate_head = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut c, DEADLINE)))
+    let withdraw = signed_status(candidate_root, None, Takedown("legal", "end prerelease"),
+        candidate_head, 1730000031, random)
+    let _ = result.unwrap(do_status(mut seq, mut c, mut witnesses, take withdraw, None, random))
+    require(list.len((refresh_bucket(source_compiler, mut db, tables, mut history, mut c,
+        witnesses.a.clock_s, None) ?=> |e| cat2("withdraw prerelease: ", e))) == 0,
+        "removed root caused a frame read")?
     let before = sample_answers(db, tables, roots)?
     result.unwrap(store.close(take db))
     result.unwrap(std.dir.remove_all(parent, live_name))
@@ -178,8 +270,9 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
         true)), clock, random, options))
     let rebound = result.unwrap(store.bind_declaration(mut rebuilt, Migrate, directory.schema))
     let mut empty = directory_log.empty()
-    let cold_frames = refresh_bucket(source_compiler, mut rebuilt, rebound, mut empty, mut c,
-        witnesses.a.clock_s, Some(cat3("c/", roots.reader, ".zst")))?
+    let cold_frames = (refresh_bucket(source_compiler, mut rebuilt, rebound, mut empty, mut c,
+        witnesses.a.clock_s, Some(cat3("c/", roots.reader, ".zst"))) ?=> |e| cat2("cold rebuild: ",
+        e))
     require(list.len(cold_frames) == 1 && cold_frames[0] == cat3("c/", roots.latest, ".zst"),
         "cold replay read a non-current root")?
     require(before == sample_answers(rebuilt, rebound, roots)?,
@@ -211,8 +304,6 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
         config: cfg_dir, clock, tasks, stop: take stopping), serve_checkpoint)
     let outcome = probe_fenced_cli(roots, before, cold, cfg_dir, newer.body, source_compiler, n,
         clock, tasks)
-    let _ = channel.try_send(stop, 0u64)
-    let _ = task.join(take origin)
     (take outcome)?
     result.unwrap(std.file.replace(cfg_dir, "checkpoint", status_page.body))
     let gone = cat3("{\"path\":\"leaf.hirsel\",\"root\":", pending.quoted(roots.reader), "}")
@@ -222,6 +313,8 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
     }
     let dispatch_result = dispatch_law(source_compiler, n, clock, random, tasks, rebuilt, rebound,
         roots, frame, out, cfg_dir, newer.body)
+    let _ = channel.try_send(stop, 0u64)
+    let _ = task.join(take origin)
     result.unwrap(std.dir.remove_all(parent, cfg_name))
     result.unwrap(store.close(take rebuilt))
     result.unwrap(std.dir.remove_all(parent, cold_name))
@@ -331,6 +424,52 @@ fn checked_signature_wildcard() -> Result[(), String] {
 
 @test
 fn source_checks_frame_before_extraction() -> Result[(), String] waits {
+    let mut word = string.new()
+    for _ in 0u64 .. 200 {
+        string.push(mut word, "x")
+    }
+    let query = directory_code.query(word)?
+    let Some(matched) = directory_code.verify(word, query) else {
+        return Error("long identifier did not match")
+    }
+    require(list.len(query) == 1 && matched[0].start == 0 && matched[0].end == 200,
+        "long identifier at 200 bytes")?
+    string.push(mut word, "x")
+    if let Ok(_) = directory_code.query(word) {
+        return Error("accepted 201 query bytes")
+    }
+    let mut punct = string.new()
+    for _ in 0u64 .. 32 {
+        string.push(mut punct, "!")
+    }
+    require(list.len(directory_code.query(punct)?) == 32, "query atom boundary")?
+    string.push(mut punct, "!")
+    if let Ok(_) = directory_code.query(punct) {
+        return Error("accepted 33 query atoms")
+    }
+    let (_, used) = directory_hits.grams("abcd", true, 9)?
+    require(used == 9, "one, two and three scalar gram counts")?
+    if let Ok(_) = directory_hits.grams("abcd", true, 8) {
+        return Error("accepted excess signature grams")
+    }
+    let mut line = string.new()
+    for _ in 0u64 .. 80 {
+        string.push(mut line, "猫")
+    }
+    string.push(mut line, "store.look")
+    for _ in 0u64 .. 80 {
+        string.push(mut line, "猫")
+    }
+    let mut spans: List[directory_source.Span] = list.new()
+    list.push(mut spans, directory_source.Span(start: 240, end: 250))
+    let shown = directory_source.context(17, line, spans)
+    require(shown.clipped_before && shown.clipped_after && string.byte_len(shown.text) <= 384 &&
+        list.len(shown.matches) == 1 && shown.matches[0].start == 240 && shown.matches[0].end ==
+        250 && string.slice(line, shown.start_byte, shown.start_byte + string.byte_len(
+        shown.text)) == shown.text, "UTF-8 clipping changed offsets or source bytes")?
+    let positions = directory_source.lines("猫\r\nlast", 2)?
+    require(list.len(positions) == 2 && positions[0].span.end == 3 && positions[1].span.start == 5,
+        "CRLF byte spans")?
     let root = pending.library_root(fixture_content())
     for path in["../leaf.hirsel", "/leaf.hirsel", "lib//leaf.hirsel", "lib\\leaf.hirsel"] {
         if let Error(Request(msg)) = mcp_hub.source(policy.defaults(), root, path, scoped fn(

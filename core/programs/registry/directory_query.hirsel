@@ -71,7 +71,10 @@ pub type Query: send = Search(SearchArgs) | Releases(ReleasesArgs) | Interface(I
 
 fn parse[T: codec](raw: String) -> Result[T, String] {
     let format: std.json.Format[T] = result.unwrap(std.json.interop())
-    match std.json.from_string(format, raw, 65536) {
+    if string.byte_len(raw) > policy.MCP_REQUEST_BYTES {
+        return Error("tool arguments exceed byte limit")
+    }
+    match std.json.from_string(format, raw, 33554432) {
         Ok(value) => Ok(take value),
         Error(_) => Error("invalid tool arguments"),
     }
@@ -115,6 +118,9 @@ pub fn request(name: String, raw: String) -> Result[Query, String] {
     }
     if name == "search" {
         let q: SearchArgs = parse(raw)?
+        if string.byte_len(q.query) > 200 {
+            return Error("query exceeds 200 bytes")
+        }
         if let Some(target) = view q.depends_on_identity {
             if q.depends_on != None || !registry_auth.registry_identity(target) {
                 return Error("invalid dependency identity or conflicting selectors")
@@ -243,6 +249,33 @@ pub fn packages(tx: store.Tx, tables: directory.Tables, q: SearchArgs, page: u64
     let last = page * limit
     let k = order.min(100u64, last + 1)
     if q.query == "" {
+        if let Some(target) = view q.depends_on_identity {
+            let mut cursor = store.range_prefix(tx, tables.graph.active_edges, target,
+                std.codec.key_string())?
+            let mut previous = string.new()
+            let mut selected: List[directory_facts.Document] = list.new()
+            let mut matches = 0u64
+            while let Some((_, link)) = store.next_in(tx, mut cursor)? {
+                if previous == link.identity {
+                    continue
+                }
+                let Some(doc) = store.fetch(tx, tables.docs, link.root)? else {
+                    return Error(MigrationFault)
+                }
+                if !allows(doc, q) {
+                    continue
+                }
+                previous = clone(link.identity)
+                if matches >= last {
+                    return Ok(PackagePage(releases: take selected, has_more: last < 100))
+                }
+                if matches >= last - limit {
+                    list.push(mut selected, take doc)
+                }
+                matches += 1
+            }
+            return Ok(PackagePage(releases: take selected, has_more: false))
+        }
         let mut cursor = store.lookup(tx, tables.identities, Unbounded, Unbounded)?
         let mut chosen: List[directory_facts.Document] = list.new()
         while let Some((_, take doc)) = store.next_indexed(mut cursor)? {
@@ -266,8 +299,8 @@ pub fn packages(tx: store.Tx, tables: directory.Tables, q: SearchArgs, page: u64
         }
         return Ok(PackagePage(releases: take shown, has_more: list.len(chosen) > last))
     }
-    let hits = search.query_groups(tx, tables.text_index, q.query, k, search.defaults(), scoped fn(
-        root: String) -> Result[search.Membership, store.Error] {
+    let hits = search.query_groups(tx, tables.text_index, directory_facts.release_terms(q.query), k,
+        search.defaults(), scoped fn(root: String) -> Result[search.Membership, store.Error] {
         let Some(doc) = store.fetch(tx, tables.docs, root)? else {
             return Error(NotFound)
         }
@@ -303,8 +336,8 @@ fn search_rows(tx: store.Tx, tables: directory.Tables, q: SearchArgs) -> Result[
     let mut rows: List[String] = list.new()
     if q.query != "" {
         let mut failed = false
-        let Ok(hits) = search.query(tx, tables.text_index, q.query, k, search.defaults(), scoped fn(
-            root: String) -> bool {
+        let Ok(hits) = search.query(tx, tables.text_index, directory_facts.release_terms(q.query),
+            k, search.defaults(), scoped fn(root: String) -> bool {
             match store.fetch(tx, tables.docs, root) {
                 Ok(Some(doc)) => allows(doc, q),
                 _ => {

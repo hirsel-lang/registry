@@ -46,11 +46,32 @@ fn newer_content() -> Bytes {
 
 fn reader_content(target: String) -> Bytes {
     let mut content: Bytes = clone(
-        b"\x03\x0facme.dev/reader\x01\x00\x00\x00\x09charge-v1\x01\x05codec\x0eacme.dev/codec\x01\x02")
+        b"\x03\x0facme.dev/reader\x01\x00\x00\x00\x09charge-v1\x03\x05codec\x0eacme.dev/codec\x01\x02")
     list.append(mut content, option.unwrap(std.hex.decode(string.as_bytes(target))))
-    list.append(mut content, b"\x00\x00\x01")
+    list.append(mut content, b"\x00\x00\x05other\x0eacme.dev/codec\x01\x02")
+    list.append(mut content, option.unwrap(std.hex.decode(string.as_bytes(target))))
+    list.append(mut content, b"\x00\x00\x03std\x03std\x01\x00\x01")
     fixture_member(mut content, "leaf.hirsel", "leaf",
         "/// decode quartz over a network\npub fn one(n: Net, addr: Addr) -> u64 waits {\n    let _ = host.listen(n, addr, 1)\n    codec.leaf.one()\n}\n")
+    list.push(mut content, 0)
+    take content
+}
+
+fn legacy_content(target: String) -> Bytes {
+    let mut content: Bytes = clone(
+        b"\x03\x0facme.dev/legacy\x01\x00\x00\x00\x09charge-v1\x01\x05codec\x0eacme.dev/codec\x01\x01")
+    list.append(mut content, option.unwrap(std.hex.decode(string.as_bytes(target))))
+    list.push(mut content, 1)
+    fixture_member(mut content, "legacy.hirsel", "legacy",
+        "pub fn decode() -> u64 { codec.leaf.one() }\n")
+    list.push(mut content, 0)
+    take content
+}
+
+fn reader_prerelease() -> Bytes {
+    let mut content: Bytes = clone(
+        b"\x03\x0facme.dev/reader\x01\x09\x00\x04rc.1\x09charge-v1\x00\x01")
+    fixture_member(mut content, "leaf.hirsel", "leaf", "pub fn candidate() -> u64 { 9 }\n")
     list.push(mut content, 0)
     take content
 }
@@ -77,7 +98,7 @@ fn fixture_intent(id: String, version: String, root: String, first: bool, with_d
         string.from("null")
     })
     if with_dep {
-        list.push(mut fields, "[[\"codec\",[\"Clock\",\"Net\"]]]")
+        list.push(mut fields, "[[\"codec\",[\"Clock\",\"Net\"]],[\"other\",[]]]")
     }
     let mut intent = string.from(
         "[\"hirsel-intent-v1\",\"https://pkg.example\",\"publish\",\"acme.dev\",")
@@ -93,8 +114,8 @@ fn fixture_intent(id: String, version: String, root: String, first: bool, with_d
     string.into_bytes(take intent)
 }
 
-fn discovery_publish(c: Compiler, content: Bytes, target: Option[String], first: bool) -> Result[
-    commit.PublishRequest, String] waits {
+fn discovery_publish(c: Compiler, content: Bytes, target: Option[String], first: bool,
+    recorded: bool) -> Result[commit.PublishRequest, String] waits {
     let mut closure: List[compiler.LibraryEntry] = list.new()
     let mut history: List[compiler.HistoryRow] = list.new()
     if let Some(root) = target {
@@ -107,7 +128,10 @@ fn discovery_publish(c: Compiler, content: Bytes, target: Option[String], first:
         Ok(facts) => take facts,
         Error(Rejected(msg)) => return Error(take msg),
         Error(Unavailable(msg)) => return Error(take msg),
-        Error(_) => return Error("fixture compiler check failed"),
+        Error(Unsupported(msg)) => return Error(take msg),
+        Error(Internal(msg)) => return Error(take msg),
+        Error(Busy) => return Error("fixture compiler busy"),
+        Error(Limit(_)) => return Error("fixture compiler resource limit"),
     }
     let id = view checked.header.identity
     let version = view checked.header.version
@@ -123,7 +147,7 @@ fn discovery_publish(c: Compiler, content: Bytes, target: Option[String], first:
     let data: Bytes = clone(checked.facts_bytes)
     let digest = pending.sha256_hex(data)
     req.evidence[0] = commit.EvidenceInput(digest: clone(digest), data: take data)
-    let wire = fixture_intent(id, version, req.root, first, target != None)
+    let wire = fixture_intent(id, version, req.root, first, recorded)
     req.intent_digest = pending.sha256_hex(wire)
     req.evidence[1] = commit.EvidenceInput(digest: clone(req.intent_digest), data: take wire)
     req.release_entry = make_release_entry(id, version, req.root, 1, digest, 1730000000, SUB_A,
@@ -256,6 +280,11 @@ fn checked_queries(tx: store.Tx, env: (directory.Tables, SearchFixture)) -> Resu
         }
         require(found, cat2("missing code hit for ", q))?
     }
+    let top = directory_hits.code_search(tx, tables, directory_query.CodeArgs(query: "store.look",
+        page: None, limit: Some(1)))?
+    require(list.len(top.hits) == 1 && top.hits[0].root == data.root && top.hits[0].path ==
+        "helpers.hirsel" && top.hits[0].line == 1 && !top.has_more,
+        "false dotted candidates displaced a verified line")?
     let absent = directory_hits.code_search(tx, tables, directory_query.CodeArgs(
         query: "store read_source", page: None, limit: None))?
     require(list.len(absent.hits) == 0 && absent.coverage.complete &&
@@ -283,9 +312,28 @@ fn checked_queries(tx: store.Tx, env: (directory.Tables, SearchFixture)) -> Resu
             "acme.dev/codec@1/other/one",
             "signature terms and literal fragments belong to one export")?
     }
+    let Search(filter) = directory_query.request("search",
+        "{\"query\":\"\",\"depends_on_identity\":\"acme.dev/codec@1\",\"authority\":\"Net\"}")? else {
+        return Error("invalid dependency filter")
+    }
+    let grouped = directory_query.packages(tx, tables, filter, 1,
+        20) ?=> |_| "filtered graph lookup"
+    require(list.len(grouped.releases) == 1 && grouped.releases[0].identity ==
+        "acme.dev/reader@1" && grouped.releases[0].version == "1.0.0" && !grouped.has_more,
+        "identity and authority filter lost a matching version")?
+    let mut pure_filter: directory_query.SearchArgs = clone(filter)
+    pure_filter.pure_only = Some(true)
+    let none = directory_query.packages(tx, tables, pure_filter, 1, 20) ?=> |_| "pure graph lookup"
+    require(list.len(none.releases) == 0, "pure and reached Net returned an identity")?
+    let Some(newest) = store.fetch(tx, tables.graph.current,
+        "acme.dev/reader@1") ?=> |_| "current reader lookup" else {
+        return Error("missing current reader")
+    }
+    require(newest.version == "1.1.0" && newest.root != data.reader,
+        "older matching dependency became global winner")?
     let deps = directory_graph.dependencies(tx, tables, directory_query.DependenciesArgs(
         root: clone(data.reader), after: None, limit: None))?
-    require(deps.total == 1 && deps.bindings[0].0 .binding.alias == "codec" &&
+    require(deps.total == 3 && deps.bindings[0].0 .binding.alias == "codec" &&
         deps.bindings[0].0 .binding.floor_version == Some("1.0.0") &&
         deps.bindings[0].0 .tested_version == Some("1.0.0") &&
         deps.bindings[0].0 .binding.tested_root == Some(clone(data.old)), "resolved floor binding")?
@@ -294,6 +342,31 @@ fn checked_queries(tx: store.Tx, env: (directory.Tables, SearchFixture)) -> Resu
     }
     require(list.len(grants) == 2 && grants[0] == "Clock" && grants[1] == "Net",
         "declared allowance was lost")?
+    let first = directory_graph.dependencies(tx, tables, directory_query.DependenciesArgs(
+        root: clone(data.reader), after: None, limit: Some(1)))?
+    require(list.len(first.bindings) == 1 && first.bindings[0].0 .binding.alias == "codec",
+        "first alias window")?
+    let Some(after) = view first.next else {
+        return Error("missing second alias cursor")
+    }
+    let second = directory_graph.dependencies(tx, tables, directory_query.DependenciesArgs(
+        root: clone(data.reader), after: Some(clone(after)), limit: Some(1)))?
+    let Some(empty) = view second.bindings[0].1 else {
+        return Error("explicit empty grant became unrecorded")
+    }
+    require(second.bindings[0].0 .binding.alias == "other" && list.len(empty) == 0,
+        "second alias ceiling")?
+    let Some(last) = view second.next else {
+        return Error("missing toolchain cursor")
+    }
+    let third = directory_graph.dependencies(tx, tables, directory_query.DependenciesArgs(
+        root: clone(data.reader), after: Some(clone(last)), limit: Some(1)))?
+    require(third.total == 3 && third.next == None && third.bindings[0].0 .binding.tag ==
+        "toolchain" && third.bindings[0].0 .package_url == None,
+        "toolchain or implicit alias leaked a registry link")?
+    if let Ok(_) = directory_graph.cursor(Some(clone(after)), "dependents", "acme.dev/codec@1") {
+        return Error("cross-tool graph continuation accepted")
+    }
     let users = directory_graph.dependents(tx, tables, directory_query.DependentsArgs(
         identity: "acme.dev/codec@1", after: None, limit: None))?
     require(users.total == 1 && users.dependents[0].package_url == "/p/acme.dev/reader@1/1.0.0",

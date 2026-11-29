@@ -139,8 +139,11 @@ fn commit_metadata(mut db: store.Db, tables: Tables, log: tlog.Log, slot: u8, at
     match store.run(mut db, Some(50000000), (store.copy_env(tables), take changes, slot, at,
         take hash), apply) {
         Ok(Committed(_)) => Ok(()),
+        Ok(Aborted(abort)) => Error(Database(clone(abort.value))),
+        Ok(Refused(_)) => Error(Input("release metadata exceeded Store capacity")),
+        Ok(Stopped(_)) => Error(Input("release metadata exhausted its step budget")),
+        Ok(Failed(_)) => Error(Input("release metadata transaction failed")),
         Error(e) => Error(Database(take e)),
-        _ => Error(Incomplete),
     }
 }
 
@@ -222,7 +225,10 @@ pub fn replay(mut db: store.Db, tables: Tables, history: directory_log.History, 
                 byte_limit: 1048576)) {
                 Ok(Idle) => break,
                 Ok(_) => {},
-                Error(_) => return Error(Incomplete),
+                Error(Store(e)) => return Error(Database(take e)),
+                Error(Apply(e)) => return Error(Database(take e)),
+                Error(Stopped(_)) => return Error(Input(
+                    "directory projection exceeded its step budget")),
             }
         }
     }
@@ -248,7 +254,7 @@ pub fn replay(mut db: store.Db, tables: Tables, history: directory_log.History, 
 }
 
 // Schema and analyzer revisions select the disposable Directory beneath the grant.
-const GENERATION: String = "registry-search-v3"
+const GENERATION: String = "registry-search-v4"
 
 pub fn generation(parent: Dir, writer: bool) -> Result[Dir, IoError] waits {
     if writer {

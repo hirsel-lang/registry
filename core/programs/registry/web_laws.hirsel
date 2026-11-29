@@ -201,6 +201,18 @@ fn put_web_rows(mut tx: store.Tx, batch: (directory.Tables, List[WebRow])) -> Re
     for row in batch.1 {
         store.put(mut tx, tables.docs, clone(row.root), clone(row.doc))?
         store.put(mut tx, tables.facts, clone(row.root), clone(row.facts))?
+        // The rows graph reconciliation keeps for an active release's dependencies.
+        for target in row.doc.dependency_ids {
+            if row.doc.lifecycle != "active" {
+                break
+            }
+            let key: directory_graph_index.EdgeKey = (clone(target), clone(row.doc.identity),
+                directory_graph_index.rank(row.doc.version)?, clone(row.root))
+            store.put(mut tx, tables.graph.active_edges, take key, directory_graph.Link(
+                identity: clone(row.doc.identity), version: clone(row.doc.version), root: clone(
+                row.root), package_url: directory_graph.package_url(row.doc.identity, Some(clone(
+                row.doc.version)))))?
+        }
         for i in 0u64 .. list.len(row.files) {
             let (path, text) = view row.files[i]
             let offsets = spans(text)

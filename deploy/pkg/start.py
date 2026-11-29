@@ -8,6 +8,8 @@ import sys
 import threading
 import time
 
+import projection_volume
+
 WRITER = 11001
 DISCOVERY = 11002
 WORKER = "--hirsel-compiler-worker=/opt/hirsel/hirsel"
@@ -97,7 +99,6 @@ def compiler_group(name, uid):
 def main():
     prepare_controllers()
     private_dir(Path("/run/registry-keys"), WRITER)
-    private_dir(Path("/data/projection"), DISCOVERY)
     signer("log", "REGISTRY_LOG_DER")
     signer("status", "REGISTRY_STATUS_DER")
     compiler = [WORKER]
@@ -107,17 +108,41 @@ def main():
     services = {
         "writer": launch("writer", WRITER, ["/opt/registry/writer", *compiler],
                          {k: os.environ[k] for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")}),
-        "discovery": launch("discovery", DISCOVERY, ["/opt/registry/discovery", *compiler]),
         "nginx": subprocess.Popen(["/usr/sbin/nginx", "-g", "daemon off;"], env=BASE_ENV),
     }
+    try:
+        projection_volume.provision(Path("/data"), DISCOVERY)
+        services["discovery"] = launch("discovery", DISCOVERY, ["/opt/registry/discovery", *compiler])
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        print(f"discovery unavailable: {error}", file=sys.stderr, flush=True)
+
+    return supervise(services, Path("/data"))
+
+
+def supervise(services, volume):
     def stop(*_):
         for service in services.values():
             service.terminate()
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    pid, status = os.wait()
-    name = next((n for n, p in services.items() if p.pid == pid), "child")
+    while True:
+        pid, status = os.waitpid(-1, os.WNOHANG)
+        if pid == 0:
+            if "discovery" in services:
+                try:
+                    projection_volume.headroom(volume)
+                except OSError as error:
+                    print(f"discovery unavailable: {error}", file=sys.stderr, flush=True)
+                    services["discovery"].terminate()
+            time.sleep(1)
+            continue
+        name = next((n for n, p in services.items() if p.pid == pid), "child")
+        if name == "discovery":
+            print(f"discovery exited with {os.waitstatus_to_exitcode(status)}", file=sys.stderr, flush=True)
+            del services[name]
+        elif name in ("writer", "nginx"):
+            break
     print(f"{name} exited with {os.waitstatus_to_exitcode(status)}", file=sys.stderr)
     stop()
     return 1

@@ -1,0 +1,80 @@
+"""Provision the discovery filesystem on the dedicated Fly volume."""
+import os
+import stat
+import subprocess
+
+MAX_BYTES = 1 << 30
+
+
+def allocated(tree):
+    info = tree.lstat()
+    total = info.st_blocks * 512
+    if stat.S_ISDIR(info.st_mode):
+        for child in tree.iterdir():
+            total += allocated(child)
+    return total
+
+
+def headroom(volume):
+    fs = os.statvfs(volume)
+    capacity = fs.f_blocks * fs.f_frsize
+    available = fs.f_bavail * fs.f_frsize
+    reserve = (capacity * 3 + 9) // 10
+    if available < reserve:
+        raise OSError("projection volume has less than 30 percent free")
+    return capacity - reserve, available - reserve
+
+
+def provision(volume, uid, maximum=MAX_BYTES):
+    # The backing file lives outside the discovery grant. Reserve its entire
+    # capacity before serving so compaction and journals share the same ceiling.
+    if not volume.is_mount():
+        raise ValueError(f"{volume} must be a mounted volume")
+    parent = volume.stat()
+    if parent.st_uid != 0 or parent.st_mode & 0o022:
+        raise OSError("projection backing directory must be controlled by root")
+    target = volume / "projection"
+    target.mkdir(mode=0o700, exist_ok=True)
+    if target.is_symlink() or target.is_mount():
+        raise ValueError(f"unexpected projection mount at {target}")
+    image = volume / "registry-search.ext4"
+    stage = volume / ".registry-search.ext4.building"
+    stage.unlink(missing_ok=True)
+    allowance, spare = headroom(volume)
+    limit = min(maximum, allowance) - allocated(target)
+    if image.exists():
+        info = image.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1:
+            raise OSError("unexpected projection backing file")
+        if not info.st_size <= info.st_blocks * 512 <= limit:
+            raise OSError("existing projection exceeds its budget or lost its reservation")
+    else:
+        # Leave room for allocation metadata on the outer filesystem.
+        size = (min(limit, spare) - (1 << 20)) // 4096 * 4096
+        if size < 16 << 20:
+            raise OSError("insufficient free space for a discovery filesystem")
+        try:
+            with stage.open("xb") as handle:
+                stage.chmod(0o600)
+                os.posix_fallocate(handle.fileno(), 0, size)
+                subprocess.run(["mkfs.ext4", "-q", "-F", "-m", "0", "-E", "nodiscard",
+                                str(stage)], check=True)
+                # mkfs may punch holes when zeroing metadata on a regular file.
+                os.posix_fallocate(handle.fileno(), 0, size)
+                os.fsync(handle.fileno())
+            actual = stage.stat()
+            headroom(volume)
+            if not size <= actual.st_blocks * 512 <= limit:
+                raise OSError("cannot fund the complete projection reservation")
+            stage.rename(image)
+        finally:
+            stage.unlink(missing_ok=True)
+        directory = os.open(volume, os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    subprocess.run(["mount", "-t", "ext4", "-o", "loop,nodev,nosuid,noexec,nodiscard",
+                    str(image), str(target)], check=True)
+    os.chown(target, uid, uid)
+    target.chmod(0o700)

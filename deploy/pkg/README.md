@@ -14,3 +14,18 @@ Fly attaches the bucket's `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` secret
 Browsers get a read-only view of the Directory. Discovery's JSON listener on port 8113 answers `GET /` with HTML when the `Accept` field names `text/html`, and with the preview text otherwise. It also answers `/search` and `/p/<name>@<major>[/<version>]`. nginx serves `/assets/` from the image: the Inter and Archivo Black fonts (SIL Open Font License 1.1, copied from hirsel-site) and the favicon. If discovery is down, `/` falls back to the preview text.
 
 The single-container Fly guest starts with memory and PID controls on cgroup v1. The launcher checks that both guest hierarchies are empty and unlimited before moving their controllers to v2. It delegates a separate subtree to each service UID so the existing compiler worker can enforce its memory, swap and process limits. Fly continues to enforce the Machine's allocation outside the guest.
+
+The image includes `/opt/registry/discovery_cli` for one-shot read-only queries under
+the discovery UID. The writer supplies the signed status checkpoint on loopback port 8111.
+The discovery daemon and CLI use the same versioned Store generation.
+
+At startup the supervisor reserves a private ext4 image on `/data` for discovery.
+The kernel enforces one capacity across Store files, the journal and compaction.
+The reservation, including older projection files on the volume, fits within 1 GiB
+and 70 percent of the volume. It leaves 30 percent free after sibling allocations.
+The supervisor checks free space every second while discovery runs. It stops
+discovery if sibling allocations consume the reserve. The guest needs ext4
+and loop-device support. If the reservation or mount fails,
+the writer and nginx continue serving and the discovery routes return 503.
+The original flat projection remains on the outer volume. A restart reopens the
+same image and verifies its reservation before mounting it.

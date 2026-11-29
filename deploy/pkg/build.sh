@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build both services from the checkout containing this script.
+# Build the registry writer, discovery service and read-only CLI.
 set -eu
 toolchain=$(realpath "$1")
 runtime=$(realpath "$2")
@@ -31,4 +31,4 @@ build discovery discovery/main --dir /data/projection \
     --grant 'Net=Listen 127.0.0.1/32 8112-8113;Connect 127.0.0.1/32 8111-8111;Connect 0.0.0.0/0 443-443 public;Connect ::/0 443-443 public;Resolve pkg.hirsel.ai;Tls pkg.hirsel.ai 443-443 System'
 build discovery_cli discovery_cli/main --dir /data/projection --grant Stdout \
     --grant 'Net=Connect 127.0.0.1/32 8111-8111;Connect 0.0.0.0/0 443-443 public;Connect ::/0 443-443 public;Resolve pkg.hirsel.ai;Tls pkg.hirsel.ai 443-443 System'
-cp -r deploy/pkg/.dockerignore deploy/pkg/assets deploy/pkg/config deploy/pkg/Dockerfile deploy/pkg/fly.toml deploy/pkg/nginx.conf deploy/pkg/start.py "$out/"
+cp -r deploy/pkg/.dockerignore deploy/pkg/assets deploy/pkg/config deploy/pkg/Dockerfile deploy/pkg/fly.toml deploy/pkg/nginx.conf deploy/pkg/start.py deploy/pkg/projection_volume.py "$out/"

@@ -171,14 +171,16 @@ pub fn script_reply() -> Reply {
         directory_html.COPY_SCRIPT), fields: take fields)
 }
 
-/// Every page is rendered from the live snapshot, so none may be cached.
+/// Pages rendered from the live snapshot must not be cached.
 pub fn html_reply(take page: directory_html.Html, vary: bool) -> Reply {
     let status = directory_html.status(page)
     let mut fields: List[(String, String)] = list.new()
     list.push(mut fields, ("content-security-policy", directory_html.policy(page)))
     list.push(mut fields, ("x-content-type-options", "nosniff"))
     list.push(mut fields, ("referrer-policy", "strict-origin-when-cross-origin"))
-    list.push(mut fields, ("cache-control", "no-store"))
+    if !directory_html.request_only(page) {
+        list.push(mut fields, ("cache-control", "no-store"))
+    }
     if status == 503 {
         list.push(mut fields, ("retry-after", "5"))
     }
@@ -829,6 +831,15 @@ pub fn catching_up() -> directory_html.Html {
 /// The 503 page when the Directory loop does not answer.
 pub fn unavailable() -> directory_html.Html {
     refusal(503, "Unavailable", "The directory is unavailable. Try again shortly.", "")
+}
+
+pub fn query_too_broad(wanted: Page) -> directory_html.Html {
+    let why = mcp_hub.message(QueryTooBroad)
+    let page = match wanted {
+        Search(f) => search_refused(why, f),
+        _ => bad_request(why),
+    }
+    directory_html.as_request_only(take page)
 }
 
 fn identity_parts(identity: String) -> (String, String) {

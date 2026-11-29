@@ -4,9 +4,14 @@ pub type Front: send {
     site: directory_web.Site
 }
 
-fn response(code: u16, take wire: String) -> Result[std.http.Outcome, std.http.HandlerError] {
+fn json_reply(code: u16, take wire: String) -> Result[std.http.Response, std.http.HandlerError] {
     let mut reply = std.http.response(code, string.into_bytes(take wire), false)?
     std.http.header(mut reply, b"content-type", b"application/json")?
+    Ok(take reply)
+}
+
+fn response(code: u16, take wire: String) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut reply = json_reply(code, take wire)?
     std.http.header(mut reply, b"cache-control", b"no-store")?
     Ok(Reply(take reply))
 }
@@ -47,6 +52,8 @@ fn query(req: std.http.Request, scratch: Region, mut responder: std.http.Respond
     }
     match directory_service.tool(front.ctx, segments[2], raw, front.clock) {
         Ok(value) => response(200, take value),
+        Error(QueryTooBroad) => Ok(Reply(json_reply(422, pending.quoted(mcp_hub.message(
+            QueryTooBroad)))?)),
         Error(Request(e)) => response(422, pending.quoted(e)),
         Error(Temporary(e)) => response(503, pending.quoted(e)),
         Error(Internal) => response(500, "[\"internal\"]"),

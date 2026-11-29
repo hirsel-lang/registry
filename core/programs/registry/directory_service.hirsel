@@ -27,13 +27,10 @@ pub fn tool_answer(profile: policy.Bound, reader: store.Reader, snapshot: store.
 pub fn read_tool(profile: policy.Bound, reader: store.Reader, snapshot: store.Snapshot,
     tables: directory.Tables, query: directory_query.Query, frame: scoped fn(String) -> Result[
     Bytes, String] waits, extract: mcp_hub.SourceExtractor) -> Result[String, mcp_hub.Error] waits {
-    let Ok(Ok(Seen(seen))) = (bound bytes 33554432 {
-        store.look(reader, snapshot, Some(50000000), (store.copy_env(tables), store.copy_env(
-            query)), directory_query.answer)
-    }) else {
-        return Error(Temporary("directory snapshot unavailable"))
-    }
-    let store.Seen(value: take value, ..) = take seen
+    let value = read_snapshot(reader, snapshot, scoped fn() -> (directory.Tables,
+        directory_query.Query) {
+        (store.copy_env(tables), store.copy_env(query))
+    }, directory_query.answer)?
     let data = match take value {
         Ok(wire) => take wire,
         Error(e) => {
@@ -46,7 +43,7 @@ pub fn read_tool(profile: policy.Bound, reader: store.Reader, snapshot: store.Sn
     }
     if directory_query.bounded(query) && (string.byte_len(data) > 262144 || string.byte_len(
         pending.quoted(data)) + policy.MCP_REQUEST_BYTES + 128 > 262144) {
-        return Error(Temporary("discovery reply exceeds byte limit"))
+        return Error(QueryTooBroad)
     }
     if let Source(q) = query {
         return mcp_hub.source(profile, q.root, q.path, frame, extract)
@@ -54,16 +51,30 @@ pub fn read_tool(profile: policy.Bound, reader: store.Reader, snapshot: store.Sn
     Ok(take data)
 }
 
+fn read_snapshot[E: inert, R](reader: store.Reader, snapshot: store.Snapshot, env: scoped fn() -> E,
+    body: fn(store.Tx, E) -> R) -> Result[R, mcp_hub.Error] waits {
+    let read = bound bytes 33554432 {
+        store.look(reader, snapshot, Some(50000000), env(), body)
+    }
+    match take read {
+        Ok(Ok(Seen(store.Seen(value: take value, ..)))) => Ok(take value),
+        Ok(Ok(Stopped(_, _))) => Error(QueryTooBroad),
+        Ok(Ok(Refused(_, _))) => Error(QueryTooBroad),
+        Error(_) => Error(QueryTooBroad),
+        _ => Error(Temporary("directory snapshot unavailable")),
+    }
+}
+
 fn page_answer(reader: store.Reader, snapshot: store.Snapshot, tables: directory.Tables,
     wanted: directory_web.Page, site: directory_web.Site) -> directory_html.Html waits {
-    let Ok(Ok(Seen(seen))) = (bound bytes 33554432 {
-        store.look(reader, snapshot, Some(50000000), (store.copy_env(tables), store.copy_env(
-            wanted), store.copy_env(site)), directory_web.answer)
-    }) else {
-        return directory_web.unavailable()
+    match read_snapshot(reader, snapshot, scoped fn() -> (directory.Tables, directory_web.Page,
+        directory_web.Site) {
+        (store.copy_env(tables), store.copy_env(wanted), store.copy_env(site))
+    }, directory_web.answer) {
+        Ok(take page) => take page,
+        Error(QueryTooBroad) => directory_web.query_too_broad(wanted),
+        Error(_) => directory_web.unavailable(),
     }
-    let store.Seen(value: take value, ..) = take seen
-    take value
 }
 
 pub fn answer(profile: policy.Bound, reader: store.Reader, snapshot: store.Snapshot,
@@ -82,7 +93,8 @@ pub fn fenced(reader: store.Reader, snapshot: store.Snapshot, tables: directory.
     take prepared: Answer, fresh: FreshHead, refresh: scoped fn()) -> Answer waits {
     let failed = match prepared {
         Data(Error(_)) => true,
-        _ => false
+        Data(Ok(_)) => false,
+        View(page) => directory_html.request_only(page),
     }
     if failed {
         return take prepared

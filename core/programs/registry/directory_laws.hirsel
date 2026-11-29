@@ -410,6 +410,33 @@ fn directory_search_latency(worker: Compiler, parent: Dir, clock: Clock, random:
     }
     let reader = result.unwrap(store.reader(db, 0))
     let snapshot = store.snapshot(db)
+    let code = result.map_err(directory_service.tool_answer(policy.defaults(), reader, snapshot,
+        tables, "code_search", "{\"query\":\"needle(\"}", scoped fn(_r: String) -> Result[Bytes,
+        String] {
+        Error("unexpected frame read")
+    }, fixture_extract), mcp_hub.message)?
+    let format: std.json.Format[directory_index.Hits[directory_index.CodeHit]] = result.unwrap(
+        std.json.interop())
+    let reply = result.unwrap(std.json.from_string(format, code, 1048576))
+    let mut lines: List[u64] = list.new()
+    for hit in reply.hits {
+        require(hit.identity == "acme.dev/lib0@1" && hit.path == "leaf.hirsel" && hit.version ==
+            "1.1.0", "exact code query returned the wrong file")?
+        list.push(mut lines, hit.line)
+    }
+    std.list.sort(mut lines, fn(a: u64, b: u64) -> Order {
+        order.compare(a, b)
+    })
+    require(list.len(lines) == 2 && lines[0] == 5 && lines[1] == 7 && !reply.has_more,
+        "exact code query missed or added a source line")?
+    let broad = directory_service.tool_answer(policy.defaults(), reader, snapshot, tables,
+        "code_search", "{\"query\":\"connector)\"}", scoped fn(_r: String) -> Result[Bytes,
+        String] {
+        Error("unexpected frame read")
+    }, fixture_extract)
+    if let Error(QueryTooBroad) = broad {} else {
+        return Error("the code query that exhausts its budget must be refused as too broad")
+    }
     let mut samples: List[u64] = list.new()
     for i in 0u64 .. 100 {
         let arguments = cat3("{\"query\":", pending.quoted(topics[i % 8]), if i % 2 == 0 {

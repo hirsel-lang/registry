@@ -1,11 +1,24 @@
-pub type SourceExtractor = scoped fn(Bytes, String, u64) -> Result[String, String] waits
+pub type Error: send = Request(String) | Internal
+
+pub type SourceExtractor = scoped fn(Bytes, String, u64) -> Result[String, Error] waits
+
+fn request_error(take text: String) -> Error {
+    Request(take text)
+}
+
+pub fn message(take e: Error) -> String {
+    match take e {
+        Request(text) => take text,
+        Internal => "internal",
+    }
+}
 
 pub const MAX_SOURCE: u64 = 1048576
 
 pub type Call: send {
     name: String,
     arguments: String,
-    reply: Sender[Result[String, String]]
+    reply: Sender[Result[String, Error]]
 }
 
 pub type Ctx: send {
@@ -13,22 +26,22 @@ pub type Ctx: send {
 }
 
 pub fn source(root: String, path: String, frame: scoped fn(String) -> Result[Bytes, String] waits,
-    extract: SourceExtractor) -> Result[String, String] waits {
+    extract: SourceExtractor) -> Result[String, Error] waits {
     if !pending.lower_hex(root, 64) || string.byte_len(path) == 0 || string.byte_len(path) > 4096 ||
         !std.path.is_valid(path) || std.string.find(path, 0, "\\") != None {
-        return Error("invalid source root or path")
+        return Error(Request("invalid source root or path"))
     }
-    let data = frame(root)?
+    let data = result.map_err(frame(root), request_error)?
     let Ok(size) = pending.verify_zstd_frame(data, root, pending.MAX_COMPRESSED_FRAME,
         pending.MAX_EXPANDED_FRAME) else {
-        return Error("invalid package frame")
+        return Error(Request("invalid package frame"))
     }
     let Ok(content) = std.zstd.decode(data, size, pending.MAX_ZSTD_WINDOW) else {
-        return Error("invalid package frame")
+        return Error(Request("invalid package frame"))
     }
     let file = extract(content, path, MAX_SOURCE)?
     if string.byte_len(file) > MAX_SOURCE {
-        return Error("source file exceeds the byte limit")
+        return Error(Request("source file exceeds the byte limit"))
     }
     let mut fields: mcp.rpc.Fields = map.new()
     mcp.rpc.put(mut fields, "path", pending.quoted(path))
@@ -38,38 +51,38 @@ pub fn source(root: String, path: String, frame: scoped fn(String) -> Result[Byt
 
 pub fn answer(reader: store.Reader, snapshot: store.Snapshot, tables: directory.Tables,
     name: String, arguments: String, frame: scoped fn(String) -> Result[Bytes, String] waits,
-    extract: SourceExtractor) -> Result[String, String] waits {
-    let query = directory_query.request(name, arguments)?
+    extract: SourceExtractor) -> Result[String, Error] waits {
+    let query = result.map_err(directory_query.request(name, arguments), request_error)?
     let Ok(Seen(seen)) = store.look(reader, snapshot, None, (store.copy_env(tables), store.copy_env(
         query)), directory_query.answer) else {
-        return Error("directory snapshot unavailable")
+        return Error(Request("directory snapshot unavailable"))
     }
     let store.Seen(value: take value, ..) = take seen
-    let data = (take value)?
+    let data = result.map_err(take value, request_error)?
     if let Source(q) = query {
         return source(q.root, q.path, frame, extract)
     }
     Ok(take data)
 }
 
-pub fn call(ctx: Ctx, name: String, args: String, clock: Clock) -> Result[String, String] waits {
-    let (to, from): (Sender[Result[String, String]], Receiver[Result[String, String]]) =
-        channel.new(1)
+pub fn call(ctx: Ctx, name: String, args: String, clock: Clock) -> Result[String, Error] waits {
+    let (to, from): (Sender[Result[String, Error]], Receiver[Result[String, Error]]) = channel.new(
+        1)
     if let Error(_) = channel.try_send(ctx.requests, Call(name: string.from(name),
         arguments: string.from(args), reply: take to)) {
-        return Error("directory busy")
+        return Error(Request("directory busy"))
     }
     match channel.receive_until(from, At(clock, std.clock.deadline_after_ms(host.mono_ns(clock),
         30000))) {
         Ok(r) => take r,
-        Error(_) => Error("directory unavailable"),
+        Error(_) => Error(Request("directory unavailable")),
     }
 }
 
 fn invoke(name: String, c: mcp.server.Call, clock: Clock, ctx: Ctx) -> mcp.server.Step waits {
     match call(ctx, name, c.arguments, clock) {
         Ok(data) => Text(take data),
-        Error(msg) => ToolError(take msg),
+        Error(e) => ToolError(message(take e)),
     }
 }
 

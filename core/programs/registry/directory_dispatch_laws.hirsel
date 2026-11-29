@@ -32,7 +32,11 @@ fn read_calls(take job: DiscoveryReader) waits {
                 return Error("wrong frame key")
             }
             Ok(clone(job.frame))
-        }, scoped fn(content: Bytes, path: String, limit: u64) -> Result[String, String] waits {
+        }, scoped fn(content: Bytes, path: String, limit: u64) -> Result[String,
+            mcp_hub.Error] waits {
+            if path == "crashed.hirsel" {
+                return Error(Internal)
+            }
             discovery.compiler_source(job.compiler, content, path, limit)
         })
         let _ = channel.try_send(call.reply, take value)
@@ -146,7 +150,9 @@ fn check_json_queries(n: Net, clock: Clock, tasks: Tasks, address: Addr, roots: 
     expected: List[String]) -> Result[(), String] waits {
     let pool = result.unwrap(std.http_client.pool(n, clock, tasks, System, std.http_client.limits(
         1048576)))
-    let queries = sample_queries(roots)
+    let mut queries = sample_queries(roots)
+    list.push(mut queries, ("source", cat3("{\"path\":\"crashed.hirsel\",\"root\":", pending.quoted(
+        roots.old), "}")))
     for i in 0u64 .. list.len(queries) {
         let item = view queries[i]
         let url = cat3("http://127.0.0.1:", pending.decimal(int.widen(address.port)), cat2(
@@ -160,8 +166,13 @@ fn check_json_queries(n: Net, clock: Clock, tasks: Tasks, address: Addr, roots: 
             std.clock.deadline_after_ms(host.mono_ns(clock), 5000)) else {
             return Error("HTTP discovery request failed")
         }
-        require(std.http_client.status(head) == 200 && data == string.as_bytes(expected[i]),
-            "HTTP JSON twin disagrees with Directory")?
+        if i == list.len(expected) {
+            require(std.http_client.status(head) == 500 && data == b"[\"internal\"]",
+                "source worker crash must return HTTP 500")?
+        } else {
+            require(std.http_client.status(head) == 200 && data == string.as_bytes(expected[i]),
+                "HTTP JSON twin disagrees with Directory")?
+        }
     }
     Ok(())
 }

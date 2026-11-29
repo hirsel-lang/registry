@@ -68,7 +68,10 @@ fn logged_child(log: tlog.Log, origin: String, namespaces: List[String], hint: C
         row.version), root: clone(row.root)))
 }
 
-pub fn check(c: Compiler, mut seq: commit.Sequencer, mut client: std.object.Client,
+pub type CheckLibrary = scoped fn(compiler.CheckLibrary) -> Result[compiler.CheckedLibrary,
+    compiler.Refusal] waits
+
+pub fn check(worker: CheckLibrary, mut seq: commit.Sequencer, mut client: std.object.Client,
     publication: registry_auth.Publication, frames: List[commit.FrameInput], hints: List[Child],
     namespaces: List[String], now: u64, deadline: u64) -> Result[compiler.CheckedLibrary,
     Error] waits {
@@ -128,7 +131,7 @@ pub fn check(c: Compiler, mut seq: commit.Sequencer, mut client: std.object.Clie
     }
     let request = compiler.CheckLibrary(root: clone(publication.root), content: take content,
         closure: take closure, history: take history)
-    match compiler.check_library(c, request) {
+    match worker(request) {
         Ok(value) => {
             if value.header.identity != publication.identity || value.header.version !=
                 publication.version || value.root != publication.root {

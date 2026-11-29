@@ -214,10 +214,10 @@ fn directory_search_latency(parent: Dir, clock: Clock, random: Random, tasks: Ta
             ",\"scope\":\"acme.dev\",\"limit\":8}"
         })
         let start = host.mono_ns(clock)
-        let data = mcp_hub.answer(reader, snapshot, tables, "search", arguments, scoped fn(
-            _r: String) -> Result[Bytes, String] {
+        let data = result.map_err(mcp_hub.answer(reader, snapshot, tables, "search", arguments,
+            scoped fn(_r: String) -> Result[Bytes, String] {
             Error("unexpected frame read")
-        }, fixture_extract)?
+        }, fixture_extract), mcp_hub.message)?
         let elapsed = host.mono_ns(clock) - start
         require(list.len(hit_roots(data)) == 8, "latency probe did not return eight matches")?
         list.push(mut samples, elapsed)
@@ -247,8 +247,8 @@ fn checked_signature_wildcard() -> Result[(), String] {
 fn source_checks_frame_before_extraction() -> Result[(), String] waits {
     let root = pending.library_root(fixture_content())
     for path in["../leaf.hirsel", "/leaf.hirsel", "lib//leaf.hirsel", "lib\\leaf.hirsel"] {
-        if let Error(msg) = mcp_hub.source(root, path, scoped fn(_root: String) -> Result[Bytes,
-            String] {
+        if let Error(Request(msg)) = mcp_hub.source(root, path, scoped fn(_root: String) -> Result[
+            Bytes, String] {
             fail("invalid path fetched a frame")
         }, fixture_extract) {
             require(msg == "invalid source root or path", "wrong path refusal")?
@@ -260,10 +260,10 @@ fn source_checks_frame_before_extraction() -> Result[(), String] waits {
     let answer = mcp_hub.source(root, "leaf.hirsel", scoped fn(_root: String) -> Result[Bytes,
         String] {
         Ok(clone(wrong))
-    }, fn(_data: Bytes, _path: String, _cap: u64) -> Result[String, String] {
+    }, fn(_data: Bytes, _path: String, _cap: u64) -> Result[String, mcp_hub.Error] {
         fail("unverified C reached extractor")
     })
-    let Error(msg) = answer else {
+    let Error(Request(msg)) = answer else {
         return Error("wrong package returned source")
     }
     require(msg == "invalid package frame", "wrong corrupt-frame refusal")

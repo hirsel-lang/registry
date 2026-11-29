@@ -35,6 +35,9 @@ fn refusal(e: submit.Error) -> static.StaticResponse {
         Invalid => json(422, b"[\"invalid-input\"]"),
         Forbidden => json(403, b"[\"unauthorized\"]"),
         Size => json(413, b"[\"too-large\"]"),
+        CpuLimit => json(413, b"[\"limit.cpu\"]"),
+        MemoryLimit => json(413, b"[\"limit.memory\"]"),
+        OutputLimit => json(413, b"[\"limit.output\"]"),
         Conflict => json(409, b"[\"conflict\"]"),
         Internal => json(500, b"[\"internal\"]"),
         _ => json(503, b"[\"unavailable\"]"),
@@ -413,15 +416,17 @@ fn start(c: Compiler, n: Net, clock: Clock, random: Random, tasks: Tasks, take c
     let Ok((site, _)) = host.listen(n, Addr(ip: V4(2130706433), port: port), 32) else {
         return Error(down)
     }
-    serve(take site, mut seq, mut client, cfg, take lookup, c, clock, random, tasks, 1073741824,
-        post)
+    serve(take site, mut seq, mut client, cfg, take lookup, scoped fn(
+        request: compiler.CheckLibrary) -> Result[compiler.CheckedLibrary, compiler.Refusal] waits {
+        compiler.check_library(c, request)
+    }, clock, random, tasks, 1073741824, post)
 }
 
 pub fn serve(take site: Listener, mut seq: commit.Sequencer, mut client: std.object.Client,
-    cfg: submit.Config, take initial_lookup: registry_auth.Lookup, c: Compiler, clock: Clock,
-    random: Random, tasks: Tasks, handler_bytes: u64, post: scoped fn(checkpoint.LogKind, u64,
-    String, String) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[(),
-    Exit] waits {
+    cfg: submit.Config, take initial_lookup: registry_auth.Lookup, worker: admit.CheckLibrary,
+    clock: Clock, random: Random, tasks: Tasks, handler_bytes: u64, post: scoped fn(
+    checkpoint.LogKind, u64, String, String) -> Result[tlog.witness.HttpResponse,
+    tlog.witness.Error] waits) -> Result[(), Exit] waits {
     let down = Exit(status: 1)
     let mut lookup = take initial_lookup
     let (tx, rx): (Sender[Call], Receiver[Call]) = channel.new(HTTP_SLOTS)
@@ -459,7 +464,7 @@ pub fn serve(take site: Listener, mut seq: commit.Sequencer, mut client: std.obj
         let Call(query: take query, deadline: end, reply: take reply) = take msg
         let response = match take query {
             Get(path) => static.serve_get(mut seq, mut client, path, end),
-            Submit(s) => match submit.apply(c, mut seq, mut client, cfg, s, mut lookup, clock,
+            Submit(s) => match submit.apply(worker, mut seq, mut client, cfg, s, mut lookup, clock,
                 random, end, post) {
                 Ok(r) => json(200, submit.locator(r)),
                 Error(e) => refusal(e),

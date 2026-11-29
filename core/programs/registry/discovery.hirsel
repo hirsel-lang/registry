@@ -113,16 +113,17 @@ pub fn refresh(mut db: store.Db, tables: directory.Tables, mut history: director
 }
 
 pub fn compiler_source(c: Compiler, content: Bytes, path: String, limit: u64) -> Result[String,
-    String] waits {
+    mcp_hub.Error] waits {
     match compiler.read_source(c, content, path, limit) {
         Ok(text) => Ok(take text),
-        Error(InvalidPath) => Error("invalid source path"),
-        Error(MissingPath) => Error("source path not found"),
-        Error(MalformedArchive) => Error("invalid package archive"),
-        Error(Limit(Output)) => Error("source file exceeds the byte limit"),
-        Error(Limit(_)) => Error("compiler source read exceeded its resource limit"),
-        Error(Busy) => Error("compiler busy"),
-        Error(Unavailable(_)) => Error("compiler source read unavailable"),
+        Error(InvalidPath) => Error(Request("invalid source path")),
+        Error(MissingPath) => Error(Request("source path not found")),
+        Error(MalformedArchive) => Error(Request("invalid package archive")),
+        Error(Limit(Output)) => Error(Request("source file exceeds the byte limit")),
+        Error(Limit(_)) => Error(Request("compiler source read exceeded its resource limit")),
+        Error(Busy) => Error(Request("compiler busy")),
+        Error(Unavailable(_)) => Error(Request("compiler source read unavailable")),
+        Error(Internal(_)) => Error(Internal),
     }
 }
 
@@ -220,11 +221,11 @@ pub fn main(c: Compiler, n: Net, clock: Clock, tasks: Tasks, random: Random, con
                         scoped fn(root: String) -> Result[Bytes, String] waits {
                         frame(std.http_client.handle(pool), cfg.origin, root, clock)
                     }, scoped fn(content: Bytes, path: String, limit: u64) -> Result[String,
-                        String] waits {
+                        mcp_hub.Error] waits {
                         compiler_source(c, content, path, limit)
                     })
                 } else {
-                    Error(string.from("directory replay unavailable"))
+                    Error(Request("directory replay unavailable"))
                 }
                 let _ = channel.try_send(msg.reply, take value)
             },

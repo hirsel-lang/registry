@@ -1,6 +1,7 @@
 // The live proof is held only by the decoded submission. All durable rows are
 // assembled from the public evidence returned by registry_auth.authorize.
-pub type Error = Invalid | Size | Forbidden | Conflict | Unavailable | Internal | Readmit
+pub type Error = Invalid | Size | CpuLimit | MemoryLimit | OutputLimit | Forbidden | Conflict
+    | Unavailable | Internal | Readmit
 
 pub type Submission: send {
     intent: registry_auth.Intent,
@@ -342,12 +343,12 @@ fn parent_check(parent: u64, captured: u64) -> Result[(), commit.Error] {
     Ok(())
 }
 
-fn publish(c: Compiler, mut seq: commit.Sequencer, mut client: std.object.Client, cfg: Config,
-    s: Submission, p: registry_auth.Publication, a: registry_auth.Admission, saved: Option[Bytes],
-    authorize_now: scoped fn() -> Result[(), commit.Error], captured: u64, random: Random,
-    deadline: u64, now_seconds: scoped fn() -> u64, post: scoped fn(checkpoint.LogKind, u64, String,
-    String) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[
-    commit.Receipt, Error] waits {
+fn publish(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: std.object.Client,
+    cfg: Config, s: Submission, p: registry_auth.Publication, a: registry_auth.Admission,
+    saved: Option[Bytes], authorize_now: scoped fn() -> Result[(), commit.Error], captured: u64,
+    random: Random, deadline: u64, now_seconds: scoped fn() -> u64, post: scoped fn(
+    checkpoint.LogKind, u64, String, String) -> Result[tlog.witness.HttpResponse,
+    tlog.witness.Error] waits) -> Result[commit.Receipt, Error] waits {
     for frame in s.frames {
         if let Some(_) = commit.lookup_takedown(seq, frame.root) {
             return Error(Conflict)
@@ -364,11 +365,14 @@ fn publish(c: Compiler, mut seq: commit.Sequencer, mut client: std.object.Client
         Error(NotFound) => (),
         Error(_) => return Error(Unavailable),
     }
-    let checked = match admit.check(c, mut seq, mut client, p, s.frames, s.children, cfg.namespaces,
-        now_seconds(), deadline) {
+    let checked = match admit.check(worker, mut seq, mut client, p, s.frames, s.children,
+        cfg.namespaces, now_seconds(), deadline) {
         Ok(value) => take value,
         Error(TooLarge) => return Error(Size),
         Error(Worker(Limit(Input))) => return Error(Size),
+        Error(Worker(Limit(Cpu))) => return Error(CpuLimit),
+        Error(Worker(Limit(Memory))) => return Error(MemoryLimit),
+        Error(Worker(Limit(Output))) => return Error(OutputLimit),
         Error(Worker(Rejected(_))) => return Error(Invalid),
         Error(Worker(Unsupported(_))) => return Error(Invalid),
         Error(Invalid) => return Error(Invalid),
@@ -579,10 +583,10 @@ fn repeat(seq: commit.Sequencer, i: registry_auth.Intent, signer: registry_auth.
         root: take root, checkpoint_wire: take wire))
 }
 
-pub fn apply(c: Compiler, mut seq: commit.Sequencer, mut client: std.object.Client, cfg: Config,
-    s: Submission, mut lookup: registry_auth.Lookup, clock: Clock, random: Random, deadline: u64,
-    post: scoped fn(checkpoint.LogKind, u64, String, String) -> Result[tlog.witness.HttpResponse,
-    tlog.witness.Error] waits) -> Result[commit.Receipt, Error] waits {
+pub fn apply(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: std.object.Client,
+    cfg: Config, s: Submission, mut lookup: registry_auth.Lookup, clock: Clock, random: Random,
+    deadline: u64, post: scoped fn(checkpoint.LogKind, u64, String, String) -> Result[
+    tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[commit.Receipt, Error] waits {
     if !admit.owns(cfg.namespaces, s.intent.scope) || seq.registry_origin != s.intent.origin {
         return Error(Forbidden)
     }
@@ -662,7 +666,7 @@ pub fn apply(c: Compiler, mut seq: commit.Sequencer, mut client: std.object.Clie
             Error(e) => return Error(auth_error(e)),
         }
         let result = match s.intent.action {
-            Publish(p) => publish(c, mut seq, mut client, cfg, s, p, a, saved, scoped fn() ->
+            Publish(p) => publish(worker, mut seq, mut client, cfg, s, p, a, saved, scoped fn() ->
                 Result[(), commit.Error] {
                 match registry_auth.authorize(s.intent.origin, s.intent, state, v, doc, None,
                     now_seconds()) {

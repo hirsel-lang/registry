@@ -54,8 +54,12 @@ fn library_admission(c: Compiler, tasks: Tasks, random: Random) -> Result[(), St
     let mut frames: List[commit.FrameInput] = list.new()
     list.push(mut frames, commit.FrameInput(root: string.from(LEAF_ROOT),
         compressed: make_zstd_raw_alt(leaf_content())))
-    let checked = match admit.check(c, mut seq, mut client, p, frames, list.new(), namespaces(),
-        1730000000, DEADLINE) {
+    let worker: admit.CheckLibrary = scoped fn(request: compiler.CheckLibrary) -> Result[
+        compiler.CheckedLibrary, compiler.Refusal] waits {
+        compiler.check_library(c, request)
+    }
+    let checked = match admit.check(worker, mut seq, mut client, p, frames, list.new(),
+        namespaces(), 1730000000, DEADLINE) {
         Ok(value) => take value,
         Error(Worker(Unavailable(msg))) => return Error(take msg),
         Error(Worker(Rejected(msg))) => return Error(take msg),
@@ -67,7 +71,7 @@ fn library_admission(c: Compiler, tasks: Tasks, random: Random) -> Result[(), St
         expected) && pending.lower_hex(checked.compiler_id, 64),
         "complete canonical compiler facts and build identity")?
     frames[0u64].compressed = make_zstd_raw_alt(b"wrong")
-    let refused = admit.check(c, mut seq, mut client, p, frames, list.new(), namespaces(),
+    let refused = admit.check(worker, mut seq, mut client, p, frames, list.new(), namespaces(),
         1730000000, DEADLINE)
     let _ = take client
     let report = finish_bucket(take bucket)
@@ -188,7 +192,10 @@ fn run_submit(c: Compiler, mut seq: commit.Sequencer, mut client: std.object.Cli
     cfg: submit.Config, data: Bytes, mut lookup: registry_auth.Lookup, clock: Clock, random: Random,
     mut w: WitnessPair) -> Result[commit.Receipt, submit.Error] waits {
     let s = submit.decode(data)?
-    submit.apply(c, mut seq, mut client, cfg, s, mut lookup, clock, random, DEADLINE, scoped fn(
+    submit.apply(scoped fn(request: compiler.CheckLibrary) -> Result[compiler.CheckedLibrary,
+        compiler.Refusal] waits {
+        compiler.check_library(c, request)
+    }, mut seq, mut client, cfg, s, mut lookup, clock, random, DEADLINE, scoped fn(
         kind: checkpoint.LogKind, i: u64, p: String, b: String) -> Result[tlog.witness.HttpResponse,
         tlog.witness.Error] {
         post_pair(mut w, kind, i, p, b, random)
@@ -459,8 +466,21 @@ fn test_origin(take job: Origin) waits {
     do_init_pair(mut seq, mut client, mut w, random)
     let mut lookup = result.unwrap(registry_auth.lookup(network, clock, tasks))
     let cfg = submit.Config(forges: list.new(), namespaces: namespaces())
-    let _ = main.serve(take site, mut seq, mut client, cfg, take lookup, c, clock, random, tasks,
-        4194304, scoped fn(k: checkpoint.LogKind, i: u64, p: String, b: String) -> Result[
+    let mut checks = 0u64
+    let worker: admit.CheckLibrary = scoped fn(request: compiler.CheckLibrary) -> Result[
+        compiler.CheckedLibrary, compiler.Refusal] waits {
+        checks += 1
+        match checks {
+            1 => Error(Limit(Cpu)),
+            2 => Error(Limit(Memory)),
+            3 => Error(Limit(Output)),
+            4 => Error(Limit(Wall)),
+            5 => Error(Internal("fixture worker crashed")),
+            _ => compiler.check_library(c, request),
+        }
+    }
+    let _ = main.serve(take site, mut seq, mut client, cfg, take lookup, worker, clock, random,
+        tasks, 4194304, scoped fn(k: checkpoint.LogKind, i: u64, p: String, b: String) -> Result[
         tlog.witness.HttpResponse, tlog.witness.Error] {
         post_pair(mut w, k, i, p, b, random)
     })
@@ -492,6 +512,22 @@ fn http_first_key(c: Compiler, tasks: Tasks, random: Random) -> Result[(), Strin
     let pool = result.unwrap(std.http_client.pool(network, bucket.clock, tasks, System,
         std.http_client.limits(1048576)))
     let client = std.http_client.handle(pool)
+    let cases: Inline[(u16, String), 5] =[
+        (413, "[\"limit.cpu\"]"),
+        (413, "[\"limit.memory\"]"),
+        (413, "[\"limit.output\"]"),
+        (503, "[\"unavailable\"]"),
+        (500, "[\"internal\"]"),
+    ]
+    let mut failed: List[String] = list.new()
+    for expected in cases {
+        let (code, body) = exchange(client, "POST", "/v1/submit", packet(FIRST_KEY_META, blob(
+            FIRST_C)))?
+        if code != expected.0 || body != string.as_bytes(expected.1) {
+            list.push(mut failed, cat3(expected.1, " got ", pending.decimal(int.widen(code))))
+        }
+    }
+    require(list.len(failed) == 0, std.string.join(failed, "; "))?
     // Empty raw blocks keep the content and signature fixed while making the
     // HTTP request exceed the inline-body threshold.
     let raw = blob(FIRST_C)

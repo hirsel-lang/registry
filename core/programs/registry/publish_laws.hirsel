@@ -30,8 +30,8 @@ fn namespaces() -> List[String] {
 }
 
 fn service_sequencer() -> commit.Sequencer {
-    commit.new(make_log_config(Release), make_log_config(Status), "https://pkg.example",
-        option.unwrap(std.hex.decode(string.as_bytes(LEGAL_PK))))
+    commit.new(policy.defaults(), make_log_config(Release), make_log_config(Status),
+        "https://pkg.example", option.unwrap(std.hex.decode(string.as_bytes(LEGAL_PK))))
 }
 
 fn leaf_content() -> Bytes {
@@ -191,7 +191,7 @@ fn blob(hex: String) -> List[Bytes] {
 fn run_submit(c: Compiler, mut seq: commit.Sequencer, mut client: std.object.Client,
     cfg: submit.Config, data: Bytes, mut lookup: registry_auth.Lookup, clock: Clock, random: Random,
     mut w: WitnessPair) -> Result[commit.Receipt, submit.Error] waits {
-    let s = submit.decode(data)?
+    let s = submit.decode(seq.profile, data)?
     submit.apply(scoped fn(request: compiler.CheckLibrary) -> Result[compiler.CheckedLibrary,
         compiler.Refusal] waits {
         compiler.check_library(c, request)
@@ -462,6 +462,10 @@ fn test_origin(take job: Origin) waits {
         take job
     let mut client = connect_client(endpoint, tasks, clock, 3370)
     let mut seq = service_sequencer()
+    let mut input = policy.empty()
+    input.upload = Some(policy.Upload(frame_bytes: Some(262144), total_bytes: Some(2097152)))
+    input.max_body = Some(3145728)
+    seq.profile = result.unwrap(policy.resolve(input))
     let mut w = new_witness_pair(1369353600)
     do_init_pair(mut seq, mut client, mut w, random)
     let mut lookup = result.unwrap(registry_auth.lookup(network, clock, tasks))

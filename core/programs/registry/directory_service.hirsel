@@ -13,9 +13,9 @@ pub type Ctx: send {
     requests: Sender[Call]
 }
 
-pub fn tool_answer(reader: store.Reader, snapshot: store.Snapshot, tables: directory.Tables,
-    name: String, arguments: String, frame: scoped fn(String) -> Result[Bytes, String] waits,
-    extract: mcp_hub.SourceExtractor) -> Result[String, mcp_hub.Error] waits {
+pub fn tool_answer(profile: policy.Bound, reader: store.Reader, snapshot: store.Snapshot,
+    tables: directory.Tables, name: String, arguments: String, frame: scoped fn(String) -> Result[
+    Bytes, String] waits, extract: mcp_hub.SourceExtractor) -> Result[String, mcp_hub.Error] waits {
     let query = result.map_err(directory_query.request(name, arguments), mcp_hub.request_error)?
     let Ok(Seen(seen)) = store.look(reader, snapshot, None, (store.copy_env(tables), store.copy_env(
         query)), directory_query.answer) else {
@@ -24,7 +24,7 @@ pub fn tool_answer(reader: store.Reader, snapshot: store.Snapshot, tables: direc
     let store.Seen(value: take value, ..) = take seen
     let data = result.map_err(take value, mcp_hub.request_error)?
     if let Source(q) = query {
-        return mcp_hub.source(q.root, q.path, frame, extract)
+        return mcp_hub.source(profile, q.root, q.path, frame, extract)
     }
     Ok(take data)
 }
@@ -39,12 +39,12 @@ fn page_answer(reader: store.Reader, snapshot: store.Snapshot, tables: directory
     take value
 }
 
-pub fn answer(reader: store.Reader, snapshot: store.Snapshot, tables: directory.Tables,
-    request: Request, frame: scoped fn(String) -> Result[Bytes, String] waits,
-    extract: mcp_hub.SourceExtractor) -> Answer waits {
+pub fn answer(profile: policy.Bound, reader: store.Reader, snapshot: store.Snapshot,
+    tables: directory.Tables, request: Request, frame: scoped fn(String) -> Result[Bytes,
+    String] waits, extract: mcp_hub.SourceExtractor) -> Answer waits {
     match request {
-        Tool(name, arguments) => Data(tool_answer(reader, snapshot, tables, name, arguments, frame,
-            extract)),
+        Tool(name, arguments) => Data(tool_answer(profile, reader, snapshot, tables, name,
+            arguments, frame, extract)),
         Page(wanted, site) => View(page_answer(reader, snapshot, tables, wanted, site)),
     }
 }

@@ -12,7 +12,7 @@ type Settings: codec {
     json_port: u16
 }
 
-fn trust(cfg: Settings) -> Result[directory_log.Trust, String] {
+fn trust(profile: policy.Bound, cfg: Settings) -> Result[directory_log.Trust, String] {
     let Ok(uri) = std.uri.parse(cfg.origin) else {
         return Error("invalid registry origin")
     }
@@ -44,8 +44,8 @@ fn trust(cfg: Settings) -> Result[directory_log.Trust, String] {
         }
         list.push(mut witnesses, take key)
     }
-    Ok(directory_log.Trust(origin: string.from(host), release_key: take release,
-        status_key: take status, witnesses: take witnesses))
+    Ok(directory_log.Trust(witness_fresh_s: policy.witness_fresh_s(profile), origin: string.from(
+        host), release_key: take release, status_key: take status, witnesses: take witnesses))
 }
 
 fn fetch(cl: std.http_client.Client, origin: String, key: String, limit: u64, clock: Clock) ->
@@ -80,15 +80,15 @@ fn fetch(cl: std.http_client.Client, origin: String, key: String, limit: u64, cl
     }
 }
 
-pub fn frame(cl: std.http_client.Client, origin: String, root: String, clock: Clock) -> Result[
-    Bytes, String] waits {
+pub fn frame(profile: policy.Bound, cl: std.http_client.Client, origin: String, root: String,
+    clock: Clock) -> Result[Bytes, String] waits {
     let mut key = string.from("c/")
     string.push(mut key, root)
     string.push(mut key, ".zst")
-    fetch(cl, origin, key, pending.MAX_COMPRESSED_FRAME, clock)
+    fetch(cl, origin, key, policy.upload_frame_bytes(profile), clock)
 }
 
-pub fn public_origin(config: Dir) -> Result[String, String] waits {
+pub fn public_origin(profile: policy.Bound, config: Dir) -> Result[String, String] waits {
     let Ok(raw) = std.file.read_string_bounded(config, "discovery.json", 65536) else {
         return Error("cannot read discovery.json")
     }
@@ -96,7 +96,7 @@ pub fn public_origin(config: Dir) -> Result[String, String] waits {
     let Ok(cfg) = std.json.from_string(format, raw, 65536) else {
         return Error("invalid discovery.json")
     }
-    let _ = trust(cfg)?
+    let _ = trust(profile, cfg)?
     Ok(clone(cfg.origin))
 }
 
@@ -153,8 +153,11 @@ fn serve_json(take job: ListenerJob) -> Result[(), std.http.ServeError] waits {
     directory_http.serve(take site, ctx.requests, clock, tasks, web, None)
 }
 
-pub fn main(c: Compiler, n: Net, clock: Clock, tasks: Tasks, random: Random, config: Dir,
-    projection: Dir, err: Stderr) -> Result[(), Exit] waits {
+pub fn main(argv: Args, c: Compiler, n: Net, clock: Clock, tasks: Tasks, random: Random,
+    config: Dir, projection: Dir, err: Stderr) -> Result[(), Exit] waits {
+    let values = policy.arguments(argv, 0) ?=> |reason| policy.report(err, reason)
+    let profile = policy.read(config, c, values) ?=> |reason| policy.report(err, reason)
+    policy.fund_source(profile) ?=> |reason| policy.report(err, reason)
     let down = Exit(status: 1)
     let invalid = Exit(status: 2)
     let Ok(raw) = std.file.read_string_bounded(config, "discovery.json", 65536) else {
@@ -164,7 +167,7 @@ pub fn main(c: Compiler, n: Net, clock: Clock, tasks: Tasks, random: Random, con
     let Ok(cfg) = std.json.from_string(format, raw, 65536) else {
         return Error(invalid)
     }
-    let Ok(pins) = trust(cfg) else {
+    let Ok(pins) = trust(profile, cfg) else {
         return Error(invalid)
     }
     if cfg.mode == "preview" {
@@ -176,7 +179,7 @@ pub fn main(c: Compiler, n: Net, clock: Clock, tasks: Tasks, random: Random, con
     let site = directory_web.Site(origin: clone(cfg.origin), mode: clone(cfg.mode),
         release_key: clone(cfg.release_key), status_key: clone(cfg.status_key), legal_key: clone(
         cfg.legal_key), witness_keys: clone(cfg.witness_keys))
-    let mut limits = std.http_client.limits(pending.MAX_COMPRESSED_FRAME)
+    let mut limits = std.http_client.limits(policy.upload_frame_bytes(profile))
     limits.redirects = Return
     limits.decode = false
     let Ok(pool) = std.http_client.pool(n, clock, tasks, System, limits) else {
@@ -231,9 +234,9 @@ pub fn main(c: Compiler, n: Net, clock: Clock, tasks: Tasks, random: Random, con
             Ok(msg) => {
                 let directory_service.Call(request: take request, reply: take reply) = take msg
                 let value = if ready {
-                    directory_service.answer(reader, store.snapshot(db), tables, request, scoped fn(
-                        root: String) -> Result[Bytes, String] waits {
-                        frame(std.http_client.handle(pool), cfg.origin, root, clock)
+                    directory_service.answer(profile, reader, store.snapshot(db), tables, request,
+                        scoped fn(root: String) -> Result[Bytes, String] waits {
+                        frame(profile, std.http_client.handle(pool), cfg.origin, root, clock)
                     }, scoped fn(content: Bytes, path: String, limit: u64) -> Result[String,
                         mcp_hub.Error] waits {
                         compiler_source(c, content, path, limit)

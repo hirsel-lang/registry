@@ -179,7 +179,7 @@ fn witness_laws(log: tlog.Log, random: Random) -> Result[(), String] waits {
         return Error("right-edge consistency proof")
     }
     let mut s = WitnessState(size: 255, accepted: false, calls: 0)
-    let first = result.unwrap(witness.submit(log, head, witness_key, 0, scoped fn() -> u64 {
+    let first = result.unwrap(witness.submit(log, head, witness_key, 0, 86400, scoped fn() -> u64 {
         1730000000
     }, scoped fn(path: String, body: String) -> Result[witness.HttpResponse, witness.Error] {
         simulated_witness(mut s, path, body)
@@ -187,7 +187,8 @@ fn witness_laws(log: tlog.Log, random: Random) -> Result[(), String] waits {
     if s.calls != 2 || note.timestamp(first) != 1730000000 {
         return Error("retry with disclosed old size and exact ordered proof")
     }
-    let renewed = result.unwrap(witness.submit(log, head, witness_key, 256, scoped fn() -> u64 {
+    let renewed = result.unwrap(witness.submit(log, head, witness_key, 256, 86400, scoped fn() ->
+        u64 {
         1730000001
     }, scoped fn(path: String, body: String) -> Result[witness.HttpResponse, witness.Error] {
         simulated_witness(mut s, path, body)
@@ -205,7 +206,15 @@ fn witness_laws(log: tlog.Log, random: Random) -> Result[(), String] waits {
     if note.envelope(parsed) != expected {
         return Error("signed note with additional signature")
     }
-    let attached = result.unwrap(note.attached_cosignature(parsed, witness_key, 1730086401))
+    let attached = result.unwrap(note.attached_cosignature(parsed, witness_key, 1730086401, 86400))
+    if let Error(StaleCosignature) = note.attached_cosignature(parsed, witness_key, 1730086401,
+        86399) {} else {
+        return Error("accepted a signature one second beyond the chosen age")
+    }
+    if let Error(StaleCosignature) = note.attached_cosignature(parsed, witness_key, 1730000000,
+        86400) {} else {
+        return Error("accepted a future signature")
+    }
     if note.timestamp(attached) != 1730000001 {
         return Error("24-hour freshness boundary")
     }
@@ -222,14 +231,15 @@ fn witness_laws(log: tlog.Log, random: Random) -> Result[(), String] waits {
         "pkg.example/log\n257\nHGbmj9Cdw1R/RmrL2iddjVLP6yukeKHr6xwQdlMfwt8=\n\n— pkg.example/log ssZe070hXOBFD4F3UM7YM1mSaOU2+exvyVI/G1BjN6zU5hegpCINEv+/NTZiCTC6QQukLvdQXSheiVLep7kRClpc9ww=\n") {
         return Error("log signature failed to bind the root")
     }
-    if let Ok(_) = note.verify_cosignatures(fork, witness_key, 1730000001, WITNESS_HEARTBEAT) {
+    if let Ok(_) = note.verify_cosignatures(fork, witness_key, 1730000001, 86400,
+        WITNESS_HEARTBEAT) {
         return Error("cosignature replay on split view")
     }
-    if let Ok(_) = note.verify_cosignatures(head, witness_key, 1730086401, WITNESS_FIRST) {
+    if let Ok(_) = note.verify_cosignatures(head, witness_key, 1730086401, 86400, WITNESS_FIRST) {
         return Error("expired cosignature")
     }
-    if let Error(WitnessAhead(258)) = witness.submit(log, head, witness_key, 257, scoped fn() ->
-        u64 {
+    if let Error(WitnessAhead(258)) = witness.submit(log, head, witness_key, 257, 86400,
+        scoped fn() -> u64 {
         1730000001
     }, scoped fn(_path: String, _body: String) -> Result[witness.HttpResponse, witness.Error] {
         Ok(witness.HttpResponse(status: 409, content_type: "text/x.tlog.size", body: clone(

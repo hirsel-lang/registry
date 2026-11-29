@@ -3,12 +3,6 @@
 // Zstd verification, and C2SP entry bundle decoding.
 pub const MAX_ENTRY_BYTES: u64 = 65535
 
-pub const MAX_COMPRESSED_FRAME: u64 = 68157440
-
-pub const MAX_EXPANDED_FRAME: u64 = 67108864
-
-pub const MAX_ZSTD_WINDOW: u64 = 8388608
-
 pub type PendingError: key + send = Malformed | NonCanonical | EmptyBatch | EntryTooLong
     | InvalidHash | InvalidBase64 | FrameInvalid | FrameTooLarge | RootMismatch | DeletionMarker
 
@@ -209,9 +203,9 @@ pub fn initial_frame_capacity(declared: u64) -> u64 {
 }
 
 /// Validates one Zstd frame against registry §2 limits (single frame, declared size,
-/// 8 MiB window, no dictionary, checksum if present) and checks expanded Root::of(C) == expected_root.
-pub fn verify_zstd_frame(compressed: Bytes, expected_root: String, max_compressed: u64,
-    max_expanded: u64) -> Result[u64, PendingError] {
+/// bounded window, no dictionary, checksum if present) and checks expanded Root::of(C) == expected_root.
+pub fn verified_content(profile: policy.Bound, compressed: Bytes, expected_root: String,
+    max_compressed: u64, max_expanded: u64) -> Result[Bytes, PendingError] {
     if !lower_hex(expected_root, 64) {
         return Error(InvalidHash)
     }
@@ -226,7 +220,7 @@ pub fn verify_zstd_frame(compressed: Bytes, expected_root: String, max_compresse
     if declared > max_expanded {
         return Error(FrameTooLarge)
     }
-    let mut dec = std.zstd.decoder_bounded(MAX_ZSTD_WINDOW, declared)
+    let mut dec = std.zstd.decoder_bounded(policy.zstd_window_bytes(profile), declared)
     let mut out: Bytes = list.with_capacity(initial_frame_capacity(declared))
     let mut at: u64 = 0
     let mut ended = false
@@ -259,7 +253,7 @@ pub fn verify_zstd_frame(compressed: Bytes, expected_root: String, max_compresse
     if library_root(out) != expected_root {
         return Error(RootMismatch)
     }
-    Ok(declared)
+    Ok(take out)
 }
 
 /// Encodes ["hirsel-pending-v1",checkpoint_origin,N,parent_tree_hash,[base64(E),...]].

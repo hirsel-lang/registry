@@ -13,24 +13,20 @@ pub fn message(take e: Error) -> String {
     }
 }
 
-pub const MAX_SOURCE: u64 = 1048576
-
-pub fn source(root: String, path: String, frame: scoped fn(String) -> Result[Bytes, String] waits,
-    extract: SourceExtractor) -> Result[String, Error] waits {
+pub fn source(profile: policy.Bound, root: String, path: String, frame: scoped fn(String) -> Result[
+    Bytes, String] waits, extract: SourceExtractor) -> Result[String, Error] waits {
+    policy.fund_source(profile) ?=> |e| Request(take e)
     if !pending.lower_hex(root, 64) || string.byte_len(path) == 0 || string.byte_len(path) > 4096 ||
         !std.path.is_valid(path) || std.string.find(path, 0, "\\") != None {
         return Error(Request("invalid source root or path"))
     }
     let data = result.map_err(frame(root), request_error)?
-    let Ok(size) = pending.verify_zstd_frame(data, root, pending.MAX_COMPRESSED_FRAME,
-        pending.MAX_EXPANDED_FRAME) else {
+    let Ok(content) = pending.verified_content(profile, data, root, policy.upload_frame_bytes(
+        profile), policy.check_raw_bytes(profile)) else {
         return Error(Request("invalid package frame"))
     }
-    let Ok(content) = std.zstd.decode(data, size, pending.MAX_ZSTD_WINDOW) else {
-        return Error(Request("invalid package frame"))
-    }
-    let file = extract(content, path, MAX_SOURCE)?
-    if string.byte_len(file) > MAX_SOURCE {
+    let file = extract(content, path, policy.mcp_source_bytes(profile))?
+    if string.byte_len(file) > policy.mcp_source_bytes(profile) {
         return Error(Request("source file exceeds the byte limit"))
     }
     let mut fields: mcp.rpc.Fields = map.new()
@@ -123,11 +119,11 @@ pub fn serve(take listener: Listener, requests: Sender[directory_service.Call], 
     let (take registry, _sessions) = result.unwrap(mcp.sessions.start(tasks, clock, random, 128,
         3600000))
     let state = mcp.server.Server(identity: mcp.rpc.Identity(name: "hirsel-registry", version: "1"),
-        origins: clone(origins), tools: Fixed(catalog()), resources: list.new(), event_max: 8388608,
-        producer_bytes: 33554432, producer_steps: 100000000)
+        origins: clone(origins), tools: Fixed(catalog()), resources: list.new(),
+        event_max: policy.MCP_EVENT_BYTES, producer_bytes: 33554432, producer_steps: 100000000)
     let mut routes: std.router.Builder[mcp.server.Endpoint[directory_service.Ctx]] =
         std.router.builder()
-    result.unwrap(mcp.server.mount(mut routes, "/mcp", 65536, 67108864))
+    result.unwrap(mcp.server.mount(mut routes, "/mcp", policy.MCP_REQUEST_BYTES, 67108864))
     let mut config = std.http.defaults()
     config.streams_max = 4
     config.heartbeat_ms = 1000

@@ -100,10 +100,14 @@ def main():
     private_dir(Path("/data/projection"), DISCOVERY)
     signer("log", "REGISTRY_LOG_DER")
     signer("status", "REGISTRY_STATUS_DER")
+    compiler = [WORKER]
+    settings = Path("/etc/hirsel/registry/settings.hcfg")
+    if settings.exists():
+        compiler.append(f"--hirsel-compiler-settings={settings}")
     services = {
-        "writer": launch("writer", WRITER, ["/opt/registry/writer", WORKER],
+        "writer": launch("writer", WRITER, ["/opt/registry/writer", *compiler],
                          {k: os.environ[k] for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")}),
-        "discovery": launch("discovery", DISCOVERY, ["/opt/registry/discovery", WORKER]),
+        "discovery": launch("discovery", DISCOVERY, ["/opt/registry/discovery", *compiler]),
         "nginx": subprocess.Popen(["/usr/sbin/nginx", "-g", "daemon off;"], env=BASE_ENV),
     }
     def stop(*_):

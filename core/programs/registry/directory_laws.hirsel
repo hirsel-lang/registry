@@ -17,10 +17,10 @@ fn discovery_public_preview(parent: Dir) -> Result[(), String] waits {
     let suffix = ",\"witness_keys\":[],\"allowed_origins\":[],\"mcp_port\":8080,\"json_port\":8081}"
     result.unwrap(std.file.write(config, "discovery.json", string.as_bytes(cat3(prefix,
         "\"preview\"", suffix))))
-    let preview = discovery.public_origin(config)
+    let preview = discovery.public_origin(policy.defaults(), config)
     result.unwrap(std.file.replace(config, "discovery.json", string.as_bytes(cat3(prefix,
         "\"witnessed\"", suffix))))
-    let witnessed = discovery.public_origin(config)
+    let witnessed = discovery.public_origin(policy.defaults(), config)
     result.unwrap(std.dir.remove_all(parent, name))
     require(preview? == origin, "preview must keep the public origin")?
     match witnessed {
@@ -143,13 +143,13 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
     require(before == sample_answers(rebuilt, rebound, roots)?,
         "cold bucket replay changed query bytes")?
     let (_, frame) = result.unwrap(checkpoint.fetch_object(mut c, cat3("c/", roots.old, ".zst"),
-        65536, pending.MAX_COMPRESSED_FRAME, DEADLINE))
+        65536, policy.upload_frame_bytes(policy.defaults()), DEADLINE))
     let _ = take c
     let _ = finish_bucket(take bucket)
     let queries = sample_queries(roots)
     for i in 0u64 .. list.len(queries) {
         let value = discovery_cli.query(queries[i].0, queries[i].1, cold, parent, source_compiler,
-            n, clock, tasks)?
+            n, clock, tasks, list.new())?
         require(value == before[i], "local --json twin disagrees with live snapshot")?
     }
     let gone = cat3("{\"path\":\"leaf.hirsel\",\"root\":", pending.quoted(roots.reader), "}")
@@ -215,8 +215,8 @@ fn directory_search_latency(parent: Dir, clock: Clock, random: Random, tasks: Ta
             ",\"scope\":\"acme.dev\",\"limit\":8}"
         })
         let start = host.mono_ns(clock)
-        let data = result.map_err(directory_service.tool_answer(reader, snapshot, tables, "search",
-            arguments, scoped fn(_r: String) -> Result[Bytes, String] {
+        let data = result.map_err(directory_service.tool_answer(policy.defaults(), reader, snapshot,
+            tables, "search", arguments, scoped fn(_r: String) -> Result[Bytes, String] {
             Error("unexpected frame read")
         }, fixture_extract), mcp_hub.message)?
         let elapsed = host.mono_ns(clock) - start
@@ -248,8 +248,8 @@ fn checked_signature_wildcard() -> Result[(), String] {
 fn source_checks_frame_before_extraction() -> Result[(), String] waits {
     let root = pending.library_root(fixture_content())
     for path in["../leaf.hirsel", "/leaf.hirsel", "lib//leaf.hirsel", "lib\\leaf.hirsel"] {
-        if let Error(Request(msg)) = mcp_hub.source(root, path, scoped fn(_root: String) -> Result[
-            Bytes, String] {
+        if let Error(Request(msg)) = mcp_hub.source(policy.defaults(), root, path, scoped fn(
+            _root: String) -> Result[Bytes, String] {
             fail("invalid path fetched a frame")
         }, fixture_extract) {
             require(msg == "invalid source root or path", "wrong path refusal")?
@@ -258,8 +258,24 @@ fn source_checks_frame_before_extraction() -> Result[(), String] waits {
         }
     }
     let wrong = std.zstd.encode(b"other package", 1)
-    let answer = mcp_hub.source(root, "leaf.hirsel", scoped fn(_root: String) -> Result[Bytes,
-        String] {
+    let mut input = policy.empty()
+    input.mcp_source_bytes = Some(8388608)
+    let unfunded = policy.resolve(input)?
+    let mut fetched = false
+    if let Error(Request(reason)) = mcp_hub.source(unfunded, root, "leaf.hirsel", scoped fn(
+        _root: String) -> Result[Bytes, String] {
+        fetched = true
+        Ok(list.new())
+    }, scoped fn(_content: Bytes, _path: String, _limit: u64) -> Result[String, mcp_hub.Error] {
+        Error(Internal)
+    }) {
+        require(!fetched && std.string.find(reason, 0, "host.registry.mcp_source_bytes") != None,
+            "source funding must refuse before reading the frame")?
+    } else {
+        return Error("accepted an unfunded source response")
+    }
+    let answer = mcp_hub.source(policy.defaults(), root, "leaf.hirsel", scoped fn(_root: String) ->
+        Result[Bytes, String] {
         Ok(clone(wrong))
     }, fn(_data: Bytes, _path: String, _cap: u64) -> Result[String, mcp_hub.Error] {
         fail("unverified C reached extractor")

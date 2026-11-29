@@ -8,21 +8,20 @@ pub type Child: send {
 
 pub type Error = Invalid | TooLarge | NotReady | Worker(compiler.Refusal)
 
-fn expand(frame: commit.FrameInput, mut total: u64, mut compressed: u64) -> Result[Bytes, Error] {
-    if list.len(frame.compressed) > 536870912 - compressed {
+fn expand(profile: policy.Bound, frame: commit.FrameInput, mut total: u64, mut compressed: u64) ->
+    Result[Bytes, Error] {
+    if list.len(frame.compressed) > policy.upload_total_bytes(profile) - compressed {
         return Error(TooLarge)
     }
     compressed += list.len(frame.compressed)
-    let length = match pending.verify_zstd_frame(frame.compressed, frame.root,
-        pending.MAX_COMPRESSED_FRAME, order.min(pending.MAX_EXPANDED_FRAME, 536870912 - total)) {
-        Ok(n) => n,
+    let content = match pending.verified_content(profile, frame.compressed, frame.root,
+        policy.upload_frame_bytes(profile), order.min(policy.check_raw_bytes(profile),
+        policy.check_total_bytes(profile) - total)) {
+        Ok(take data) => take data,
         Error(FrameTooLarge) => return Error(TooLarge),
         Error(_) => return Error(Invalid),
     }
-    total += length
-    let Ok(content) = std.zstd.decode(frame.compressed, length, pending.MAX_ZSTD_WINDOW) else {
-        return Error(Invalid)
-    }
+    total += list.len(content)
     Ok(take content)
 }
 
@@ -78,7 +77,8 @@ pub fn check(worker: CheckLibrary, mut seq: commit.Sequencer, mut client: std.ob
     if list.len(frames) == 0 || frames[0u64].root != publication.root {
         return Error(Invalid)
     }
-    if list.len(frames) > 4096 || list.len(hints) >= 4096 {
+    if list.len(frames) > policy.check_packages(seq.profile) || list.len(hints) >=
+        policy.check_packages(seq.profile) {
         return Error(TooLarge)
     }
     let Ok(Some(current)) = commit.sync_release(mut seq, mut client, deadline) else {
@@ -89,7 +89,7 @@ pub fn check(worker: CheckLibrary, mut seq: commit.Sequencer, mut client: std.ob
     }
     let mut total = 0u64
     let mut compressed = 0u64
-    let content = expand(frames[0u64], mut total, mut compressed)?
+    let content = expand(seq.profile, frames[0u64], mut total, mut compressed)?
     let mut closure: List[compiler.LibraryEntry] = list.new()
     let mut history: List[compiler.HistoryRow] = list.new()
     let mut supplied: Map[String, bool] = map.new()
@@ -98,8 +98,8 @@ pub fn check(worker: CheckLibrary, mut seq: commit.Sequencer, mut client: std.ob
         if frame.root == publication.root || (i > 1 && frames[i - 1].root >= frame.root) {
             return Error(Invalid)
         }
-        list.push(mut closure, compiler.LibraryEntry(root: clone(frame.root), content: expand(frame,
-            mut total, mut compressed)?))
+        list.push(mut closure, compiler.LibraryEntry(root: clone(frame.root), content: expand(
+            seq.profile, frame, mut total, mut compressed)?))
         map.insert(mut supplied, clone(frame.root), true)
     }
     for i in 0u64 .. list.len(hints) {
@@ -110,7 +110,7 @@ pub fn check(worker: CheckLibrary, mut seq: commit.Sequencer, mut client: std.ob
         list.push(mut history, logged_child(seq.logs[commit.log_index(Release)].log,
             seq.registry_origin, namespaces, hint)?)
         if !map.contains(supplied, hint.root) {
-            if list.len(closure) >= 4095 {
+            if list.len(closure) >= policy.check_packages(seq.profile) - 1 {
                 return Error(TooLarge)
             }
             let mut path = string.from("/c/")
@@ -126,7 +126,7 @@ pub fn check(worker: CheckLibrary, mut seq: commit.Sequencer, mut client: std.ob
             let static.StaticResponse(body: take body, ..) = take reply
             let frame = commit.FrameInput(root: clone(hint.root), compressed: take body)
             list.push(mut closure, compiler.LibraryEntry(root: clone(hint.root), content: expand(
-                frame, mut total, mut compressed)?))
+                seq.profile, frame, mut total, mut compressed)?))
         }
     }
     let request = compiler.CheckLibrary(root: clone(publication.root), content: take content,

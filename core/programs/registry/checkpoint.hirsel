@@ -8,6 +8,7 @@ pub type WitnessConfig: send {
 }
 
 pub type LogConfig: send {
+    witness_fresh_s: u64,
     kind: LogKind,
     origin: String,
     log_key: tlog.note.VerifierKey,
@@ -251,7 +252,7 @@ pub fn valid_config(cfg: LogConfig) -> bool {
 }
 
 /// Verifies log signature and witness quorum. If `now_opt` is Some(now), enforces
-/// [now - 86400, now]; if None, verifies cryptographic validity at each cosignature's
+/// the configured freshness interval; if None, verifies cryptographic validity at each cosignature's
 /// own timestamp (for historical heads and pre-heartbeat checkpoints).
 pub fn verify_envelope(cfg: LogConfig, wire: String, now_opt: Option[u64]) -> Result[
     tlog.note.SignedHead, CheckpointError] {
@@ -264,7 +265,7 @@ pub fn verify_envelope(cfg: LogConfig, wire: String, now_opt: Option[u64]) -> Re
     }
     for w in cfg.witnesses {
         let cosig = match now_opt {
-            Some(now) => tlog.note.attached_cosignature(head, w.key, now),
+            Some(now) => tlog.note.attached_cosignature(head, w.key, now, cfg.witness_fresh_s),
             None => tlog.note.historical_cosignature(head, w.key),
         }
         if let Error(_) = cosig {
@@ -331,9 +332,9 @@ pub fn witness_candidate(cfg: LogConfig, log: tlog.Log, size: u64, root: tlog.Ha
         let mut cosig_opt: Option[tlog.note.Cosignature] = None
         while attempt < 3 {
             let known = known_sizes[i]
-            match tlog.witness.submit(log, signed, cfg.witnesses[i].key, known, now_seconds,
-                scoped fn(path: String, body: String) -> Result[tlog.witness.HttpResponse,
-                tlog.witness.Error] waits {
+            match tlog.witness.submit(log, signed, cfg.witnesses[i].key, known, cfg.witness_fresh_s,
+                now_seconds, scoped fn(path: String, body: String) -> Result[
+                tlog.witness.HttpResponse, tlog.witness.Error] waits {
                 post_witness(i, path, body)
             }) {
                 Ok(take cosig) => {
@@ -364,10 +365,10 @@ pub fn witness_candidate(cfg: LogConfig, log: tlog.Log, size: u64, root: tlog.Ha
     Ok(take envelope)
 }
 
-/// Checks whether an already-witnessed checkpoint still satisfies 24-hour witness freshness at `now`.
+/// Checks whether an already-witnessed checkpoint still satisfies witness freshness at `now`.
 pub fn cosignatures_fresh(cfg: LogConfig, head: tlog.note.SignedHead, now: u64) -> bool {
     for w in cfg.witnesses {
-        if let Error(_) = tlog.note.attached_cosignature(head, w.key, now) {
+        if let Error(_) = tlog.note.attached_cosignature(head, w.key, now, cfg.witness_fresh_s) {
             return false
         }
     }

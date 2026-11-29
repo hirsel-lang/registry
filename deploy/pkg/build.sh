@@ -19,7 +19,7 @@ build() {
     shift 2
     "$driver" build core/programs/registry --libraries core --runtime "$runtime" --cc cc \
         --entry "hirsel.ai/registry@1/$entry" --set build.root_limit=4294967296 --grant Compiler \
-        --grant Clock --grant Random --grant Tasks --dir /etc/hirsel/registry \
+        --grant Args --grant Stderr --grant Clock --grant Random --grant Tasks --dir /etc/hirsel/registry \
         --output "$out/$name" "$@"
 }
 build writer main/static_main \
@@ -27,6 +27,6 @@ build writer main/static_main \
     --grant 'Env=AWS_ACCESS_KEY_ID' --grant 'Secret:bucket_secret=env:AWS_SECRET_ACCESS_KEY kdf' \
     --grant 'Secret:release_signer=file:/run/registry-keys/log sign(ed25519)' \
     --grant 'Secret:status_signer=file:/run/registry-keys/status sign(ed25519)'
-build discovery discovery/main --dir /data/projection --grant Stderr \
+build discovery discovery/main --dir /data/projection \
     --grant 'Net=Listen 127.0.0.1/32 8112-8113;Connect 0.0.0.0/0 443-443 public;Connect ::/0 443-443 public;Resolve pkg.hirsel.ai;Tls pkg.hirsel.ai 443-443 System'
 cp -r deploy/pkg/.dockerignore deploy/pkg/assets deploy/pkg/config deploy/pkg/Dockerfile deploy/pkg/fly.toml deploy/pkg/nginx.conf deploy/pkg/start.py "$out/"

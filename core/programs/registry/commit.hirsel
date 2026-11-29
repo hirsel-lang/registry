@@ -78,6 +78,7 @@ pub fn log_index(kind: checkpoint.LogKind) -> u64 {
 }
 
 pub type Sequencer: send {
+    profile: policy.Bound,
     logs: List[LogState],
     registry_origin: String,
     legal_key: Bytes,
@@ -89,16 +90,18 @@ pub type Sequencer: send {
     status_by_intent: Map[String, (u64, u64, String)],
 }
 
-pub fn new(take release_cfg: checkpoint.LogConfig, take status_cfg: checkpoint.LogConfig,
-    take registry_origin: String, take legal_key: Bytes) -> Sequencer {
+pub fn new(profile: policy.Bound, take release_cfg: checkpoint.LogConfig,
+    take status_cfg: checkpoint.LogConfig, take registry_origin: String, take legal_key: Bytes) ->
+    Sequencer {
     let mut logs: List[LogState] = list.with_capacity(2)
     list.push(mut logs, LogState(cfg: take release_cfg, log: tlog.empty(),
         witness_sizes: list.new()))
     list.push(mut logs, LogState(cfg: take status_cfg, log: tlog.empty(),
         witness_sizes: list.new()))
-    Sequencer(logs: take logs, registry_origin: take registry_origin, legal_key: take legal_key,
-        scopes: map.new(), labels: map.new(), releases_by_root: map.new(),
-        release_by_intent: map.new(), statuses: map.new(), status_by_intent: map.new())
+    Sequencer(profile, logs: take logs, registry_origin: take registry_origin,
+        legal_key: take legal_key, scopes: map.new(), labels: map.new(),
+        releases_by_root: map.new(), release_by_intent: map.new(), statuses: map.new(),
+        status_by_intent: map.new())
 }
 
 pub fn scope_state(seq: Sequencer, scope: String) -> Option[pending.ScopeRecord] {
@@ -573,8 +576,8 @@ pub fn commit_publish_with_hook(mut seq: Sequencer, mut client: std.object.Clien
     let mut has_head = false
     for f in req.frames {
         has_head = has_head || f.root == req.root
-        if let Error(_) = pending.verify_zstd_frame(f.compressed, f.root,
-            pending.MAX_COMPRESSED_FRAME, pending.MAX_EXPANDED_FRAME) {
+        if let Error(_) = pending.verified_content(seq.profile, f.compressed, f.root,
+            policy.upload_frame_bytes(seq.profile), policy.check_raw_bytes(seq.profile)) {
             return Error(InvalidInput)
         }
     }
@@ -680,14 +683,14 @@ pub fn commit_publish_with_hook(mut seq: Sequencer, mut client: std.object.Clien
         }
         let fkey = frame_bucket_key(f.root)
         match checkpoint.put_no_clobber_readback(mut client, fkey, f.compressed,
-            pending.MAX_COMPRESSED_FRAME, deadline_ns) {
+            policy.upload_frame_bytes(seq.profile), deadline_ns) {
             Ok(CreatedNew) => (),
             Ok(ExistedBytes(existing)) => {
                 if list.len(existing) == 0 {
                     return Error(TakenDown)
                 }
-                if let Error(_) = pending.verify_zstd_frame(existing, f.root,
-                    pending.MAX_COMPRESSED_FRAME, pending.MAX_EXPANDED_FRAME) {
+                if let Error(_) = pending.verified_content(seq.profile, existing, f.root,
+                    policy.upload_frame_bytes(seq.profile), policy.check_raw_bytes(seq.profile)) {
                     return Error(IntegrityFailure)
                 }
             },

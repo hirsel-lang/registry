@@ -1,7 +1,9 @@
 // discovery_cli/main --json TOOL ARGUMENTS. The Directory is opened read-only.
 // Only source needs to fetch a public object.
 pub fn query(name: String, arguments: String, projection: Dir, config: Dir, c: Compiler, n: Net,
-    clock: Clock, tasks: Tasks) -> Result[String, String] waits {
+    clock: Clock, tasks: Tasks, values: List[String]) -> Result[String, String] waits {
+    let profile = policy.read(config, c, values)?
+    policy.fund_source(profile)?
     let options = store.writer_opening(Directory, 2147483648u64, store.default_settings())
     let Ok(captured) = store.open_read_only(projection, clock, options) else {
         return Error("cannot open discovery Directory")
@@ -16,15 +18,16 @@ pub fn query(name: String, arguments: String, projection: Dir, config: Dir, c: C
     if let Ok(Some(true)) = store.get(reader, snapshot, tables.ready, 0) {} else {
         return Error("incomplete discovery replay")
     }
-    result.map_err(directory_service.tool_answer(reader, snapshot, tables, name, arguments,
+    result.map_err(directory_service.tool_answer(profile, reader, snapshot, tables, name, arguments,
         scoped fn(root: String) -> Result[Bytes, String] waits {
-        let mut limits = std.http_client.limits(pending.MAX_COMPRESSED_FRAME)
+        let mut limits = std.http_client.limits(policy.upload_frame_bytes(profile))
         limits.redirects = Return
         limits.decode = false
         let Ok(pool) = std.http_client.pool(n, clock, tasks, System, limits) else {
             return Error("source fetch unavailable")
         }
-        discovery.frame(std.http_client.handle(pool), discovery.public_origin(config)?, root, clock)
+        discovery.frame(profile, std.http_client.handle(pool), discovery.public_origin(profile,
+            config)?, root, clock)
     }, scoped fn(content: Bytes, path: String, limit: u64) -> Result[String, mcp_hub.Error] waits {
         discovery.compiler_source(c, content, path, limit)
     }), mcp_hub.message)
@@ -32,13 +35,14 @@ pub fn query(name: String, arguments: String, projection: Dir, config: Dir, c: C
 
 pub fn main(argv: Args, projection: Dir, config: Dir, c: Compiler, n: Net, clock: Clock,
     tasks: Tasks, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
-    if args.len(argv) != 3 || args.get(argv, 0) != Some("--json") {
+    if args.len(argv) < 3 || args.get(argv, 0) != Some("--json") {
         let _ = stderr.write(err, "usage: --json TOOL ARGUMENTS\n")
         return Error(Exit(status: 2))
     }
     let name = option.unwrap(args.get(argv, 1))
     let arguments = option.unwrap(args.get(argv, 2))
-    match query(name, arguments, projection, config, c, n, clock, tasks) {
+    let values = policy.arguments(argv, 3) ?=> |reason| policy.report(err, reason)
+    match query(name, arguments, projection, config, c, n, clock, tasks, values) {
         Ok(text) => {
             let mut line = take text
             string.push(mut line, "\n")

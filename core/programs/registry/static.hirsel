@@ -13,9 +13,12 @@ pub const CT_EVIDENCE: String = "application/octet-stream"
 
 pub const CT_JSON: String = "application/json"
 
-pub const CC_IMMUTABLE: String = "public, max-age=31536000, immutable"
-
-pub const CC_CHECKPOINT: String = "public, max-age=5, must-revalidate"
+fn cache_control(seconds: u64, suffix: String) -> String {
+    let mut text = string.from("public, max-age=")
+    string.push_u64(mut text, seconds)
+    string.push(mut text, suffix)
+    take text
+}
 
 pub const CC_NO_STORE: String = "no-store"
 
@@ -245,48 +248,58 @@ fn storage_error_status(e: std.object.Error) -> StaticResponse {
 /// Serves one static origin GET against the bucket and committed status log.
 pub fn serve_get(mut seq: commit.Sequencer, mut client: std.object.Client, path: String,
     deadline_ns: u64) -> StaticResponse waits {
+    serve_get_bounded(mut seq, mut client, path, deadline_ns, 18446744073709551615u64)
+}
+
+pub fn serve_get_bounded(mut seq: commit.Sequencer, mut client: std.object.Client, path: String,
+    deadline_ns: u64, response_bytes: u64) -> StaticResponse waits {
     match parse_path(path) {
         PrivateDenied => empty_status(403),
         NotFound => empty_status(404),
         Checkpoint(kind) => {
             let key = checkpoint.checkpoint_key(kind)
-            match checkpoint.fetch_object(mut client, key, 4096, tlog.note.MAX_NOTE_BYTES,
-                deadline_ns) {
+            match checkpoint.fetch_object(mut client, key, 4096, order.min(tlog.note.MAX_NOTE_BYTES,
+                response_bytes), deadline_ns) {
                 Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(
-                    CT_CHECKPOINT), cache_control: string.from(CC_CHECKPOINT), etag: etag_option(
-                    meta.etag), body: take body),
+                    CT_CHECKPOINT), cache_control: cache_control(policy.checkpoint_cache_s(
+                    seq.profile), ", must-revalidate"), etag: etag_option(meta.etag),
+                    body: take body),
                 Error(e) => storage_error_status(e),
             }
         },
         HistoricalHead(kind, size) => {
             let key = checkpoint.head_key(kind, size)
-            match checkpoint.fetch_object(mut client, key, 4096, tlog.note.MAX_NOTE_BYTES,
-                deadline_ns) {
+            match checkpoint.fetch_object(mut client, key, 4096, order.min(tlog.note.MAX_NOTE_BYTES,
+                response_bytes), deadline_ns) {
                 Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(
-                    CT_CHECKPOINT), cache_control: string.from(CC_IMMUTABLE), etag: etag_option(
-                    meta.etag), body: take body),
+                    CT_CHECKPOINT), cache_control: cache_control(policy.checkpoint_cache_s(
+                    seq.profile), ", must-revalidate"), etag: etag_option(meta.etag),
+                    body: take body),
                 Error(e) => storage_error_status(e),
             }
         },
         HashTile(kind, level, index, width) => {
             let rel = option.unwrap(tlog.tiles.path(Hashes(level), index, width))
             let key = checkpoint.tile_key(kind, rel)
-            match checkpoint.fetch_object(mut client, key, 8192, 8192, deadline_ns) {
+            match checkpoint.fetch_object(mut client, key, 8192, order.min(8192, response_bytes),
+                deadline_ns) {
                 Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(
-                    CT_TILE), cache_control: string.from(CC_IMMUTABLE), etag: etag_option(
-                    meta.etag), body: take body),
+                    CT_TILE), cache_control: cache_control(policy.checkpoint_cache_s(seq.profile),
+                    ", must-revalidate"), etag: etag_option(meta.etag), body: take body),
                 Error(NotFound) if width < 256 => {
                     let full_rel = option.unwrap(tlog.tiles.path(Hashes(level), index, 256))
                     let full_key = checkpoint.tile_key(kind, full_rel)
-                    match checkpoint.fetch_object(mut client, full_key, 8192, 8192, deadline_ns) {
+                    match checkpoint.fetch_object(mut client, full_key, 8192, order.min(8192,
+                        response_bytes), deadline_ns) {
                         Ok((meta, full_body)) => {
                             let need = width * 32
                             if list.len(full_body) < need {
                                 return empty_status(502)
                             }
                             StaticResponse(status: 200, content_type: string.from(CT_TILE),
-                                cache_control: string.from(CC_IMMUTABLE), etag: etag_option(
-                                meta.etag), body: clone(list.slice(full_body, 0, need)))
+                                cache_control: cache_control(policy.checkpoint_cache_s(seq.profile),
+                                ", must-revalidate"), etag: etag_option(meta.etag), body: clone(
+                                list.slice(full_body, 0, need)))
                         },
                         Error(e) => storage_error_status(e),
                     }
@@ -297,23 +310,25 @@ pub fn serve_get(mut seq: commit.Sequencer, mut client: std.object.Client, path:
         EntryBundle(kind, index, width) => {
             let rel = option.unwrap(tlog.tiles.path(Entries, index, width))
             let key = checkpoint.tile_key(kind, rel)
-            match checkpoint.fetch_object(mut client, key, 65536, 16777728, deadline_ns) {
+            match checkpoint.fetch_object(mut client, key, 65536, order.min(16777728,
+                response_bytes), deadline_ns) {
                 Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(
-                    CT_TILE), cache_control: string.from(CC_IMMUTABLE), etag: etag_option(
-                    meta.etag), body: take body),
+                    CT_TILE), cache_control: cache_control(policy.checkpoint_cache_s(seq.profile),
+                    ", must-revalidate"), etag: etag_option(meta.etag), body: take body),
                 Error(NotFound) if width < 256 => {
                     let full_rel = option.unwrap(tlog.tiles.path(Entries, index, 256))
                     let full_key = checkpoint.tile_key(kind, full_rel)
-                    match checkpoint.fetch_object(mut client, full_key, 65536, 16777728,
-                        deadline_ns) {
+                    match checkpoint.fetch_object(mut client, full_key, 65536, order.min(16777728,
+                        response_bytes), deadline_ns) {
                         Ok((meta, full_body)) => {
                             let Some(prefix_len) = pending.entry_bundle_prefix_len(full_body,
                                 width) else {
                                 return empty_status(502)
                             }
                             StaticResponse(status: 200, content_type: string.from(CT_TILE),
-                                cache_control: string.from(CC_IMMUTABLE), etag: etag_option(
-                                meta.etag), body: clone(list.slice(full_body, 0, prefix_len)))
+                                cache_control: cache_control(policy.checkpoint_cache_s(seq.profile),
+                                ", must-revalidate"), etag: etag_option(meta.etag), body: clone(
+                                list.slice(full_body, 0, prefix_len)))
                         },
                         Error(e) => storage_error_status(e),
                     }
@@ -331,8 +346,8 @@ pub fn serve_get(mut seq: commit.Sequencer, mut client: std.object.Client, path:
             let mut key = string.from("c/")
             string.push(mut key, root)
             string.push(mut key, ".zst")
-            match checkpoint.fetch_object(mut client, key, 65536, pending.MAX_COMPRESSED_FRAME,
-                deadline_ns) {
+            match checkpoint.fetch_object(mut client, key, 65536, policy.upload_frame_bytes(
+                seq.profile), deadline_ns) {
                 Ok((meta, take body)) => {
                     if list.len(body) == 0 {
                         if let Ok(_) = commit.sync_status(mut seq, mut client, deadline_ns) {
@@ -353,20 +368,22 @@ pub fn serve_get(mut seq: commit.Sequencer, mut client: std.object.Client, path:
         Evidence(digest) => {
             let mut key = string.from("e/")
             string.push(mut key, digest)
-            match checkpoint.fetch_object(mut client, key, 65536, 67108864, deadline_ns) {
+            match checkpoint.fetch_object(mut client, key, 65536, order.min(67108864,
+                response_bytes), deadline_ns) {
                 Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(
-                    CT_EVIDENCE), cache_control: string.from(CC_IMMUTABLE), etag: etag_option(
-                    meta.etag), body: take body),
+                    CT_EVIDENCE), cache_control: cache_control(policy.cache_immutable_s(
+                    seq.profile), ", immutable"), etag: etag_option(meta.etag), body: take body),
                 Error(e) => storage_error_status(e),
             }
         },
         VersionHint(name) => {
             let mut key = string.from("versions/")
             string.push(mut key, name)
-            match checkpoint.fetch_object(mut client, key, 16384, 16777216, deadline_ns) {
+            match checkpoint.fetch_object(mut client, key, 16384, order.min(16777216,
+                response_bytes), deadline_ns) {
                 Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(
-                    CT_JSON), cache_control: string.from(CC_CHECKPOINT), etag: etag_option(
-                    meta.etag), body: take body),
+                    CT_JSON), cache_control: cache_control(policy.checkpoint_cache_s(seq.profile),
+                    ", must-revalidate"), etag: etag_option(meta.etag), body: take body),
                 Error(e) => storage_error_status(e),
             }
         },

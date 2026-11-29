@@ -1,0 +1,381 @@
+pub opaque type Bound: shareable + cross + send {
+    zstd_window_bytes: u64,
+    witness_fresh_s: u64,
+    cache_immutable_s: u64,
+    checkpoint_cache_s: u64,
+    mcp_source_bytes: u64,
+    http_slots: u64,
+    max_body: u64,
+    upload_frame_bytes: u64,
+    upload_total_bytes: u64,
+    check_raw_bytes: u64,
+    check_total_bytes: u64,
+    check_packages: u64,
+}
+
+pub fn zstd_window_bytes(p: Bound) -> u64 {
+    p.zstd_window_bytes
+}
+
+pub fn witness_fresh_s(p: Bound) -> u64 {
+    p.witness_fresh_s
+}
+
+pub fn cache_immutable_s(p: Bound) -> u64 {
+    p.cache_immutable_s
+}
+
+pub fn checkpoint_cache_s(p: Bound) -> u64 {
+    p.checkpoint_cache_s
+}
+
+pub fn mcp_source_bytes(p: Bound) -> u64 {
+    p.mcp_source_bytes
+}
+
+pub fn http_slots(p: Bound) -> u64 {
+    p.http_slots
+}
+
+pub fn max_body(p: Bound) -> u64 {
+    p.max_body
+}
+
+pub fn upload_frame_bytes(p: Bound) -> u64 {
+    p.upload_frame_bytes
+}
+
+pub fn upload_total_bytes(p: Bound) -> u64 {
+    p.upload_total_bytes
+}
+
+pub fn check_raw_bytes(p: Bound) -> u64 {
+    p.check_raw_bytes
+}
+
+pub fn check_total_bytes(p: Bound) -> u64 {
+    p.check_total_bytes
+}
+
+pub fn check_packages(p: Bound) -> u64 {
+    p.check_packages
+}
+
+pub fn empty() -> Registry {
+    Registry(zstd_window_bytes: None, witness_fresh_s: None, cache_immutable_s: None,
+        checkpoint_cache_s: None, mcp_source_bytes: None, http_slots: None, max_body: None,
+        upload: None, check: None)
+}
+
+pub fn defaults() -> Bound {
+    Bound(zstd_window_bytes: DEFAULT_ZSTD_WINDOW_BYTES, witness_fresh_s: DEFAULT_WITNESS_FRESH_S,
+        cache_immutable_s: DEFAULT_CACHE_IMMUTABLE_S,
+        checkpoint_cache_s: DEFAULT_CHECKPOINT_CACHE_S, mcp_source_bytes: DEFAULT_MCP_SOURCE_BYTES,
+        http_slots: DEFAULT_HTTP_SLOTS, max_body: DEFAULT_MAX_BODY,
+        upload_frame_bytes: DEFAULT_UPLOAD_FRAME_BYTES,
+        upload_total_bytes: DEFAULT_UPLOAD_TOTAL_BYTES, check_raw_bytes: DEFAULT_CHECK_RAW_BYTES,
+        check_total_bytes: DEFAULT_CHECK_TOTAL_BYTES, check_packages: DEFAULT_CHECK_PACKAGES)
+}
+
+// The MCP request carries the id and source path within REQUEST_BYTES. JSON
+// escapes one source byte to at most six bytes. Quoting that escape in the
+// enclosing text result adds at most one more. The fixed id-independent
+// response fields, server identity and SSE framing fit one further KiB.
+pub const MCP_REQUEST_BYTES: u64 = 65536
+
+pub const MCP_EVENT_BYTES: u64 = 8388608
+
+pub fn fund_source(p: Bound) -> Result[(), String] {
+    if p.mcp_source_bytes > (MCP_EVENT_BYTES - 7 * MCP_REQUEST_BYTES - 1024) / 7 {
+        return Error(
+            "host.registry.mcp_source_bytes and the escaped request exceed the MCP event budget")
+    }
+    Ok(())
+}
+
+pub fn resolve(s: Registry) -> Result[Bound, String] {
+    let mut p = defaults()
+    if let Some(v) = s.zstd_window_bytes {
+        p.zstd_window_bytes = v
+    }
+    if let Some(v) = s.witness_fresh_s {
+        p.witness_fresh_s = v
+    }
+    if let Some(v) = s.cache_immutable_s {
+        p.cache_immutable_s = v
+    }
+    if let Some(v) = s.checkpoint_cache_s {
+        p.checkpoint_cache_s = v
+    }
+    if let Some(v) = s.mcp_source_bytes {
+        p.mcp_source_bytes = v
+    }
+    if let Some(v) = s.http_slots {
+        p.http_slots = v
+    }
+    if let Some(v) = s.max_body {
+        p.max_body = v
+    }
+    if let Some(section) = s.upload {
+        if let Some(v) = section.frame_bytes {
+            p.upload_frame_bytes = v
+        }
+        if let Some(v) = section.total_bytes {
+            p.upload_total_bytes = v
+        }
+    }
+    if let Some(section) = s.check {
+        if let Some(v) = section.raw_bytes {
+            p.check_raw_bytes = v
+        }
+        if let Some(v) = section.total_bytes {
+            p.check_total_bytes = v
+        }
+        if let Some(v) = section.packages {
+            p.check_packages = v
+        }
+    }
+    if p.zstd_window_bytes == 0 {
+        return Error("host.registry.zstd_window_bytes must be positive")
+    }
+    if p.mcp_source_bytes == 0 {
+        return Error("host.registry.mcp_source_bytes must be positive")
+    }
+    if p.http_slots == 0 {
+        return Error("host.registry.http_slots must be positive")
+    }
+    if p.max_body == 0 {
+        return Error("host.registry.max_body must be positive")
+    }
+    if p.upload_frame_bytes == 0 {
+        return Error("host.registry.upload.frame_bytes must be positive")
+    }
+    if p.upload_total_bytes == 0 {
+        return Error("host.registry.upload.total_bytes must be positive")
+    }
+    if p.check_raw_bytes == 0 {
+        return Error("host.registry.check.raw_bytes must be positive")
+    }
+    if p.check_total_bytes == 0 {
+        return Error("host.registry.check.total_bytes must be positive")
+    }
+    if p.check_packages == 0 {
+        return Error("host.registry.check.packages must be positive")
+    }
+    if p.upload_frame_bytes > p.upload_total_bytes {
+        return Error("host.registry.upload.frame_bytes exceeds host.registry.upload.total_bytes")
+    }
+    if p.check_raw_bytes > p.check_total_bytes {
+        return Error("host.registry.check.raw_bytes exceeds host.registry.check.total_bytes")
+    }
+    if p.check_raw_bytes > 67108864 {
+        return Error("host.registry.check.raw_bytes exceeds the C format limit")
+    }
+    if p.upload_frame_bytes > 4294967295 {
+        return Error("host.registry.upload.frame_bytes exceeds its u32 length prefix")
+    }
+    if p.check_packages > 4294967295 {
+        return Error("host.registry.check.packages exceeds its u32 count")
+    }
+    Ok(take p)
+}
+
+// The decoder owns one body and the chunk currently arriving on its input.
+// Reader slots share a separate allowance and may each return a full frame.
+pub fn fund_http(p: Bound, handler_bytes: u64) -> Result[(), String] {
+    if handler_bytes < 65536 || p.max_body > handler_bytes - 65536 {
+        return Error("host.registry.max_body and the 65536-byte upload chunk exceed decoder bytes")
+    }
+    let slot = handler_bytes / p.http_slots
+    if slot < 65536 || p.upload_frame_bytes > slot - 65536 {
+        return Error("host.registry.http_slots cannot fund a frame and 65536 bytes per reader")
+    }
+    Ok(())
+}
+
+pub fn arguments(argv: Args, start: u64) -> Result[List[String], String] {
+    let mut i = start
+    let mut values: List[String] = list.new()
+    while i < args.len(argv) {
+        if args.get(argv, i) != Some("--set") {
+            return Error("expected --set KEY=VALUE")
+        }
+        let Some(text) = args.get(argv, i + 1) else {
+            return Error("expected a registry setting after --set")
+        }
+        list.push(mut values, string.from(text))
+        i += 2
+    }
+    Ok(take values)
+}
+
+fn diagnostic(name: String, detail: String) -> String {
+    let mut out = string.from(name)
+    string.push(mut out, detail)
+    take out
+}
+
+pub fn assign(mut r: Registry, assignment: String) -> Result[(), String] {
+    let Some((key, text)) = std.string.split_once(assignment, "=") else {
+        return Error("expected a qualified setting=value")
+    }
+    let Ok(n) = (int.parse(text) : Result[u64, ParseError]) else {
+        return Error(diagnostic(key, " requires a u64"))
+    }
+    let merge = scoped fn(previous: Option[u64]) -> Result[Option[u64], String] {
+        if previous != None {
+            return Error(diagnostic(key, " assigned twice in settings.hcfg or --set"))
+        }
+        Ok(Some(n))
+    }
+    if key == "host.registry.zstd_window_bytes" {
+        r.zstd_window_bytes = merge(r.zstd_window_bytes)?
+    } else if key == "host.registry.witness_fresh_s" {
+        r.witness_fresh_s = merge(r.witness_fresh_s)?
+    } else if key == "host.registry.cache_immutable_s" {
+        r.cache_immutable_s = merge(r.cache_immutable_s)?
+    } else if key == "host.registry.checkpoint_cache_s" {
+        r.checkpoint_cache_s = merge(r.checkpoint_cache_s)?
+    } else if key == "host.registry.mcp_source_bytes" {
+        r.mcp_source_bytes = merge(r.mcp_source_bytes)?
+    } else if key == "host.registry.http_slots" {
+        r.http_slots = merge(r.http_slots)?
+    } else if key == "host.registry.max_body" {
+        r.max_body = merge(r.max_body)?
+    } else if key == "host.registry.upload.frame_bytes" || key ==
+        "host.registry.upload.total_bytes" {
+        let mut u = match r.upload {
+            Some(upload) => upload,
+            None => Upload(frame_bytes: None, total_bytes: None),
+        }
+        if key == "host.registry.upload.frame_bytes" {
+            u.frame_bytes = merge(u.frame_bytes)?
+        } else {
+            u.total_bytes = merge(u.total_bytes)?
+        }
+        r.upload = Some(take u)
+    } else {
+        return Error(diagnostic("unknown registry service setting ", key))
+    }
+    Ok(())
+}
+
+pub fn report(err: Stderr, message: String) -> Exit waits {
+    let mut line = string.from("registry settings: ")
+    string.push(mut line, message)
+    string.push(mut line, "\n")
+    let _ = stderr.write(err, line)
+    Exit(status: 2)
+}
+
+pub fn read(config: Dir, c: Compiler, values: List[String]) -> Result[Bound, String] waits {
+    let grant = compiler.limits(c)?
+    let s = match std.file.read_bounded(config, "settings.hcfg", 65536) {
+        Ok(data) => decode(data)?,
+        Error(ReadError(Io(NotFound))) => Settings(host: Host(registry: None, compiler: None)),
+        Error(_) => return Error("cannot read registry settings.hcfg"),
+    }
+    if let Some(pool) = s.host.compiler {
+        if let Some(n) = pool.workers {
+            if n != grant.workers {
+                return Error("host.compiler.workers differs from the compiler designation")
+            }
+        }
+        if let Some(n) = pool.queue {
+            if n != grant.queue {
+                return Error("host.compiler.queue differs from the compiler designation")
+            }
+        }
+    }
+    let mut r = match s.host.registry {
+        Some(registry) => registry,
+        None => empty(),
+    }
+    for value in values {
+        assign(mut r, value)?
+    }
+    with_grant(r, grant)
+}
+
+fn decode(input: Bytes) -> Result[Settings, String] {
+    let witness: std.data.Witness[Settings] = std.data.witness("registry")
+    let limits = std.data.Limits(input_bytes: 65536, depth: 32, nodes: 4096, collection: 256,
+        decoded_bytes: 65536, comparison_bytes: 65536, diagnostics: 4)
+    match std.data.decode(witness, input, limits) {
+        Ok(s) => Ok(take s),
+        Error(detail) => {
+            let reason = match detail.reason {
+                Invalid(text) => string.from(text),
+                Limit(text) => string.from(text),
+            }
+            let mut text = string.from("settings.hcfg ")
+            string.push(mut text, std.string.join(detail.path, "."))
+            string.push(mut text, ": ")
+            string.push(mut text, reason)
+            Error(take text)
+        },
+    }
+}
+
+fn with_grant(s: Registry, grant: compiler.Limits) -> Result[Bound, String] {
+    if let Some(check) = s.check {
+        if let Some(n) = check.raw_bytes {
+            if n != grant.raw_bytes {
+                return Error("host.registry.check.raw_bytes differs from the compiler designation")
+            }
+        }
+        if let Some(n) = check.total_bytes {
+            if n != grant.total_bytes {
+                return Error(
+                    "host.registry.check.total_bytes differs from the compiler designation")
+            }
+        }
+        if let Some(n) = check.packages {
+            if n != grant.packages {
+                return Error("host.registry.check.packages differs from the compiler designation")
+            }
+        }
+        if let Some(n) = check.history_bytes {
+            if n != grant.history_bytes {
+                return Error(
+                    "host.registry.check.history_bytes differs from the compiler designation")
+            }
+        }
+        if let Some(n) = check.cpu_seconds {
+            if n != grant.cpu_seconds {
+                return Error(
+                    "host.registry.check.cpu_seconds differs from the compiler designation")
+            }
+        }
+        if let Some(n) = check.memory_bytes {
+            if n != grant.memory_bytes {
+                return Error(
+                    "host.registry.check.memory_bytes differs from the compiler designation")
+            }
+        }
+        if let Some(n) = check.wall_ms {
+            if n != grant.wall_ms {
+                return Error("host.registry.check.wall_ms differs from the compiler designation")
+            }
+        }
+        if let Some(n) = check.output_bytes {
+            if n != grant.output_bytes {
+                return Error(
+                    "host.registry.check.output_bytes differs from the compiler designation")
+            }
+        }
+        if let Some(n) = check.diagnostics_bytes {
+            if n != grant.diagnostics_bytes {
+                return Error(
+                    "host.registry.check.diagnostics_bytes differs from the compiler designation")
+            }
+        }
+    }
+    let mut effective = s
+    effective.check = Some(Check(cpu_seconds: Some(grant.cpu_seconds), memory_bytes: Some(
+        grant.memory_bytes), wall_ms: Some(grant.wall_ms), history_bytes: Some(grant.history_bytes),
+        output_bytes: Some(grant.output_bytes), diagnostics_bytes: Some(grant.diagnostics_bytes),
+        raw_bytes: Some(grant.raw_bytes), total_bytes: Some(grant.total_bytes), packages: Some(
+        grant.packages)))
+    resolve(effective)
+}

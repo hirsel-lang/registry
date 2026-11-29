@@ -82,8 +82,8 @@ fn heartbeat_uses_committed_tree(tasks: Tasks, random: Random) -> Result[(), Str
     let mut cfg = make_log_config(Release)
     cfg.witnesses = list.new()
     cfg.quorum = 0
-    let mut seq = commit.new(take cfg, make_log_config(Status), "https://pkg.example", fixture_key(
-        true))
+    let mut seq = commit.new(policy.defaults(), take cfg, make_log_config(Status),
+        "https://pkg.example", fixture_key(true))
     let mut row: Bytes = list.with_capacity(4096)
     for i in 0u64 .. 4096 {
         list.push(mut row, int.truncate(i))
@@ -241,7 +241,131 @@ fn original_release_receipt_after_restart(tasks: Tasks, random: Random) -> Resul
 
 @test
 fn frame_reservation() -> Result[(), String] {
-    if pending.initial_frame_capacity(pending.MAX_EXPANDED_FRAME) > 65536 ||
+    let raw = b"eight123"
+    let root = pending.library_root(raw)
+    let frame = make_zstd_raw_alt(raw)
+    let mut input = policy.empty()
+    policy.assign(mut input, "host.registry.zstd_window_bytes=8")?
+    if let Ok(_) = policy.assign(mut input, "host.registry.zstd_window_bytes=8") {
+        return Error("accepted duplicate registry assignment")
+    }
+    if let Ok(_) = policy.assign(mut input, "host.registry.unknown=1") {
+        return Error("accepted unknown registry assignment")
+    }
+    let exact = policy.resolve(input)?
+    input.zstd_window_bytes = Some(7)
+    let short = policy.resolve(input)?
+    if let Ok(decoded) = pending.verified_content(exact, frame, root, 256, 64) {
+        if decoded != raw {
+            return Error("the exact-window frame changed its content")
+        }
+    } else {
+        return Error("refused a frame at the window limit")
+    }
+    if let Error(FrameInvalid) = pending.verified_content(short, frame, root, 256, 64) {} else {
+        return Error("accepted a frame one byte over the window limit")
+    }
+    input.zstd_window_bytes = Some(0)
+    if let Error(_) = policy.resolve(input) {} else {
+        return Error("accepted zero host.registry.zstd_window_bytes")
+    }
+    input = policy.empty()
+    input.check = Some(policy.Check(cpu_seconds: None, memory_bytes: None, wall_ms: None,
+        history_bytes: None, output_bytes: None, diagnostics_bytes: None, raw_bytes: Some(9),
+        total_bytes: Some(8), packages: None))
+    if let Error(reason) = policy.resolve(input) {
+        require(std.string.find(reason, 0, "host.registry.check.raw_bytes") != None,
+            "per-item refusal must identify the setting")?
+    } else {
+        return Error("accepted raw_bytes above total_bytes")
+    }
+    input = policy.empty()
+    input.upload = Some(policy.Upload(frame_bytes: Some(9), total_bytes: Some(8)))
+    if let Error(_) = policy.resolve(input) {} else {
+        return Error("accepted oversize upload frame")
+    }
+    if let Error(_) = policy.fund_http(policy.defaults(), 537935876) {} else {
+        return Error("decoder did not reserve its input chunk")
+    }
+    input = policy.empty()
+    input.http_slots = Some(16)
+    if let Error(_) = policy.fund_http(policy.resolve(input)?, 1073741824) {} else {
+        return Error("reader slots exceeded their aggregate allowance")
+    }
+    input = policy.empty()
+    input.http_slots = Some(0)
+    if let Error(reason) = policy.resolve(input) {
+        require(std.string.find(reason, 0, "host.registry.http_slots") != None,
+            "missing http_slots refusal")?
+    } else {
+        return Error("accepted zero http_slots")
+    }
+    input = policy.empty()
+    input.max_body = Some(0)
+    if let Error(reason) = policy.resolve(input) {
+        require(std.string.find(reason, 0, "host.registry.max_body") != None,
+            "missing max_body refusal")?
+    } else {
+        return Error("accepted zero max_body")
+    }
+    input = policy.empty()
+    input.mcp_source_bytes = Some(0)
+    if let Error(reason) = policy.resolve(input) {
+        require(std.string.find(reason, 0, "host.registry.mcp_source_bytes") != None,
+            "missing mcp_source_bytes refusal")?
+    } else {
+        return Error("accepted zero mcp_source_bytes")
+    }
+    input = policy.empty()
+    input.upload = Some(policy.Upload(frame_bytes: Some(0), total_bytes: Some(2)))
+    if let Ok(_) = policy.resolve(input) {
+        return Error("accepted upload limits 0/2")
+    }
+    input = policy.empty()
+    input.upload = Some(policy.Upload(frame_bytes: Some(1), total_bytes: Some(0)))
+    if let Ok(_) = policy.resolve(input) {
+        return Error("accepted upload limits 1/0")
+    }
+    input = policy.empty()
+    input.upload = Some(policy.Upload(frame_bytes: Some(4294967296), total_bytes: Some(4294967296)))
+    if let Ok(_) = policy.resolve(input) {
+        return Error("accepted upload limits 4294967296/4294967296")
+    }
+    input = policy.empty()
+    let mut check = policy.Check(cpu_seconds: None, memory_bytes: None, wall_ms: None,
+        history_bytes: None, output_bytes: None, diagnostics_bytes: None, raw_bytes: None,
+        total_bytes: None, packages: None)
+    check.raw_bytes = Some(0)
+    input.check = Some(check)
+    if let Ok(_) = policy.resolve(input) {
+        return Error("accepted raw_bytes=0")
+    }
+    check.raw_bytes = None
+    check.raw_bytes = Some(67108865)
+    input.check = Some(check)
+    if let Ok(_) = policy.resolve(input) {
+        return Error("accepted raw_bytes=67108865")
+    }
+    check.raw_bytes = None
+    check.packages = Some(0)
+    input.check = Some(check)
+    if let Ok(_) = policy.resolve(input) {
+        return Error("accepted packages=0")
+    }
+    check.packages = None
+    check.packages = Some(4294967296)
+    input.check = Some(check)
+    if let Ok(_) = policy.resolve(input) {
+        return Error("accepted packages=4294967296")
+    }
+    check.packages = None
+    check.total_bytes = Some(0)
+    input.check = Some(check)
+    if let Ok(_) = policy.resolve(input) {
+        return Error("accepted total_bytes=0")
+    }
+    check.total_bytes = None
+    if pending.initial_frame_capacity(policy.check_raw_bytes(policy.defaults())) > 65536 ||
         pending.initial_frame_capacity(32) != 32 {
         return Error("reserve only the first output chunk")
     }

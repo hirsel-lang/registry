@@ -1,51 +1,6 @@
 // Laws for the human-readable Directory view (directory_web, directory_html).
-// The user_v1 route types, spelled as crates/hirsel-config-schema/schemas/user_v1.hirsel.
-type Config {
-    contexts: Map[String, Context],
-    default_context: Option[String],
-    routes: List[Route],
-    cache: Option[Remote]
-}
-
-type Context = Host(state: String, catalog_id: String, principal: Principal, group: Option[String],
-    incarnation: Option[u64])
-
-type Principal = Uid(u32) | Key(String)
-
-type Remote {
-    url: String,
-    trusted: List[String],
-    signing_key: Option[String],
-    record_bytes: u64,
-    blob_bytes: u64,
-    work_bytes: u64
-}
-
-type Route {
-    prefix: Prefix,
-    url: String,
-    release_key: String,
-    status_key: String,
-    legal_key: String,
-    quorum: Quorum
-}
-
-type Prefix = Global | HostPrefix(String) | Tenant(host: String, tenant: String)
-
-type Quorum = Preview | Witnessed(first: String, second: String)
-
-const WEB_RELEASE_KEY: String =
-    "pkg.hirsel.ai/log+68717913+AddamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea"
-
-const WEB_STATUS_KEY: String =
-    "pkg.hirsel.ai/status+419b7d2c+AT1AF8PoQ4lakrcKp00bfrycmCzPLsSWjMDNVfEq9GYM"
-
-const WEB_LEGAL_KEY: String = "rwdIgW0t0iNMEmbGMP1ITHVmJQVikWfmpSF89kgMimA="
-
 fn web_site() -> directory_web.Site {
-    directory_web.Site(origin: "https://pkg.hirsel.ai", mode: "preview",
-        release_key: WEB_RELEASE_KEY, status_key: WEB_STATUS_KEY, legal_key: WEB_LEGAL_KEY,
-        witness_keys: list.new())
+    directory_web.Site(origin: "https://pkg.hirsel.ai", mode: "preview")
 }
 
 // A reference unescaper for the five entities text() writes.
@@ -89,7 +44,9 @@ fn escape_law(s: String) -> Result[(), String] {
     let mut at = 0u64
     while let Some((c, next)) = string.next_scalar(s, at) {
         let code = char.to_u32(c)
-        if (code < 32 && code != 9 && code != 10) || code == 127 {
+        let bidi = code == 0x61C || code == 0x200E || code == 0x200F || (code >= 0x202A && code <=
+            0x202E) || (code >= 0x2066 && code <= 0x2069)
+        if (code < 32 && code != 9 && code != 10) || code == 127 || bidi {
             string.push_char(mut expected, option.unwrap(char.from_u32(65533)))
         } else {
             string.push_char(mut expected, c)
@@ -99,8 +56,9 @@ fn escape_law(s: String) -> Result[(), String] {
     require(unescape(escaped)? == expected, "unescape(text(s)) is not s")
 }
 
-/// bug: a missed or doubled escape, or a control byte left in a page.
-/// oracle: the five-entity reference unescaper above and HTML's markup bytes.
+/// bug: a missed or doubled escape, or a control or bidi scalar left in a page.
+/// oracle: the five-entity reference unescaper above, HTML's markup bytes and the
+/// Unicode Bidi_Control property list.
 @test
 fn web_escape_roundtrip() -> Result[(), ()] {
     let mut parts: List[std.prop.Gen[char]] = list.new()
@@ -108,6 +66,7 @@ fn web_escape_roundtrip() -> Result[(), ()] {
     list.push(mut parts, std.prop.char_in('&', '\''))
     list.push(mut parts, std.prop.char_in('<', '>'))
     list.push(mut parts, std.prop.char_in('\u{80}', '\u{7ff}'))
+    list.push(mut parts, std.prop.char_in('\u{2000}', '\u{206f}'))
     list.push(mut parts, std.prop.char_in('\u{1f400}', '\u{1f4ff}'))
     let mut c = std.prop.config()
     c.cases = 200
@@ -163,33 +122,90 @@ fn web_doc(identity: String, version: String, leaf: u64, lifecycle: String, desc
         reason: None, message: None, advisories: map.new())
 }
 
-fn web_export(module_path: String, signature: String, doc: String) -> directory_facts.Export {
+fn web_export(module_path: String, name: String, signature: String, doc: String) ->
+    directory_facts.Export {
     let mut item: mcp.rpc.Fields = map.new()
     mcp.rpc.put(mut item, "doc", pending.quoted(doc))
-    directory_facts.Export(module_path: string.from(module_path), name: "f", definition: "f",
-        signature: string.from(signature), item: mcp.rpc.encode_object(item))
+    directory_facts.Export(module_path: string.from(module_path), name: string.from(name),
+        definition: cat3(module_path, ".", name), signature: string.from(signature),
+        item: mcp.rpc.encode_object(item))
+}
+
+// The DESIGN §5 anchor, computed with std rather than the registry's helper.
+fn anchor_of(definition: String) -> String {
+    cat2("sym-", std.hex.encode(tlog.hash_bytes(std.sha256.hash(string.as_bytes(definition)))))
 }
 
 fn web_facts(take exports: List[directory_facts.Export]) -> directory_facts.Facts {
     directory_facts.Facts(authority: "{}", bindings: "[]", exports: take exports)
 }
 
+// One release with its indexed source files and, for the identity, how many
+// active packages use it.
 type WebRow: send {
     root: String,
     doc: directory_facts.Document,
-    facts: directory_facts.Facts
+    facts: directory_facts.Facts,
+    files: List[(String, String)],
+    users: u64
 }
 
 fn web_row(take doc: directory_facts.Document, take facts: directory_facts.Facts) -> WebRow {
     let root = pending.library_root(string.as_bytes(cat3(doc.identity, ":", doc.version)))
-    WebRow(root: take root, doc: take doc, facts: take facts)
+    WebRow(root: take root, doc: take doc, facts: take facts, files: list.new(), users: 0)
+}
+
+// Line spans split at LF by hand, so a file the line reader refuses can still be stored.
+fn spans(text: String) -> List[directory_source.Span] {
+    let raw = string.as_bytes(text)
+    let mut out: List[directory_source.Span] = list.new()
+    let mut start = 0u64
+    for i in 0u64 .. list.len(raw) {
+        if raw[i] == b'\n' {
+            list.push(mut out, directory_source.Span(start, end: i))
+            start = i + 1
+        }
+    }
+    if start < list.len(raw) {
+        list.push(mut out, directory_source.Span(start, end: list.len(raw)))
+    }
+    take out
+}
+
+fn user_identity(n: u64) -> String {
+    let mut id = string.from("acme.dev/user_")
+    if n < 10 {
+        string.push(mut id, "0")
+    }
+    string.push_u64(mut id, n)
+    string.push(mut id, "@1")
+    take id
 }
 
 fn put_web_rows(mut tx: store.Tx, batch: (directory.Tables, List[WebRow])) -> Result[(),
     store.Error] {
+    let tables = view batch.0
     for row in batch.1 {
-        store.put(mut tx, batch.0 .docs, clone(row.root), clone(row.doc))?
-        store.put(mut tx, batch.0 .facts, clone(row.root), clone(row.facts))?
+        store.put(mut tx, tables.docs, clone(row.root), clone(row.doc))?
+        store.put(mut tx, tables.facts, clone(row.root), clone(row.facts))?
+        for i in 0u64 .. list.len(row.files) {
+            let (path, text) = view row.files[i]
+            let offsets = spans(text)
+            store.put(mut tx, tables.index.files, (clone(row.root), i), directory_source.File(
+                ordinal: i, path: clone(path), module_path: clone(path),
+                byte_count: string.byte_len(text), lines: list.len(offsets)))?
+            store.put(mut tx, tables.index.blocks, (clone(row.root), i, 0u64),
+                directory_index.Block(first_line: 1, text: clone(text), offsets: take offsets))?
+        }
+        if row.users > 0 {
+            for n in 0u64 .. row.users {
+                let id = user_identity(n)
+                let link = directory_graph.Link(identity: clone(id), version: "1.0.0", root: clone(
+                    row.root), package_url: cat2("/p/", id))
+                store.put(mut tx, tables.used_by, (clone(row.doc.identity), take id), take link)?
+            }
+            store.put(mut tx, tables.used_count, clone(row.doc.identity), row.users)?
+        }
     }
     Ok(())
 }
@@ -230,12 +246,16 @@ fn web_close(parent: Dir, take w: WebDb) waits {
 
 // One GET through the same parse, dispatcher and header path the HTTP front uses.
 fn web_get(w: WebDb, path: String, query: String) -> directory_web.Reply waits {
+    page_get(w.db, w.tables, path, query)
+}
+
+fn page_get(db: store.Db, tables: directory.Tables, path: String, query: String) ->
+    directory_web.Reply waits {
     let html = match directory_web.parse(string.as_bytes(path), string.as_bytes(query)) {
         Ok(page) => {
-            let reader = result.unwrap(store.reader(w.db, 0))
-            match directory_service.answer(policy.defaults(), reader, store.snapshot(w.db),
-                w.tables, Page(take page, web_site()), scoped fn(_r: String) -> Result[Bytes,
-                String] {
+            let reader = result.unwrap(store.reader(db, 0))
+            match directory_service.answer(policy.defaults(), reader, store.snapshot(db), tables,
+                Page(take page, web_site()), scoped fn(_r: String) -> Result[Bytes, String] {
                 Error("unexpected frame read")
             }, fixture_extract) {
                 View(h) => take h,
@@ -271,21 +291,138 @@ const HOSTILE_DESCRIPTION: String = "</p><script>alert(1)</script>"
 
 const HOSTILE_SIGNATURE: String = "pub fn f<T>(x: T) -> T \" onmouseover=\"steal()"
 
-const HOSTILE_DOC: String = "Takes <T>. \" onmouseover=\"steal()"
+const HOSTILE_DOC: String = "Takes <T>. \" onmouseover=\"steal() `<b>` **<i>x</i>** *&*"
 
 const HOSTILE_QUERY: String = "\"><svg onload=1>"
 
+// A source file whose lines try to close the code element, open a script, smuggle
+// an attribute and reorder text with bidi controls.
+const HOSTILE_SOURCE: String =
+    "// </code></div><script>alert(1)</script>\nlet s = \"\" onmouseover=\"steal()\"\nlet t = \"\u{202e}evil\u{2066}\" // <img src=x>\n"
+
+fn add_file(mut row: WebRow, path: String, text: String) {
+    list.push(mut row.files, (string.from(path), string.from(text)))
+}
+
+fn web_file(take row: WebRow, path: String, text: String) -> WebRow {
+    let mut r = take row
+    add_file(mut r, path, text)
+    take r
+}
+
+// The text a reader sees: tags dropped, entities decoded. Escaped text holds no
+// raw '<' or '>', so dropping everything between them removes exactly the markup.
+fn visible(body: String) -> Result[String, String] {
+    let main = between(body, "<main", "</main>")?
+    let raw = string.as_bytes(main)
+    let mut stripped = string.new()
+    let mut start = 0u64
+    let mut inside = true
+    for i in 0u64 .. list.len(raw) {
+        if raw[i] == b'<' && !inside {
+            string.push(mut stripped, string.slice(main, start, i))
+            inside = true
+        } else if raw[i] == b'>' && inside {
+            inside = false
+            start = i + 1
+        }
+    }
+    if !inside {
+        string.push(mut stripped, string.slice(main, start, list.len(raw)))
+    }
+    unescape(stripped)
+}
+
+// Every element this view may emit. Nothing here runs code.
+const ALLOWED: String =
+    " !doctype html head meta title link style body header a svg rect path span nav main div h1 h2 h3 p form input label select option button ol ul li code pre time section table thead tbody tr th td dl dt dd details summary footer strong em mark i "
+
+fn lower_byte(b: u8) -> u8 {
+    if b >= b'A' && b <= b'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+// No element outside ALLOWED, no on* attribute, no javascript: URL and no inline style.
 fn inert(body: String, page: String) -> Result[(), String] {
-    let raw: Inline[String, 5] =["<script", "<img", "<svg onload", "\" onmouseover=", "\" onload="]
-    for needle in raw {
-        require(!contains(body, needle), cat3(page, " renders raw ", needle))?
+    let raw = string.as_bytes(body)
+    let mut at = 0u64
+    while let Some(lt) = std.string.find(body, at, "<") {
+        let Some(gt) = std.string.find(body, lt, ">") else {
+            return Error(cat2(page, " has an unterminated tag"))
+        }
+        let mut name = string.new()
+        let mut i = lt + 1
+        if i < gt && raw[i] == b'/' {
+            i += 1
+        }
+        while i < gt && raw[i] != b' ' && raw[i] != b'\n' && raw[i] != b'/' {
+            string.push_char(mut name, option.unwrap(char.from_u32(int.widen(lower_byte(raw[i])))))
+            i += 1
+        }
+        let mut padded = string.from(" ")
+        string.push(mut padded, name)
+        string.push(mut padded, " ")
+        require(contains(ALLOWED, padded), cat3(page, " emits the element ", name))?
+        // The tag lowercased with its quoted attribute values dropped, so text inside a
+        // value cannot pass for an attribute.
+        let mut tag = string.new()
+        let mut quoted = false
+        for j in lt .. gt {
+            if raw[j] == b'"' {
+                quoted = !quoted
+            } else if !quoted {
+                string.push_char(mut tag, option.unwrap(char.from_u32(int.widen(lower_byte(
+                    raw[j])))))
+            }
+        }
+        let mut whole = string.new()
+        for j in lt .. gt {
+            string.push_char(mut whole, option.unwrap(char.from_u32(int.widen(lower_byte(raw[j])))))
+        }
+        let mut k = 0u64
+        while let Some(on) = std.string.find(tag, k, " on") {
+            let t = string.as_bytes(tag)
+            let mut e = on + 3
+            while e < list.len(t) && t[e] >= b'a' && t[e] <= b'z' {
+                e += 1
+            }
+            require(e == on + 3 || e >= list.len(t) || t[e] != b'=', cat3(page,
+                " has an event attribute in ", tag))?
+            k = on + 3
+        }
+        require(!contains(whole, "\"javascript:") && !contains(tag, " style="), cat3(page,
+            " has an executable or styled attribute in ", tag))?
+        // Element content of style holds the stylesheet; skip to its end tag.
+        if name == "style" && raw[lt + 1] != b'/' {
+            let Some(end) = std.string.find(body, gt, "</style>") else {
+                return Error("unterminated style")
+            }
+            at = end
+        } else {
+            at = gt + 1
+        }
     }
     Ok(())
 }
 
-/// bug: one call site that pushes an untrusted field raw (stored XSS), or CSS edited without
-/// its pinned CSP hash so every page renders unstyled.
-/// oracle: the hostile literals escaped by hand, and SHA-256 over the served <style> bytes.
+fn csp_matches(reply: directory_web.Reply) -> Result[(), String] {
+    let style = between(reply.body, "<style>", "</style>")?
+    let digest = std.base64.encode_string(tlog.hash_bytes(std.sha256.hash(string.as_bytes(style))))
+    let policy = field_value(reply, "content-security-policy")
+    require(contains(policy, cat3("style-src 'sha256-", digest, "'")),
+        "the CSP hash does not match the served <style>")?
+    require(contains(policy, "default-src 'none'") && !contains(policy, "unsafe-inline"),
+        "the CSP must deny by default and never allow inline code")
+}
+
+/// bug: one call site that pushes an untrusted field or source line raw (stored XSS), a doc
+/// renderer that adds markup before escaping, a bidi control that survives into a page, or CSS
+/// edited without its pinned CSP hash so every page renders unstyled.
+/// oracle: the hostile literals escaped by hand, the reader-visible text after the reference
+/// unescaper, the element allowlist above, and SHA-256 over the served <style> bytes.
 @test
 fn web_hostile_fields_render_inert(parent: Dir, clock: Clock, random: Random, tasks: Tasks) ->
     Result[(), String] waits {
@@ -295,15 +432,19 @@ fn web_hostile_fields_render_inert(parent: Dir, clock: Clock, random: Random, ta
     retired.message = Some("<img src=x>")
     map.insert(mut retired.advisories, "OSV-<b>1</b>", "{\"summary\":\"<img src=x>\"}")
     let mut exports: List[directory_facts.Export] = list.new()
-    list.push(mut exports, web_export("evil/a&b", HOSTILE_SIGNATURE, HOSTILE_DOC))
-    list.push(mut rows, web_row(take retired, web_facts(clone(exports))))
-    list.push(mut rows, web_row(web_doc("acme.dev/evil@1", "1.1.0", 1, "active",
-        HOSTILE_DESCRIPTION), web_facts(take exports)))
+    list.push(mut exports, web_export("evil/a&b", "f", HOSTILE_SIGNATURE, HOSTILE_DOC))
+    list.push(mut rows, web_file(web_row(take retired, web_facts(clone(exports))), "evil.hirsel",
+        HOSTILE_SOURCE))
+    list.push(mut rows, web_file(web_row(web_doc("acme.dev/evil@1", "1.1.0", 1, "active",
+        HOSTILE_DESCRIPTION), web_facts(take exports)), "evil.hirsel", HOSTILE_SOURCE))
     let w = web_db(parent, clock, random, tasks, take rows)
     let mut q = string.from("q=")
     std.uri.encode(mut q, string.as_bytes(HOSTILE_QUERY), QueryPart)
-    let pages: Inline[(String, String), 5] =[("/", ""), ("/search", q), ("/search", "q=alert"), (
-        "/p/acme.dev/evil@1", ""), ("/p/acme.dev/evil@1/1.0.0", "")]
+    let mut symbols = string.from("tab=symbols&")
+    string.push(mut symbols, q)
+    let pages: Inline[(String, String), 8] =[("/", ""), ("/search", q), ("/search", "q=alert"), (
+        "/search", symbols), ("/p/acme.dev/evil@1", ""), ("/p/acme.dev/evil@1/1.0.0", ""), (
+        "/p/acme.dev/evil@1/src/evil.hirsel", ""), ("/p/acme.dev/evil@1/1.0.0/src/evil.hirsel", "")]
     let mut checked: Result[(), String] = Ok(())
     for (path, query) in pages {
         let reply = web_get(w, path, query)
@@ -320,25 +461,38 @@ fn web_hostile_fields_render_inert(parent: Dir, clock: Clock, random: Random, ta
 
 fn check_hostile(reply: directory_web.Reply, page: String, path: String, query: String) -> Result[
     (), String] {
-    require(reply.status == 200, cat2(page, " did not answer 200"))?
-    inert(reply.body, page)?
-    let style = between(reply.body, "<style>", "</style>")?
-    let digest = std.base64.encode_string(tlog.hash_bytes(std.sha256.hash(string.as_bytes(style))))
-    require(contains(field_value(reply, "content-security-policy"), cat3("style-src 'sha256-",
-        digest, "'")), "the CSP hash does not match the served <style>")?
-    if path == "/search" && query != "q=alert" {
-        require(contains(reply.body, "&quot;&gt;&lt;svg onload=1&gt;"),
-            "the search query is not echoed escaped")?
+    // An unindexed symbol search answers 503; every other page renders.
+    let symbols = std.string.starts_with(query, "tab=symbols")
+    require(reply.status == (if symbols {
+        503u16
     } else {
-        require(contains(reply.body, "&lt;/p&gt;&lt;script&gt;alert(1)&lt;/script&gt;"), cat2(page,
-            " lacks the escaped description"))?
+        200u16
+    }), cat2(page, " answered the wrong status"))?
+    require(field_value(reply, "cache-control") == "no-store", cat2(page, " may be cached"))?
+    inert(reply.body, page)?
+    csp_matches(reply)?
+    let seen = visible(reply.body)?
+    if path == "/search" && query != "q=alert" {
+        require(contains(reply.body, "value=\"&quot;&gt;&lt;svg onload=1&gt;\""),
+            "the search query is not echoed escaped")?
+    } else if contains(path, "/src/") {
+        let replacement = option.unwrap(char.from_u32(65533))
+        let mut bidi_line = string.from("let t = \"")
+        string.push_char(mut bidi_line, replacement)
+        string.push(mut bidi_line, "evil")
+        string.push_char(mut bidi_line, replacement)
+        string.push(mut bidi_line, "\" // <img src=x>")
+        require(contains(seen, "// </code></div><script>alert(1)</script>") && contains(seen,
+            "let s = \"\" onmouseover=\"steal()\"") && contains(seen, bidi_line), cat2(page,
+            " does not show the source exactly, with bidi controls made visible"))?
+    } else {
+        require(contains(seen, HOSTILE_DESCRIPTION), cat2(page, " lacks the escaped description"))?
     }
-    if std.string.starts_with(path, "/p/") {
+    if std.string.starts_with(path, "/p/") && !contains(path, "/src/") {
+        require(contains(seen, HOSTILE_SIGNATURE), "the signature does not read back exactly")?
         require(contains(reply.body,
-            "pub fn f&lt;T&gt;(x: T) <span class=\"ar\">-&gt;</span> T &quot; onmouseover=&quot;steal()"),
-            "the signature is not escaped")?
-        require(contains(reply.body, "Takes &lt;T&gt;. &quot; onmouseover=&quot;steal()"),
-            "the export doc is not escaped")?
+            "Takes &lt;T&gt;. &quot; onmouseover=&quot;steal() <code>&lt;b&gt;</code> <strong>&lt;i&gt;x&lt;/i&gt;</strong> <em>&amp;</em>"),
+            "the export doc must escape first and add only code, strong and em")?
         require(contains(reply.body, "evil/a&amp;b"), "the module path is not escaped")?
     }
     if path == "/p/acme.dev/evil@1/1.0.0" {
@@ -354,11 +508,29 @@ fn status_of(w: WebDb, path: String, query: String) -> u16 waits {
     web_get(w, path, query).status
 }
 
+fn occurrences(s: String, needle: String) -> u64 {
+    let mut n = 0u64
+    let mut at = 0u64
+    while let Some(i) = std.string.find(s, at, needle) {
+        n += 1
+        at = i + string.byte_len(needle)
+    }
+    n
+}
+
+// One preview note, on the homepage only (Sam, 11-29).
+fn no_preview(reply: directory_web.Reply, page: String) -> Result[(), String] {
+    let mut lower = visible(reply.body)?
+    string.make_ascii_lower(mut lower)
+    require(!contains(lower, "preview"), cat2(page, " still carries a preview disclaimer"))
+}
+
 /// bug: lexicographic version order, a prerelease or takedown chosen as latest, a takedown page
-/// that still offers the release, a malformed path or query reaching the Directory, a route
-/// block the user-config reader refuses, or an unbounded package page.
-/// oracle: SemVer §11 precedence by hand, DESIGN §3.3 bounds, the user_v1 schema decoded by
-/// std.data, and the fixture pins.
+/// that still offers the release, a malformed path or query reaching the Directory, an API
+/// window that drops an anchor past export 300 or exceeds the page ceiling, or a preview
+/// disclaimer left on a page other than home.
+/// oracle: SemVer §11 precedence by hand, DESIGN §2 and §5 bounds (300 exports, 512 KiB pages,
+/// sym-<SHA-256> anchors), and the fixture pins.
 @test
 fn web_package_states(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(),
     String] waits {
@@ -383,15 +555,25 @@ fn web_package_states(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -
         string.push(mut long_doc, "<\"&'>")
     }
     for i in 0u64 .. 400 {
-        let mut sig = string.from("pub fn f")
-        string.push_u64(mut sig, i)
+        let mut name = string.from("f")
+        string.push_u64(mut name, i)
+        let mut sig = string.from("pub fn ")
+        string.push(mut sig, name)
         for _ in 0u64 .. 60 {
             string.push(mut sig, "[\"<&>\"]")
         }
-        list.push(mut many, web_export("big/a", sig, long_doc))
+        list.push(mut many, web_export("big/a", name, sig, long_doc))
     }
     list.push(mut rows, web_row(web_doc("acme.dev/big@1", "1.0.0", 6, "active", "Big"), web_facts(
         take many)))
+    let mut short: List[directory_facts.Export] = list.new()
+    for i in 0u64 .. 320 {
+        let mut name = string.from("g")
+        string.push_u64(mut name, i)
+        list.push(mut short, web_export("wide/a", name, cat3("pub fn ", name, "() -> u64"), ""))
+    }
+    list.push(mut rows, web_row(web_doc("acme.dev/wide@1", "1.0.0", 7, "active", "Wide"), web_facts(
+        take short)))
     let w = web_db(parent, clock, random, tasks, take rows)
     let checked = check_states(w)
     web_close(parent, take w)
@@ -399,12 +581,18 @@ fn web_package_states(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -
 }
 
 fn check_states(w: WebDb) -> Result[(), String] waits {
+    let home = web_get(w, "/", "")
+    require(occurrences(home.body, "class=\"preview-note\"") == 1 && contains(home.body,
+        "<p class=\"preview-note\">"), "home must carry exactly one preview note")?
     let historical = web_get(w, "/search", "q=Previous&pure=1")
     require(contains(historical.body, "href=\"/p/acme.dev/codec@1/1.9.0\"") && contains(
-        historical.body, "Previous source"),
-        "package search must pin the release whose text matched")?
+        historical.body, "Previous source") && contains(historical.body,
+        "the current release is 1.10.0"),
+        "package search must pin the release whose text matched and name the current one")?
+    no_preview(historical, "search")?
     let latest = web_get(w, "/p/acme.dev/codec@1", "")
     require(latest.status == 200, "the identity page did not answer 200")?
+    no_preview(latest, "the package page")?
     require(contains(latest.body, "<span class=\"mono\">1.10.0</span>"),
         "the latest of 1.8.0 (retired), 1.9.0, 1.10.0 and 2.0.0-rc.1 must be 1.10.0")?
     require(contains(latest.body, "hirsel add acme.dev/codec@1</code>"),
@@ -422,54 +610,362 @@ fn check_states(w: WebDb) -> Result[(), String] waits {
     require(gone.status == 410, "a takedown must answer 410")?
     require(!contains(gone.body, "hirsel add") && !contains(gone.body, "class=\"api\"") &&
         !contains(gone.body, "sha256:"), "a takedown page must not offer the release")?
+    require(status_of(w, "/p/acme.dev/gone@1/1.0.0", "") == 410 && status_of(w,
+        "/p/acme.dev/gone@1/src/a.hirsel", "") == 410 && status_of(w,
+        "/p/acme.dev/gone@1/dependents", "") == 410,
+        "every route of an identity whose releases are all taken down must answer 410")?
     let vuln = web_get(w, "/p/acme.dev/vuln@1", "")
     require(vuln.status == 200 && contains(vuln.body,
         "<strong>Advisory OSV-2026-1</strong> Overflow in parse"), "the advisory note is missing")?
-    let missing: Inline[(String, String), 4] =[("/p/acme.dev/nothing@1", ""), ("/p/acme.dev/codec/",
-        ""), ("/p/acme.dev/codec@1/1.10", ""), ("/p/Acme.dev/codec@1", "")]
+    let missing: Inline[(String, String), 8] =[("/p/acme.dev/nothing@1", ""), ("/p/acme.dev/codec/",
+        ""), ("/p/acme.dev/codec@1/1.10", ""), ("/p/Acme.dev/codec@1", ""), (
+        "/p/acme.dev/codec@1/2.0.0", ""), ("/p/acme.dev/codec@1/1.10.0+b", ""), (
+        "/p/acme.dev/codec@01", ""), ("/p/acme.dev/codec@1/1.10.0/extra", "")]
     for (path, query) in missing {
-        require(status_of(w, path, query) == 404, cat2("expected 404 for ", path))?
+        let reply = web_get(w, path, query)
+        require(reply.status == 404 && field_value(reply, "cache-control") == "no-store", cat2(
+            "expected an uncached 404 for ", path))?
     }
     let mut long_q = string.from("q=")
     for _ in 0u64 .. 201 {
         string.push(mut long_q, "a")
     }
-    let refused: Inline[(String, String), 3] =[("/search", long_q), ("/search", "q=codec&page=6"), (
-        "/search", "q=a&q=b")]
+    let refused: Inline[(String, String), 6] =[("/search", long_q), ("/search", "q=codec&page=6"), (
+        "/search", "q=a&q=b"), ("/p/acme.dev/big@1", "api=0"), ("/p/acme.dev/big@1", "api=x"), (
+        "/p/acme.dev/big@1", "api=01")]
     for (path, query) in refused {
         let reply = web_get(w, path, query)
         require(reply.status == 400 && field_value(reply, "cache-control") == "no-store", cat2(
             "expected an uncached 400 for ", query))?
     }
-    check_route_block(latest.body)?
+    // 400 exports of about 2 KiB rendered each: no window may pass 300 exports or 512 KiB,
+    // the first stays query-free, and an anchor past export 300 resolves in a later window.
     let big = web_get(w, "/p/acme.dev/big@1", "")
     require(big.status == 200 && string.byte_len(big.body) <= 524288,
         "a package page must stay within 512 KiB")?
-    require(contains(big.body, " more exports. The <code>interface</code> discovery tool"),
-        "a capped API must say how many exports it left out")
+    require(occurrences(big.body, "<li id=\"sym-") <= 300 && contains(big.body, cat3("<li id=\"",
+        anchor_of("big/a.f0"), "\"")), "the first API window must open at export one")?
+    require(contains(big.body, "href=\"/p/acme.dev/big@1?api=2#api\""),
+        "the first window must link the next one")?
+    let mut found = false
+    let mut n = 2u64
+    while n < 40 && !found {
+        let reply = web_get(w, "/p/acme.dev/big@1", cat2("api=", pending.decimal(n)))
+        require(reply.status == 200 && string.byte_len(reply.body) <= 524288 && occurrences(
+            reply.body, "<li id=\"sym-") <= 300, cat2("API window ", pending.decimal(n)))?
+        found = contains(reply.body, cat3("<li id=\"", anchor_of("big/a.f350"), "\""))
+        n += 1
+    }
+    require(found, "export 351 must have its anchor in some API window")?
+    require(status_of(w, "/p/acme.dev/big@1", "api=999") == 404, "a window past the last is 404")?
+    // The windows partition the exports: following Later links from window one shows every
+    // anchor exactly once, in order, each window under its own canonical URL.
+    let mut all = string.new()
+    let mut query = string.new()
+    let mut windows = 0u64
+    loop {
+        let reply = web_get(w, "/p/acme.dev/wide@1", query)
+        require(reply.status == 200 && occurrences(reply.body, "<li id=\"sym-") <= 300,
+            "an API window holds at most 300 exports")?
+        windows += 1
+        if windows > 1 {
+            require(contains(reply.body, cat3(
+                "<link rel=\"canonical\" href=\"https://pkg.hirsel.ai/p/acme.dev/wide@1?", query,
+                "\">")), "a later window has its own canonical URL")?
+        }
+        string.push(mut all, reply.body)
+        let Ok(next) = href_of(reply.body, "next") else {
+            break
+        }
+        require(windows < 20, "the API windows never end")?
+        let Some((_, rest)) = std.string.split_once(next, "?") else {
+            return Error("a Later exports link has no window")
+        }
+        let Some(window) = std.string.strip_suffix(rest, "#api") else {
+            return Error("a Later exports link must land on the API section")
+        }
+        query = string.from(window)
+    }
+    let mut last = 0u64
+    for i in 0u64 .. 320 {
+        let mut name = string.from("wide/a.g")
+        string.push_u64(mut name, i)
+        let needle = cat3("<li id=\"", anchor_of(name), "\"")
+        require(occurrences(all, needle) == 1, cat2("export shown other than once: ", name))?
+        let at = option.unwrap(std.string.find(all, 0, needle))
+        require(at > last, "the windows must keep export order")?
+        last = at
+    }
+    require(windows > 1, "320 exports need more than one window")
 }
 
-fn check_route_block(body: String) -> Result[(), String] {
-    let details = between(body, "<details class=\"route\">", "</details>")?
-    let block = unescape(between(details, "<pre><code>", "</code></pre>")?)?
-    let witness: std.data.Witness[Config] = std.data.witness("user_v1")
-    let limits = std.data.Limits(input_bytes: 65536, depth: 32, nodes: 4096, collection: 256,
-        decoded_bytes: 65536, comparison_bytes: 65536, diagnostics: 4)
-    let Ok(config) = std.data.decode(witness, string.as_bytes(block), limits) else {
-        return Error(cat2("the route block does not decode as user_v1.Config: ", block))
+fn numbered(lines: u64, filler: String) -> String {
+    let mut text = string.new()
+    for i in 1u64 .. lines + 1 {
+        string.push(mut text, "let v")
+        string.push_u64(mut text, i)
+        string.push(mut text, " = ")
+        string.push(mut text, filler)
+        string.push(mut text, "\n")
     }
-    require(list.len(config.routes) == 1, "the route block must hold one route")?
-    let route = view config.routes[0]
-    let scoped_to_acme = match view route.prefix {
-        HostPrefix(host) => host == "acme.dev",
-        _ => false,
+    take text
+}
+
+fn href_of(body: String, rel: String) -> Result[String, String] {
+    let raw = between(body, cat3("<a rel=\"", rel, "\" href=\""), "\"")?
+    unescape(raw)
+}
+
+/// bug: a source route that decodes before checking its path, a window that loses the line
+/// a fragment names, a file list that drops the selected file, decoration that pushes a page
+/// past the byte ceiling, an over-long line answered as 200, or an unindexed release answered
+/// as missing.
+/// oracle: DESIGN §5: 160-line windows starting at window boundaries, 20 files per list page,
+/// the 524288-byte page ceiling, MAX_LINE 16384 and the 400/404/410/413/503 table.
+@test
+fn web_source_viewer(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(),
+    String] waits {
+    let mut rows: List[WebRow] = list.new()
+    let mut row = web_row(web_doc("acme.dev/src@1", "1.0.0", 0, "active", "Source"), web_facts(
+        list.new()))
+    add_file(mut row, "a.hirsel", numbered(400, "1"))
+    let mut long_line = string.from("let wide = \"")
+    for _ in 0u64 .. 16000 {
+        string.push(mut long_line, "w")
     }
-    let preview = match view route.quorum {
-        Preview => true,
-        _ => false,
+    string.push(mut long_line, "\"\n")
+    add_file(mut row, "wide.hirsel", long_line)
+    let mut huge = string.from("let huge = 0 //")
+    for _ in 0u64 .. 16384 {
+        string.push(mut huge, "h")
     }
-    require(scoped_to_acme && preview && route.url == "https://pkg.hirsel.ai" &&
-        route.release_key == WEB_RELEASE_KEY && route.status_key == WEB_STATUS_KEY &&
-        route.legal_key == WEB_LEGAL_KEY,
-        "the route block must pin the deployed keys for the package scope")
+    add_file(mut row, "huge.hirsel", huge)
+    let mut dense = string.new()
+    for _ in 0u64 .. 140 {
+        string.push(mut dense, "1 ")
+    }
+    add_file(mut row, "dense.hirsel", numbered(160, dense))
+    for i in 0u64 .. 25 {
+        let mut path = string.from("z/f")
+        if i < 10 {
+            string.push(mut path, "0")
+        }
+        string.push_u64(mut path, i)
+        string.push(mut path, ".hirsel")
+        add_file(mut row, path, "let x = 1\n")
+    }
+    list.push(mut rows, take row)
+    list.push(mut rows, web_row(web_doc("acme.dev/src@1", "1.1.0", 1, "retired", "Source"),
+        web_facts(list.new())))
+    list.push(mut rows, web_row(web_doc("acme.dev/bare@1", "1.0.0", 2, "active", "Bare"), web_facts(
+        list.new())))
+    let w = web_db(parent, clock, random, tasks, take rows)
+    let checked = check_viewer(w)
+    web_close(parent, take w)
+    checked
+}
+
+fn check_viewer(w: WebDb) -> Result[(), String] waits {
+    // 1.1.0 is retired and 1.0.0 is active, so the unpinned route follows 1.0.0.
+    let first = web_get(w, "/p/acme.dev/src@1/src/a.hirsel", "")
+    require(first.status == 200 && field_value(first, "cache-control") == "no-store",
+        "the source page must answer an uncached 200")?
+    no_preview(first, "the source page")?
+    inert(first.body, "the source page")?
+    require(contains(first.body,
+        "<a href=\"/p/acme.dev/src@1\">acme.dev/src@1</a> / <a href=\"/p/acme.dev/src@1/1.0.0\">1.0.0</a> / <span aria-current=\"page\">a.hirsel</span>"),
+        "the breadcrumb must name the identity, the version and the file")?
+    require(contains(first.body, "href=\"/p/acme.dev/src@1/1.0.0/src/a.hirsel\">Pinned link</a>"),
+        "an unpinned source page must offer its pinned link")?
+    require(contains(first.body, "id=\"L1\"") && contains(first.body, "id=\"L160\"") && !contains(
+        first.body, "id=\"L161\"") && contains(first.body, "href=\"#L42\""),
+        "window one holds lines 1 to 160, each with its own anchor")?
+    require(contains(first.body, "role=\"region\" aria-label=\"Source lines\" tabindex=\"0\""),
+        "the code region must take keyboard focus so it can scroll without a pointer")?
+    require(contains(first.body, "<details class=\"drawer\">\n    <summary>Files</summary>"),
+        "the narrow layout needs its Files drawer")?
+    let later = href_of(first.body, "next")?
+    require(later == "/p/acme.dev/src@1/1.0.0/src/a.hirsel?from=161",
+        "the next window link must start at line 161")?
+    let window = web_get(w, "/p/acme.dev/src@1/1.0.0/src/a.hirsel", "from=161")
+    require(window.status == 200 && contains(window.body, "id=\"L200\"") && !contains(window.body,
+        "id=\"L160\"") && contains(window.body,
+        "<link rel=\"canonical\" href=\"https://pkg.hirsel.ai/p/acme.dev/src@1/1.0.0/src/a.hirsel?from=161\">"),
+        "line 200 resolves in the window from 161")?
+    let statuses: Inline[(String, String, u16), 14] =[("/p/acme.dev/src@1/src/a.hirsel", "from=0",
+        400), ("/p/acme.dev/src@1/src/a.hirsel", "from=x", 400), ("/p/acme.dev/src@1/src/a.hirsel",
+        "files=-1", 400), ("/p/acme.dev/src@1/src/a.hirsel", "from=2", 404), (
+        "/p/acme.dev/src@1/src/a.hirsel", "from=999", 404), ("/p/acme.dev/src@1/src/../a.hirsel",
+        "", 404), ("/p/acme.dev/src@1/src/%61.hirsel", "", 404), ("/p/acme.dev/src@1/src/a.hirsel/",
+        "", 404), ("/p/acme.dev/src@1/src/nope.hirsel", "", 404), ("/p/acme.dev/src@1/src/", "",
+        404), ("/p/acme.dev/src@1/9.0.0/src/a.hirsel", "", 404), (
+        "/p/acme.dev/src@1/src/huge.hirsel", "", 413), ("/p/acme.dev/bare@1/src/a.hirsel", "", 503),
+        ("/p/acme.dev/src@1/src/wide.hirsel", "", 200)]
+    for (path, query, expected) in statuses {
+        let reply = web_get(w, path, query)
+        require(reply.status == expected && field_value(reply, "cache-control") == "no-store", cat3(
+            path, "?", cat2(query, " answered the wrong status")))?
+        if expected == 503 {
+            require(field_value(reply, "retry-after") != "", "a 503 must say when to retry")?
+        }
+    }
+    let bare = web_get(w, "/p/acme.dev/bare@1", "")
+    require(contains(bare.body, "No source files are indexed for this version."),
+        "a release without indexed files must say so")?
+    let pkg = web_get(w, "/p/acme.dev/src@1", "")
+    require(contains(pkg.body, "href=\"/p/acme.dev/src@1/1.0.0/src/a.hirsel\">Browse source</a>"),
+        "the package page must open its first file pinned")?
+    // 29 files list 20 at a time; the selected file stays listed outside its page.
+    require(occurrences(first.body, "aria-current=\"page\">a.hirsel</a>") == 2 && contains(
+        first.body, "href=\"/p/acme.dev/src@1/1.0.0/src/a.hirsel?files=20\">More files</a>"),
+        "the rail and the drawer must each list the selected file and link the next 20")?
+    let paged = web_get(w, "/p/acme.dev/src@1/1.0.0/src/a.hirsel", "files=20")
+    require(paged.status == 200 && occurrences(paged.body, "aria-current=\"page\">a.hirsel</a>") ==
+        2 && contains(paged.body, "z/f24.hirsel") && !contains(paged.body, ">z/f00.hirsel<"),
+        "page two of the file list must still show the selected file")?
+    let wide = web_get(w, "/p/acme.dev/src@1/src/wide.hirsel", "")
+    let mut ws = string.new()
+    for _ in 0u64 .. 16000 {
+        string.push(mut ws, "w")
+    }
+    require(contains(wide.body, ws), "a long line must be served whole, to scroll, never clipped")?
+    let dense = web_get(w, "/p/acme.dev/src@1/src/dense.hirsel", "")
+    require(dense.status == 200 && string.byte_len(dense.body) <= 524288 && contains(dense.body,
+        "Shown without highlighting") && contains(dense.body, "id=\"L160\"") && !contains(
+        dense.body, "<span class=\"n\">"),
+        "a window whose decoration passes the ceiling must fall back to plain text")
+}
+
+/// bug: a Used by list that is unbounded or loses its count, a dependents cursor that skips or
+/// repeats a row across pages, a forged cursor reaching the store, or a pinned page that labels
+/// identity-wide dependents as its own.
+/// oracle: DESIGN §2 and §6: the first 8 dependents with View all N, 20 per dependents page,
+/// identity order, and the 25 seeded dependents.
+@test
+fn web_graph_pages(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(),
+    String] waits {
+    let mut rows: List[WebRow] = list.new()
+    list.push(mut rows, web_row(web_doc("acme.dev/core@1", "1.0.0", 0, "active", "Core"), web_facts(
+        list.new())))
+    let mut current = web_row(web_doc("acme.dev/core@1", "1.1.0", 1, "active", "Core"), web_facts(
+        list.new()))
+    current.users = 25
+    list.push(mut rows, take current)
+    let w = web_db(parent, clock, random, tasks, take rows)
+    let checked = check_graph(w)
+    web_close(parent, take w)
+    checked
+}
+
+fn check_graph(w: WebDb) -> Result[(), String] waits {
+    let pkg = web_get(w, "/p/acme.dev/core@1", "")
+    require(pkg.status == 200, "the package page must render with 25 dependents")?
+    let used = between(pkg.body, "<section class=\"block\" id=\"used-by\">", "</section>")?
+    require(contains(used, "Used by <span class=\"n\">25</span>") && occurrences(used, "<li>") ==
+        8 && contains(used, ">acme.dev/user_07@1</a>") && !contains(used,
+        ">acme.dev/user_08@1</a>"), "Used by shows the first 8 of 25 in identity order")?
+    require(contains(used, "href=\"/p/acme.dev/core@1/dependents\">View all 25</a>") && contains(
+        used, "href=\"/search?depends_on=acme.dev/core@1\">Search packages</a>"),
+        "Used by links the full list and the filtered search")?
+    let pinned = web_get(w, "/p/acme.dev/core@1/1.0.0", "")
+    require(contains(pinned.body, "Used by · all versions of acme.dev/core@1"),
+        "a pinned page must say its dependents span every version")?
+    let one = web_get(w, "/p/acme.dev/core@1/dependents", "")
+    require(one.status == 200 && occurrences(one.body, "<li>") == 20 && contains(one.body,
+        ">acme.dev/user_19@1</a>") && !contains(one.body, ">acme.dev/user_20@1</a>"),
+        "dependents page one holds the first 20")?
+    no_preview(one, "the dependents page")?
+    let next = href_of(one.body, "next")?
+    let Some((path, query)) = std.string.split_once(next, "?") else {
+        return Error("page two link has no cursor")
+    }
+    let two = web_get(w, path, query)
+    require(two.status == 200 && occurrences(two.body, "<li>") == 5 && contains(two.body,
+        ">acme.dev/user_20@1</a>") && contains(two.body, ">acme.dev/user_24@1</a>") && !contains(
+        two.body, "rel=\"next\""), "dependents page two holds the last 5 and ends")?
+    require(href_of(two.body, "prev")? == "/p/acme.dev/core@1/dependents",
+        "page two links back to the first page")?
+    require(status_of(w, "/p/acme.dev/core@1/dependents", "after=junk") == 400 && status_of(w,
+        "/p/acme.dev/core@1", "deps=junk") == 400 && status_of(w, "/p/acme.dev/none@1/dependents",
+        "") == 404, "forged cursors are 400, unknown identities 404")
+}
+
+/// bug: a tab switch that keeps a filter its tab rejects, a filter-only search that falls back
+/// to the homepage, a symbol or code search run on a blank query, a pager that counts the
+/// corpus or offers Next with nothing after, or a malformed filter reaching the Directory.
+/// oracle: DESIGN §2 browser routes: tab filters, the 400 rules, the blank-query prompt and a
+/// 20-hit page with lookahead inside 100 hits, against 25 seeded packages.
+@test
+fn web_search_tabs(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(),
+    String] waits {
+    let mut rows: List[WebRow] = list.new()
+    for i in 0u64 .. 25 {
+        let mut id = string.from("acme.dev/widget_")
+        if i < 10 {
+            string.push(mut id, "0")
+        }
+        string.push_u64(mut id, i)
+        string.push(mut id, "@1")
+        let mut doc = web_doc(id, "1.0.0", i, "active", "Widget parts")
+        if i == 3 {
+            doc.verdict = "kinds"
+            list.push(mut doc.kinds, "Net")
+            list.push(mut doc.reached, "Net")
+            list.push(mut doc.dependency_ids, "acme.dev/core@1")
+        }
+        list.push(mut rows, web_row(take doc, web_facts(list.new())))
+    }
+    let w = web_db(parent, clock, random, tasks, take rows)
+    let checked = check_tabs(w)
+    web_close(parent, take w)
+    checked
+}
+
+fn check_tabs(w: WebDb) -> Result[(), String] waits {
+    let symbols = web_get(w, "/search", "tab=symbols&q=")
+    require(symbols.status == 200 && contains(symbols.body, "Enter a function or type name") &&
+        !contains(symbols.body, "class=\"hits\""), "a blank symbol search shows the prompt")?
+    require(contains(symbols.body, "<input type=\"hidden\" name=\"tab\" value=\"symbols\">") &&
+        contains(symbols.body, "action=\"/search\" method=\"get\""),
+        "the symbols form must submit by GET within its tab")?
+    let code = web_get(w, "/search", "tab=code")
+    require(code.status == 200 && contains(code.body, "Enter source text to find"),
+        "a blank code search shows the prompt")?
+    let filtered = web_get(w, "/search", "tab=symbols&q=widget&pure=1&authority=Net")
+    require(contains(filtered.body,
+        "href=\"/search?q=widget&amp;pure=1&amp;authority=Net\">Packages</a>") && contains(
+        filtered.body, "href=\"/search?tab=code&amp;q=widget\">Code</a>") && contains(filtered.body,
+        "href=\"/search?tab=symbols&amp;q=widget&amp;pure=1&amp;authority=Net\" aria-current=\"page\">Symbols</a>"),
+        "tab links keep the query and only the filters each tab accepts")?
+    require(filtered.status == 503 && field_value(filtered, "retry-after") != "",
+        "a symbol search without index coverage answers 503")?
+    let mut atoms = string.from("tab=code&q=")
+    for _ in 0u64 .. 33 {
+        string.push(mut atoms, "a+")
+    }
+    let refused: Inline[String, 9] =["tab=bogus", "tab=code&q=x&pure=1",
+        "tab=code&q=x&authority=Net", "tab=symbols&q=x&depends_on=acme.dev/core@1",
+        "authority=Bogus", "depends_on=acme.dev/Core", "pure=2", "page=0", atoms]
+    for query in refused {
+        let reply = web_get(w, "/search", query)
+        require(reply.status == 400, cat2("expected 400 for ", query))?
+    }
+    let by_kind = web_get(w, "/search", "authority=Net")
+    require(by_kind.status == 200 && occurrences(by_kind.body, "<li class=\"pkg\">") == 1 &&
+        contains(by_kind.body, "widget_03"),
+        "a filter-only search lists exactly the matching package")?
+    let by_dep = web_get(w, "/search", "depends_on=acme.dev/core@1&q=")
+    require(by_dep.status == 200 && occurrences(by_dep.body, "<li class=\"pkg\">") == 1 && contains(
+        by_dep.body, "widget_03"), "an empty q with a dependency filter still filters")?
+    let home = web_get(w, "/search", "q=")
+    require(contains(home.body, "Recently published"), "a blank unfiltered search is the homepage")?
+    let one = web_get(w, "/search", "q=widget")
+    require(occurrences(one.body, "<li class=\"pkg\">") == 20 && href_of(one.body, "next")? ==
+        "/search?q=widget&page=2" && !contains(one.body, "rel=\"prev\"") && !contains(visible(
+        one.body)?, " of 25") && !contains(visible(one.body)?, "25 "),
+        "page one shows 20 hits, a Next link and no corpus count")?
+    let two = web_get(w, "/search", "q=widget&page=2")
+    require(occurrences(two.body, "<li class=\"pkg\">") == 5 && !contains(two.body,
+        "rel=\"next\"") && href_of(two.body, "prev")? == "/search?q=widget",
+        "page two shows the last 5 and ends")
 }

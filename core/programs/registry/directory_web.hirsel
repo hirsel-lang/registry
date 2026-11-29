@@ -2,15 +2,25 @@
 // answer is a pure function of the snapshot, the parsed Page and the Site.
 pub type Site: send {
     origin: String,
-    mode: String,
-    release_key: String,
-    status_key: String,
-    legal_key: String,
-    witness_keys: List[String]
+    mode: String
 }
 
-pub type Page: send = Home | Search(q: String, page: u64, pure: bool) | Package(name: String,
-    major: Option[u64], version: Option[String])
+pub type Tab: send = Packages | Symbols | Code
+
+/// One validated search request (DESIGN §2 browser routes).
+pub type Find: send {
+    tab: Tab,
+    q: String,
+    page: u64,
+    pure: bool,
+    authority: Option[String],
+    depends_on: Option[String]
+}
+
+pub type Page: send = Home | Search(Find) | Package(name: String, major: Option[u64],
+    version: Option[String], api: u64, deps: Option[String]) | Source(identity: String,
+    version: Option[String], path: String, window: u64, files: u64) | Dependents(identity: String,
+    after: Option[String])
 
 pub type Reply: send {
     status: u16,
@@ -30,6 +40,13 @@ const HOME_SCAN: u64 = 200
 const MAX_VERSIONS: u64 = 100
 
 const MAX_SUMMARY: u64 = 200
+
+const USED_BY_SHOWN: u64 = 8
+
+// The page byte ceiling and what the page still writes after the source lines.
+const PAGE_CEILING: u64 = 524288
+
+const TAIL_RESERVE: u64 = 4096
 
 const TITLE: String = "Hirsel packages"
 
@@ -144,17 +161,14 @@ pub fn root(accept: List[String], mode: String) -> Option[Reply] {
     Some(Reply(status: 200, content_type: "text/plain", body: root_text(mode), fields: take fields))
 }
 
+/// Every page is rendered from the live snapshot, so none may be cached.
 pub fn html_reply(take page: directory_html.Html, vary: bool) -> Reply {
     let status = directory_html.status(page)
     let mut fields: List[(String, String)] = list.new()
     list.push(mut fields, ("content-security-policy", directory_html.CSP))
     list.push(mut fields, ("x-content-type-options", "nosniff"))
     list.push(mut fields, ("referrer-policy", "strict-origin-when-cross-origin"))
-    if status == 400 || status == 503 {
-        list.push(mut fields, ("cache-control", "no-store"))
-    } else {
-        list.push(mut fields, ("cache-control", "public, max-age=15, stale-while-revalidate=60"))
-    }
+    list.push(mut fields, ("cache-control", "no-store"))
     if status == 503 {
         list.push(mut fields, ("retry-after", "5"))
     }
@@ -190,6 +204,28 @@ fn param(query: Bytes, name: String) -> Result[Option[String], ()] {
     Ok(take found)
 }
 
+// An optional filter: absent and empty (an unset form control) both mean none.
+fn filter(query: Bytes, name: String) -> Result[Option[String], ()] {
+    let Some(v) = param(query, name)? else {
+        return Ok(None)
+    }
+    if v == "" {
+        return Ok(None)
+    }
+    Ok(Some(take v))
+}
+
+// A decimal parameter of at least floor, or fallback when absent.
+fn number(query: Bytes, name: String, fallback: u64, floor: u64) -> Result[u64, ()] {
+    let Some(v) = param(query, name)? else {
+        return Ok(fallback)
+    }
+    match tlog.note.parse_size(v) {
+        Some(n) if n >= floor && pending.decimal(n) == v => Ok(n),
+        _ => Error(()),
+    }
+}
+
 // HTML forms send a space as '+'.
 fn form_query(raw: Bytes) -> Bytes {
     let mut out: Bytes = list.with_capacity(list.len(raw))
@@ -201,6 +237,25 @@ fn form_query(raw: Bytes) -> Bytes {
         }
     }
     take out
+}
+
+fn blank(q: String) -> bool {
+    trim(q) == ""
+}
+
+fn tab_of(value: Option[String]) -> Option[Tab] {
+    let Some(v) = view value else {
+        return Some(Packages)
+    }
+    if v == "packages" {
+        Some(Packages)
+    } else if v == "symbols" {
+        Some(Symbols)
+    } else if v == "code" {
+        Some(Code)
+    } else {
+        None
+    }
 }
 
 fn search_page(raw: Bytes) -> Result[Page, directory_html.Html] {
@@ -215,23 +270,69 @@ fn search_page(raw: Bytes) -> Result[Page, directory_html.Html] {
     if string.byte_len(q) > MAX_Q {
         return Error(bad_request("A search query has at most 200 bytes."))
     }
-    let Ok(page_param) = param(query, "page") else {
-        return Error(bad_request("The page number is malformed or repeated."))
+    let Ok(tab_param) = param(query, "tab") else {
+        return Error(bad_request("The tab is malformed or repeated."))
     }
-    let page = match view page_param {
-        None => 1u64,
-        Some(v) => match tlog.note.parse_size(v) {
-            Some(n) if n >= 1 && n <= MAX_PAGE => n,
-            _ => return Error(bad_request("Results run from page 1 to page 5.")),
-        },
+    let Some(tab) = tab_of(tab_param) else {
+        return Error(bad_request("The tab is packages, symbols or code."))
+    }
+    let Ok(page) = number(query, "page", 1, 1) else {
+        return Error(bad_request("Results run from page 1 to page 5."))
+    }
+    if page > MAX_PAGE {
+        return Error(bad_request("Results run from page 1 to page 5."))
     }
     let Ok(pure_param) = param(query, "pure") else {
         return Error(bad_request("The pure filter is malformed or repeated."))
     }
-    if q == "" {
-        return Ok(Home)
+    let pure = match view pure_param {
+        None => false,
+        Some(v) if v == "1" => true,
+        _ => return Error(bad_request("The pure filter takes the value 1.")),
     }
-    Ok(Search(q: take q, page, pure: pure_param == Some("1")))
+    let Ok(authority) = filter(query, "authority") else {
+        return Error(bad_request("The authority filter is malformed or repeated."))
+    }
+    if let Some(kind) = view authority {
+        if !registry_auth.authority_kind(kind) {
+            return Error(bad_request("The authority filter names one grant kind, such as Net."))
+        }
+    }
+    let Ok(depends_on) = filter(query, "depends_on") else {
+        return Error(bad_request("The dependency filter is malformed or repeated."))
+    }
+    if let Some(id) = view depends_on {
+        if !registry_auth.registry_identity(id) {
+            return Error(bad_request(
+                "The dependency filter names a package identity, such as hirsel.ai/archive@1."))
+        }
+    }
+    let filtered = pure || authority != None || depends_on != None
+    match view tab {
+        Packages => if q == "" && !filtered {
+            return Ok(Home)
+        },
+        Symbols => if depends_on != None {
+            return Error(bad_request("Symbol search has no dependency filter."))
+        },
+        Code => if filtered {
+            return Error(bad_request("Code search takes no filters."))
+        },
+    }
+    let lexical = match view tab {
+        Packages => false,
+        _ => true,
+    }
+    if lexical && !blank(q) {
+        if let Error(why) = directory_code.query(q) {
+            let mut lead = string.from("The query cannot be searched: ")
+            string.push(mut lead, why)
+            string.push(mut lead, ".")
+            return Error(bad_request(lead))
+        }
+    }
+    Ok(Search(Find(tab: take tab, q: take q, page, pure, authority: take authority,
+        depends_on: take depends_on)))
 }
 
 fn valid_name(name: String) -> bool {
@@ -253,38 +354,99 @@ fn valid_name(name: String) -> bool {
     true
 }
 
-fn package_path(rest: String) -> Option[Page] {
+// An exact package version (packages §1: no build metadata) under this major.
+fn release_version(v: String, major: String) -> bool {
+    if let Error(_) = std.semver.parse(v) {
+        return false
+    }
+    let mut prefix = string.from(major)
+    string.push(mut prefix, ".")
+    std.string.find(v, 0, "+") == None && std.string.starts_with(v, prefix)
+}
+
+fn package_query(identity_name: String, major: Option[u64], version: Option[String],
+    query: Bytes) -> Result[Page, directory_html.Html] {
+    let Ok(api) = number(query, "api", 1, 1) else {
+        return Error(bad_request("The API window is a number from 1."))
+    }
+    let Ok(deps) = filter(query, "deps") else {
+        return Error(bad_request("The dependency page is malformed or repeated."))
+    }
+    Ok(Package(name: string.from(identity_name), major, version: clone(version), api,
+        deps: take deps))
+}
+
+fn source_query(identity: String, version: Option[String], path: String, query: Bytes) -> Result[
+    Page, directory_html.Html] {
+    if !directory_source.path_ok(path) {
+        return Error(missing(None))
+    }
+    let Ok(window) = number(query, "from", 1, 1) else {
+        return Error(bad_request("The line window is a line number from 1."))
+    }
+    let Ok(files) = number(query, "files", 0, 0) else {
+        return Error(bad_request("The file list offset is a number."))
+    }
+    Ok(Source(identity: string.from(identity), version: clone(version), path: string.from(path),
+        window, files))
+}
+
+// DESIGN §5: split the package at its first '@' before reading any suffix, so a
+// scope or directory named src or dependents is never mistaken for one.
+fn package_route(rest: String, query: Bytes) -> Result[Page, directory_html.Html] {
     let Some((name, tail)) = std.string.split_once(rest, "@") else {
         if !valid_name(rest) {
-            return None
+            return Error(missing(None))
         }
-        return Some(Package(name: string.from(rest), major: None, version: None))
+        return package_query(rest, None, None, query)
     }
     if !valid_name(name) {
-        return None
+        return Error(missing(None))
     }
-    let (major_text, version) = match std.string.split_once(tail, "/") {
-        Some((m, v)) => (m, Some(v)),
-        None => (tail, None),
+    let cut = match std.string.find(tail, 0, "/") {
+        Some(i) => i,
+        None => string.byte_len(tail),
     }
-    let major = tlog.note.parse_size(major_text)?
-    if let Some(v) = version {
-        if let Error(_) = std.semver.parse(v) {
-            return None
-        }
-    }
+    let major_text = string.slice(tail, 0, cut)
+    let suffix = string.slice(tail, cut, string.byte_len(tail))
     let mut identity = string.from(name)
     string.push(mut identity, "@")
     string.push(mut identity, major_text)
-    let _ = registry_auth.scope_of_identity(identity)?
-    Some(Package(name: string.from(name), major: Some(major), version: match version {
-        Some(v) => Some(string.from(v)),
-        None => None,
-    }))
+    if !registry_auth.registry_identity(identity) {
+        return Error(missing(None))
+    }
+    let major = tlog.note.parse_size(major_text)
+    if suffix == "" {
+        return package_query(name, major, None, query)
+    }
+    let inner = string.slice(suffix, 1, string.byte_len(suffix))
+    if inner == "dependents" {
+        let Ok(after) = filter(query, "after") else {
+            return Error(bad_request("The page cursor is malformed or repeated."))
+        }
+        return Ok(Dependents(identity: take identity, after: take after))
+    }
+    if let Some(path) = std.string.strip_prefix(inner, "src/") {
+        return source_query(identity, None, path, query)
+    }
+    let (version, more) = match std.string.split_once(inner, "/") {
+        Some((v, m)) => (v, Some(m)),
+        None => (inner, None),
+    }
+    if !release_version(version, major_text) {
+        return Error(missing(None))
+    }
+    match more {
+        None => package_query(name, major, Some(string.from(version)), query),
+        Some(m) => match std.string.strip_prefix(m, "src/") {
+            Some(path) => source_query(identity, Some(string.from(version)), path, query),
+            None => Error(missing(None)),
+        },
+    }
 }
 
 /// Parses one GET path and its raw query. A malformed request never reaches
-/// the Directory: it answers a 400 or 404 page here.
+/// the Directory: it answers a 400 or 404 page here. The path is never decoded.
 pub fn parse(path: Bytes, query: Bytes) -> Result[Page, directory_html.Html] {
     let Some(text) = string.view_utf8(path) else {
         return Error(missing(None))
@@ -296,25 +458,160 @@ pub fn parse(path: Bytes, query: Bytes) -> Result[Page, directory_html.Html] {
         return search_page(query)
     }
     if let Some(rest) = std.string.strip_prefix(text, "/p/") {
-        if let Some(page) = package_path(rest) {
-            return Ok(take page)
-        }
+        return package_route(rest, query)
     }
     Error(missing(None))
 }
 
-// Shared pieces
-fn find(mut d: directory_html.Doc, q: String, pure: bool) {
-    directory_html.mark(mut d,
-        "    <form class=\"find\" action=\"/search\" method=\"get\" role=\"search\">\n      <input class=\"q\" type=\"search\" name=\"q\" value=\"")
-    directory_html.put(mut d, q)
-    directory_html.mark(mut d,
-        "\" placeholder=\"Search packages, functions, types\" aria-label=\"Search packages\" maxlength=\"200\" autocomplete=\"off\" spellcheck=\"false\">\n      <label class=\"pure\"><input type=\"checkbox\" name=\"pure\" value=\"1\"")
-    if pure {
-        directory_html.mark(mut d, " checked")
+// URLs. Each value is validated or percent-encoded here, and the whole URL is
+// escaped again when it is written into an attribute.
+fn add_param(mut url: String, name: String, value: String) {
+    let first = std.string.find(url, 0, "?") == None
+    string.push(mut url, if first {
+        "?"
+    } else {
+        "&"
+    })
+    string.push(mut url, name)
+    string.push(mut url, "=")
+    std.uri.encode(mut url, string.as_bytes(value), QueryPart)
+}
+
+fn tab_key(tab: Tab) -> String {
+    match view tab {
+        Packages => string.from("packages"),
+        Symbols => string.from("symbols"),
+        Code => string.from("code"),
     }
+}
+
+// A search URL carrying only the filters the target tab supports.
+fn search_url(tab: Tab, f: Find, page: u64) -> String {
+    let mut url = string.from("/search")
+    let key = tab_key(tab)
+    if key != "packages" {
+        add_param(mut url, "tab", key)
+    }
+    if f.q != "" {
+        add_param(mut url, "q", f.q)
+    }
+    if key != "code" {
+        if f.pure {
+            add_param(mut url, "pure", "1")
+        }
+        if let Some(kind) = view f.authority {
+            add_param(mut url, "authority", kind)
+        }
+    }
+    if key == "packages" {
+        if let Some(id) = view f.depends_on {
+            add_param(mut url, "depends_on", id)
+        }
+    }
+    if page > 1 {
+        add_param(mut url, "page", pending.decimal(page))
+    }
+    take url
+}
+
+fn src_base(identity: String, version: String) -> String {
+    let mut url = directory_graph.package_url(identity, Some(string.from(version)))
+    string.push(mut url, "/src/")
+    take url
+}
+
+fn src_url(identity: String, version: String, path: String, window: u64, files: u64) -> String {
+    let mut url = src_base(identity, version)
+    string.push(mut url, path)
+    if window > 1 {
+        add_param(mut url, "from", pending.decimal(window))
+    }
+    if files > 0 {
+        add_param(mut url, "files", pending.decimal(files))
+    }
+    take url
+}
+
+fn href(mut d: directory_html.Doc, url: String) {
+    directory_html.mark(mut d, " href=\"")
+    directory_html.put(mut d, url)
+    directory_html.mark(mut d, "\"")
+}
+
+// Shared pieces
+fn blank_find(q: String) -> Find {
+    Find(tab: Packages, q: string.from(q), page: 1, pure: false, authority: None, depends_on: None)
+}
+
+fn tabs(mut d: directory_html.Doc, f: Find) {
+    directory_html.mark(mut d, "    <nav class=\"tabs\" aria-label=\"Search in\">\n")
+    let all: Inline[(Tab, String), 3] =[(Packages, "Packages"), (Symbols, "Symbols"), (Code,
+        "Code")]
+    for (tab, label) in all {
+        directory_html.mark(mut d, "      <a")
+        href(mut d, search_url(tab, f, 1))
+        if tab_key(tab) == tab_key(f.tab) {
+            directory_html.mark(mut d, " aria-current=\"page\"")
+        }
+        directory_html.mark(mut d, ">")
+        directory_html.put(mut d, label)
+        directory_html.mark(mut d, "</a>\n")
+    }
+    directory_html.mark(mut d, "    </nav>\n")
+}
+
+fn find(mut d: directory_html.Doc, f: Find) {
+    let key = tab_key(f.tab)
     directory_html.mark(mut d,
-        "> Pure only</label>\n      <button type=\"submit\">Search</button>\n    </form>\n")
+        "    <form class=\"find\" action=\"/search\" method=\"get\" role=\"search\">\n")
+    if key == "symbols" {
+        directory_html.mark(mut d, "      <input type=\"hidden\" name=\"tab\" value=\"symbols\">\n")
+    } else if key == "code" {
+        directory_html.mark(mut d, "      <input type=\"hidden\" name=\"tab\" value=\"code\">\n")
+    }
+    directory_html.mark(mut d, "      <input class=\"q\" type=\"search\" name=\"q\" value=\"")
+    directory_html.put(mut d, f.q)
+    if key == "symbols" {
+        directory_html.mark(mut d,
+            "\" placeholder=\"A function, type or signature, such as Bytes -> Result\" aria-label=\"Search symbols\"")
+    } else if key == "code" {
+        directory_html.mark(mut d,
+            "\" placeholder=\"Source text, such as store.look\" aria-label=\"Search code\"")
+    } else {
+        directory_html.mark(mut d,
+            "\" placeholder=\"Search packages, functions, types\" aria-label=\"Search packages\"")
+    }
+    directory_html.mark(mut d, " maxlength=\"200\" autocomplete=\"off\" spellcheck=\"false\">\n")
+    if key != "code" {
+        directory_html.mark(mut d,
+            "      <label class=\"pure\"><input type=\"checkbox\" name=\"pure\" value=\"1\"")
+        if f.pure {
+            directory_html.mark(mut d, " checked")
+        }
+        directory_html.mark(mut d,
+            "> Pure only</label>\n      <label class=\"pure\">Reaches <select name=\"authority\"><option value=\"\">any authority</option>")
+        for kind in["Dir", "Net", "Clock", "Random", "Stdout", "Stderr", "Stdin", "Env", "Process",
+            "Tasks", "Args", "Secret", "Foreign", "Exec", "Cred", "Compiler"] {
+            directory_html.mark(mut d, "<option")
+            if f.authority == Some(string.from(kind)) {
+                directory_html.mark(mut d, " selected")
+            }
+            directory_html.mark(mut d, ">")
+            directory_html.put(mut d, kind)
+            directory_html.mark(mut d, "</option>")
+        }
+        directory_html.mark(mut d, "</select></label>\n")
+    }
+    if key == "packages" {
+        directory_html.mark(mut d,
+            "      <input class=\"dep\" type=\"text\" name=\"depends_on\" value=\"")
+        if let Some(id) = view f.depends_on {
+            directory_html.put(mut d, id)
+        }
+        directory_html.mark(mut d,
+            "\" placeholder=\"Depends on, such as hirsel.ai/archive@1\" aria-label=\"Depends on package\" maxlength=\"200\" autocomplete=\"off\" spellcheck=\"false\">\n")
+    }
+    directory_html.mark(mut d, "      <button type=\"submit\">Search</button>\n    </form>\n")
 }
 
 fn hero(mut d: directory_html.Doc, title: String, lead: String) {
@@ -325,17 +622,18 @@ fn hero(mut d: directory_html.Doc, title: String, lead: String) {
     directory_html.mark(mut d, "</p>\n")
 }
 
-fn refusal(status: u16, title: String, lead: String, q: String, site_mode: String) ->
-    directory_html.Html {
+fn refusal(status: u16, title: String, lead: String, q: String) -> directory_html.Html {
     let mut d = directory_html.open(status, title, lead, "https://pkg.hirsel.ai", "/")
     hero(mut d, title, lead)
-    find(mut d, q, false)
+    let f = blank_find(q)
+    tabs(mut d, f)
+    find(mut d, f)
     directory_html.mark(mut d, "  </div>\n")
-    directory_html.close(take d, site_mode)
+    directory_html.close(take d, "preview")
 }
 
 pub fn bad_request(why: String) -> directory_html.Html {
-    refusal(400, "Bad request", why, "", "preview")
+    refusal(400, "Bad request", why, "")
 }
 
 fn missing(name: Option[String]) -> directory_html.Html {
@@ -345,20 +643,29 @@ fn missing(name: Option[String]) -> directory_html.Html {
             string.push(mut lead, n)
             string.push(mut lead, ".")
             let parts = split(n, b'/')
-            refusal(404, "Not found", lead, parts[list.len(parts) - 1], "preview")
+            refusal(404, "Not found", lead, parts[list.len(parts) - 1])
         },
-        None => refusal(404, "Not found", "No page here.", "", "preview"),
+        None => refusal(404, "Not found", "No page here.", ""),
     }
+}
+
+fn too_large() -> directory_html.Html {
+    refusal(413, "Too large", "This file is beyond the source viewer's size limits.", "")
+}
+
+fn source_unavailable() -> directory_html.Html {
+    refusal(503, "Source unavailable",
+        "The source of this release cannot be read right now. Try again shortly.", "")
 }
 
 /// The 503 page while the Directory replays the logs.
 pub fn catching_up() -> directory_html.Html {
-    refusal(503, "Catching up", "The directory is catching up with the log.", "", "preview")
+    refusal(503, "Catching up", "The directory is catching up with the log.", "")
 }
 
 /// The 503 page when the Directory loop does not answer.
 pub fn unavailable() -> directory_html.Html {
-    refusal(503, "Unavailable", "The directory is unavailable. Try again shortly.", "", "preview")
+    refusal(503, "Unavailable", "The directory is unavailable. Try again shortly.", "")
 }
 
 fn identity_parts(identity: String) -> (String, String) {
@@ -387,23 +694,16 @@ fn authority_marker(mut d: directory_html.Doc, doc: directory_facts.Document) {
     }
 }
 
-fn package_href(mut d: directory_html.Doc, identity: String) {
-    directory_html.mark(mut d, "/p/")
-    directory_html.put(mut d, identity)
-}
-
-fn entry(mut d: directory_html.Doc, doc: directory_facts.Document, pinned: bool) {
+// One package row. The name links the package; when the matching release is not
+// the current one, a pinned link says which release matched.
+fn entry(mut d: directory_html.Doc, doc: directory_facts.Document, current: Option[String]) {
     let (name, major) = identity_parts(doc.identity)
     let tail = leaf(name)
     let scope_len = string.byte_len(name) - string.byte_len(tail)
     directory_html.mark(mut d,
-        "    <li class=\"pkg\">\n      <div class=\"pkg-head\">\n        <a class=\"pkg-name\" href=\"")
-    package_href(mut d, doc.identity)
-    if pinned {
-        directory_html.mark(mut d, "/")
-        directory_html.put(mut d, doc.version)
-    }
-    directory_html.mark(mut d, "\"><span class=\"scope\">")
+        "    <li class=\"pkg\">\n      <div class=\"pkg-head\">\n        <a class=\"pkg-name\"")
+    href(mut d, directory_graph.package_url(doc.identity, None))
+    directory_html.mark(mut d, "><span class=\"scope\">")
     directory_html.put(mut d, string.slice(name, 0, scope_len))
     directory_html.mark(mut d, "</span>")
     directory_html.put(mut d, tail)
@@ -412,39 +712,32 @@ fn entry(mut d: directory_html.Doc, doc: directory_facts.Document, pinned: bool)
         directory_html.put(mut d, major)
     }
     directory_html.mark(mut d, "</a>\n        <span class=\"ver\">")
-    directory_html.put(mut d, doc.version)
+    match view current {
+        Some(v) => directory_html.put(mut d, v),
+        None => directory_html.put(mut d, doc.version),
+    }
     directory_html.mark(mut d, "</span>\n      </div>\n")
     if doc.description != "" {
         directory_html.mark(mut d, "      <p class=\"desc\">")
         directory_html.put(mut d, doc.description)
         directory_html.mark(mut d, "</p>\n")
     }
+    if let Some(v) = view current {
+        if v != doc.version {
+            directory_html.mark(mut d, "      <p class=\"pin\">Matched in <a")
+            href(mut d, directory_graph.package_url(doc.identity, Some(clone(doc.version))))
+            directory_html.mark(mut d, ">")
+            directory_html.put(mut d, doc.version)
+            directory_html.mark(mut d, "</a>; the current release is ")
+            directory_html.put(mut d, v)
+            directory_html.mark(mut d, ".</p>\n")
+        }
+    }
     directory_html.mark(mut d, "      <p class=\"meta\">")
     authority_marker(mut d, doc)
     directory_html.mark(mut d, "<span class=\"dot\">·</span>")
     directory_html.date(mut d, doc.published)
     directory_html.mark(mut d, "</p>\n    </li>\n")
-}
-
-// The latest release of each identity, in the given order.
-fn latest_docs(tx: store.Tx, tables: directory.Tables, identities: List[String]) -> Result[List[
-    directory_facts.Document], ()] {
-    let mut docs: List[directory_facts.Document] = list.new()
-    for identity in identities {
-        let rows = directory_selection.releases(tx, tables, identity)?
-        if let Some(i) = directory_selection.latest(rows) {
-            list.push(mut docs, clone(rows[i].1))
-        }
-    }
-    Ok(take docs)
-}
-
-fn package_list(mut d: directory_html.Doc, docs: List[directory_facts.Document], pinned: bool) {
-    directory_html.mark(mut d, "  <ol class=\"pkgs\">\n")
-    for doc in docs {
-        entry(mut d, doc, pinned)
-    }
-    directory_html.mark(mut d, "  </ol>\n")
 }
 
 // Home and search
@@ -465,120 +758,312 @@ fn home(tx: store.Tx, tables: directory.Tables, site: Site) -> Result[directory_
         }
         scanned += 1
     }
-    let docs = latest_docs(tx, tables, identities)?
     let mut d = directory_html.open(200, TITLE, LEAD, site.origin, "/")
-    hero(mut d, "Packages", LEAD)
-    find(mut d, "", false)
-    directory_html.mark(mut d,
-        "    <p class=\"note\">This is a preview. One operator signs both logs and no witness cosigns them yet, and the registry may be reset before launch.</p>\n  </div>\n")
-    if list.len(docs) == 0 {
+    directory_html.mark(mut d, "  <div class=\"hero-doc home\">\n")
+    if site.mode != "witnessed" {
+        directory_html.mark(mut d,
+            "    <p class=\"preview-note\">Preview registry · may be reset before launch</p>\n")
+    }
+    directory_html.mark(mut d, "    <h1>Packages</h1>\n    <p class=\"lead\">")
+    directory_html.put(mut d, LEAD)
+    directory_html.mark(mut d, "</p>\n")
+    let f = blank_find("")
+    tabs(mut d, f)
+    find(mut d, f)
+    directory_html.mark(mut d, "  </div>\n")
+    if list.len(identities) == 0 {
         directory_html.mark(mut d,
             "  <p class=\"empty\">Nothing has been published yet.</p>\n  <p class=\"hint\">The <a href=\"https://hirsel.ai/docs/spec/registry/\">Registry spec</a> describes how to publish.</p>\n")
     } else {
         directory_html.mark(mut d, "  <p class=\"count\">Recently published</p>\n")
-        package_list(mut d, docs, false)
+        directory_html.mark(mut d, "  <ol class=\"pkgs\">\n")
+        for identity in identities {
+            let rows = directory_selection.releases(tx, tables, identity)?
+            if let Some(i) = directory_selection.latest(rows) {
+                entry(mut d, rows[i].1, None)
+            }
+        }
+        directory_html.mark(mut d, "  </ol>\n")
     }
     Ok(directory_html.close(take d, site.mode))
 }
 
-fn search_link(mut d: directory_html.Doc, q: String, page: u64, pure: bool) {
-    directory_html.mark(mut d, "/search?q=")
-    directory_html.put_query(mut d, q)
-    if pure {
-        directory_html.mark(mut d, "&amp;pure=1")
-    }
-    directory_html.mark(mut d, "&amp;page=")
-    directory_html.num(mut d, page)
-}
-
-fn results(tx: store.Tx, tables: directory.Tables, site: Site, q: String, page: u64, pure: bool) ->
-    Result[directory_html.Html, ()] {
-    let args = directory_query.SearchArgs(query: clone(q), authority_within: None, pure_only: Some(
-        pure), scope: None, status: None, signature: None, depends_on: None,
-        depends_on_identity: None, authority: None, limit: None)
-    let found = directory_query.packages(tx, tables, args, page, PAGE_SIZE) ?=> |_| ()
-    let docs = view found.releases
-    let mut canonical = string.from("/search?q=")
-    let mut encoded = string.new()
-    std.uri.encode(mut encoded, string.as_bytes(q), QueryPart)
-    string.push(mut canonical, encoded)
-    let mut title = string.from("Search: ")
-    string.push(mut title, q)
-    let mut d = directory_html.open(200, title, LEAD, site.origin, canonical)
-    hero(mut d, "Packages", LEAD)
-    find(mut d, q, pure)
-    directory_html.mark(mut d, "  </div>\n")
-    if list.len(docs) == 0 {
-        directory_html.mark(mut d, "  <p class=\"empty\">No packages match “")
-        directory_html.put(mut d, q)
-        directory_html.mark(mut d,
-            "”.</p>\n  <p class=\"hint\">Try one word, a function name, or a type.</p>\n")
+fn search_open(site: Site, f: Find, status: u16) -> directory_html.Doc {
+    let key = tab_key(f.tab)
+    let mut title = string.from(if key == "symbols" {
+        "Symbols"
+    } else if key == "code" {
+        "Code"
     } else {
-        package_list(mut d, docs, true)
+        "Search"
+    })
+    if f.q != "" {
+        string.push(mut title, ": ")
+        string.push(mut title, f.q)
+    } else if let Some(id) = view f.depends_on {
+        string.push(mut title, ": packages using ")
+        string.push(mut title, id)
     }
-    let more = found.has_more
-    if page > 1 || more {
-        directory_html.mark(mut d, "  <nav class=\"pager\" aria-label=\"Results pages\">\n")
-        if page > 1 {
-            directory_html.mark(mut d, "    <a href=\"")
-            search_link(mut d, q, page - 1, pure)
-            directory_html.mark(mut d, "\" rel=\"prev\">← Previous</a>\n")
-        }
-        if more {
-            directory_html.mark(mut d, "    <a href=\"")
-            search_link(mut d, q, page + 1, pure)
-            directory_html.mark(mut d, "\" rel=\"next\">Next →</a>\n")
-        }
-        directory_html.mark(mut d, "  </nav>\n")
+    let mut d = directory_html.open(status, title, LEAD, site.origin, search_url(f.tab, f, f.page))
+    hero(mut d, "Packages", LEAD)
+    tabs(mut d, f)
+    find(mut d, f)
+    directory_html.mark(mut d, "  </div>\n")
+    take d
+}
+
+fn pager(mut d: directory_html.Doc, f: Find, more: bool) {
+    if f.page == 1 && !more {
+        return
     }
+    directory_html.mark(mut d, "  <nav class=\"pager\" aria-label=\"Results pages\">\n")
+    if f.page > 1 {
+        directory_html.mark(mut d, "    <a rel=\"prev\"")
+        href(mut d, search_url(f.tab, f, f.page - 1))
+        directory_html.mark(mut d, ">← Previous</a>\n")
+    }
+    if more {
+        directory_html.mark(mut d, "    <a rel=\"next\"")
+        href(mut d, search_url(f.tab, f, f.page + 1))
+        directory_html.mark(mut d, ">Next →</a>\n")
+    }
+    directory_html.mark(mut d, "  </nav>\n")
+}
+
+fn coverage_note(mut d: directory_html.Doc, info: directory_index.Coverage) {
+    if info.complete {
+        return
+    }
+    directory_html.mark(mut d, "  <p class=\"note\">The index covers ")
+    directory_html.num(mut d, info.indexed_roots)
+    directory_html.mark(mut d, " of ")
+    directory_html.num(mut d, info.eligible_roots)
+    directory_html.mark(mut d, " current releases, so some matches may be missing.</p>\n")
+}
+
+fn prompt(site: Site, f: Find) -> directory_html.Html {
+    let mut d = search_open(site, f, 200)
+    if tab_key(f.tab) == "symbols" {
+        directory_html.mark(mut d,
+            "  <p class=\"empty\">Enter a function or type name, or a signature such as <code>Bytes -&gt; Result</code>.</p>\n")
+    } else {
+        directory_html.mark(mut d,
+            "  <p class=\"empty\">Enter source text to find, such as <code>store.look</code>.</p>\n")
+    }
+    directory_html.close(take d, site.mode)
+}
+
+fn search_unavailable(site: Site, f: Find) -> directory_html.Html {
+    let mut d = search_open(site, f, 503)
+    directory_html.mark(mut d,
+        "  <p class=\"empty\">This search is not available right now. Try again shortly.</p>\n")
+    directory_html.close(take d, site.mode)
+}
+
+fn package_results(tx: store.Tx, tables: directory.Tables, site: Site, f: Find) -> Result[
+    directory_html.Html, ()] {
+    let args = directory_query.SearchArgs(query: clone(f.q), authority_within: None,
+        pure_only: Some(f.pure), scope: None, status: None, signature: None, depends_on: None,
+        depends_on_identity: clone(f.depends_on), authority: clone(f.authority), limit: None)
+    let found = directory_query.packages(tx, tables, args, f.page, PAGE_SIZE) ?=> |_| ()
+    let mut d = search_open(site, f, 200)
+    if list.len(found.releases) == 0 {
+        if f.q == "" {
+            directory_html.mark(mut d,
+                "  <p class=\"empty\">No packages match these filters.</p>\n")
+        } else {
+            directory_html.mark(mut d, "  <p class=\"empty\">No packages match “")
+            directory_html.put(mut d, f.q)
+            directory_html.mark(mut d,
+                "”.</p>\n  <p class=\"hint\">Try one word, a function name, or a type.</p>\n")
+        }
+    } else {
+        directory_html.mark(mut d, "  <ol class=\"pkgs\">\n")
+        for doc in found.releases {
+            let rows = directory_selection.releases(tx, tables, doc.identity)?
+            let current = match directory_selection.latest(rows) {
+                Some(i) => Some(string.from(rows[i].1 .version)),
+                None => None,
+            }
+            entry(mut d, doc, current)
+        }
+        directory_html.mark(mut d, "  </ol>\n")
+    }
+    pager(mut d, f, found.has_more)
     Ok(directory_html.close(take d, site.mode))
+}
+
+fn release_link(mut d: directory_html.Doc, identity: String, version: String) {
+    directory_html.mark(mut d, "<a")
+    href(mut d, directory_graph.package_url(identity, Some(string.from(version))))
+    directory_html.mark(mut d, ">")
+    directory_html.put(mut d, identity)
+    directory_html.mark(mut d, " ")
+    directory_html.put(mut d, version)
+    directory_html.mark(mut d, "</a>")
+}
+
+fn symbol_results(tx: store.Tx, tables: directory.Tables, site: Site, f: Find) ->
+    directory_html.Html {
+    if blank(f.q) {
+        return prompt(site, f)
+    }
+    let args = directory_query.SymbolArgs(query: clone(f.q), pure_only: Some(f.pure),
+        authority: clone(f.authority), page: Some(f.page), limit: Some(PAGE_SIZE))
+    let Ok(found) = directory_hits.symbol_search(tx, tables, args) else {
+        return search_unavailable(site, f)
+    }
+    let mut d = search_open(site, f, 200)
+    coverage_note(mut d, found.coverage)
+    if list.len(found.hits) == 0 {
+        directory_html.mark(mut d, "  <p class=\"empty\">No symbols match “")
+        directory_html.put(mut d, f.q)
+        directory_html.mark(mut d, "”.</p>\n")
+    } else {
+        directory_html.mark(mut d, "  <ol class=\"hits\">\n")
+        for hit in found.hits {
+            directory_html.mark(mut d,
+                "    <li class=\"hit\">\n      <div class=\"hit-head\"><a class=\"name\"")
+            href(mut d, hit.api_url)
+            directory_html.mark(mut d, ">")
+            directory_html.put(mut d, hit.name)
+            directory_html.mark(mut d, "</a><span>")
+            directory_html.put(mut d, hit.module)
+            directory_html.mark(mut d, "</span></div>\n      ")
+            directory_html.signature(mut d, hit.signature)
+            directory_html.mark(mut d, "\n      <p class=\"pin\">")
+            release_link(mut d, hit.identity, hit.version)
+            directory_html.mark(mut d, " · Package authority: ")
+            directory_html.put(mut d, hit.package_authority)
+            directory_html.mark(mut d, "</p>\n      <p class=\"links\"><a")
+            href(mut d, hit.api_url)
+            directory_html.mark(mut d, ">Public API</a>")
+            if let Some(at) = view hit.location {
+                directory_html.mark(mut d, "<a")
+                href(mut d, at.source_url)
+                directory_html.mark(mut d, ">Defining line</a>")
+            }
+            directory_html.mark(mut d, "</p>\n    </li>\n")
+        }
+        directory_html.mark(mut d, "  </ol>\n")
+    }
+    pager(mut d, f, found.has_more)
+    directory_html.close(take d, site.mode)
+}
+
+// One context line with its matches marked. Spans are offsets into the original
+// line; the context text starts at start_byte.
+fn context_line(mut d: directory_html.Doc, c: directory_source.Context, at: u64) {
+    directory_html.mark(mut d, if c.line == at {
+        "<div class=\"at\"><span class=\"no\">"
+    } else {
+        "<div><span class=\"no\">"
+    })
+    directory_html.num(mut d, c.line)
+    directory_html.mark(mut d, "</span>")
+    if c.clipped_before {
+        directory_html.mark(mut d, "…")
+    }
+    let size = string.byte_len(c.text)
+    let mut done = 0u64
+    for span in c.matches {
+        let start = order.min(order.max(span.start, c.start_byte) - c.start_byte, size)
+        let end = order.min(order.max(span.end, c.start_byte) - c.start_byte, size)
+        if start < done || end <= start {
+            continue
+        }
+        directory_html.put(mut d, string.slice(c.text, done, start))
+        directory_html.mark(mut d, "<mark>")
+        directory_html.put(mut d, string.slice(c.text, start, end))
+        directory_html.mark(mut d, "</mark>")
+        done = end
+    }
+    directory_html.put(mut d, string.slice(c.text, done, size))
+    if c.clipped_after {
+        directory_html.mark(mut d, "…")
+    }
+    directory_html.mark(mut d, "</div>")
+}
+
+fn code_results(tx: store.Tx, tables: directory.Tables, site: Site, f: Find) ->
+    directory_html.Html {
+    if blank(f.q) {
+        return prompt(site, f)
+    }
+    let args = directory_query.CodeArgs(query: clone(f.q), page: Some(f.page), limit: Some(
+        PAGE_SIZE))
+    let Ok(found) = directory_hits.code_search(tx, tables, args) else {
+        return search_unavailable(site, f)
+    }
+    let mut d = search_open(site, f, 200)
+    coverage_note(mut d, found.coverage)
+    if list.len(found.hits) == 0 {
+        directory_html.mark(mut d, "  <p class=\"empty\">No source lines match “")
+        directory_html.put(mut d, f.q)
+        directory_html.mark(mut d, "”.</p>\n")
+    } else {
+        directory_html.mark(mut d, "  <ol class=\"hits\">\n")
+        for hit in found.hits {
+            directory_html.mark(mut d,
+                "    <li class=\"hit\">\n      <div class=\"hit-head\"><a class=\"name\"")
+            href(mut d, hit.source_url)
+            directory_html.mark(mut d, ">")
+            directory_html.put(mut d, hit.path)
+            directory_html.mark(mut d, ":")
+            directory_html.num(mut d, hit.line)
+            directory_html.mark(mut d, "</a>")
+            release_link(mut d, hit.identity, hit.version)
+            directory_html.mark(mut d, "</div>\n      <div class=\"ctx\">")
+            for c in hit.context {
+                context_line(mut d, c, hit.line)
+            }
+            directory_html.mark(mut d, "</div>\n    </li>\n")
+        }
+        directory_html.mark(mut d, "  </ol>\n")
+    }
+    pager(mut d, f, found.has_more)
+    directory_html.close(take d, site.mode)
+}
+
+fn results(tx: store.Tx, tables: directory.Tables, site: Site, f: Find) -> Result[
+    directory_html.Html, ()] {
+    match view f.tab {
+        Packages => package_results(tx, tables, site, f),
+        Symbols => Ok(symbol_results(tx, tables, site, f)),
+        Code => Ok(code_results(tx, tables, site, f)),
+    }
+}
+
+// The declared name: the identifier after the first fn, type, const or resource.
+fn symbol_name(sig: String) -> String {
+    let raw = string.as_bytes(sig)
+    let mut best: Option[u64] = None
+    for keyword in["fn ", "type ", "const ", "resource "] {
+        let mut at = 0u64
+        while let Some(i) = std.string.find(sig, at, keyword) {
+            if i == 0 || raw[i - 1] == b' ' {
+                let start = i + string.byte_len(keyword)
+                best = match best {
+                    Some(b) if b < start => Some(b),
+                    _ => Some(start),
+                }
+                break
+            }
+            at = i + 1
+        }
+    }
+    let Some(start) = best else {
+        return string.new()
+    }
+    let mut end = start
+    while end < list.len(raw) && (raw[end] == b'_' || (raw[end] >= b'a' && raw[end] <= b'z') ||
+        (raw[end] >= b'A' && raw[end] <= b'Z') || (raw[end] >= b'0' && raw[end] <= b'9')) {
+        end += 1
+    }
+    string.from(string.slice(sig, start, end))
 }
 
 // Package pages
-fn route_block(site: Site, scope: String) -> String {
-    let mut s = string.from(
-        "user_v1.Config(\n    contexts: [],\n    routes: [Route(\n        prefix: ")
-    match std.string.split_once(scope, "/") {
-        Some((host, tenant)) => {
-            string.push(mut s, "Tenant(host: ")
-            string.push(mut s, pending.quoted(host))
-            string.push(mut s, ", tenant: ")
-            string.push(mut s, pending.quoted(tenant))
-            string.push(mut s, ")")
-        },
-        None => {
-            string.push(mut s, "HostPrefix(")
-            string.push(mut s, pending.quoted(scope))
-            string.push(mut s, ")")
-        },
-    }
-    string.push(mut s, ",\n        url: ")
-    string.push(mut s, pending.quoted(site.origin))
-    string.push(mut s, ",\n        release_key: ")
-    string.push(mut s, pending.quoted(site.release_key))
-    string.push(mut s, ",\n        status_key: ")
-    string.push(mut s, pending.quoted(site.status_key))
-    string.push(mut s, ",\n        legal_key: ")
-    string.push(mut s, pending.quoted(site.legal_key))
-    string.push(mut s, ",\n        quorum: ")
-    if list.len(site.witness_keys) == 2 {
-        string.push(mut s, "Witnessed(first: ")
-        string.push(mut s, pending.quoted(site.witness_keys[0]))
-        string.push(mut s, ", second: ")
-        string.push(mut s, pending.quoted(site.witness_keys[1]))
-        string.push(mut s, ")")
-    } else {
-        string.push(mut s, "Preview")
-    }
-    string.push(mut s, ",\n    )],\n)")
-    take s
-}
-
-/// The user-config document a package page shows for this origin's route.
-pub fn route_document(site: Site, scope: String) -> String {
-    route_block(site, scope)
-}
-
 fn authority_card(mut d: directory_html.Doc, doc: directory_facts.Document) {
     directory_html.mark(mut d, "  <section class=\"block\">\n    <h2>Authority</h2>\n")
     if doc.verdict == "pure" {
@@ -604,114 +1089,297 @@ fn authority_card(mut d: directory_html.Doc, doc: directory_facts.Document) {
     directory_html.mark(mut d, "  </section>\n")
 }
 
-/// Writes a signature with each `->` held on one line, since a browser may
-/// otherwise break after the hyphen.
-fn put_signature(mut d: directory_html.Doc, sig: String) {
-    let data = string.as_bytes(sig)
-    let mut start = 0u64
-    let mut i = 0u64
-    while i + 1 < list.len(data) {
-        if data[i] == b'-' && data[i + 1] == b'>' {
-            directory_html.put(mut d, string.from(string.slice(sig, start, i)))
-            directory_html.mark(mut d, "<span class=\"ar\">-&gt;</span>")
-            i += 2
-            start = i
-        } else {
-            i += 1
-        }
+fn api_window_url(identity: String, version: Option[String], n: u64) -> String {
+    let mut url = directory_graph.package_url(identity, version)
+    if n > 1 {
+        add_param(mut url, "api", pending.decimal(n))
     }
-    directory_html.put(mut d, string.from(string.slice(sig, start, list.len(data))))
+    string.push(mut url, "#api")
+    take url
 }
 
-fn public_api(mut d: directory_html.Doc, facts: directory_facts.Facts) {
-    let total = list.len(facts.exports)
-    directory_html.mark(mut d, "  <section class=\"block\">\n    <h2>Public API <span class=\"n\">")
-    directory_html.num(mut d, total)
+fn api_nav(mut d: directory_html.Doc, identity: String, version: Option[String], n: u64,
+    win: directory_api.Window) {
+    if n == 1 && win.next == None {
+        return
+    }
+    directory_html.mark(mut d,
+        "    <nav class=\"winnav\" aria-label=\"Public API windows\"><span>Exports ")
+    directory_html.num(mut d, win.first + 1)
+    directory_html.mark(mut d, "–")
+    directory_html.num(mut d, win.first + list.len(win.entries))
+    directory_html.mark(mut d, " of ")
+    directory_html.num(mut d, win.total)
+    directory_html.mark(mut d, "</span>")
+    if n > 1 {
+        directory_html.mark(mut d, "<a rel=\"prev\"")
+        href(mut d, api_window_url(identity, clone(version), n - 1))
+        directory_html.mark(mut d, ">← Earlier exports</a>")
+    }
+    if let Some(next) = win.next {
+        directory_html.mark(mut d, "<a rel=\"next\"")
+        href(mut d, api_window_url(identity, clone(version), next))
+        directory_html.mark(mut d, ">Later exports →</a>")
+    }
+    directory_html.mark(mut d, "</nav>\n")
+}
+
+fn public_api(mut d: directory_html.Doc, tx: store.Tx, tables: directory.Tables, content: String,
+    identity: String, version: Option[String], n: u64, win: directory_api.Window) -> Result[(),
+    ()] {
+    directory_html.mark(mut d,
+        "  <section class=\"block\" id=\"api\">\n    <h2>Public API <span class=\"n\">")
+    directory_html.num(mut d, win.total)
     directory_html.mark(mut d, "</span></h2>\n")
+    api_nav(mut d, identity, clone(version), n, win)
     let mut module = string.new()
-    let mut open = false
-    let mut shown = 0u64
-    let page = result.unwrap(directory_api.window(facts, 1))
-    for export in page.entries {
-        let doc = view export.doc
-        if !open || export.module_path != module {
-            if open {
+    let mut grouped = false
+    for export in win.entries {
+        if !grouped || export.module_path != module {
+            if grouped {
                 directory_html.mark(mut d, "    </ul>\n")
             }
             directory_html.mark(mut d, "    <h3 class=\"mod\">")
             directory_html.put(mut d, export.module_path)
             directory_html.mark(mut d, "</h3>\n    <ul class=\"api\">\n")
             module = clone(export.module_path)
-            open = true
+            grouped = true
         }
         directory_html.mark(mut d, "      <li id=\"")
         directory_html.put(mut d, export.anchor)
-        directory_html.mark(mut d, "\"><code class=\"sig\">")
-        put_signature(mut d, export.signature)
-        directory_html.mark(mut d, "</code>")
-        if doc != "" {
-            directory_html.mark(mut d, "\n          <p class=\"doc\">")
-            directory_html.put(mut d, doc)
+        directory_html.mark(mut d, "\">\n        <div class=\"sym\"><a class=\"name\" href=\"#")
+        directory_html.put(mut d, export.anchor)
+        directory_html.mark(mut d, "\">")
+        let name = symbol_name(export.signature)
+        if name == "" {
+            directory_html.put(mut d, export.definition)
+        } else {
+            directory_html.put(mut d, name)
+        }
+        directory_html.mark(mut d, "</a>")
+        let found = store.fetch(tx, tables.index.symbols, (string.from(content), clone(
+            export.definition))) ?=> |_| ()
+        if let Some(row) = view found {
+            if let Some(at) = view row.hit.location {
+                directory_html.mark(mut d, "<a class=\"src\"")
+                href(mut d, at.source_url)
+                directory_html.mark(mut d, ">")
+                directory_html.put(mut d, at.path)
+                directory_html.mark(mut d, ":")
+                directory_html.num(mut d, at.line)
+                directory_html.mark(mut d, "</a>")
+            }
+        }
+        directory_html.mark(mut d, "</div>\n        ")
+        directory_html.signature(mut d, export.signature)
+        if export.clipped {
+            directory_html.mark(mut d,
+                "\n        <p class=\"hint\">Signature shortened here. The <code>interface</code> discovery tool returns it in full.</p>")
+        }
+        if export.doc != "" {
+            directory_html.mark(mut d, "\n        <p class=\"doc\">")
+            directory_html.inline_doc(mut d, export.doc)
             directory_html.mark(mut d, "</p>")
         }
-        directory_html.mark(mut d, "</li>\n")
-        shown += 1
+        directory_html.mark(mut d, "\n      </li>\n")
     }
-    if open {
+    if grouped {
         directory_html.mark(mut d, "    </ul>\n")
     }
-    if shown < total {
-        directory_html.mark(mut d, "    <p class=\"hint\">")
-        directory_html.num(mut d, total - shown)
+    api_nav(mut d, identity, version, n, win)
+    directory_html.mark(mut d, "  </section>\n")
+    Ok(())
+}
+
+fn browse_source(mut d: directory_html.Doc, tx: store.Tx, tables: directory.Tables, content: String,
+    identity: String, version: String) -> Result[(), ()] {
+    let listing = directory_hits.files(tx, tables.index, content, 0, None) ?=> |_| ()
+    directory_html.mark(mut d, "  <section class=\"block\">\n    <h2>Source</h2>\n")
+    if list.len(listing.entries) == 0 {
         directory_html.mark(mut d,
-            " more exports. The <code>interface</code> discovery tool pages through all of them.</p>\n")
+            "    <p class=\"hint\">No source files are indexed for this version.</p>\n")
+    } else {
+        directory_html.mark(mut d, "    <p class=\"links\"><a")
+        href(mut d, src_url(identity, version, listing.entries[0].path, 1, 0))
+        directory_html.mark(mut d, ">Browse source</a></p>\n")
+    }
+    directory_html.mark(mut d, "  </section>\n")
+    Ok(())
+}
+
+fn ceiling(mut d: directory_html.Doc, edge: directory_graph.Edge, declared: Option[List[String]]) {
+    directory_html.mark(mut d, "<span class=\"ver\">")
+    if edge.binding.tag == "toolchain" {
+        directory_html.mark(mut d, "Toolchain trust")
+    } else if let Some(kinds) = view declared {
+        if list.len(kinds) == 0 {
+            directory_html.mark(mut d, "Granted ceiling: pure ([])")
+        } else {
+            directory_html.mark(mut d, "Granted ceiling: [")
+            directory_html.put(mut d, std.string.join(kinds, ", "))
+            directory_html.mark(mut d, "]")
+        }
+    } else {
+        directory_html.mark(mut d, "Granted ceiling: not recorded")
+    }
+    directory_html.mark(mut d, "</span>")
+}
+
+fn dependency_row(mut d: directory_html.Doc, edge: directory_graph.Edge, declared: Option[List[
+    String]]) {
+    let b = view edge.binding
+    directory_html.mark(mut d, "<li><code>")
+    directory_html.put(mut d, b.alias)
+    directory_html.mark(mut d, "</code> ")
+    if let Some(url) = view edge.package_url {
+        directory_html.mark(mut d, "<a")
+        href(mut d, url)
+        directory_html.mark(mut d, ">")
+        directory_html.put(mut d, b.identity)
+        directory_html.mark(mut d, "</a>")
+    } else {
+        directory_html.put(mut d, b.identity)
+    }
+    directory_html.mark(mut d, " <span class=\"ver\">")
+    directory_html.put(mut d, b.tag)
+    if let Some(floor) = view b.floor_version {
+        directory_html.mark(mut d, " ")
+        directory_html.put(mut d, floor)
+    }
+    if let Some(tested) = view edge.tested_version {
+        directory_html.mark(mut d, " · tested ")
+        let gone = edge.tested_status == Some("takedown")
+        match view edge.pinned_url {
+            Some(url) if !gone => {
+                directory_html.mark(mut d, "<a")
+                href(mut d, url)
+                directory_html.mark(mut d, ">")
+                directory_html.put(mut d, tested)
+                directory_html.mark(mut d, "</a>")
+            },
+            _ => directory_html.put(mut d, tested),
+        }
+        if let Some(status) = view edge.tested_status {
+            if status != "active" {
+                directory_html.mark(mut d, " (")
+                directory_html.put(mut d, status)
+                directory_html.mark(mut d, ")")
+            }
+        }
+    } else if let Some(tested) = view b.tested_root {
+        directory_html.mark(mut d, " · tested <code class=\"hash\">")
+        directory_html.put(mut d, tested)
+        directory_html.mark(mut d, "</code>")
+    }
+    directory_html.mark(mut d, "</span> ")
+    ceiling(mut d, edge, declared)
+    directory_html.mark(mut d, "</li>")
+}
+
+fn deps_url(identity: String, version: Option[String], cursor: Option[String]) -> String {
+    let mut url = directory_graph.package_url(identity, version)
+    if let Some(c) = view cursor {
+        add_param(mut url, "deps", c)
+    }
+    string.push(mut url, "#deps")
+    take url
+}
+
+fn depends_section(mut d: directory_html.Doc, tx: store.Tx, tables: directory.Tables,
+    content: String, identity: String, version: Option[String], deps: Option[String]) {
+    let args = directory_query.DependenciesArgs(root: string.from(content), after: clone(deps),
+        limit: Some(PAGE_SIZE))
+    let Ok(page) = directory_graph.dependencies(tx, tables, args) else {
+        directory_html.mark(mut d,
+            "  <section class=\"block\" id=\"deps\">\n    <h2>Depends on</h2>\n    <p class=\"hint\">Dependency data for this release is not available yet.")
+        if deps != None {
+            directory_html.mark(mut d, " <a")
+            href(mut d, deps_url(identity, clone(version), None))
+            directory_html.mark(mut d, ">First page</a>")
+        }
+        directory_html.mark(mut d, "</p>\n  </section>\n")
+        return
+    }
+    if page.total == 0 {
+        return
+    }
+    directory_html.mark(mut d,
+        "  <section class=\"block\" id=\"deps\">\n    <h2>Depends on <span class=\"n\">")
+    directory_html.num(mut d, page.total)
+    directory_html.mark(mut d, "</span></h2>\n    <ul class=\"deps\">")
+    for (edge, declared) in page.bindings {
+        dependency_row(mut d, edge, declared)
+    }
+    directory_html.mark(mut d, "</ul>\n")
+    if deps != None || page.next != None {
+        directory_html.mark(mut d, "    <nav class=\"winnav\" aria-label=\"Dependency pages\">")
+        if deps != None {
+            directory_html.mark(mut d, "<a rel=\"prev\"")
+            href(mut d, deps_url(identity, clone(version), None))
+            directory_html.mark(mut d, ">← First page</a>")
+        }
+        if page.next != None {
+            directory_html.mark(mut d, "<a rel=\"next\"")
+            href(mut d, deps_url(identity, clone(version), clone(page.next)))
+            directory_html.mark(mut d, ">Next →</a>")
+        }
+        directory_html.mark(mut d, "</nav>\n")
     }
     directory_html.mark(mut d, "  </section>\n")
 }
 
-fn dependencies(mut d: directory_html.Doc, tx: store.Tx, tables: directory.Tables,
-    facts: directory_facts.Facts) -> Result[(), ()] {
-    let rows = directory_graph.bindings(facts.bindings) ?=> |_| ()
-    if list.len(rows) == 0 {
-        return Ok(())
+fn dependents_url(identity: String) -> String {
+    let mut url = directory_graph.package_url(identity, None)
+    string.push(mut url, "/dependents")
+    take url
+}
+
+fn used_by(mut d: directory_html.Doc, tx: store.Tx, tables: directory.Tables, identity: String,
+    pinned: bool) {
+    directory_html.mark(mut d, "  <section class=\"block\" id=\"used-by\">\n    <h2>Used by")
+    if pinned {
+        directory_html.mark(mut d, " · all versions of ")
+        directory_html.put(mut d, identity)
     }
-    directory_html.mark(mut d,
-        "  <section class=\"block\">\n    <h2>Depends on</h2>\n    <ul class=\"deps\">")
-    for row in rows {
-        let edge = directory_graph.resolve(tx, tables, row) ?=> |_| ()
-        directory_html.mark(mut d, "<li><code>")
-        directory_html.put(mut d, row.alias)
-        directory_html.mark(mut d, "</code> ")
-        if let Some(url) = view edge.package_url {
-            directory_html.mark(mut d, "<a href=\"")
-            directory_html.put(mut d, url)
-            directory_html.mark(mut d, "\">")
-            directory_html.put(mut d, row.identity)
-            directory_html.mark(mut d, "</a> ")
-        } else {
-            directory_html.put(mut d, row.identity)
-        }
-        directory_html.mark(mut d, " ")
-        directory_html.put(mut d, row.tag)
-        if let Some(floor) = view row.floor_version {
-            directory_html.mark(mut d, " ")
-            directory_html.put(mut d, floor)
-        }
-        if let Some(url) = view edge.pinned_url {
-            directory_html.mark(mut d, " · tested <a href=\"")
-            directory_html.put(mut d, url)
-            directory_html.mark(mut d, "\">")
-            directory_html.put(mut d, option.unwrap(clone(edge.tested_version)))
-            directory_html.mark(mut d, "</a>")
-        } else if let Some(hash) = view row.tested_root {
-            directory_html.mark(mut d, " · tested <code>")
-            directory_html.put(mut d, hash)
-            directory_html.mark(mut d, "</code>")
-        }
-        directory_html.mark(mut d, "</li>")
+    let args = directory_query.DependentsArgs(identity: string.from(identity), after: None,
+        limit: Some(USED_BY_SHOWN))
+    let Ok(page) = directory_graph.dependents(tx, tables, args) else {
+        directory_html.mark(mut d,
+            "</h2>\n    <p class=\"hint\">Dependents are not available yet.</p>\n  </section>\n")
+        return
     }
-    directory_html.mark(mut d, "</ul>\n  </section>\n")
-    Ok(())
+    directory_html.mark(mut d, " <span class=\"n\">")
+    directory_html.num(mut d, page.total)
+    directory_html.mark(mut d, "</span></h2>\n")
+    if list.len(page.dependents) == 0 {
+        directory_html.mark(mut d, "    <p class=\"hint\">No active package uses ")
+        directory_html.put(mut d, identity)
+        directory_html.mark(mut d, ".</p>\n  </section>\n")
+        return
+    }
+    directory_html.mark(mut d, "    <ul class=\"deps\">")
+    for link in page.dependents {
+        directory_html.mark(mut d, "<li><a")
+        href(mut d, link.package_url)
+        directory_html.mark(mut d, ">")
+        directory_html.put(mut d, link.identity)
+        directory_html.mark(mut d, "</a> <span class=\"ver\">")
+        directory_html.put(mut d, link.version)
+        directory_html.mark(mut d, "</span></li>")
+    }
+    directory_html.mark(mut d, "</ul>\n")
+    if page.total > USED_BY_SHOWN {
+        let mut search = string.from("/search")
+        add_param(mut search, "depends_on", identity)
+        directory_html.mark(mut d, "    <p class=\"links\"><a")
+        href(mut d, dependents_url(identity))
+        directory_html.mark(mut d, ">View all ")
+        directory_html.num(mut d, page.total)
+        directory_html.mark(mut d, "</a><a")
+        href(mut d, search)
+        directory_html.mark(mut d, ">Search packages</a></p>\n")
+    }
+    directory_html.mark(mut d, "  </section>\n")
 }
 
 fn versions(mut d: directory_html.Doc, rows: List[(String, directory_facts.Document)],
@@ -730,14 +1398,12 @@ fn versions(mut d: directory_html.Doc, rows: List[(String, directory_facts.Docum
         let i = order_[j]
         let doc = view rows[i].1
         directory_html.mark(mut d, if i == selected {
-            "        <tr aria-current=\"true\"><td><a href=\""
+            "        <tr aria-current=\"true\"><td><a"
         } else {
-            "        <tr><td><a href=\""
+            "        <tr><td><a"
         })
-        package_href(mut d, doc.identity)
-        directory_html.mark(mut d, "/")
-        directory_html.put(mut d, doc.version)
-        directory_html.mark(mut d, "\">")
+        href(mut d, directory_graph.package_url(doc.identity, Some(clone(doc.version))))
+        directory_html.mark(mut d, ">")
         directory_html.put(mut d, doc.version)
         directory_html.mark(mut d, "</a></td><td>")
         directory_html.day(mut d, doc.published)
@@ -787,6 +1453,7 @@ fn package_hero(mut d: directory_html.Doc, doc: directory_facts.Document) {
     }
 }
 
+// A takedown names no file, source, signature or root (DESIGN §5).
 fn taken_down(site: Site, doc: directory_facts.Document, canonical: String) -> directory_html.Html {
     let mut d = directory_html.open(410, doc.identity, "Taken down", site.origin, canonical)
     package_hero(mut d, doc)
@@ -802,8 +1469,51 @@ fn taken_down(site: Site, doc: directory_facts.Document, canonical: String) -> d
     directory_html.close(take d, site.mode)
 }
 
+fn retired_note(mut d: directory_html.Doc, doc: directory_facts.Document) {
+    if doc.lifecycle != "retired" {
+        return
+    }
+    directory_html.mark(mut d, "  <p class=\"note\">Retired")
+    if let Some(reason) = view doc.reason {
+        directory_html.mark(mut d, ": ")
+        directory_html.put(mut d, reason)
+    }
+    directory_html.mark(mut d, ".")
+    if let Some(message) = view doc.message {
+        directory_html.mark(mut d, " ")
+        directory_html.put(mut d, message)
+    }
+    directory_html.mark(mut d, "</p>\n")
+}
+
+// The row a route selects: the exact version, else the shared latest release, else
+// the highest-precedence row, so an identity whose every release is gone answers 410.
+fn choose(rows: List[(String, directory_facts.Document)], version: Option[String]) -> Option[u64] {
+    if let Some(v) = view version {
+        for i in 0u64 .. list.len(rows) {
+            if rows[i].1 .version == v {
+                return Some(i)
+            }
+        }
+        return None
+    }
+    if let Some(i) = directory_selection.latest(rows) {
+        return Some(i)
+    }
+    if list.len(rows) == 0 {
+        return None
+    }
+    let mut top = 0u64
+    for i in 1u64 .. list.len(rows) {
+        if directory_selection.precedence(rows[i].1 .version, rows[top].1 .version) == Greater {
+            top = i
+        }
+    }
+    Some(top)
+}
+
 fn package(tx: store.Tx, tables: directory.Tables, site: Site, name: String, major: Option[u64],
-    version: Option[String]) -> Result[directory_html.Html, ()] {
+    version: Option[String], api: u64, deps: Option[String]) -> Result[directory_html.Html, ()] {
     let identity = match major {
         Some(m) => {
             let mut s = string.from(name)
@@ -817,50 +1527,27 @@ fn package(tx: store.Tx, tables: directory.Tables, site: Site, name: String, maj
         },
     }
     let rows = directory_selection.releases(tx, tables, identity)?
-    if list.len(rows) == 0 {
+    let Some(selected) = choose(rows, clone(version)) else {
         return Ok(missing(Some(string.from(name))))
     }
     let newest = directory_selection.latest(rows)
-    let selected = match view version {
-        Some(v) => {
-            let mut found: Option[u64] = None
-            for i in 0u64 .. list.len(rows) {
-                if rows[i].1 .version == v {
-                    found = Some(i)
-                }
-            }
-            match found {
-                Some(i) => i,
-                None => return Ok(missing(Some(string.from(name)))),
-            }
-        },
-        None => match newest {
-            Some(i) => i,
-            None => {
-                let mut top = 0u64
-                for i in 1u64 .. list.len(rows) {
-                    if directory_selection.precedence(rows[i].1 .version, rows[top].1 .version) ==
-                        Greater {
-                        top = i
-                    }
-                }
-                top
-            },
-        },
-    }
     let content_root = view rows[selected].0
     let doc = view rows[selected].1
-    let mut canonical = string.from("/p/")
-    string.push(mut canonical, identity)
-    if let Some(v) = view version {
-        string.push(mut canonical, "/")
-        string.push(mut canonical, v)
-    }
+    let mut canonical = directory_graph.package_url(identity, clone(version))
     if doc.lifecycle == "takedown" {
         return Ok(taken_down(site, doc, canonical))
     }
+    if let Error(_) = directory_graph.cursor(deps, "dependencies", content_root) {
+        return Ok(bad_request("This dependency page link is not valid."))
+    }
     let Ok(Some(facts)) = store.fetch(tx, tables.facts, content_root) else {
         return Error(())
+    }
+    let Ok(win) = directory_api.window(facts, api) else {
+        return Ok(missing(None))
+    }
+    if api > 1 {
+        add_param(mut canonical, "api", pending.decimal(api))
     }
     let (plain_name, _) = identity_parts(doc.identity)
     let mut title = string.from(plain_name)
@@ -877,26 +1564,14 @@ fn package(tx: store.Tx, tables: directory.Tables, site: Site, name: String, maj
         if n != selected {
             directory_html.mark(mut d, "  <p class=\"note\">You are viewing ")
             directory_html.put(mut d, doc.version)
-            directory_html.mark(mut d, ". The latest is <a href=\"")
-            package_href(mut d, identity)
-            directory_html.mark(mut d, "\">")
+            directory_html.mark(mut d, ". The latest is <a")
+            href(mut d, directory_graph.package_url(identity, None))
+            directory_html.mark(mut d, ">")
             directory_html.put(mut d, rows[n].1 .version)
             directory_html.mark(mut d, "</a>.</p>\n")
         }
     }
-    if doc.lifecycle == "retired" {
-        directory_html.mark(mut d, "  <p class=\"note\">Retired")
-        if let Some(reason) = view doc.reason {
-            directory_html.mark(mut d, ": ")
-            directory_html.put(mut d, reason)
-        }
-        directory_html.mark(mut d, ".")
-        if let Some(message) = view doc.message {
-            directory_html.mark(mut d, " ")
-            directory_html.put(mut d, message)
-        }
-        directory_html.mark(mut d, "</p>\n")
-    }
+    retired_note(mut d, doc)
     for (id, osv) in doc.advisories {
         directory_html.mark(mut d, "  <p class=\"note alert\"><strong>Advisory ")
         directory_html.put(mut d, id)
@@ -913,13 +1588,12 @@ fn package(tx: store.Tx, tables: directory.Tables, site: Site, name: String, maj
         directory_html.put(mut d, "@")
         directory_html.put(mut d, doc.version)
     }
-    directory_html.mark(mut d,
-        "</code></pre>\n    </div>\n    <details class=\"route\">\n      <summary>Using the preview registry</summary>\n      <p>Named adds need a route to this origin with its pinned keys in <code>~/.config/hirsel/config.hcfg</code>:</p>\n      <div class=\"code-block\"><pre><code>")
-    directory_html.put(mut d, route_block(site, doc.scope))
-    directory_html.mark(mut d, "</code></pre></div>\n    </details>\n  </section>\n")
+    directory_html.mark(mut d, "</code></pre>\n    </div>\n  </section>\n")
     authority_card(mut d, doc)
-    public_api(mut d, facts)
-    dependencies(mut d, tx, tables, facts)?
+    public_api(mut d, tx, tables, content_root, identity, clone(version), api, win)?
+    browse_source(mut d, tx, tables, content_root, identity, doc.version)?
+    depends_section(mut d, tx, tables, content_root, identity, clone(version), deps)
+    used_by(mut d, tx, tables, identity, version != None)
     versions(mut d, rows, selected)
     directory_html.mark(mut d,
         "  <section class=\"block\">\n    <h2>Release</h2>\n    <dl class=\"details\">\n      <dt>Content root</dt><dd><code class=\"hash\">sha256:")
@@ -979,14 +1653,284 @@ fn highest_major(tx: store.Tx, tables: directory.Tables, name: String) -> Result
     }
 }
 
+// Source viewer (DESIGN §5)
+// The file's bytes, joined from its indexed blocks in key order.
+fn source_text(tx: store.Tx, index: directory_index.Index, content: String,
+    file: directory_source.File) -> Result[String, store.Error] {
+    let mut out = string.with_capacity(order.min(file.byte_count, directory_source.MAX_FILE))
+    let mut cursor = store.range(tx, index.blocks, Included((string.from(content), file.ordinal,
+        0u64)), Unbounded)?
+    while let Some((key, block)) = store.next_in(tx, mut cursor)? {
+        if key.0 != content || key.1 != file.ordinal || string.byte_len(out) > file.byte_count {
+            break
+        }
+        string.push(mut out, block.text)
+    }
+    Ok(take out)
+}
+
+fn file_link(mut d: directory_html.Doc, identity: String, version: String,
+    file: directory_source.File, current: String) {
+    directory_html.mark(mut d, "        <li><a")
+    href(mut d, src_url(identity, version, file.path, 1, 0))
+    if file.path == current {
+        directory_html.mark(mut d, " aria-current=\"page\"")
+    }
+    directory_html.mark(mut d, ">")
+    directory_html.put(mut d, file.path)
+    directory_html.mark(mut d, "</a></li>\n")
+}
+
+fn files_nav(mut d: directory_html.Doc, listing: directory_hits.Files, identity: String,
+    version: String, path: String, window: u64, first: u64) {
+    directory_html.mark(mut d,
+        "      <nav class=\"files\" aria-label=\"Files\">\n        <h2>Files</h2>\n        <ul>\n")
+    let mut listed = false
+    for e in listing.entries {
+        if e.path == path {
+            listed = true
+        }
+    }
+    if !listed {
+        if let Some(selected) = view listing.selected {
+            file_link(mut d, identity, version, selected, path)
+        }
+    }
+    for e in listing.entries {
+        file_link(mut d, identity, version, e, path)
+    }
+    directory_html.mark(mut d, "        </ul>\n")
+    if first > 0 || listing.next != None {
+        directory_html.mark(mut d, "        <p class=\"more\">")
+        if first > 0 {
+            directory_html.mark(mut d, "<a")
+            href(mut d, src_url(identity, version, path, window, 0))
+            directory_html.mark(mut d, ">First files</a>")
+        }
+        if let Some(next) = listing.next {
+            directory_html.mark(mut d, "<a")
+            href(mut d, src_url(identity, version, path, window, next))
+            directory_html.mark(mut d, ">More files</a>")
+        }
+        directory_html.mark(mut d, "</p>\n")
+    }
+    directory_html.mark(mut d, "      </nav>\n")
+}
+
+fn window_nav(mut d: directory_html.Doc, win: directory_source.SourceWindow, identity: String,
+    version: String, path: String, files: u64) {
+    if win.previous_window == None && win.next_window == None {
+        return
+    }
+    let count = list.len(win.rows)
+    directory_html.mark(mut d,
+        "        <nav class=\"winnav\" aria-label=\"Line windows\"><span>Lines ")
+    directory_html.num(mut d, win.first_line)
+    directory_html.mark(mut d, "–")
+    directory_html.num(mut d, win.first_line + count - 1)
+    directory_html.mark(mut d, " of ")
+    directory_html.num(mut d, win.file.lines)
+    directory_html.mark(mut d, "</span>")
+    if let Some(prev) = win.previous_window {
+        directory_html.mark(mut d, "<a rel=\"prev\"")
+        href(mut d, src_url(identity, version, path, prev, files))
+        directory_html.mark(mut d, ">← Earlier lines</a>")
+    }
+    if let Some(next) = win.next_window {
+        directory_html.mark(mut d, "<a rel=\"next\"")
+        href(mut d, src_url(identity, version, path, next, files))
+        directory_html.mark(mut d, ">Later lines →</a>")
+    }
+    directory_html.mark(mut d, "</nav>\n")
+}
+
+fn source_lines(mut d: directory_html.Doc, win: directory_source.SourceWindow, decorate: bool) {
+    for (n, line) in win.rows {
+        directory_html.mark(mut d, "<div class=\"ln\" id=\"L")
+        directory_html.num(mut d, n)
+        directory_html.mark(mut d, "\"><a class=\"no\" href=\"#L")
+        directory_html.num(mut d, n)
+        directory_html.mark(mut d, "\" aria-label=\"Line ")
+        directory_html.num(mut d, n)
+        directory_html.mark(mut d, "\">")
+        directory_html.num(mut d, n)
+        directory_html.mark(mut d, "</a><code>")
+        if decorate {
+            directory_html.code_line(mut d, line)
+        } else {
+            directory_html.put(mut d, line)
+        }
+        directory_html.mark(mut d, "</code></div>\n")
+    }
+}
+
+fn source(tx: store.Tx, tables: directory.Tables, site: Site, identity: String, version: Option[
+    String], path: String, window: u64, first: u64) -> Result[directory_html.Html, ()] {
+    let rows = directory_selection.releases(tx, tables, identity)?
+    let Some(selected) = choose(rows, clone(version)) else {
+        return Ok(missing(Some(string.from(identity))))
+    }
+    let content = view rows[selected].0
+    let doc = view rows[selected].1
+    if doc.lifecycle == "takedown" {
+        return Ok(taken_down(site, doc, directory_graph.package_url(identity, clone(version))))
+    }
+    let listing = match directory_hits.files(tx, tables.index, content, first, Some(string.from(
+        path))) {
+        Ok(found) => take found,
+        Error(NotFound) => {
+            let probe = directory_hits.files(tx, tables.index, content, 0, None) ?=> |_| ()
+            if list.len(probe.entries) == 0 {
+                return Ok(source_unavailable())
+            }
+            return Ok(missing(None))
+        },
+        Error(_) => return Error(()),
+    }
+    let Some(file) = view listing.selected else {
+        return Error(())
+    }
+    let text = source_text(tx, tables.index, content, file) ?=> |_| ()
+    let win = match directory_source.read_window(clone(file), text, window) {
+        Ok(w) => take w,
+        Error(why) if why == "unknown source window" => return Ok(missing(None)),
+        Error(why) if why == "line count" || why == "line bytes" => return Ok(too_large()),
+        Error(_) => return Ok(source_unavailable()),
+    }
+    let canonical = src_url(identity, doc.version, path, window, 0)
+    let mut title = string.from(path)
+    string.push(mut title, " · ")
+    string.push(mut title, identity)
+    string.push(mut title, " ")
+    string.push(mut title, doc.version)
+    let mut d = directory_html.open_wide(200, title, doc.description, site.origin, canonical)
+    directory_html.mark(mut d, "  <nav class=\"crumbs\" aria-label=\"Breadcrumb\"><a")
+    href(mut d, directory_graph.package_url(identity, None))
+    directory_html.mark(mut d, ">")
+    directory_html.put(mut d, identity)
+    directory_html.mark(mut d, "</a> / <a")
+    href(mut d, directory_graph.package_url(identity, Some(clone(doc.version))))
+    directory_html.mark(mut d, ">")
+    directory_html.put(mut d, doc.version)
+    directory_html.mark(mut d, "</a> / <span aria-current=\"page\">")
+    directory_html.put(mut d, path)
+    directory_html.mark(mut d, "</span></nav>\n  <h1 class=\"path\">")
+    directory_html.put(mut d, path)
+    directory_html.mark(mut d, "</h1>\n")
+    if version == None {
+        directory_html.mark(mut d, "  <p class=\"pin\">This view follows the latest release. <a")
+        href(mut d, canonical)
+        directory_html.mark(mut d, ">Pinned link</a></p>\n")
+    }
+    retired_note(mut d, doc)
+    directory_html.mark(mut d, "  <details class=\"drawer\">\n    <summary>Files</summary>\n")
+    files_nav(mut d, listing, identity, doc.version, path, window, first)
+    directory_html.mark(mut d, "  </details>\n  <div class=\"viewer\">\n")
+    files_nav(mut d, listing, identity, doc.version, path, window, first)
+    directory_html.mark(mut d, "    <div class=\"pane\">\n")
+    window_nav(mut d, win, identity, doc.version, path, first)
+    directory_html.mark(mut d,
+        "      <div class=\"code\" role=\"region\" aria-label=\"Source lines\" tabindex=\"0\">\n")
+    let start = directory_html.size(d)
+    source_lines(mut d, win, true)
+    if directory_html.size(d) + TAIL_RESERVE > PAGE_CEILING {
+        directory_html.rewind(mut d, start)
+        source_lines(mut d, win, false)
+        directory_html.mark(mut d,
+            "      </div>\n      <p class=\"hint\">Shown without highlighting to stay within the page size limit.</p>\n")
+        if directory_html.size(d) + TAIL_RESERVE > PAGE_CEILING {
+            return Ok(too_large())
+        }
+    } else {
+        directory_html.mark(mut d, "      </div>\n")
+    }
+    window_nav(mut d, win, identity, doc.version, path, first)
+    directory_html.mark(mut d, "    </div>\n  </div>\n")
+    Ok(directory_html.close(take d, site.mode))
+}
+
+// Graph pages
+fn dependents_page(tx: store.Tx, tables: directory.Tables, site: Site, identity: String,
+    after: Option[String]) -> Result[directory_html.Html, ()] {
+    let rows = directory_selection.releases(tx, tables, identity)?
+    let Some(selected) = choose(rows, None) else {
+        return Ok(missing(Some(string.from(identity))))
+    }
+    let doc = view rows[selected].1
+    let canonical = dependents_url(identity)
+    if doc.lifecycle == "takedown" {
+        return Ok(taken_down(site, doc, canonical))
+    }
+    if let Error(_) = directory_graph.cursor(after, "dependents", identity) {
+        return Ok(bad_request("This page link is not valid."))
+    }
+    let args = directory_query.DependentsArgs(identity: string.from(identity), after: clone(after),
+        limit: Some(PAGE_SIZE))
+    let page = match directory_graph.dependents(tx, tables, args) {
+        Ok(page) => page,
+        Error(reason) if std.string.ends_with(reason, "restart pagination") => return Ok(
+            bad_request(
+            "The registry changed since this page link was made. Start again from the first page.")),
+        Error(_) => return Ok(unavailable()),
+    }
+    let mut title = string.from("Packages using ")
+    string.push(mut title, identity)
+    let mut d = directory_html.open(200, title, title, site.origin, canonical)
+    directory_html.mark(mut d, "  <div class=\"hero-doc\">\n    <p class=\"eyebrow\"><a")
+    href(mut d, directory_graph.package_url(identity, None))
+    directory_html.mark(mut d, ">")
+    directory_html.put(mut d, identity)
+    directory_html.mark(mut d, "</a></p>\n    <h1>Used by</h1>\n    <p class=\"lead\">")
+    directory_html.num(mut d, page.total)
+    directory_html.mark(mut d, " active packages using ")
+    directory_html.put(mut d, identity)
+    directory_html.mark(mut d, ", across all its versions.</p>\n  </div>\n")
+    if list.len(page.dependents) == 0 {
+        directory_html.mark(mut d, "  <p class=\"empty\">No active package uses it.</p>\n")
+    } else {
+        directory_html.mark(mut d, "  <ul class=\"deps\">")
+        for link in page.dependents {
+            directory_html.mark(mut d, "<li><a")
+            href(mut d, link.package_url)
+            directory_html.mark(mut d, ">")
+            directory_html.put(mut d, link.identity)
+            directory_html.mark(mut d, "</a> <span class=\"ver\">")
+            directory_html.put(mut d, link.version)
+            directory_html.mark(mut d, "</span></li>")
+        }
+        directory_html.mark(mut d, "</ul>\n")
+    }
+    if after != None || page.next != None {
+        directory_html.mark(mut d, "  <nav class=\"pager\" aria-label=\"Dependent pages\">\n")
+        if after != None {
+            directory_html.mark(mut d, "    <a rel=\"prev\"")
+            href(mut d, canonical)
+            directory_html.mark(mut d, ">← First page</a>\n")
+        }
+        if let Some(next) = view page.next {
+            let mut url = dependents_url(identity)
+            add_param(mut url, "after", next)
+            directory_html.mark(mut d, "    <a rel=\"next\"")
+            href(mut d, url)
+            directory_html.mark(mut d, ">Next →</a>\n")
+        }
+        directory_html.mark(mut d, "  </nav>\n")
+    }
+    Ok(directory_html.close(take d, site.mode))
+}
+
 /// Renders one page from a Directory snapshot. It reads no clock and does no I/O.
 pub fn answer(tx: store.Tx, inputs: (directory.Tables, Page, Site)) -> directory_html.Html {
     let tables = view inputs.0
     let site = view inputs.2
     let rendered = match view inputs.1 {
         Home => home(tx, tables, site),
-        Search(q, page, pure) => results(tx, tables, site, q, page, pure),
-        Package(name, major, version) => package(tx, tables, site, name, major, version),
+        Search(f) => results(tx, tables, site, f),
+        Package(name, major, version, api, deps) => package(tx, tables, site, name, major, clone(
+            version), api, clone(deps)),
+        Source(identity, version, path, window, files) => source(tx, tables, site, identity, clone(
+            version), path, window, files),
+        Dependents(identity, after) => dependents_page(tx, tables, site, identity, clone(after)),
     }
     match take rendered {
         Ok(html) => take html,

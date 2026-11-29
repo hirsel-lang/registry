@@ -117,11 +117,17 @@ pub fn resolve(tx: store.Tx, tables: directory.Tables, edge: Binding) -> Result[
         package_url: take url, pinned_url: take pinned))
 }
 
+/// A log head a cursor was issued at. A record, not a tuple: std.json has no tuples.
+pub type Head: codec + send {
+    size: u64,
+    hash: String
+}
+
 pub type Cursor: codec + send {
     tool: String,
     target: String,
-    release_head: (u64, String),
-    status_head: (u64, String),
+    release_head: Head,
+    status_head: Head,
     last: String
 }
 
@@ -134,8 +140,8 @@ pub fn cursor(raw: Option[String], tool: String, target: String) -> Result[Optio
     }
     let format: std.json.Format[Cursor] = result.unwrap(std.json.interop())
     let c = std.json.from_string(format, text, 4096) ?=> |_| "invalid graph cursor"
-    if c.tool != tool || c.target != target || !pending.lower_hex(c.release_head.1, 64) ||
-        !pending.lower_hex(c.status_head.1, 64) {
+    if c.tool != tool || c.target != target || !pending.lower_hex(c.release_head.hash, 64) ||
+        !pending.lower_hex(c.status_head.hash, 64) {
         return Error("invalid graph cursor")
     }
     if tool == "dependencies" && !valid_alias(c.last) {
@@ -147,11 +153,11 @@ pub fn cursor(raw: Option[String], tool: String, target: String) -> Result[Optio
     Ok(Some(take c))
 }
 
-fn head(tx: store.Tx, tables: directory.Tables, tag: u8) -> Result[(u64, String), String] {
+fn head(tx: store.Tx, tables: directory.Tables, tag: u8) -> Result[Head, String] {
     let value = store.fetch(tx, tables.heads, tag) ?=> |_| "checkpoint lookup failed"
     match take value {
-        Some(h) => Ok(take h),
-        None => Ok((0u64, pending.hash_to_hex(tlog.empty_root()))),
+        Some((size, take hash)) => Ok(Head(size, hash: take hash)),
+        None => Ok(Head(size: 0, hash: pending.hash_to_hex(tlog.empty_root()))),
     }
 }
 
@@ -160,7 +166,9 @@ fn continuation(tx: store.Tx, tables: directory.Tables, tool: String, target: St
     let mut c = Cursor(tool: clone(tool), target: clone(target), release_head: head(tx, tables, 0)?,
         status_head: head(tx, tables, 1)?, last: "")
     if let Some(previous) = cursor(after, tool, target)? {
-        if c.release_head != previous.release_head || c.status_head != previous.status_head {
+        if c.release_head.size != previous.release_head.size || c.release_head.hash !=
+            previous.release_head.hash || c.status_head.size != previous.status_head.size ||
+            c.status_head.hash != previous.status_head.hash {
             return Error("directory heads changed; restart pagination")
         }
         c.last = clone(previous.last)

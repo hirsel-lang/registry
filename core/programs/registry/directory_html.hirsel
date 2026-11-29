@@ -22,8 +22,19 @@ pub fn into_body(take h: Html) -> String {
 
 const REPLACEMENT: u32 = 65533
 
+// LANG-1 Bidi_Control scalars. A page shows them as U+FFFD so reordered
+// source or query text cannot hide what it says.
+fn bidi(code: u32) -> bool {
+    code == 1564 || code == 8206 || code == 8207 || (code >= 8234 && code <= 8238) || (code >=
+        8294 && code <= 8297)
+}
+
+fn unsafe_scalar(code: u32) -> bool {
+    (code < 32 && code != 9 && code != 10) || code == 127 || bidi(code)
+}
+
 /// Escapes the five HTML specials and replaces C0 controls other than tab and
-/// newline, and DEL, with U+FFFD.
+/// newline, DEL and the Bidi_Control scalars with U+FFFD.
 pub fn text(mut out: String, s: String) {
     let mut at = 0u64
     while let Some((c, next)) = string.next_scalar(s, at) {
@@ -38,7 +49,7 @@ pub fn text(mut out: String, s: String) {
             string.push(mut out, "&quot;")
         } else if code == 39 {
             string.push(mut out, "&#39;")
-        } else if (code < 32 && code != 9 && code != 10) || code == 127 {
+        } else if unsafe_scalar(code) {
             string.push_char(mut out, option.unwrap(char.from_u32(REPLACEMENT)))
         } else {
             string.push_char(mut out, c)
@@ -50,22 +61,21 @@ pub fn text(mut out: String, s: String) {
 /// The byte length text(_, s) appends.
 pub fn escaped_len(s: String) -> u64 {
     let mut n = 0u64
-    for b in string.as_bytes(s) {
-        n += if b == b'&' || b == b'"' {
-            if b == b'&' {
-                5
-            } else {
-                6
-            }
-        } else if b == b'<' || b == b'>' {
-            4
-        } else if b == b'\'' {
+    let mut at = 0u64
+    while let Some((c, next)) = string.next_scalar(s, at) {
+        let code = char.to_u32(c)
+        n += if code == 38 || code == 39 {
             5
-        } else if (b < 32 && b != 9 && b != 10) || b == 127 {
+        } else if code == 34 {
+            6
+        } else if code == 60 || code == 62 {
+            4
+        } else if unsafe_scalar(code) {
             3
         } else {
-            1
+            next - at
         }
+        at = next
     }
     n
 }
@@ -226,16 +236,24 @@ fn css() -> String {
     string.push(mut s,
         ".card ul.kinds{display:flex;flex-wrap:wrap;gap:6px;list-style:none;margin:2px 0 12px;padding:0}\n")
     string.push(mut s, "\n")
-    string.push(mut s, ".mod{margin:22px 0 8px;font:600 13px/1.4 var(--mono);color:var(--mute)}\n")
+    string.push(mut s,
+        ".mod{margin:28px 0 10px;padding:6px 12px;border-left:3px solid var(--red);border-radius:0 6px 6px 0;background:var(--paper);font:600 14px/1.4 var(--mono);color:var(--ink);overflow-wrap:anywhere}\n")
     string.push(mut s, ".block h2+.mod{margin-top:0}\n")
     string.push(mut s,
         ".api{list-style:none;margin:0;padding:0;border-top:1px solid var(--rule)}\n")
-    string.push(mut s, ".api li{padding:10px 0;border-bottom:1px solid var(--rule)}\n")
     string.push(mut s,
-        ".api .sig{display:block;background:none;border:0;padding:0 0 0 2ch;text-indent:-2ch;font:400 13.5px/1.62 var(--mono);color:var(--ink);white-space:pre-wrap;overflow-wrap:break-word}\n")
-    string.push(mut s, ".api .sig .ar{white-space:nowrap}\n")
+        ".api li{padding:12px 0;border-bottom:1px solid var(--rule);scroll-margin-top:calc(var(--top) + 24px)}\n")
+    string.push(mut s, ".api li:target{box-shadow:inset 3px 0 0 var(--red);padding-left:12px}\n")
     string.push(mut s,
-        ".api .doc{margin:4px 0 0;font-size:14px;line-height:1.55;color:var(--mute)}\n")
+        ".sym{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 12px;margin:0 0 4px}\n")
+    string.push(mut s,
+        ".sym .name{font:600 16px/1.35 var(--mono);color:var(--ink);text-decoration:none;overflow-wrap:anywhere}\n")
+    string.push(mut s, ".sym .name:hover{color:var(--red)}\n")
+    string.push(mut s,
+        ".api .sig{display:block;background:none;border:0;padding:0;font:400 13.5px/1.62 var(--mono);color:var(--body);white-space:pre;overflow-x:auto;font-variant-ligatures:none}\n")
+    string.push(mut s,
+        ".api .doc{margin:6px 0 0;font-size:14.5px;line-height:1.55;color:var(--body);max-width:68ch}\n")
+    string.push(mut s, ".api .doc code{font-size:.9em}\n")
     string.push(mut s, "\n")
     string.push(mut s, ".deps{list-style:none;margin:0;padding:0}\n")
     string.push(mut s, ".deps li{padding:6px 0;font-size:15px}\n")
@@ -264,6 +282,88 @@ fn css() -> String {
     string.push(mut s, ".reg-foot a{color:var(--mute);text-decoration-color:var(--rule)}\n")
     string.push(mut s, ".reg-foot a:hover{color:var(--ink);text-decoration-color:var(--ink)}\n")
     string.push(mut s, "\n")
+    string.push(mut s, "main.reg.wide{max-width:1180px}\n")
+    string.push(mut s,
+        ".tabs{display:flex;flex-wrap:wrap;gap:4px 22px;margin:24px 0 0;border-bottom:1px solid var(--rule)}\n")
+    string.push(mut s,
+        ".tabs a{padding:8px 0 9px;margin-bottom:-1px;font-size:14px;font-weight:500;color:var(--mute);text-decoration:none;border-bottom:2px solid transparent}\n")
+    string.push(mut s,
+        ".tabs a[aria-current=\"page\"]{color:var(--ink);border-bottom-color:var(--red)}\n")
+    string.push(mut s, ".tabs a:hover,.tabs a:focus-visible{color:var(--ink)}\n")
+    string.push(mut s,
+        ".find select,.find .dep{padding:6px 10px;border-radius:8px;border:1px solid var(--rule-strong);background:var(--cream);color:var(--ink);font:400 13.5px/1.3 var(--sans)}\n")
+    string.push(mut s, ".find .dep{flex:1 1 200px;min-width:0}\n")
+    string.push(mut s, ".find .help{flex:1 1 100%;margin:0;font-size:13px;color:var(--mute)}\n")
+    string.push(mut s, ".hits{list-style:none;margin:0;padding:0}\n")
+    string.push(mut s, ".hit{padding:16px 0;border-bottom:1px solid var(--rule)}\n")
+    string.push(mut s, ".hit:last-child{border-bottom:0}\n")
+    string.push(mut s,
+        ".hit-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 12px;font-size:14px;color:var(--mute)}\n")
+    string.push(mut s,
+        ".hit-head .name{font:600 15.5px/1.35 var(--mono);color:var(--ink);overflow-wrap:anywhere}\n")
+    string.push(mut s, ".hit-head a{color:var(--ink)}\n")
+    string.push(mut s,
+        ".hit .sig{display:block;margin:6px 0 0;background:none;border:0;padding:0;font:400 13.5px/1.6 var(--mono);color:var(--body);white-space:pre;overflow-x:auto}\n")
+    string.push(mut s,
+        ".hit .links{margin:6px 0 0;font-size:13.5px;display:flex;flex-wrap:wrap;gap:4px 16px}\n")
+    string.push(mut s,
+        ".hit .links a,.pin a,.crumbs a,.files a,.winnav a{color:var(--ink);text-decoration:underline;text-decoration-color:rgba(203,39,31,.42);text-underline-offset:3px}\n")
+    string.push(mut s, ".pin{margin:6px 0 0;font-size:13px;color:var(--mute)}\n")
+    string.push(mut s,
+        ".ctx{margin:8px 0 0;padding:6px 0;border-radius:8px;background:var(--code-bg);border:1px solid rgba(17,17,15,.1);overflow-x:auto;font:400 13px/1.6 var(--mono);color:var(--ink)}\n")
+    string.push(mut s,
+        ".ctx>div{display:block;width:max-content;min-width:100%;padding:0 12px;white-space:pre;color:inherit;text-decoration:none}\n")
+    string.push(mut s, ".ctx .at{background:rgba(203,39,31,.05)}\n")
+    string.push(mut s,
+        ".ctx .no{display:inline-block;min-width:5ch;margin-right:12px;text-align:right;color:var(--faint)}\n")
+    string.push(mut s,
+        ".ctx mark{background:rgba(203,39,31,.16);color:var(--ink);border-radius:2px}\n")
+    string.push(mut s,
+        ".crumbs{margin:0 0 6px;font:500 13px/1.5 var(--mono);color:var(--mute);overflow-wrap:anywhere}\n")
+    string.push(mut s,
+        ".path{margin:0 0 16px;font:600 15px/1.4 var(--mono);color:var(--ink);overflow-wrap:anywhere}\n")
+    string.push(mut s,
+        ".viewer{display:grid;grid-template-columns:230px minmax(0,1fr);gap:28px;align-items:start}\n")
+    string.push(mut s,
+        ".files{position:sticky;top:calc(var(--top) + 16px);max-height:calc(100vh - var(--top) - 32px);overflow:auto;padding:10px 0;border-radius:10px;background:var(--paper);border:1px solid var(--rule);font:400 13px/1.45 var(--mono)}\n")
+    string.push(mut s,
+        ".files h2{margin:0 12px 6px;font:600 12px/1 var(--sans);letter-spacing:.07em;text-transform:uppercase;color:var(--mute)}\n")
+    string.push(mut s, ".files ul{list-style:none;margin:0;padding:0}\n")
+    string.push(mut s,
+        ".files li a{display:block;padding:4px 12px;color:var(--body);text-decoration:none;overflow-wrap:anywhere}\n")
+    string.push(mut s,
+        ".files li a[aria-current=\"page\"]{background:var(--cream);color:var(--ink);font-weight:600;box-shadow:inset 2px 0 0 var(--red)}\n")
+    string.push(mut s, ".files li a:hover{color:var(--ink);text-decoration:underline}\n")
+    string.push(mut s,
+        ".files .more{display:flex;justify-content:space-between;gap:8px;padding:8px 12px 0;font-family:var(--sans)}\n")
+    string.push(mut s, ".drawer{display:none}\n")
+    string.push(mut s,
+        ".drawer>summary{cursor:pointer;padding:8px 12px;border-radius:8px;background:var(--paper);border:1px solid var(--rule);font-size:14px;font-weight:500;color:var(--ink)}\n")
+    string.push(mut s,
+        ".code{overflow-x:auto;padding:10px 0;border-radius:10px;background:var(--code-bg);border:1px solid rgba(17,17,15,.13);font:400 13.5px/1.62 var(--mono);color:var(--ink);tab-size:4;font-variant-ligatures:none}\n")
+    string.push(mut s,
+        ".ln{display:flex;width:max-content;min-width:100%;scroll-margin-top:calc(var(--top) + 24px)}\n")
+    string.push(mut s,
+        ".ln:target{background:rgba(203,39,31,.1);box-shadow:inset 3px 0 0 var(--red)}\n")
+    string.push(mut s,
+        ".ln .no{flex:none;width:7ch;padding-right:14px;text-align:right;color:var(--faint);text-decoration:none}\n")
+    string.push(mut s, ".ln .no:hover,.ln .no:focus-visible{color:var(--ink)}\n")
+    string.push(mut s,
+        ".ln code{background:none;border:0;border-radius:0;padding:0 16px 0 0;font-size:inherit;color:inherit;white-space:pre}\n")
+    string.push(mut s, ".code .k,.sig .k{color:var(--umber);font-weight:600}\n")
+    string.push(mut s, ".code .t,.sig .t{color:var(--ink);font-weight:600}\n")
+    string.push(mut s, ".code .s,.sig .s{color:var(--moss)}\n")
+    string.push(mut s, ".code .n,.sig .n{color:var(--red)}\n")
+    string.push(mut s, ".code .c,.code .d,.sig .c,.sig .d{color:var(--mute);font-style:italic}\n")
+    string.push(mut s,
+        ".winnav{display:flex;justify-content:space-between;gap:12px;margin:10px 0;font-size:14px;color:var(--mute)}\n")
+    string.push(mut s, ".winnav [rel=next]{margin-left:auto}\n")
+    string.push(mut s,
+        ".sym .src{font:400 12.5px/1.4 var(--mono);color:var(--mute);white-space:nowrap}\n")
+    string.push(mut s,
+        ".preview-note{margin:0 0 10px;text-align:right;font-size:12.5px;line-height:1.4;color:var(--mute)}\n")
+    string.push(mut s,
+        "@media (max-width:900px){.viewer{grid-template-columns:1fr;gap:0}.viewer>.files{display:none}.drawer{display:block;margin:0 0 14px}.drawer .files{position:static;max-height:none;margin-top:8px}}\n")
     string.push(mut s, "@media (max-width:640px){\n")
     string.push(mut s, "  header.top{padding:0 16px;gap:12px}\n")
     string.push(mut s, "  header.top .brand .wm{font-size:18px}\n")
@@ -306,6 +406,17 @@ const MONTHS: String = "JanFebMarAprMayJunJulAugSepOctNovDec"
 
 pub fn open(code: u16, title: String, description: String, origin: String, canonical: String) ->
     Doc {
+    open_layout(code, title, description, origin, canonical, false)
+}
+
+/// A page whose main column is wide enough for the source viewer's rail and code.
+pub fn open_wide(code: u16, title: String, description: String, origin: String,
+    canonical: String) -> Doc {
+    open_layout(code, title, description, origin, canonical, true)
+}
+
+fn open_layout(code: u16, title: String, description: String, origin: String, canonical: String,
+    wide: bool) -> Doc {
     let mut out = string.with_capacity(32768)
     string.push(mut out,
         "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n<title>")
@@ -326,8 +437,27 @@ pub fn open(code: u16, title: String, description: String, origin: String, canon
         "</style>\n</head>\n<body>\n<header class=\"top\">\n  <a class=\"brand\" href=\"https://hirsel.ai/\" aria-label=\"Hirsel home\">")
     string.push(mut out, RAM_MARK_SVG)
     string.push(mut out,
-        "<span class=\"wm wmfont\">hirsel</span></a>\n  <nav class=\"nav\" aria-label=\"Site\">\n    <a href=\"/\" aria-current=\"page\">Packages</a>\n    <a href=\"https://hirsel.ai/docs/\">Docs</a>\n    <a href=\"https://hirsel.ai/gallery/\">Gallery</a>\n    <a class=\"gh\" href=\"https://github.com/hirsel-lang/hirsel\">GitHub</a>\n  </nav>\n</header>\n<main class=\"reg\">\n")
+        "<span class=\"wm wmfont\">hirsel</span></a>\n  <nav class=\"nav\" aria-label=\"Site\">\n    <a href=\"https://hirsel.ai/docs/\">Docs</a>\n    <a href=\"/\" aria-current=\"page\">Packages</a>\n    <a href=\"https://hirsel.ai/gallery/\">Gallery</a>\n    <a class=\"gh\" href=\"https://github.com/hirsel-lang/hirsel\">GitHub</a>\n  </nav>\n</header>\n<main class=\"")
+    string.push(mut out, if wide {
+        "reg wide"
+    } else {
+        "reg"
+    })
+    string.push(mut out, "\">\n")
     Doc(out: take out, status: code)
+}
+
+/// The bytes written so far.
+pub fn size(d: Doc) -> u64 {
+    string.byte_len(d.out)
+}
+
+/// Drops everything written after an earlier size(d). The page then
+/// continues from that boundary, which held only complete markup.
+pub fn rewind(mut d: Doc, at: u64) {
+    if at <= string.byte_len(d.out) {
+        string.truncate(mut d.out, at)
+    }
 }
 
 /// Appends this program's own literal markup. Never pass data here.
@@ -387,12 +517,448 @@ pub fn close(take d: Doc, mode: String) -> Html {
     let Doc(out: take out, status: code) = take d
     let mut body = take out
     string.push(mut body, "<footer class=\"reg-foot\">\n  <span>")
-    string.push(mut body, if mode == "witnessed" {
-        "Witnessed registry · quorum 2"
-    } else {
-        "Preview registry · one operator, unwitnessed"
-    })
+    if mode == "witnessed" {
+        string.push(mut body, "Witnessed registry · quorum 2 · ")
+    }
     string.push(mut body,
-        " · <a href=\"/log/checkpoint\">checkpoint</a></span>\n  <span><a href=\"https://hirsel.ai/\">hirsel.ai</a> · <a href=\"https://hirsel.ai/docs/spec/registry/\">Registry spec</a> · <a href=\"https://github.com/hirsel-lang/hirsel\">GitHub</a></span>\n</footer>\n</main>\n</body>\n</html>\n")
+        "<a href=\"/log/checkpoint\">Log checkpoint</a></span>\n  <span><a href=\"https://hirsel.ai/\">hirsel.ai</a> · <a href=\"https://hirsel.ai/docs/spec/registry/\">Registry spec</a> · <a href=\"https://github.com/hirsel-lang/hirsel\">GitHub</a></span>\n</footer>\n</main>\n</body>\n</html>\n")
     Html(status: code, body: take body)
+}
+
+// Signatures. A long one is laid out one variant, field or parameter per line.
+const PRETTY_WIDTH: u64 = 72
+
+// Offsets in [lo, hi) of sep at bracket depth zero, outside string literals.
+fn splits(sig: String, lo: u64, hi: u64, sep: u8) -> List[u64] {
+    let raw = string.as_bytes(sig)
+    let mut found: List[u64] = list.new()
+    let mut depth = 0u64
+    let mut quoted = false
+    let mut i = lo
+    while i < hi {
+        let b = raw[i]
+        if quoted {
+            if b == b'\\' {
+                i += 1
+            } else if b == b'"' {
+                quoted = false
+            }
+        } else if b == b'"' {
+            quoted = true
+        } else if b == b'(' || b == b'[' || b == b'{' {
+            depth += 1
+        } else if (b == b')' || b == b']' || b == b'}') && depth > 0 {
+            depth -= 1
+        } else if depth == 0 && b == sep {
+            list.push(mut found, i)
+        }
+        i += 1
+    }
+    take found
+}
+
+// The first parameter or field group at depth zero, as (open, close) offsets.
+fn first_group(sig: String) -> Option[(u64, u64)] {
+    let raw = string.as_bytes(sig)
+    let mut depth = 0u64
+    let mut lo: Option[u64] = None
+    let mut quoted = false
+    let mut i = 0u64
+    while i < list.len(raw) {
+        let b = raw[i]
+        if quoted {
+            if b == b'\\' {
+                i += 1
+            } else if b == b'"' {
+                quoted = false
+            }
+        } else if b == b'"' {
+            quoted = true
+        } else if b == b'(' || b == b'[' || b == b'{' {
+            if depth == 0 && b != b'[' {
+                lo = Some(i)
+            }
+            depth += 1
+        } else if (b == b')' || b == b']' || b == b'}') && depth > 0 {
+            depth -= 1
+            if depth == 0 {
+                if let Some(at) = lo {
+                    return Some((at, i))
+                }
+            }
+        }
+        i += 1
+    }
+    None
+}
+
+fn indented(part: String, lead: String) -> String {
+    let mut line = string.from(lead)
+    string.push(mut line, trim_blank(part))
+    take line
+}
+
+/// A long signature laid out one variant, field or parameter per line, so a
+/// line never breaks inside a variant's arguments.
+pub fn pretty(sig: String) -> List[String] {
+    let mut lines: List[String] = list.new()
+    let n = string.byte_len(sig)
+    if n <= PRETTY_WIDTH || std.string.find(sig, 0, "\n") != None {
+        list.push(mut lines, string.from(sig))
+        return take lines
+    }
+    let bars = splits(sig, 0, n, b'|')
+    if list.len(bars) > 0 {
+        let mut start = 0u64
+        for at in bars {
+            let part = string.slice(sig, start, at)
+            list.push(mut lines, if start == 0 {
+                trim_blank(part)
+            } else {
+                indented(part, "    | ")
+            })
+            start = at + 1
+        }
+        list.push(mut lines, indented(string.slice(sig, start, n), "    | "))
+        return take lines
+    }
+    let Some((lo, hi)) = first_group(sig) else {
+        list.push(mut lines, string.from(sig))
+        return take lines
+    }
+    let commas = splits(sig, lo + 1, hi, b',')
+    if list.len(commas) == 0 {
+        list.push(mut lines, string.from(sig))
+        return take lines
+    }
+    list.push(mut lines, trim_blank(string.slice(sig, 0, lo + 1)))
+    let mut start = lo + 1
+    for at in commas {
+        let mut line = indented(string.slice(sig, start, at), "    ")
+        string.push(mut line, ",")
+        list.push(mut lines, take line)
+        start = at + 1
+    }
+    let last = trim_blank(string.slice(sig, start, hi))
+    if last != "" {
+        list.push(mut lines, indented(last, "    "))
+    }
+    list.push(mut lines, trim_blank(string.slice(sig, hi, n)))
+    take lines
+}
+
+// A checked signature, laid out and decorated by the source scanner.
+pub fn signature(mut d: Doc, sig: String) {
+    string.push(mut d.out, "<code class=\"sig\">")
+    let lines = pretty(sig)
+    for i in 0u64 .. list.len(lines) {
+        if i > 0 {
+            string.push(mut d.out, "\n")
+        }
+        code_line(mut d, lines[i])
+    }
+    string.push(mut d.out, "</code>")
+}
+
+/// The exact bytes signature(_, sig) appends, for window budgets.
+pub fn signature_len(sig: String) -> u64 {
+    let mut d = Doc(out: string.new(), status: 200)
+    signature(mut d, sig)
+    string.byte_len(d.out)
+}
+
+/// The exact bytes inline_doc(_, s) appends, for window budgets.
+pub fn doc_len(s: String) -> u64 {
+    let mut out = string.new()
+    inline(mut out, s, 2)
+    string.byte_len(out)
+}
+
+fn trim_blank(s: String) -> String {
+    let data = string.as_bytes(s)
+    let mut lo = 0u64
+    let mut hi = list.len(data)
+    while lo < hi && (data[lo] == b' ' || data[lo] == b'\t' || data[lo] == b'\n') {
+        lo += 1
+    }
+    while hi > lo && (data[hi - 1] == b' ' || data[hi - 1] == b'\t' || data[hi - 1] == b'\n') {
+        hi -= 1
+    }
+    string.from(string.slice(s, lo, hi))
+}
+
+// The end of a delimited span opened at start, or None when it never closes,
+// is empty or would start inside a longer run of the marker.
+fn closing(raw: Bytes, start: u64, marker: String) -> Option[u64] {
+    let m = string.byte_len(marker)
+    let mut i = start
+    while i + m <= list.len(raw) {
+        let mut hit = true
+        for j in 0u64 .. m {
+            if raw[i + j] != string.as_bytes(marker)[j] {
+                hit = false
+            }
+        }
+        if hit {
+            if i == start {
+                return None
+            }
+            return Some(i)
+        }
+        i += 1
+    }
+    None
+}
+
+fn inline(mut out: String, s: String, depth: u64) {
+    let raw = string.as_bytes(s)
+    let n = list.len(raw)
+    let mut i = 0u64
+    let mut plain = 0u64
+    while i < n {
+        let b = raw[i]
+        if b == b'`' {
+            if let Some(end) = closing(raw, i + 1, "`") {
+                text(mut out, string.slice(s, plain, i))
+                string.push(mut out, "<code>")
+                text(mut out, string.slice(s, i + 1, end))
+                string.push(mut out, "</code>")
+                i = end + 1
+                plain = i
+                continue
+            }
+        } else if b == b'*' && depth > 0 && i + 1 < n && raw[i + 1] == b'*' {
+            if let Some(end) = closing(raw, i + 2, "**") {
+                text(mut out, string.slice(s, plain, i))
+                string.push(mut out, "<strong>")
+                inline(mut out, string.from(string.slice(s, i + 2, end)), depth - 1)
+                string.push(mut out, "</strong>")
+                i = end + 2
+                plain = i
+                continue
+            }
+        } else if b == b'*' && depth > 0 && i + 1 < n && raw[i + 1] != b' ' {
+            if let Some(end) = closing(raw, i + 1, "*") {
+                if raw[end - 1] != b' ' {
+                    text(mut out, string.slice(s, plain, i))
+                    string.push(mut out, "<em>")
+                    inline(mut out, string.from(string.slice(s, i + 1, end)), depth - 1)
+                    string.push(mut out, "</em>")
+                    i = end + 1
+                    plain = i
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    text(mut out, string.slice(s, plain, n))
+}
+
+/// A doc comment with safe inline Markdown: `code`, *em* and **strong**. All
+/// text is escaped by text; only those three fixed elements are added.
+pub fn inline_doc(mut d: Doc, s: String) {
+    inline(mut d.out, s, 2)
+}
+
+// Source decoration. One displayed line at a time, LANG-1 to LANG-3: no token
+// spans a newline. The cursor only moves forward; a raw literal's hash runs are
+// counted once each. Classes come from this fixed set and never from source.
+const KEYWORDS: String =
+    " fn let mut match if else loop while for in break continue return take copy view type resource scoped region bound pub opaque const where true false bytes "
+
+fn ident_start(b: u8) -> bool {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_'
+}
+
+fn ident_byte(b: u8) -> bool {
+    ident_start(b) || (b >= b'0' && b <= b'9')
+}
+
+fn keyword(word: String) -> bool {
+    let mut probe = string.from(" ")
+    string.push(mut probe, word)
+    string.push(mut probe, " ")
+    std.string.find(KEYWORDS, 0, probe) != None
+}
+
+// End of a quoted literal opened at start (the quote byte), or None when the
+// line ends first. A backslash always takes the next byte, so escape parity holds.
+fn quoted_end(raw: Bytes, start: u64, quote: u8) -> Option[u64] {
+    let mut j = start + 1
+    while j < list.len(raw) {
+        if raw[j] == b'\\' {
+            j += 2
+        } else if raw[j] == quote {
+            return Some(j + 1)
+        } else {
+            j += 1
+        }
+    }
+    None
+}
+
+// A raw literal whose hashes start at at: r#"..."# closes at the first quote
+// followed by as many hashes.
+fn raw_end(raw: Bytes, at: u64) -> Option[u64] {
+    let mut j = at
+    while j < list.len(raw) && raw[j] == b'#' {
+        j += 1
+    }
+    let hashes = j - at
+    if j >= list.len(raw) || raw[j] != b'"' {
+        return None
+    }
+    j += 1
+    while j < list.len(raw) {
+        if raw[j] != b'"' {
+            j += 1
+            continue
+        }
+        let mut k = j + 1
+        while k < list.len(raw) && raw[k] == b'#' && k - j - 1 < hashes {
+            k += 1
+        }
+        if k - j - 1 == hashes {
+            return Some(k)
+        }
+        j = k
+    }
+    None
+}
+
+// A character literal: one scalar or one escape, then a quote.
+fn char_end(line: String, start: u64) -> Option[u64] {
+    let raw = string.as_bytes(line)
+    let at = start + 1
+    if at >= list.len(raw) {
+        return None
+    }
+    if raw[at] == b'\\' {
+        let mut j = at + 2
+        while j < list.len(raw) && j - at < 12 {
+            if raw[j] == b'\'' {
+                return Some(j + 1)
+            }
+            j += 1
+        }
+        return None
+    }
+    let (_, next) = string.next_scalar(line, at)?
+    if next < list.len(raw) && raw[next] == b'\'' && raw[at] != b'\'' {
+        return Some(next + 1)
+    }
+    None
+}
+
+fn number_end(raw: Bytes, start: u64, after_dot: bool) -> u64 {
+    let mut j = start
+    loop {
+        if j < list.len(raw) && ident_byte(raw[j]) {
+            j += 1
+        } else if !after_dot && j + 1 < list.len(raw) && raw[j] == b'.' && raw[j + 1] >= b'0' &&
+            raw[j + 1] <= b'9' && raw[j - 1] != b'.' {
+            j += 1
+        } else {
+            return j
+        }
+    }
+}
+
+fn token(mut d: Doc, line: String, class: String, from: u64, to: u64) {
+    string.push(mut d.out, "<span class=\"")
+    string.push(mut d.out, class)
+    string.push(mut d.out, "\">")
+    text(mut d.out, string.slice(line, from, to))
+    string.push(mut d.out, "</span>")
+}
+
+/// One source line with fixed token classes: k keyword, t type name, s literal
+/// text, n number, c comment, d documentation comment. Anything else is plain text.
+pub fn code_line(mut d: Doc, line: String) {
+    let raw = string.as_bytes(line)
+    let n = list.len(raw)
+    let mut i = 0u64
+    let mut plain = 0u64
+    let mut after_dot = false
+    while i < n {
+        let b = raw[i]
+        let mut class = ""
+        let mut end = i
+        if b == b'/' && i + 1 < n && raw[i + 1] == b'/' {
+            class = if i + 2 < n && raw[i + 2] == b'/' {
+                "d"
+            } else {
+                "c"
+            }
+            end = n
+        } else if b == b'"' {
+            if let Some(e) = quoted_end(raw, i, b'"') {
+                class = "s"
+                end = e
+            }
+        } else if b == b'\'' {
+            if let Some(e) = char_end(line, i) {
+                class = "s"
+                end = e
+            }
+        } else if b == b'b' && i + 1 < n && (raw[i + 1] == b'"' || raw[i + 1] == b'\'') {
+            let found = if raw[i + 1] == b'"' {
+                quoted_end(raw, i + 1, b'"')
+            } else {
+                char_end(line, i + 1)
+            }
+            if let Some(e) = found {
+                class = "s"
+                end = e
+            }
+        } else if b == b'r' && i + 1 < n && (raw[i + 1] == b'#' || raw[i + 1] == b'"') {
+            if let Some(e) = raw_end(raw, i + 1) {
+                class = "s"
+                end = e
+            }
+        } else if b == b'b' && i + 2 < n && raw[i + 1] == b'r' && (raw[i + 2] == b'#' || raw[i +
+            2] == b'"') {
+            if let Some(e) = raw_end(raw, i + 2) {
+                class = "s"
+                end = e
+            }
+        } else if b >= b'0' && b <= b'9' {
+            class = "n"
+            end = number_end(raw, i, after_dot)
+        }
+        if class == "" && ident_start(b) {
+            end = i + 1
+            while end < n && ident_byte(raw[end]) {
+                end += 1
+            }
+            let word = string.slice(line, i, end)
+            if keyword(word) {
+                class = "k"
+            } else if b >= b'A' && b <= b'Z' {
+                class = "t"
+            }
+        }
+        if class == "" {
+            if end == i {
+                end = match string.next_scalar(line, i) {
+                    Some((_, next)) => next,
+                    None => n,
+                }
+            }
+            after_dot = b == b'.'
+            i = end
+            continue
+        }
+        if plain < i {
+            text(mut d.out, string.slice(line, plain, i))
+        }
+        token(mut d, line, class, i, end)
+        after_dot = false
+        i = end
+        plain = end
+    }
+    if plain < n {
+        text(mut d.out, string.slice(line, plain, n))
+    }
 }

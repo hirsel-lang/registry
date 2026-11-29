@@ -365,7 +365,7 @@ fn css() -> String {
     string.push(mut s,
         ".ctx .no{display:inline-block;min-width:5ch;margin-right:12px;text-align:right;color:var(--faint-text)}\n")
     string.push(mut s,
-        ".ctx mark{background:rgba(203,39,31,.16);color:var(--ink);border-radius:2px}\n")
+        ".ctx mark{background:rgba(203,39,31,.16);color:inherit;border-radius:2px}\n")
     string.push(mut s,
         ".crumbs{margin:0 0 6px;font:500 13px/1.5 var(--mono);color:var(--mute);overflow-wrap:anywhere}\n")
     string.push(mut s,
@@ -398,11 +398,12 @@ fn css() -> String {
     string.push(mut s, ".ln .no:hover,.ln .no:focus-visible{color:var(--ink)}\n")
     string.push(mut s,
         ".ln code{background:none;border:0;border-radius:0;padding:0 16px 0 0;font-size:inherit;color:inherit;white-space:pre}\n")
-    string.push(mut s, ".code .k,.sig .k{color:var(--umber);font-weight:600}\n")
-    string.push(mut s, ".code .t,.sig .t{color:var(--ink);font-weight:600}\n")
-    string.push(mut s, ".code .s,.sig .s{color:var(--moss)}\n")
-    string.push(mut s, ".code .n,.sig .n{color:var(--red)}\n")
-    string.push(mut s, ".code .c,.code .d,.sig .c,.sig .d{color:var(--mute);font-style:italic}\n")
+    string.push(mut s, ".code .k,.sig .k,.ctx .k{color:var(--umber);font-weight:600}\n")
+    string.push(mut s, ".code .t,.sig .t,.ctx .t{color:var(--ink);font-weight:600}\n")
+    string.push(mut s, ".code .s,.sig .s,.ctx .s{color:var(--moss)}\n")
+    string.push(mut s, ".code .n,.sig .n,.ctx .n{color:var(--red)}\n")
+    string.push(mut s,
+        ".code .c,.code .d,.sig .c,.sig .d,.ctx .c,.ctx .d{color:var(--mute);font-style:italic}\n")
     string.push(mut s,
         ".winnav{display:flex;justify-content:space-between;gap:12px;margin:10px 0;font-size:14px;color:var(--mute)}\n")
     string.push(mut s, ".winnav [rel=next]{margin-left:auto}\n")
@@ -946,17 +947,49 @@ fn number_end(raw: Bytes, start: u64, after_dot: bool) -> u64 {
     }
 }
 
-fn token(mut d: Doc, line: String, class: String, from: u64, to: u64) {
-    string.push(mut d.out, "<span class=\"")
-    string.push(mut d.out, class)
-    string.push(mut d.out, "\">")
-    text(mut d.out, string.slice(line, from, to))
-    string.push(mut d.out, "</span>")
+// The bytes from..to of line, in a token span when class is set, with the parts
+// inside marks (sorted, disjoint byte ranges of line) each in a <mark>.
+fn piece(mut d: Doc, line: String, class: String, from: u64, to: u64, marks: List[(u64, u64)]) {
+    if class != "" {
+        string.push(mut d.out, "<span class=\"")
+        string.push(mut d.out, class)
+        string.push(mut d.out, "\">")
+    }
+    let mut at = from
+    for (start, end) in marks {
+        if end <= at {
+            continue
+        }
+        if start >= to {
+            break
+        }
+        let s = order.max(start, at)
+        let e = order.min(end, to)
+        if at < s {
+            text(mut d.out, string.slice(line, at, s))
+        }
+        string.push(mut d.out, "<mark>")
+        text(mut d.out, string.slice(line, s, e))
+        string.push(mut d.out, "</mark>")
+        at = e
+    }
+    if at < to {
+        text(mut d.out, string.slice(line, at, to))
+    }
+    if class != "" {
+        string.push(mut d.out, "</span>")
+    }
 }
 
 /// One source line with fixed token classes: k keyword, t type name, s literal
 /// text, n number, c comment, d documentation comment. Anything else is plain text.
 pub fn code_line(mut d: Doc, line: String) {
+    code_line_marked(mut d, line, list.new())
+}
+
+/// code_line with the byte ranges in marks (sorted, disjoint) also marked, as a
+/// search hit's matches are; a match crossing a token boundary is split there.
+pub fn code_line_marked(mut d: Doc, line: String, marks: List[(u64, u64)]) {
     let raw = string.as_bytes(line)
     let n = list.len(raw)
     let mut i = 0u64
@@ -1032,15 +1065,15 @@ pub fn code_line(mut d: Doc, line: String) {
             continue
         }
         if plain < i {
-            text(mut d.out, string.slice(line, plain, i))
+            piece(mut d, line, "", plain, i, marks)
         }
-        token(mut d, line, class, i, end)
+        piece(mut d, line, class, i, end, marks)
         after_dot = false
         i = end
         plain = end
     }
     if plain < n {
-        text(mut d.out, string.slice(line, plain, n))
+        piece(mut d, line, "", plain, n, marks)
     }
 }
 

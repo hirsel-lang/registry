@@ -1,0 +1,186 @@
+pub type Atom: send {
+    word: String,
+    start: u64,
+    end: u64
+}
+
+fn lower(b: u8) -> bool {
+    b >= b'a' && b <= b'z'
+}
+
+fn upper(b: u8) -> bool {
+    b >= b'A' && b <= b'Z'
+}
+
+fn identifier(b: u8) -> bool {
+    lower(b) || upper(b) || int.is_ascii_digit(b) || b == b'_'
+}
+
+fn component(text: String, lo: u64, hi: u64) -> Atom {
+    Atom(word: std.string.case_fold(string.slice(text, lo, hi)), start: lo, end: hi)
+}
+
+fn parts(mut pieces: List[Atom], text: String, start: u64, end: u64) {
+    let raw = string.as_bytes(text)
+    let mut part = start
+    for i in start .. end {
+        let camel = i > part && upper(raw[i]) && (lower(raw[i - 1]) || (i + 1 < end && upper(raw[i -
+            1]) && lower(raw[i + 1])))
+        if raw[i] == b'_' || camel {
+            if part < i {
+                list.push(mut pieces, component(text, part, i))
+            }
+            part = if camel {
+                i
+            } else {
+                i + 1
+            }
+        }
+    }
+    if part > start && part < end {
+        list.push(mut pieces, component(text, part, end))
+    }
+}
+
+fn punctuation(mut pieces: List[Atom], text: String, start: u64, end: u64) {
+    let mut i = start
+    while i < end {
+        let Some((c, next)) = string.next_scalar(text, i) else {
+            break
+        }
+        if !std.char.is_whitespace(c) {
+            list.push(mut pieces, component(text, i, next))
+        }
+        i = next
+    }
+}
+
+pub fn atoms(text: String, expand: bool) -> List[Atom] {
+    let raw = string.as_bytes(text)
+    let mut result: List[Atom] = list.new()
+    let mut at = 0u64
+    while let Some((c, next)) = string.next_scalar(text, at) {
+        let start = at
+        at = next
+        if std.char.is_whitespace(c) {
+            continue
+        }
+        if raw[start] < 128 && !identifier(raw[start]) {
+            list.push(mut result, component(text, start, at))
+            continue
+        }
+        let mut unicode = raw[start] >= 128
+        while let Some((ch, stop)) = string.next_scalar(text, at) {
+            if std.char.is_whitespace(ch) || (raw[at] < 128 && !identifier(raw[at])) {
+                break
+            }
+            unicode = unicode || raw[at] >= 128
+            at = stop
+        }
+        if unicode {
+            let mut prior = start
+            search.visit_words(string.slice(text, start, at), scoped fn(take word: String, lo: u64,
+                hi: u64) {
+                punctuation(mut result, text, prior, start + lo)
+                list.push(mut result, Atom(word: take word, start: start + lo, end: start + hi))
+                prior = start + hi
+            })
+            punctuation(mut result, text, prior, at)
+        } else {
+            list.push(mut result, component(text, start, at))
+            if expand {
+                parts(mut result, text, start, at)
+            }
+        }
+    }
+    take result
+}
+
+pub fn term_word(atom: String) -> String {
+    let mut word = string.from(if string.byte_len(atom) > 64 {
+        " h"
+    } else {
+        " x"
+    })
+    if string.byte_len(atom) > 64 {
+        string.push(mut word, pending.sha256_hex(string.as_bytes(atom)))
+    } else {
+        string.push(mut word, std.hex.encode(string.as_bytes(atom)))
+    }
+    take word
+}
+
+pub fn terms(items: List[Atom]) -> String {
+    let mut words = string.new()
+    for item in items {
+        string.push(mut words, term_word(item.word))
+    }
+    take words
+}
+
+pub fn query(text: String) -> Result[List[Atom], String] {
+    if string.byte_len(text) > 200 {
+        return Error("query exceeds 200 bytes")
+    }
+    let wanted = atoms(text, false)
+    if list.len(wanted) > 32 {
+        return Error("query exceeds 32 atoms")
+    }
+    Ok(take wanted)
+}
+
+fn match_run(held: List[Atom], wanted: List[Atom], lo: u64, hi: u64) -> Option[
+    directory_source.Span] {
+    let mut first: Option[directory_source.Span] = None
+    for start in held {
+        if start.word != wanted[lo].word {
+            continue
+        }
+        let mut at = start.end
+        let mut i = lo + 1
+        while i < hi {
+            let mut matched = false
+            for next in held {
+                if next.start == at && next.word == wanted[i].word {
+                    at = next.end
+                    matched = true
+                    break
+                }
+            }
+            if !matched {
+                break
+            }
+            i += 1
+        }
+        if i == hi {
+            if let Some(old) = view first {
+                if old.start <= start.start {
+                    continue
+                }
+            }
+            first = Some(directory_source.Span(start: start.start, end: at))
+        }
+    }
+    take first
+}
+
+pub fn verify(text: String, wanted: List[Atom]) -> Option[List[directory_source.Span]] {
+    if list.len(wanted) == 0 {
+        return None
+    }
+    let held = atoms(text, true)
+    let mut spans: List[directory_source.Span] = list.new()
+    let mut lo = 0u64
+    while lo < list.len(wanted) {
+        let mut hi = lo + 1
+        while hi < list.len(wanted) && wanted[hi].start == wanted[hi - 1].end {
+            hi += 1
+        }
+        list.push(mut spans, match_run(held, wanted, lo, hi)?)
+        lo = hi
+    }
+    std.list.sort(mut spans, fn(a: directory_source.Span, b: directory_source.Span) -> Order {
+        order.compare(a.start, b.start)
+    })
+    Some(take spans)
+}

@@ -1,4 +1,9 @@
 pub type Tables: shareable + send {
+    index: directory_index.Index,
+    edges: store.Table[(String, String), directory_graph.Recorded],
+    edge_count: store.Table[String, u64],
+    used_by: store.Table[(String, String), directory_graph.Link],
+    used_count: store.Table[String, u64],
     docs: store.Table[String, directory_facts.Document],
     facts: store.Table[String, directory_facts.Facts],
     text_index: search.Text[String, directory_facts.Document],
@@ -46,10 +51,13 @@ pub fn schema(mut decl: store.Declare) -> Result[Tables, store.Error] {
         (std.codec.of() : std.codec.Codec[bool]))?
     let heads = store.declare_table(mut decl, "heads", std.codec.key_u8(),
         (std.codec.of() : std.codec.Codec[(u64, String)]))?
-    Ok(Tables(docs: store.finish(mut decl, take docs)?, facts: store.finish(mut decl, take facts)?,
-        text_index: take text_index, identities: take identities, dependents: take dependents,
-        recent: take recent, ready: store.finish(mut decl, take ready)?, heads: store.finish(
-        mut decl, take heads)?))
+    Ok(Tables(index: directory_index.declare(mut decl)?, edges: directory_index.table(mut decl,
+        "edges")?, edge_count: directory_index.table(mut decl, "edge_count")?,
+        used_by: directory_index.table(mut decl, "used_by")?, used_count: directory_index.table(
+        mut decl, "used_count")?, docs: store.finish(mut decl, take docs)?, facts: store.finish(
+        mut decl, take facts)?, text_index: take text_index, identities: take identities,
+        dependents: take dependents, recent: take recent, ready: store.finish(mut decl,
+        take ready)?, heads: store.finish(mut decl, take heads)?))
 }
 
 pub type Error = Database(store.Error) | Input(String) | Incomplete
@@ -199,4 +207,22 @@ pub fn replay(mut db: store.Db, tables: Tables, history: directory_log.History, 
         Error(e) => Error(Database(take e)),
         _ => Error(Incomplete),
     }
+}
+
+// Schema and analyzer revisions select the disposable Directory beneath the grant.
+const GENERATION: String = "registry-search-v2"
+
+pub fn generation(parent: Dir, writer: bool) -> Result[Dir, IoError] waits {
+    if writer {
+        match std.dir.create_dir(parent, GENERATION) {
+            Ok(()) => {},
+            Error(Exists) => {},
+            Error(e) => return Error(take e),
+        }
+    }
+    std.dir.narrow(parent, GENERATION)
+}
+
+pub fn opening() -> store.Opening {
+    store.writer_opening(Directory, 536870912u64, store.default_settings())
 }

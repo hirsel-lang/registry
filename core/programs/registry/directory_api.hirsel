@@ -1,0 +1,128 @@
+const MAX_EXPORTS: u64 = 300
+
+const MAX_EXPORT_TEXT: u64 = 196608
+
+const MAX_DOC: u64 = 400
+
+// The prefix of s that fits limit bytes, ending on a scalar boundary.
+pub fn cut(s: String, limit: u64) -> (String, bool) {
+    if string.byte_len(s) <= limit {
+        return (string.from(s), false)
+    }
+    let mut end = 0u64
+    while let Some((_, next)) = string.next_scalar(s, end) {
+        if next > limit {
+            break
+        }
+        end = next
+    }
+    (string.from(string.slice(s, 0, end)), true)
+}
+
+fn first_paragraph(doc: String) -> String {
+    let end = match std.string.find(doc, 0, "\n\n") {
+        Some(i) => i,
+        None => string.byte_len(doc),
+    }
+    let (text, cut_short) = cut(string.slice(doc, 0, end), MAX_DOC)
+    let mut out = take text
+    if cut_short {
+        string.push(mut out, "…")
+    }
+    take out
+}
+
+pub type Entry: send {
+    module_path: String,
+    definition: String,
+    signature: String,
+    doc: String,
+    anchor: String,
+    clipped: bool
+}
+
+pub type Window: send {
+    entries: List[Entry],
+    total: u64,
+    first: u64,
+    next: Option[u64]
+}
+
+pub fn preview(export: directory_facts.Export) -> Entry {
+    let doc = match mcp.rpc.object(export.item) {
+        Ok(fields) => match mcp.rpc.field_text(fields, "doc") {
+            Some(text) => first_paragraph(text),
+            None => string.new(),
+        },
+        Error(_) => string.new(),
+    }
+    let (signature, clipped) = cut(export.signature, 4096)
+    Entry(module_path: clone(export.module_path), definition: clone(export.definition),
+        signature: take signature, doc: take doc, anchor: directory_source.symbol_anchor(
+        export.definition), clipped)
+}
+
+pub type Partition: send {
+    number: u64,
+    used: u64,
+    entries: u64
+}
+
+pub fn partition() -> Partition {
+    Partition(number: 1, used: 0, entries: 0)
+}
+
+// Bound text expansion plus markup. Every arrow can add its own wrapping span.
+// The byte reserve includes the pinned source URI and module heading for an entry.
+pub fn place(mut state: Partition, item: Entry) -> u64 {
+    let mut size = directory_html.escaped_len(item.signature) + directory_html.escaped_len(
+        item.doc) + directory_html.escaped_len(item.module_path) + 2048
+    let mut at = 0u64
+    while let Some(next) = std.string.find(item.signature, at, "->") {
+        size += 24
+        at = next + 2
+    }
+    if state.entries != 0 && (state.entries >= MAX_EXPORTS || size + state.used > MAX_EXPORT_TEXT) {
+        state.number += 1
+        state.used = 0
+        state.entries = 0
+    }
+    state.used += size
+    state.entries += 1
+    state.number
+}
+
+pub fn window(facts: directory_facts.Facts, selected: u64) -> Result[Window, String] {
+    let mut entries: List[Entry] = list.new()
+    let mut state = partition()
+    let mut first = 0u64
+    let mut next: Option[u64] = None
+    for i in 0u64 .. list.len(facts.exports) {
+        let item = preview(facts.exports[i])
+        let n = place(mut state, item)
+        if n == selected {
+            if list.len(entries) == 0 {
+                first = i
+            }
+            list.push(mut entries, take item)
+        } else if n > selected {
+            next = Some(n)
+            break
+        }
+    }
+    if selected == 0 || (selected != 1 && list.len(entries) == 0) {
+        return Error("unknown API window")
+    }
+    Ok(Window(entries: take entries, total: list.len(facts.exports), first: first, next: next))
+}
+
+pub fn api_url(identity: String, version: Option[String], n: u64, anchor: String) -> String {
+    let mut url = directory_graph.package_url(identity, version)
+    if n > 1 {
+        string.push(mut url, "?api=")
+        string.push_u64(mut url, n)
+    }
+    string.push(mut url, "#")
+    string.push(mut url, anchor)
+    take url
+}

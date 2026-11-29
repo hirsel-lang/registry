@@ -1,0 +1,150 @@
+pub type Location: codec + send {
+    path: String,
+    line: u64,
+    source_url: String
+}
+
+pub type SymbolHit: codec + send {
+    identity: String,
+    version: String,
+    root: String,
+    module: String,
+    name: String,
+    definition: String,
+    signature: String,
+    package_authority: String,
+    api_url: String,
+    location: Option[Location]
+}
+
+pub type Symbol: codec + send {
+    hit: SymbolHit,
+    lexical: String,
+    grams: String,
+    doc: String,
+    kind: String,
+    pure: bool,
+    reached: List[String]
+}
+
+pub type Block: codec + send {
+    first_line: u64,
+    text: String,
+    offsets: List[directory_source.Span]
+}
+
+pub type Code: codec + send {
+    block_number: u64,
+    lexical: String,
+    window: u64
+}
+
+pub type CodeHit: codec + send {
+    identity: String,
+    version: String,
+    root: String,
+    path: String,
+    line: u64,
+    column: u64,
+    context: List[directory_source.Context],
+    source_url: String
+}
+
+pub type Coverage: codec + send {
+    eligible_roots: u64,
+    indexed_roots: u64,
+    excluded_roots: u64,
+    complete: bool,
+    reasons: Map[String, u64]
+}
+
+pub type Hits[T]: codec + send {
+    hits: List[T],
+    page: u64,
+    has_more: bool,
+    coverage: Coverage
+}
+
+pub type LineKey = (String, u64, u64)
+
+pub type SymbolKey = (String, String)
+
+pub type Index: shareable + send {
+    files: store.Table[(String, u64), directory_source.File],
+    paths: store.Index[(String, String), (String, u64), directory_source.File, ()],
+    blocks: store.Table[LineKey, Block],
+    lines: store.Table[LineKey, Code],
+    code_text: search.Text[LineKey, Code],
+    symbols: store.Table[SymbolKey, Symbol],
+    symbol_text: search.Text[SymbolKey, Symbol],
+    symbol_grams: search.Text[SymbolKey, Symbol],
+    names: store.Index[(String, String), SymbolKey, Symbol, ()],
+    definitions: store.Index[(String, String), SymbolKey, Symbol, ()],
+    coverage: store.Table[String, Coverage]
+}
+
+fn line_terms(_key: LineKey, row: Code) -> Result[search.Terms, Capacity] {
+    Ok(search.analyze(search.tokenizer(list.new()), row.lexical))
+}
+
+fn symbol_terms(_key: SymbolKey, row: Symbol) -> Result[search.Terms, Capacity] {
+    Ok(search.analyze(search.tokenizer(list.new()), row.lexical))
+}
+
+fn gram_terms(_key: SymbolKey, row: Symbol) -> Result[search.Terms, Capacity] {
+    Ok(search.analyze(search.tokenizer(list.new()), row.grams))
+}
+
+fn name(_key: SymbolKey, row: Symbol) -> Result[List[(String, String)], Capacity] {
+    let mut keys: List[(String, String)] = list.new()
+    list.push(mut keys, (std.string.case_fold(row.hit.name), clone(row.hit.definition)))
+    Ok(take keys)
+}
+
+fn definition(_key: SymbolKey, row: Symbol) -> Result[List[(String, String)], Capacity] {
+    let mut keys: List[(String, String)] = list.new()
+    list.push(mut keys, (std.string.case_fold(row.hit.definition), clone(row.hit.definition)))
+    Ok(take keys)
+}
+
+pub fn table[K: key, V: codec + send](mut decl: store.Declare, label: String) -> Result[store.Table[
+    K, V], store.Error] {
+    let key: std.codec.Key[K] = std.codec.key_of()
+    let value: std.codec.Codec[V] = std.codec.of()
+    let d = store.declare_table(mut decl, label, take key, take value)?
+    store.finish(mut decl, take d)
+}
+
+fn path_of(key: (String, u64), file: directory_source.File) -> Result[List[(String, String)],
+    Capacity] {
+    let mut keys: List[(String, String)] = list.new()
+    list.push(mut keys, (clone(key.0), clone(file.path)))
+    Ok(take keys)
+}
+
+pub fn declare(mut decl: store.Declare) -> Result[Index, store.Error] {
+    let mut lines = store.declare_table(mut decl, "code_lines", (std.codec.key_of() : std.codec.Key[
+        LineKey]), (std.codec.of() : std.codec.Codec[Code]))?
+    let code_text = search.declare(mut decl, mut lines, "code_text", list.new(), code.describe(
+        line_terms))?
+    let mut symbols = store.declare_table(mut decl, "symbols", (std.codec.key_of() : std.codec.Key[
+        SymbolKey]), (std.codec.of() : std.codec.Codec[Symbol]))?
+    let symbol_text = search.declare(mut decl, mut symbols, "symbol_text", list.new(),
+        code.describe(symbol_terms))?
+    let symbol_grams = search.declare(mut decl, mut symbols, "symbol_grams", list.new(),
+        code.describe(gram_terms))?
+    let names = store.index(mut decl, mut symbols, "symbol_name", Many, code.describe(name),
+        (std.codec.key_of() : std.codec.Key[(String, String)]))?
+    let definitions = store.index(mut decl, mut symbols, "symbol_definition", Many, code.describe(
+        definition), (std.codec.key_of() : std.codec.Key[(String, String)]))?
+    let mut files = store.declare_table(mut decl, "source_files",
+        (std.codec.key_of() : std.codec.Key[(String, u64)]), (std.codec.of() : std.codec.Codec[
+        directory_source.File]))?
+    let paths = store.index(mut decl, mut files, "source_paths", Unique, code.describe(path_of),
+        (std.codec.key_of() : std.codec.Key[(String, String)]))?
+    Ok(Index(files: store.finish(mut decl, take files)?, paths: take paths, blocks: table(mut decl,
+        "source_blocks")?, lines: store.finish(mut decl, take lines)?, code_text: take code_text,
+        symbols: store.finish(mut decl, take symbols)?, symbol_text: take symbol_text,
+        symbol_grams: take symbol_grams, names: take names, definitions: take definitions,
+        coverage: table(mut decl, "coverage")?))
+}

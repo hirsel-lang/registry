@@ -1,0 +1,315 @@
+pub type Binding: codec + send {
+    alias: String,
+    identity: String,
+    tag: String,
+    tested_root: Option[String],
+    floor_version: Option[String]
+}
+
+fn valid_alias(name: String) -> bool {
+    let raw = string.as_bytes(name)
+    if list.len(raw) == 0 || list.len(raw) > 64 || raw[0] < b'a' || raw[0] > b'z' || name ==
+        "core" {
+        return false
+    }
+    for b in raw {
+        if (b < b'a' || b > b'z') && !int.is_ascii_digit(b) && b != b'_' {
+            return false
+        }
+    }
+    true
+}
+
+fn binding(row: List[String]) -> Result[Binding, String] {
+    if list.len(row) < 3 || !valid_alias(row[0]) {
+        return Error("invalid checked binding alias")
+    }
+    let Some((name, major)) = std.string.split_once(row[1], "@") else {
+        return Error("invalid checked binding identity")
+    }
+    let tag = view row[2]
+    let mut root: Option[String] = None
+    let mut floor: Option[String] = None
+    if tag == "toolchain" {
+        if list.len(row) != 3 || !valid_alias(name) || tlog.note.parse_size(major) == None {
+            return Error("invalid toolchain binding")
+        }
+    } else {
+        if !((tag == "exact" && list.len(row) == 4) || (tag == "floor" && list.len(row) == 5)) ||
+            !registry_auth.registry_identity(row[1]) || !pending.lower_hex(row[3], 64) {
+            return Error("invalid checked registry binding")
+        }
+        root = Some(clone(row[3]))
+        if tag == "floor" {
+            let v = view row[4]
+            let Some((m, _)) = std.string.split_once(v, ".") else {
+                return Error("invalid floor version")
+            }
+            if let Error(_) = std.semver.parse(v) {
+                return Error("invalid floor version")
+            }
+            if m != major || std.string.find(v, 0, "-") != None || std.string.find(v, 0, "+") !=
+                None {
+                return Error("invalid floor version")
+            }
+            floor = Some(clone(v))
+        }
+    }
+    Ok(Binding(alias: clone(row[0]), identity: clone(row[1]), tag: clone(tag),
+        tested_root: take root, floor_version: take floor))
+}
+
+pub fn bindings(raw: String) -> Result[List[Binding], String] {
+    let mut rows: List[Binding] = list.new()
+    for tuple in directory_facts.array(raw)? {
+        let edge = binding(directory_facts.strings(tuple)?)?
+        if list.len(rows) != 0 && rows[list.len(rows) - 1].alias >= edge.alias {
+            return Error("checked binding aliases out of order")
+        }
+        list.push(mut rows, take edge)
+    }
+    Ok(take rows)
+}
+
+pub type Link: codec + send {
+    identity: String,
+    version: String,
+    root: String,
+    package_url: String
+}
+
+pub fn package_url(id: String, version: Option[String]) -> String {
+    let mut path = string.from("/p/")
+    string.push(mut path, id)
+    if let Some(v) = version {
+        string.push(mut path, "/")
+        string.push(mut path, v)
+    }
+    take path
+}
+
+pub type Edge: send {
+    binding: Binding,
+    tested_version: Option[String],
+    tested_status: Option[String],
+    package_url: Option[String],
+    pinned_url: Option[String]
+}
+
+pub fn resolve(tx: store.Tx, tables: directory.Tables, edge: Binding) -> Result[Edge, String] {
+    let mut url: Option[String] = None
+    let mut pinned: Option[String] = None
+    let mut version: Option[String] = None
+    let mut status: Option[String] = None
+    if let Some(root) = view edge.tested_root {
+        url = Some(package_url(edge.identity, None))
+        let found = store.fetch(tx, tables.docs, root) ?=> |_| "target lookup failed"
+        if let Some(doc) = found {
+            if doc.identity != edge.identity {
+                return Error("tested root has a different identity")
+            }
+            version = Some(clone(doc.version))
+            pinned = Some(package_url(edge.identity, version))
+            status = Some(clone(doc.lifecycle))
+        }
+    }
+    Ok(Edge(binding: clone(edge), tested_version: take version, tested_status: take status,
+        package_url: take url, pinned_url: take pinned))
+}
+
+pub type Cursor: codec + send {
+    tool: String,
+    target: String,
+    release_head: (u64, String),
+    status_head: (u64, String),
+    last: String
+}
+
+pub fn cursor(raw: Option[String], tool: String, target: String) -> Result[Option[Cursor], String] {
+    let Some(text) = view raw else {
+        return Ok(None)
+    }
+    if string.byte_len(text) > 4096 {
+        return Error("invalid graph cursor")
+    }
+    let format: std.json.Format[Cursor] = result.unwrap(std.json.interop())
+    let c = std.json.from_string(format, text, 4096) ?=> |_| "invalid graph cursor"
+    if c.tool != tool || c.target != target || !pending.lower_hex(c.release_head.1, 64) ||
+        !pending.lower_hex(c.status_head.1, 64) {
+        return Error("invalid graph cursor")
+    }
+    if tool == "dependencies" && !valid_alias(c.last) {
+        return Error("invalid graph cursor")
+    }
+    if tool == "dependents" && !registry_auth.registry_identity(c.last) {
+        return Error("invalid graph cursor")
+    }
+    Ok(Some(take c))
+}
+
+fn head(tx: store.Tx, tables: directory.Tables, tag: u8) -> Result[(u64, String), String] {
+    let value = store.fetch(tx, tables.heads, tag) ?=> |_| "checkpoint lookup failed"
+    match take value {
+        Some(h) => Ok(take h),
+        None => Ok((0u64, pending.hash_to_hex(tlog.empty_root()))),
+    }
+}
+
+fn continuation(tx: store.Tx, tables: directory.Tables, tool: String, target: String, after: Option[
+    String]) -> Result[Cursor, String] {
+    let mut c = Cursor(tool: clone(tool), target: clone(target), release_head: head(tx, tables, 0)?,
+        status_head: head(tx, tables, 1)?, last: "")
+    if let Some(previous) = cursor(after, tool, target)? {
+        if c.release_head != previous.release_head || c.status_head != previous.status_head {
+            return Error("directory heads changed; restart pagination")
+        }
+        c.last = clone(previous.last)
+    }
+    Ok(take c)
+}
+
+pub fn page_limit(requested: Option[u64]) -> Result[u64, String] {
+    let limit = match requested {
+        Some(n) => n,
+        None => 20u64
+    }
+    if limit == 0 || limit > 100 {
+        return Error("limit must be 1 to 100")
+    }
+    Ok(limit)
+}
+
+pub type Recorded: codec + send {
+    binding: Binding,
+    declared: Option[List[String]]
+}
+
+pub type ForwardPage: send {
+    identity: String,
+    version: String,
+    root: String,
+    total: u64,
+    bindings: List[(Edge, Option[List[String]])],
+    next: Option[String]
+}
+
+pub type ReversePage: codec + send {
+    identity: String,
+    total: u64,
+    dependents: List[Link],
+    next: Option[String]
+}
+
+pub fn dependencies(tx: store.Tx, tables: directory.Tables, q: directory_query.DependenciesArgs) ->
+    Result[ForwardPage, String] {
+    let limit = page_limit(q.limit)?
+    if !pending.lower_hex(q.root, 64) {
+        return Error("invalid release root")
+    }
+    let mut c = continuation(tx, tables, "dependencies", q.root, q.after)?
+    let Some(doc) = store.fetch(tx, tables.docs, q.root) ?=> |_| "release lookup failed" else {
+        return Error("unknown release root")
+    }
+    if doc.lifecycle == "takedown" {
+        return Error("release taken down")
+    }
+    let total = store.fetch(tx, tables.edge_count, q.root) ?=> |_| "binding count unavailable"
+    let Some(count) = total else {
+        return Error("binding count unavailable")
+    }
+    let mut it = store.range(tx, tables.edges, Excluded((clone(q.root), clone(c.last))),
+        Unbounded) ?=> |_| "binding lookup failed"
+    let mut bindings_page: List[(Edge, Option[List[String]])] = list.new()
+    let mut more: Option[String] = None
+    let mut size = 0u64
+    while let Some((key, entry)) = store.next_in(tx, mut it) ?=> |_| "binding lookup failed" {
+        if key.0 != q.root {
+            break
+        }
+        if list.len(bindings_page) == limit {
+            more = Some(mcp.rpc.typed_json(c));
+            break
+        }
+        let item = resolve(tx, tables, entry.binding)?
+        let encoded = edge_json(item, entry.declared)
+        let cost = string.byte_len(pending.quoted(encoded)) + 1
+        if cost > 245760 - size {
+            if size == 0 {
+                return Error("binding exceeds reply limit")
+            }
+            more = Some(mcp.rpc.typed_json(c))
+            break
+        }
+        size += cost
+        c.last = clone(key.1)
+        list.push(mut bindings_page, (take item, clone(entry.declared)))
+    }
+    Ok(ForwardPage(identity: clone(doc.identity), version: clone(doc.version), root: clone(q.root),
+        total: count, bindings: take bindings_page, next: take more))
+}
+
+fn nullable(value: Option[String]) -> String {
+    match value {
+        Some(s) => pending.quoted(s),
+        None => string.from("null")
+    }
+}
+
+pub fn edge_json(edge: Edge, declared: Option[List[String]]) -> String {
+    let mut fields: mcp.rpc.Fields = map.new()
+    mcp.rpc.put(mut fields, "alias", pending.quoted(edge.binding.alias))
+    mcp.rpc.put(mut fields, "identity", pending.quoted(edge.binding.identity))
+    mcp.rpc.put(mut fields, "tag", pending.quoted(edge.binding.tag))
+    mcp.rpc.put(mut fields, "tested_root", nullable(edge.binding.tested_root))
+    mcp.rpc.put(mut fields, "tested_version", nullable(edge.tested_version))
+    mcp.rpc.put(mut fields, "tested_status", nullable(edge.tested_status))
+    mcp.rpc.put(mut fields, "floor_version", nullable(edge.binding.floor_version))
+    mcp.rpc.put(mut fields, "package_url", nullable(edge.package_url))
+    mcp.rpc.put(mut fields, "pinned_url", nullable(edge.pinned_url))
+    let mut ceiling: mcp.rpc.Fields = map.new()
+    if edge.binding.tag == "toolchain" {
+        mcp.rpc.put(mut ceiling, "state", "\"toolchain\"")
+    } else if let Some(kinds) = declared {
+        mcp.rpc.put(mut ceiling, "state", "\"declared\"")
+        mcp.rpc.put(mut ceiling, "kinds", mcp.rpc.typed_json(kinds))
+    } else {
+        mcp.rpc.put(mut ceiling, "state", "\"unrecorded\"")
+    }
+    mcp.rpc.put(mut fields, "ceiling", mcp.rpc.encode_object(ceiling))
+    mcp.rpc.encode_object(fields)
+}
+
+pub fn dependents(tx: store.Tx, tables: directory.Tables, q: directory_query.DependentsArgs) ->
+    Result[ReversePage, String] {
+    let limit = page_limit(q.limit)?
+    if !registry_auth.registry_identity(q.identity) {
+        return Error("invalid registry identity")
+    }
+    let mut c = continuation(tx, tables, "dependents", q.identity, q.after)?
+    let total = store.fetch(tx, tables.used_count, q.identity) ?=> |_| "dependent count unavailable"
+    let mut it = store.range(tx, tables.used_by, Excluded((clone(q.identity), clone(c.last))),
+        Unbounded) ?=> |_| "dependent lookup failed"
+    let mut links: List[Link] = list.new()
+    let mut more: Option[String] = None
+    let mut size = 0u64
+    while let Some((key, row)) = store.next_in(tx, mut it) ?=> |_| "dependent lookup failed" {
+        if key.0 != q.identity {
+            break
+        }
+        let cost = string.byte_len(pending.quoted(mcp.rpc.typed_json(row))) + 1
+        if list.len(links) == limit || cost > 245760 - size {
+            if size == 0 {
+                return Error("dependent exceeds reply limit")
+            }
+            more = Some(mcp.rpc.typed_json(c))
+            break
+        }
+        size += cost
+        c.last = clone(key.1)
+        list.push(mut links, take row)
+    }
+    Ok(ReversePage(identity: clone(q.identity), total: match total {
+        Some(n) => n,
+        None => 0u64
+    }, dependents: take links, next: take more))
+}

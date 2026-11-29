@@ -1,14 +1,65 @@
 // Public, deterministic checked-library fixtures. Use the Phase 1 writer and
 // its two witness peers to materialize the exact bucket objects read by refresh.
+const OLD_SOURCE: String = "/// quartz quartz quartz\npub fn one() -> u64 { 1 }\n"
+
+// A C v3 file entry. All path and module fields here fit a single ULEB byte.
+fn fixture_member(mut content: Bytes, path: String, module_name: String, source: String) {
+    list.push(mut content, int.narrow(string.byte_len(path)))
+    list.append(mut content, string.as_bytes(path))
+    list.push(mut content, 1)
+    list.push(mut content, int.narrow(string.byte_len(module_name)))
+    list.append(mut content, string.as_bytes(module_name))
+    let mut left = string.byte_len(source)
+    while left >= 128 {
+        list.push(mut content, int.narrow(128 + left % 128))
+        left = left / 128
+    }
+    list.push(mut content, int.narrow(left))
+    list.append(mut content, string.as_bytes(source))
+}
+
 fn fixture_content() -> Bytes {
-    b"\x03\x0eacme.dev/codec\x01\x00\x00\x00\x09charge-v1\x00\x01\x0bleaf.hirsel\x01\x04leaf\x1apub fn one() -> u64 { 1 }\x0a\x00"
+    let mut content: Bytes = clone(b"\x03\x0eacme.dev/codec\x01\x00\x00\x00\x09charge-v1\x00\x01")
+    fixture_member(mut content, "leaf.hirsel", "leaf", OLD_SOURCE)
+    list.push(mut content, 0)
+    take content
+}
+
+fn newer_content() -> Bytes {
+    let mut content: Bytes = clone(b"\x03\x0eacme.dev/codec\x01\x01\x00\x00\x09charge-v1\x00\x03")
+    fixture_member(mut content, "helpers.hirsel", "leaf",
+        "// store.look <fixture> HTTPServer\r\nfn read_source() -> String { \"<&>\" }\r\n// store look . store look . store look .\n")
+    let mut source = string.from("/// numeric conversion\npub fn one() -> u64 { 1 }\n")
+    for i in 1u64 .. 48 {
+        string.push(mut source, "pub fn count_")
+        string.push_u64(mut source, i)
+        string.push(mut source, "() -> u64 { ")
+        string.push_u64(mut source, i)
+        string.push(mut source, " }\n")
+    }
+    fixture_member(mut content, "leaf.hirsel", "leaf", source)
+    fixture_member(mut content, "other.hirsel", "other",
+        "pub fn one(input: Bytes) -> Result[u64, ()] { Ok(list.len(input)) }")
+    list.push(mut content, 0)
+    take content
+}
+
+fn reader_content(target: String) -> Bytes {
+    let mut content: Bytes = clone(
+        b"\x03\x0facme.dev/reader\x01\x00\x00\x00\x09charge-v1\x01\x05codec\x0eacme.dev/codec\x01\x02")
+    list.append(mut content, option.unwrap(std.hex.decode(string.as_bytes(target))))
+    list.append(mut content, b"\x00\x00\x01")
+    fixture_member(mut content, "leaf.hirsel", "leaf",
+        "/// decode quartz over a network\npub fn one(n: Net, addr: Addr) -> u64 waits {\n    let _ = host.listen(n, addr, 1)\n    codec.leaf.one()\n}\n")
+    list.push(mut content, 0)
+    take content
 }
 
 fn fixture_extract(data: Bytes, path: String, limit: u64) -> Result[String, mcp_hub.Error] {
-    if data != fixture_content() || path != "leaf.hirsel" || limit < 26 {
+    if data != fixture_content() || path != "leaf.hirsel" || limit < string.byte_len(OLD_SOURCE) {
         return Error(Request("fixture member unavailable"))
     }
-    Ok("pub fn one() -> u64 { 1 }\n")
+    Ok(string.from(OLD_SOURCE))
 }
 
 fn fixture_sidecar(root: String, id: String, version: String, binding: String, doc: String,
@@ -60,9 +111,25 @@ fn fixture_sidecar(root: String, id: String, version: String, binding: String, d
         cat3(",\"interface\":", api, cat3(",\"root\":", pending.quoted(root), "}")))))
 }
 
-fn discovery_publish(id: String, version: String, payload: String, binding: String, doc: String,
-    exports: u64, net: bool, first: bool) -> commit.PublishRequest {
-    let mut req = build_publish_req("acme.dev", id, version, payload, if first {
+fn discovery_publish(c: Compiler, content: Bytes, target: Option[String], first: bool) -> Result[
+    commit.PublishRequest, String] waits {
+    let mut closure: List[compiler.LibraryEntry] = list.new()
+    let mut history: List[compiler.HistoryRow] = list.new()
+    if let Some(root) = target {
+        list.push(mut closure, compiler.LibraryEntry(root: clone(root), content: fixture_content()))
+        list.push(mut history, compiler.HistoryRow(origin: "https://pkg.example",
+            identity: "acme.dev/codec@1", version: "1.0.0", root: clone(root)))
+    }
+    let checked = match compiler.check_library(c, compiler.CheckLibrary(root: pending.library_root(
+        content), content: clone(content), closure: take closure, history: take history)) {
+        Ok(facts) => take facts,
+        Error(Rejected(msg)) => return Error(take msg),
+        Error(Unavailable(msg)) => return Error(take msg),
+        Error(_) => return Error("fixture compiler check failed"),
+    }
+    let id = view checked.header.identity
+    let version = view checked.header.version
+    let mut req = build_publish_bytes("acme.dev", id, version, content, if first {
         0u64
     } else {
         1u64
@@ -71,12 +138,12 @@ fn discovery_publish(id: String, version: String, payload: String, binding: Stri
     } else {
         None
     }, SUB_A, false)
-    let data = string.into_bytes(fixture_sidecar(req.root, id, version, binding, doc, exports, net))
+    let data: Bytes = clone(checked.facts_bytes)
     let digest = pending.sha256_hex(data)
     req.evidence[0] = commit.EvidenceInput(digest: clone(digest), data: take data)
     req.release_entry = make_release_entry(id, version, req.root, 1, digest, 1730000000, SUB_A,
         req.intent_digest)
-    take req
+    Ok(take req)
 }
 
 fn discovery_trust() -> directory_log.Trust {
@@ -158,11 +225,170 @@ fn sample_answers(db: store.Db, tables: directory.Tables, roots: SampleRoots) ->
     }
     require(list.len(hit_roots(outputs[4])) == 2, "release history missing")?
     let diff = result.unwrap(mcp.rpc.object(outputs[7]))
-    require(list.len(directory_facts.array(directory_facts.member(diff, "added")?)?) == 47,
+    require(list.len(directory_facts.array(directory_facts.member(diff, "added")?)?) == 48,
         "diff missing exports")?
     require(std.string.find(outputs[8], 0, "OSV-1") != None, "advisory missing")?
     if let Ok(_) = read_query(db, tables, "interface", fixture_args(roots.reader)) {
         return Error("takedown exposed interface")
     }
     Ok(take outputs)
+}
+
+// Drive the shared typed readers against known rows from the verified 1.1.0
+// archive. Replay laws exercise how the writer obtains these rows.
+type SearchFixture: send {
+    root: String,
+    reader: String,
+    old: String,
+    helpers: String
+}
+
+fn fixture_index(mut tx: store.Tx, env: (directory.Tables, SearchFixture)) -> Result[(),
+    store.Error] {
+    let tables = view env.0
+    let data = view env.1
+    let idx = view tables.index
+    let source = view data.helpers
+    let positions = directory_source.lines(source, 150000) ?=> |_| MigrationFault
+    let mut offsets: List[directory_source.Span] = list.new()
+    for line in positions {
+        list.push(mut offsets, clone(line.span))
+        let text = string.slice(source, line.span.start, line.span.end)
+        store.put(mut tx, idx.lines, (clone(data.root), 0u64, line.number), directory_index.Code(
+            block_number: 0, lexical: directory_code.terms(directory_code.atoms(text, true)),
+            window: line.window))?
+    }
+    store.put(mut tx, idx.files, (clone(data.root), 0u64), directory_source.File(ordinal: 0,
+        path: "helpers.hirsel", module_path: "leaf", byte_count: string.byte_len(source),
+        lines: list.len(positions)))?
+    store.put(mut tx, idx.blocks, (clone(data.root), 0u64, 0u64), directory_index.Block(
+        first_line: 1, text: clone(source), offsets: take offsets))?
+    let Some(facts) = store.fetch(tx, tables.facts, data.root)? else {
+        return Error(MigrationFault)
+    }
+    for export in facts.exports {
+        if export.name != "one" {
+            continue
+        }
+        let def = view export.definition
+        let loc = if export.module_path == "other" {
+            Some(directory_index.Location(path: "other.hirsel", line: 1,
+                source_url: "/p/acme.dev/codec@1/1.1.0/src/other.hirsel#L1"))
+        } else {
+            Some(directory_index.Location(path: "leaf.hirsel", line: 2,
+                source_url: "/p/acme.dev/codec@1/1.1.0/src/leaf.hirsel#L2"))
+        }
+        let hit = directory_index.SymbolHit(identity: "acme.dev/codec@1", version: "1.1.0",
+            root: clone(data.root), module: clone(export.module_path), name: clone(export.name),
+            definition: clone(def), signature: clone(export.signature), package_authority: "pure",
+            api_url: directory_api.api_url("acme.dev/codec@1", None, 1,
+            directory_source.symbol_anchor(def)), location: take loc)
+        let mut lexical = directory_code.terms(directory_code.atoms(export.signature, true))
+        string.push(mut lexical, " fnshape")
+        let (grams, _) = directory_hits.grams(export.signature, true,
+            2000000) ?=> |_| MigrationFault
+        store.put(mut tx, idx.symbols, (clone(data.root), clone(def)), directory_index.Symbol(
+            hit: take hit, lexical: take lexical, grams: take grams, doc: "", kind: "function",
+            pure: true, reached: list.new()))?
+    }
+    let mut reasons: Map[String, u64] = map.new()
+    map.insert(mut reasons, "file bytes", 1u64)
+    let info = directory_index.Coverage(eligible_roots: 2, indexed_roots: 1, excluded_roots: 1,
+        complete: false, reasons: reasons)
+    for tab in["code", "symbols"] {
+        store.put(mut tx, idx.coverage, string.from(tab), clone(info))?
+    }
+    let Some(reader_facts) = store.fetch(tx, tables.facts, data.reader)? else {
+        return Error(MigrationFault)
+    }
+    let edges = directory_graph.bindings(reader_facts.bindings) ?=> |_| MigrationFault
+    for binding in edges {
+        store.put(mut tx, tables.edges, (clone(data.reader), clone(binding.alias)),
+            directory_graph.Recorded(binding: clone(binding), declared: None))?
+    }
+    store.put(mut tx, tables.edge_count, clone(data.reader), list.len(edges))?
+    let link = directory_graph.Link(identity: "acme.dev/reader@1", version: "1.0.0", root: clone(
+        data.reader), package_url: "/p/acme.dev/reader@1/1.0.0")
+    store.put(mut tx, tables.used_by, (string.from("acme.dev/codec@1"), clone(link.identity)),
+        take link)?
+    store.put(mut tx, tables.used_count, string.from("acme.dev/codec@1"), 1u64)
+}
+
+fn checked_queries(tx: store.Tx, env: (directory.Tables, SearchFixture)) -> Result[(), String] {
+    let tables = view env.0
+    let data = view env.1
+    for (q, number, byte, column) in[("store.look", 1u64, 3u64, 4u64), ("server", 1u64, 28u64,
+        29u64), ("source", 2u64, 8u64, 9u64), ("->", 2u64, 17u64, 18u64)] {
+        let page = directory_hits.code_search(tx, tables, directory_query.CodeArgs(
+            query: string.from(q), page: None, limit: Some(1)))?
+        require(list.len(page.hits) == 1, cat2("code hit count for ", q))?
+        let hit = view page.hits[0]
+        require(hit.root == data.root && hit.path == "helpers.hirsel" && hit.line == number &&
+            hit.column == column && list.len(hit.context) == order.min(3u64, number + 1) &&
+            hit.context[number - 1].matches[0].start == byte, cat2("code location for ", q))?
+    }
+    let absent = directory_hits.code_search(tx, tables, directory_query.CodeArgs(
+        query: "store read_source", page: None, limit: None))?
+    require(list.len(absent.hits) == 0 && !absent.coverage.complete &&
+        absent.coverage.excluded_roots == 1, "cross-line terms or missing coverage")?
+    let files = directory_hits.files(tx, tables.index, data.root, 0, Some(
+        "helpers.hirsel")) ?=> |_| "inventory lookup"
+    let Some(selected) = view files.selected else {
+        return Error("selected source missing")
+    }
+    require(list.len(files.entries) == 1 && selected.module_path == "leaf", "source inventory")?
+    let exact = directory_hits.symbol_search(tx, tables, directory_query.SymbolArgs(query: "one",
+        pure_only: Some(true), authority: None, page: None, limit: None))?
+    require(list.len(exact.hits) == 2 && exact.hits[0].module == "leaf" && exact.hits[1].module ==
+        "other" && exact.hits[0].api_url != exact.hits[1].api_url,
+        "same-named exports must have distinct links")?
+    let shaped = directory_hits.symbol_search(tx, tables, directory_query.SymbolArgs(
+        query: "Bytes -> Result", pure_only: None, authority: None, page: None, limit: None))?
+    require(list.len(shaped.hits) == 1 && shaped.hits[0].definition == "acme.dev/codec@1/other/one",
+        "row-level structural match")?
+    for query in["bytes", "yte"] {
+        let fragment = directory_hits.symbol_search(tx, tables, directory_query.SymbolArgs(
+            query: string.from(query), pure_only: None, authority: None, page: None, limit: None))?
+        require(list.len(fragment.hits) == 1 && fragment.hits[0].definition ==
+            "acme.dev/codec@1/other/one",
+            "signature terms and literal fragments belong to one export")?
+    }
+    let deps = directory_graph.dependencies(tx, tables, directory_query.DependenciesArgs(
+        root: clone(data.reader), after: None, limit: None))?
+    require(deps.total == 1 && deps.bindings[0].0 .binding.alias == "codec" &&
+        deps.bindings[0].0 .binding.floor_version == Some("1.0.0") &&
+        deps.bindings[0].0 .tested_version == Some("1.0.0") &&
+        deps.bindings[0].0 .binding.tested_root == Some(clone(data.old)), "resolved floor binding")?
+    let users = directory_graph.dependents(tx, tables, directory_query.DependentsArgs(
+        identity: "acme.dev/codec@1", after: None, limit: None))?
+    require(users.total == 1 && users.dependents[0].package_url == "/p/acme.dev/reader@1/1.0.0",
+        "identity-wide dependent")
+}
+
+fn typed_fixture(mut db: store.Db, tables: directory.Tables, roots: SampleRoots,
+    worker: Compiler) -> Result[(), String] waits {
+    let data = newer_content()
+    let helper = compiler.read_source(worker, data, "helpers.hirsel",
+        1048576) ?=> |_| "cannot read helper fixture"
+    let other = compiler.read_source(worker, data, "other.hirsel",
+        1048576) ?=> |_| "cannot read other fixture"
+    let file = directory_source.File(ordinal: 2, path: "other.hirsel", module_path: "other",
+        byte_count: string.byte_len(other), lines: 1)
+    let shown = directory_source.read_window(file, other, 1)?
+    require(list.len(shown.rows) == 1 && shown.rows[0].1 ==
+        "pub fn one(input: Bytes) -> Result[u64, ()] { Ok(list.len(input)) }" &&
+        shown.next_window == None, "unterminated final source line")?
+    let fixture = SearchFixture(root: clone(roots.latest), reader: clone(roots.reader), old: clone(
+        roots.old), helpers: take helper)
+    let Ok(Committed(_)) = store.run(mut db, Some(50000000), (store.copy_env(tables),
+        store.copy_env(fixture)), fixture_index) else {
+        return Error("fixture index write failed")
+    }
+    let r = store.reader(db, 0) ?=> |_| "fixture reader"
+    let Ok(Seen(seen)) = store.look(r, store.snapshot(db), Some(50000000), (store.copy_env(tables),
+        take fixture), checked_queries) else {
+        return Error("typed fixture read failed")
+    }
+    let store.Seen(value: take value, ..) = take seen
+    take value
 }

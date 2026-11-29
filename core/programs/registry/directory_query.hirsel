@@ -6,6 +6,34 @@ pub type SearchArgs: codec + send {
     status: Option[String],
     signature: Option[String],
     depends_on: Option[String],
+    depends_on_identity: Option[String],
+    authority: Option[String],
+    limit: Option[u64]
+}
+
+pub type CodeArgs: codec + send {
+    query: String,
+    page: Option[u64],
+    limit: Option[u64]
+}
+
+pub type SymbolArgs: codec + send {
+    query: String,
+    pure_only: Option[bool],
+    authority: Option[String],
+    page: Option[u64],
+    limit: Option[u64]
+}
+
+pub type DependenciesArgs: codec + send {
+    root: String,
+    after: Option[String],
+    limit: Option[u64]
+}
+
+pub type DependentsArgs: codec + send {
+    identity: String,
+    after: Option[String],
     limit: Option[u64]
 }
 
@@ -50,7 +78,18 @@ fn parse[T: codec](raw: String) -> Result[T, String] {
 
 pub fn request(name: String, raw: String) -> Result[Query, String] {
     if name == "search" {
-        return Ok(Search(parse(raw)?))
+        let q: SearchArgs = parse(raw)?
+        if let Some(target) = view q.depends_on_identity {
+            if q.depends_on != None || !registry_auth.registry_identity(target) {
+                return Error("invalid dependency identity or conflicting selectors")
+            }
+        }
+        if let Some(kind) = view q.authority {
+            if !registry_auth.authority_kind(kind) {
+                return Error("unknown authority kind")
+            }
+        }
+        return Ok(Search(take q))
     }
     if name == "releases" {
         return Ok(Releases(parse(raw)?))
@@ -108,6 +147,16 @@ pub fn allows(doc: directory_facts.Document, q: SearchArgs) -> bool {
             return false
         }
     }
+    if let Some(id) = view q.depends_on_identity {
+        if !list.contains(doc.dependency_ids, id) {
+            return false
+        }
+    }
+    if let Some(kind) = view q.authority {
+        if !list.contains(doc.reached, kind) {
+            return false
+        }
+    }
     if let Some(shape) = view q.signature {
         for sig in doc.signatures {
             if directory_signature.matches(sig, shape) {
@@ -143,6 +192,62 @@ fn summary(root: String, doc: directory_facts.Document) -> String {
     }
     mcp.rpc.put(mut f, "description", pending.quoted(doc.description))
     mcp.rpc.encode_object(f)
+}
+
+pub type PackagePage: send {
+    releases: List[directory_facts.Document],
+    has_more: bool
+}
+
+pub fn packages(tx: store.Tx, tables: directory.Tables, q: SearchArgs, page: u64, limit: u64) ->
+    Result[PackagePage, store.Error] {
+    if limit == 0 || limit > 100 || page == 0 || page > 100 / limit {
+        return Error(Limit(Transaction))
+    }
+    let last = page * limit
+    let k = order.min(100u64, last + 1)
+    if q.query == "" {
+        let mut cursor = store.lookup(tx, tables.identities, Unbounded, Unbounded)?
+        let mut chosen: List[directory_facts.Document] = list.new()
+        while let Some((_, take doc)) = store.next_indexed(mut cursor)? {
+            if !allows(doc, q) {
+                continue
+            }
+            let n = list.len(chosen)
+            if n > 0 && chosen[n - 1].identity == doc.identity {
+                if directory_selection.preferred(doc, chosen[n - 1]) {
+                    chosen[n - 1] = take doc
+                }
+            } else if n == k {
+                break
+            } else {
+                list.push(mut chosen, take doc)
+            }
+        }
+        let mut shown: List[directory_facts.Document] = list.new()
+        for i in order.min(last - limit, list.len(chosen)) .. order.min(last, list.len(chosen)) {
+            list.push(mut shown, clone(chosen[i]))
+        }
+        return Ok(PackagePage(releases: take shown, has_more: list.len(chosen) > last))
+    }
+    let hits = search.query_groups(tx, tables.text_index, q.query, k, search.defaults(), scoped fn(
+        root: String) -> Result[search.Membership, store.Error] {
+        let Some(doc) = store.fetch(tx, tables.docs, root)? else {
+            return Error(NotFound)
+        }
+        if allows(doc, q) {
+            return Ok(Group(clone(doc.identity)))
+        }
+        Ok(Excluded)
+    })?
+    let mut docs: List[directory_facts.Document] = list.new()
+    for i in order.min(last - limit, list.len(hits)) .. order.min(last, list.len(hits)) {
+        let Some(doc) = store.fetch(tx, tables.docs, hits[i].key)? else {
+            return Error(NotFound)
+        }
+        list.push(mut docs, take doc)
+    }
+    Ok(PackagePage(releases: take docs, has_more: list.len(hits) > last))
 }
 
 fn search_rows(tx: store.Tx, tables: directory.Tables, q: SearchArgs) -> Result[String, String] {

@@ -1,0 +1,331 @@
+pub type Window: send {
+    page: u64,
+    start: u64,
+    stop: u64,
+    want: u64
+}
+
+pub fn window(page_arg: Option[u64], limit_arg: Option[u64]) -> Result[Window, String] {
+    let limit = match limit_arg {
+        Some(n) => n,
+        None => 20u64
+    }
+    let page = match page_arg {
+        Some(n) => n,
+        None => 1u64
+    }
+    if limit == 0 || limit > 100 || page == 0 || page > 100 / limit {
+        return Error("page and limit must fit the 100-hit window")
+    }
+    let stop = page * limit
+    Ok(Window(page: page, start: stop - limit, stop: stop, want: order.min(100u64, stop + 1)))
+}
+
+fn coverage(tx: store.Tx, index: directory_index.Index, tab: String) -> Result[
+    directory_index.Coverage, String] {
+    let Some(row) = store.fetch(tx, index.coverage, tab) ?=> |_| "coverage unavailable" else {
+        return Error("coverage unavailable")
+    }
+    Ok(take row)
+}
+
+fn source_block(tx: store.Tx, index: directory_index.Index, key: directory_index.LineKey, n: u64) ->
+    Result[directory_index.Block, store.Error] {
+    let Some(block) = store.fetch(tx, index.blocks, (clone(key.0), key.1, n))? else {
+        return Error(NotFound)
+    }
+    Ok(take block)
+}
+
+fn line_text(block: directory_index.Block, n: u64) -> Result[View[String], store.Error] in block {
+    if n < block.first_line || n - block.first_line >= list.len(block.offsets) {
+        return Error(NotFound)
+    }
+    let span = view block.offsets[n - block.first_line]
+    Ok(string.slice(block.text, span.start, span.end))
+}
+
+fn column(text: String, byte: u64) -> u64 {
+    let mut at = 0u64
+    let mut n = 1u64
+    while at < byte {
+        let Some((_, next)) = string.next_scalar(text, at) else {
+            break
+        }
+        at = next
+        n += 1
+    }
+    n
+}
+
+fn code_hit(tx: store.Tx, tables: directory.Tables, key: directory_index.LineKey, wanted: List[
+    directory_code.Atom]) -> Result[directory_index.CodeHit, store.Error] {
+    let Some(row) = store.fetch(tx, tables.index.lines, key)? else {
+        return Error(NotFound)
+    }
+    let block = source_block(tx, tables.index, key, row.block_number)?
+    let source = line_text(block, key.2)?
+    let Some(matches) = directory_code.verify(source, wanted) else {
+        return Error(NotFound)
+    }
+    let Some(file) = store.fetch(tx, tables.index.files, (clone(key.0), key.1))? else {
+        return Error(NotFound)
+    }
+    let Some(doc) = store.fetch(tx, tables.docs, key.0)? else {
+        return Error(NotFound)
+    }
+    let url = directory_source.source_url(doc.identity, doc.version, file.path, key.2,
+        row.window) ?=> |_| NotFound
+    let mut context: List[directory_source.Context] = list.new()
+    for n in order.max(1u64, key.2 - 1) .. order.min(file.lines, key.2 + 1) + 1 {
+        if n == key.2 {
+            list.push(mut context, directory_source.context(n, source, matches))
+        } else if n < block.first_line || n >= block.first_line + list.len(block.offsets) {
+            let adjacent = if n < key.2 {
+                row.block_number - 1
+            } else {
+                row.block_number + 1
+            }
+            let other = source_block(tx, tables.index, key, adjacent)?
+            let adjacent_text = line_text(other, n)?
+            list.push(mut context, directory_source.context(n, adjacent_text, list.new()))
+        } else {
+            let adjacent_text = line_text(block, n)?
+            list.push(mut context, directory_source.context(n, adjacent_text, list.new()))
+        }
+    }
+    Ok(directory_index.CodeHit(identity: clone(doc.identity), version: clone(doc.version),
+        root: clone(key.0), path: clone(file.path), line: key.2, column: column(source,
+        matches[0].start), context: take context, source_url: take url))
+}
+
+pub fn code_search(tx: store.Tx, tables: directory.Tables, q: directory_query.CodeArgs) -> Result[
+    directory_index.Hits[directory_index.CodeHit], String] {
+    let page = window(q.page, q.limit)?
+    let wanted = directory_code.query(q.query)?
+    let info = coverage(tx, tables.index, "code")?
+    let hits = search.query_groups(tx, tables.index.code_text, directory_code.terms(wanted),
+        page.want, search.defaults(), scoped fn(key: directory_index.LineKey) -> Result[
+        search.Membership, store.Error] {
+        let Some(row) = store.fetch(tx, tables.index.lines, key)? else {
+            return Error(NotFound)
+        }
+        let block = source_block(tx, tables.index, key, row.block_number)?
+        let source = line_text(block, key.2)?
+        if let Some(_) = directory_code.verify(source, wanted) {
+            return Ok(Individual)
+        }
+        Ok(Excluded)
+    }) ?=> |_| "code search unavailable"
+    let mut result: List[directory_index.CodeHit] = list.new()
+    for i in order.min(page.start, list.len(hits)) .. order.min(page.stop, list.len(hits)) {
+        list.push(mut result, code_hit(tx, tables, hits[i].key,
+            wanted) ?=> |_| "source lookup failed")
+    }
+    Ok(directory_index.Hits(hits: take result, page: page.page, has_more: list.len(hits) >
+        page.stop, coverage: take info))
+}
+
+fn eligible(row: directory_index.Symbol, q: directory_query.SymbolArgs) -> bool {
+    if q.pure_only == Some(true) && !row.pure {
+        return false
+    }
+    if let Some(kind) = view q.authority {
+        return list.contains(row.reached, kind)
+    }
+    true
+}
+
+fn rank_band(row: directory_index.Symbol, folded: String) -> u8 {
+    if std.string.case_fold(row.hit.name) == folded {
+        return 0
+    }
+    if std.string.case_fold(row.hit.definition) == folded {
+        return 1
+    }
+    2
+}
+
+fn lexical_match(row: directory_index.Symbol, terms: List[directory_code.Atom]) -> bool {
+    if list.len(terms) == 0 {
+        return false
+    }
+    let mut text = string.from(row.hit.definition)
+    string.push(mut text, " ")
+    string.push(mut text, row.hit.signature)
+    string.push(mut text, " ")
+    string.push(mut text, row.doc)
+    let held = directory_code.atoms(text, true)
+    for term in terms {
+        let mut found = false
+        for atom in held {
+            if atom.word == term.word {
+                found = true
+                break
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+fn equality_band(tx: store.Tx, ix: store.Index[(String, String), directory_index.SymbolKey,
+    directory_index.Symbol, ()], q: directory_query.SymbolArgs, folded: String, band: u8, k: u64,
+    mut hits: List[directory_index.SymbolHit]) -> Result[(), store.Error] {
+    let mut cursor = store.lookup_prefix(tx, ix, folded, std.codec.key_string())?
+    while list.len(hits) < k {
+        let Some((_, row)) = store.next_indexed(mut cursor)? else {
+            break
+        }
+        if eligible(row, q) && rank_band(row, folded) == band {
+            list.push(mut hits, clone(row.hit))
+        }
+    }
+    Ok(())
+}
+
+pub fn grams(text: String, inventory: bool, remaining: u64) -> Result[(String, u64), String] {
+    let folded = std.string.case_fold(text)
+    let mut offsets: List[u64] = list.new()
+    list.push(mut offsets, 0u64)
+    let mut at = 0u64
+    while let Some((_, next)) = string.next_scalar(folded, at) {
+        list.push(mut offsets, next)
+        at = next
+    }
+    let size = list.len(offsets) - 1
+    let mut used = 0u64
+    let mut words = string.new()
+    let max_width = order.min(size, 3u64)
+    for width in 1u64 .. max_width + 1 {
+        if !inventory && width != max_width {
+            continue
+        }
+        let count = size - width + 1
+        if count > remaining - used {
+            return Error("symbol terms")
+        }
+        used += count
+        for i in 0u64 .. count {
+            string.push(mut words, " g")
+            string.push(mut words, std.hex.encode(string.as_bytes(string.slice(folded, offsets[i],
+                offsets[i + width]))))
+        }
+    }
+    Ok((take words, used))
+}
+
+pub fn symbol_search(tx: store.Tx, tables: directory.Tables, q: directory_query.SymbolArgs) ->
+    Result[directory_index.Hits[directory_index.SymbolHit], String] {
+    let page = window(q.page, q.limit)?
+    if let Some(kind) = view q.authority {
+        if !registry_auth.authority_kind(kind) {
+            return Error("unknown authority kind")
+        }
+    }
+    let words = directory_code.query(q.query)?
+    let folded = std.string.case_fold(std.string.trim_ascii(q.query))
+    let info = coverage(tx, tables.index, "symbols")?
+    let mut hits: List[directory_index.SymbolHit] = list.new()
+    if folded != "" {
+        equality_band(tx, tables.index.names, q, folded, 0, page.want,
+            mut hits) ?=> |_| "symbol name lookup failed"
+        equality_band(tx, tables.index.definitions, q, folded, 1, page.want,
+            mut hits) ?=> |_| "qualified name lookup failed"
+    }
+    let structural = std.string.find(folded, 0, "->") != None
+    if list.len(hits) < page.want && folded != "" {
+        let mut candidates = directory_code.terms(words)
+        if structural {
+            string.push(mut candidates, " fnshape")
+        }
+        let ranked = search.query_groups(tx, tables.index.symbol_text, candidates, page.want -
+            list.len(hits), search.defaults(), scoped fn(key: directory_index.SymbolKey) -> Result[
+            search.Membership, store.Error] {
+            let Some(row) = store.fetch(tx, tables.index.symbols, key)? else {
+                return Error(NotFound)
+            }
+            if rank_band(row, folded) != 2 || !eligible(row, q) {
+                return Ok(Excluded)
+            }
+            if structural {
+                if directory_signature.symbol_matches(row.hit.signature, q.query) {
+                    return Ok(Individual)
+                }
+            } else if lexical_match(row, words) {
+                return Ok(Individual)
+            }
+            Ok(Excluded)
+        }) ?=> |_| "symbol search unavailable"
+        for hit in ranked {
+            let Some(row) = store.fetch(tx, tables.index.symbols,
+                hit.key) ?=> |_| "symbol lookup failed" else {
+                return Error("symbol lookup failed")
+            }
+            list.push(mut hits, clone(row.hit))
+        }
+    }
+    if !structural && folded != "" && list.len(hits) < page.want {
+        let (gram_query, _) = grams(folded, false, 200)?
+        let ranked = search.query_groups(tx, tables.index.symbol_grams, gram_query, page.want -
+            list.len(hits), search.defaults(), scoped fn(key: directory_index.SymbolKey) -> Result[
+            search.Membership, store.Error] {
+            let Some(row) = store.fetch(tx, tables.index.symbols, key)? else {
+                return Error(NotFound)
+            }
+            if eligible(row, q) && rank_band(row, folded) == 2 && !lexical_match(row, words) &&
+                std.string.find(std.string.case_fold(row.hit.signature), 0, folded) != None {
+                return Ok(Individual)
+            }
+            Ok(Excluded)
+        }) ?=> |_| "signature search unavailable"
+        for hit in ranked {
+            let Some(row) = store.fetch(tx, tables.index.symbols,
+                hit.key) ?=> |_| "symbol lookup failed" else {
+                return Error("symbol lookup failed")
+            }
+            list.push(mut hits, clone(row.hit))
+        }
+    }
+    let mut shown: List[directory_index.SymbolHit] = list.new()
+    for i in order.min(page.start, list.len(hits)) .. order.min(page.stop, list.len(hits)) {
+        list.push(mut shown, clone(hits[i]))
+    }
+    Ok(directory_index.Hits(hits: take shown, page: page.page, has_more: list.len(hits) > page.stop,
+        coverage: take info))
+}
+
+pub type Files: send {
+    entries: List[directory_source.File],
+    selected: Option[directory_source.File],
+    next: Option[u64]
+}
+
+pub fn files(tx: store.Tx, index: directory_index.Index, root: String, first: u64,
+    selected_path: Option[String]) -> Result[Files, store.Error] {
+    let mut cursor = store.range(tx, index.files, Included((clone(root), first)), Unbounded)?
+    let mut entries: List[directory_source.File] = list.new()
+    let mut next: Option[u64] = None
+    while let Some((key, file)) = store.next_in(tx, mut cursor)? {
+        if key.0 != root {
+            break
+        }
+        if list.len(entries) == 20 {
+            next = Some(key.1);
+            break
+        }
+        list.push(mut entries, take file)
+    }
+    let mut selected: Option[directory_source.File] = None
+    if let Some(path) = view selected_path {
+        let mut exact = store.lookup(tx, index.paths, Included((clone(root), clone(path))),
+            Included((clone(root), clone(path))))?
+        let Some((_, file)) = store.next_indexed(mut exact)? else {
+            return Error(NotFound)
+        }
+        selected = Some(take file)
+    }
+    Ok(Files(entries: take entries, selected: take selected, next: next))
+}

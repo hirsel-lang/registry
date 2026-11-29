@@ -208,8 +208,14 @@ fn status_payload(s: Status) -> Result[String, Refusal] {
     }
 }
 
-fn package_label(scope: String, identity: String, version: String) -> bool {
+fn scoped_identity(scope: String, identity: String) -> bool {
     let Some((name, major)) = std.string.split_once(identity, "@") else {
+        return false
+    }
+    let Ok(n) = std.int.parse_uint(major, 10) else {
+        return false
+    }
+    if n > 4294967295 || decimal(n) != major {
         return false
     }
     let Some(local) = std.string.strip_prefix(name, cat(scope, "/")) else {
@@ -224,6 +230,59 @@ fn package_label(scope: String, identity: String, version: String) -> bool {
         if !(c >= b'a' && c <= b'z') && !int.is_ascii_digit(c) && c != b'_' {
             return false
         }
+    }
+    true
+}
+
+pub fn scope_of_identity(identity: String) -> Option[String] {
+    let Some((name, major)) = std.string.split_once(identity, "@") else {
+        return None
+    }
+    let Ok(n) = std.int.parse_uint(major, 10) else {
+        return None
+    }
+    if decimal(n) != major {
+        return None
+    }
+    let raw_bytes = string.as_bytes(name)
+    let mut last_slash: Option[u64] = None
+    for i in 0u64 .. list.len(raw_bytes) {
+        if raw_bytes[i] == b'/' {
+            last_slash = Some(i)
+        }
+    }
+    let Some(slash) = last_slash else {
+        return None
+    }
+    if slash == 0 || slash + 1 >= list.len(raw_bytes) {
+        return None
+    }
+    Some(string.from(string.slice(name, 0, slash)))
+}
+
+pub fn registry_identity(identity: String) -> bool {
+    let Some(scope) = scope_of_identity(identity) else {
+        return false
+    }
+    valid_scope(scope) && scoped_identity(scope, identity)
+}
+
+pub fn authority_kind(kind: String) -> bool {
+    for known in["Dir", "Net", "Clock", "Random", "Stdout", "Stderr", "Stdin", "Env", "Process",
+        "Tasks", "Args", "Secret", "Foreign", "Exec", "Cred", "Compiler"] {
+        if kind == known {
+            return true
+        }
+    }
+    false
+}
+
+fn package_label(scope: String, identity: String, version: String) -> bool {
+    if !scoped_identity(scope, identity) {
+        return false
+    }
+    let Some((_, major)) = std.string.split_once(identity, "@") else {
+        return false
     }
     let Ok(_) = std.semver.parse(version) else {
         return false

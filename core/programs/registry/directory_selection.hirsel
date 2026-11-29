@@ -1,0 +1,79 @@
+fn prerelease(version: String) -> bool {
+    let build = match std.string.find(version, 0, "+") {
+        Some(i) => i,
+        None => string.byte_len(version),
+    }
+    match std.string.find(version, 0, "-") {
+        Some(i) => i < build,
+        None => false,
+    }
+}
+
+fn rank(doc: directory_facts.Document) -> u8 {
+    if doc.lifecycle == "active" {
+        if prerelease(doc.version) {
+            return 2
+        }
+        return 3
+    }
+    if doc.lifecycle == "retired" {
+        return 1
+    }
+    0
+}
+
+pub fn precedence(a: String, b: String) -> Order {
+    let Ok(x) = std.semver.parse(a) else {
+        return Less
+    }
+    let Ok(y) = std.semver.parse(b) else {
+        return Greater
+    }
+    std.semver.ordered(x, y)
+}
+
+// Highest SemVer precedence among active stable releases, then active
+// prereleases, then retired releases. A takedown is never latest.
+pub fn latest(rows: List[(String, directory_facts.Document)]) -> Option[u64] {
+    let mut best: Option[u64] = None
+    for i in 0u64 .. list.len(rows) {
+        let r = rank(rows[i].1)
+        if r == 0 {
+            continue
+        }
+        best = match best {
+            None => Some(i),
+            Some(b) => {
+                if preferred(rows[i].1, rows[b].1) {
+                    Some(i)
+                } else {
+                    Some(b)
+                }
+            },
+        }
+    }
+    best
+}
+
+pub fn releases(tx: store.Tx, tables: directory.Tables, identity: String) -> Result[List[(String,
+    directory_facts.Document)], ()] {
+    let Ok(cursor) = store.lookup(tx, tables.identities, Included(string.from(identity)), Included(
+        string.from(identity))) else {
+        return Error(())
+    }
+    let mut iter = take cursor
+    let mut rows: List[(String, directory_facts.Document)] = list.new()
+    loop {
+        match store.next_indexed(mut iter) {
+            Ok(Some((r, doc))) => list.push(mut rows, (take r, take doc)),
+            Ok(None) => return Ok(take rows),
+            Error(_) => return Error(()),
+        }
+    }
+}
+
+pub fn preferred(candidate: directory_facts.Document, incumbent: directory_facts.Document) -> bool {
+    let r = rank(candidate)
+    let previous = rank(incumbent)
+    r > previous || (r == previous && precedence(candidate.version, incumbent.version) == Greater)
+}

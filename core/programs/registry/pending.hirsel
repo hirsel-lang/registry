@@ -116,30 +116,6 @@ pub fn library_root(expanded: Bytes) -> String {
     hash_to_hex(std.sha256.finish(h))
 }
 
-/// Extracts scope from canonical package identity ("github.com/acme/json@1" -> "github.com/acme").
-pub fn scope_of_identity(identity: String) -> Option[String] {
-    let Some((name, major)) = std.string.split_once(identity, "@") else {
-        return None
-    }
-    let Some(_) = tlog.note.parse_size(major) else {
-        return None
-    }
-    let raw_bytes = string.as_bytes(name)
-    let mut last_slash: Option[u64] = None
-    for i in 0u64 .. list.len(raw_bytes) {
-        if raw_bytes[i] == b'/' {
-            last_slash = Some(i)
-        }
-    }
-    let Some(slash) = last_slash else {
-        return None
-    }
-    if slash == 0 || slash + 1 >= list.len(raw_bytes) {
-        return None
-    }
-    Some(string.from(string.slice(name, 0, slash)))
-}
-
 fn declared_zstd_size(compressed: Bytes) -> Result[u64, PendingError] {
     let n = list.len(compressed)
     if n == 0 {
@@ -713,7 +689,7 @@ pub fn fold_release(mut delta: Fold, scopes: Map[String, ScopeRecord], labels: M
             Ok(())
         },
         Release(f) => {
-            let Some(scope) = scope_of_identity(f.identity) else {
+            let Some(scope) = registry_auth.scope_of_identity(f.identity) else {
                 return Error(Malformed)
             }
             let lkey = label_key_str(f.identity, f.version)

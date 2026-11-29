@@ -1,0 +1,222 @@
+pub const MAX_FILES: u64 = 1024
+
+pub const MAX_LIBRARY: u64 = 8388608
+
+pub const MAX_FILE: u64 = 1048576
+
+pub const MAX_LINES: u64 = 150000
+
+pub const MAX_LINE: u64 = 16384
+
+pub const MAX_ATOMS: u64 = 1000000
+
+pub const MAX_EXPORTS: u64 = 100000
+
+pub const MAX_SIGNATURE: u64 = 16384
+
+pub const MAX_SYMBOL_TERMS: u64 = 2000000
+
+pub type File: codec + send {
+    ordinal: u64,
+    path: String,
+    module_path: String,
+    byte_count: u64,
+    lines: u64
+}
+
+pub type Span: codec + send {
+    start: u64,
+    end: u64
+}
+
+pub type Line: codec + send {
+    number: u64,
+    span: Span,
+    window: u64
+}
+
+pub fn path_ok(path: String) -> bool {
+    let raw = string.as_bytes(path)
+    if list.len(raw) > 1024 || !std.string.ends_with(path, ".hirsel") {
+        return false
+    }
+    let mut count = 0u64
+    for b in raw {
+        if b == b'/' {
+            if count == 0 {
+                return false
+            }
+            count = 0
+        } else {
+            let letter = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')
+            if !letter && !int.is_ascii_digit(b) && b != b'_' && (count == 0 || (b != b'.' && b !=
+                b'-')) {
+                return false
+            }
+            count += 1
+            if count > 255 {
+                return false
+            }
+        }
+    }
+    count != 0
+}
+
+// Byte ranges exclude the terminator. The window byte limit counts original bytes,
+// including CRLF, so the on-demand reader and indexed links use identical boundaries.
+pub fn lines(source: String, max_lines: u64) -> Result[List[Line], String] {
+    let raw = string.as_bytes(source)
+    let mut rows: List[Line] = list.new()
+    let mut start = 0u64
+    let mut window_at = 0u64
+    let mut window_line = 1u64
+    while start < list.len(raw) {
+        if list.len(rows) >= max_lines {
+            return Error("line count")
+        }
+        let mut end = start
+        while end < list.len(raw) && raw[end] != b'\n' {
+            end += 1
+            if end - start > MAX_LINE + 1 {
+                return Error("line bytes")
+            }
+        }
+        let next = if end < list.len(raw) {
+            end + 1
+        } else {
+            end
+        }
+        let stop = if next != end && end > start && raw[end - 1] == b'\r' {
+            end - 1
+        } else {
+            end
+        }
+        if stop - start > MAX_LINE {
+            return Error("line bytes")
+        }
+        let n = list.len(rows) + 1
+        if n - window_line == 160 || next - window_at > 49152 {
+            window_line = n
+            window_at = start
+        }
+        list.push(mut rows, Line(number: n, span: Span(start: start, end: stop),
+            window: window_line))
+        start = next
+    }
+    Ok(take rows)
+}
+
+pub fn source_url(identity: String, version: String, path: String, line: u64, window: u64) ->
+    Result[String, String] {
+    if !path_ok(path) || window == 0 || line < window {
+        return Error("invalid source location")
+    }
+    let mut url = directory_graph.package_url(identity, Some(clone(version)))
+    string.push(mut url, "/src/")
+    string.push(mut url, path)
+    if window > 1 {
+        string.push(mut url, "?from=")
+        string.push_u64(mut url, window)
+    }
+    string.push(mut url, "#L")
+    string.push_u64(mut url, line)
+    Ok(take url)
+}
+
+pub fn symbol_anchor(definition: String) -> String {
+    let mut anchor = string.from("sym-")
+    string.push(mut anchor, pending.sha256_hex(string.as_bytes(definition)))
+    take anchor
+}
+
+pub type Context: codec + send {
+    line: u64,
+    text: String,
+    start_byte: u64,
+    matches: List[Span],
+    clipped_before: bool,
+    clipped_after: bool
+}
+
+// Start at the match, then alternate sides to keep it near the middle.
+// Offsets in matches and start_byte refer to the original line.
+pub fn context(number: u64, text: String, spans: List[Span]) -> Context {
+    let size = string.byte_len(text)
+    let mut lo = if list.len(spans) == 0 {
+        0u64
+    } else {
+        spans[0].start
+    }
+    let mut hi = lo
+    let mut count = 0u64
+    let mut left = false
+    while count < 160 && (lo > 0 || hi < size) {
+        if (left || hi == size) && lo > 0 {
+            let mut prev = lo - 1
+            while (string.as_bytes(text)[prev] & 192) == 128 {
+                prev -= 1
+            }
+            if hi - prev > 384 {
+                break
+            }
+            lo = prev
+        } else {
+            let Some((_, next)) = string.next_scalar(text, hi) else {
+                break
+            }
+            if next - lo > 384 {
+                break
+            }
+            hi = next
+        }
+        count += 1
+        left = !left
+    }
+    let mut visible: List[Span] = list.new()
+    for span in spans {
+        let start = order.max(span.start, lo)
+        let end = order.min(span.end, hi)
+        if start < end {
+            list.push(mut visible, Span(start: start, end: end))
+        }
+    }
+    Context(line: number, text: string.from(string.slice(text, lo, hi)), start_byte: lo,
+        matches: take visible, clipped_before: lo > 0, clipped_after: hi < size)
+}
+
+pub type SourceWindow: codec + send {
+    file: File,
+    first_line: u64,
+    rows: List[(u64, String)],
+    previous_window: Option[u64],
+    next_window: Option[u64]
+}
+
+pub fn read_window(file: File, source: String, from_line: u64) -> Result[SourceWindow, String] {
+    let positions = lines(source, MAX_LINES)?
+    if file.lines != list.len(positions) || file.byte_count != string.byte_len(source) {
+        return Error("source inventory disagrees with member")
+    }
+    if from_line == 0 || (from_line != 1 && (from_line > file.lines || positions[from_line -
+        1].window != from_line)) {
+        return Error("unknown source window")
+    }
+    let mut rows: List[(u64, String)] = list.new()
+    let mut next: Option[u64] = None
+    for i in from_line - 1 .. file.lines {
+        let line = view positions[i]
+        if line.window != from_line {
+            next = Some(line.window)
+            break
+        }
+        list.push(mut rows, (line.number, string.from(string.slice(source, line.span.start,
+            line.span.end))))
+    }
+    let previous: Option[u64] = if from_line == 1 {
+        None
+    } else {
+        Some(positions[from_line - 2].window)
+    }
+    Ok(SourceWindow(file: clone(file), first_line: from_line, rows: take rows,
+        previous_window: previous, next_window: next))
+}

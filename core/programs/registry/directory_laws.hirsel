@@ -82,25 +82,29 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
     let mut witnesses = new_witness_pair(1730000000)
     let mut seq = new_sequencer()
     do_init_pair(mut seq, mut c, mut witnesses, random)
-    let first = discovery_publish("acme.dev/codec@1", "1.0.0", result.unwrap(string.from_utf8(
-        fixture_content())), "", "quartz quartz quartz", 1, false, true)
-    let second = discovery_publish("acme.dev/codec@1", "1.1.0", "updated library", "",
-        "numeric conversion", 48, false, false)
-    let third = discovery_publish("acme.dev/reader@1", "1.0.0", "consumer library", first.root,
-        "decode quartz over a network", 1, true, false)
+    if let Error(MalformedArchive) = compiler.read_source(source_compiler, b"invalid C",
+        "leaf.hirsel", 1024) {} else {
+        return Error("malformed C was not refused")
+    }
+    let first = discovery_publish(source_compiler, fixture_content(), None, true)?
+    let second = discovery_publish(source_compiler, newer_content(), None, false)?
+    let third = discovery_publish(source_compiler, reader_content(first.root), Some(clone(
+        first.root)), false)?
     let roots = SampleRoots(old: clone(first.root), latest: clone(second.root), reader: clone(
         third.root))
-    let options = store.writer_opening(Directory, 2147483648u64, store.default_settings())
+    let options = directory.opening()
     let mut live_name = string.from("registry-projection-")
     string.reserve(mut live_name, 32)
     let live = result.unwrap(host.mkdtemp(parent, mut live_name))
-    let mut db = result.unwrap(store.open(tasks, live, clock, random, options))
+    let mut db = result.unwrap(store.open(tasks, result.unwrap(directory.generation(live, true)),
+        clock, random, options))
     let tables = result.unwrap(store.bind_declaration(mut db, Migrate, directory.schema))
     let mut history = directory_log.empty()
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take first, None, random))
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take second, None, random))
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take third, None, random))
     refresh_bucket(mut db, tables, mut history, mut c, witnesses.a.clock_s)?
+    typed_fixture(mut db, tables, roots, source_compiler)?
     let hits = hit_roots(read_query(db, tables, "search", "{\"query\":\"quartz\"}")?)
     require(list.len(hits) == 2 && hits[0] == roots.old && hits[1] == roots.reader,
         "wrong BM25 ranking")?
@@ -136,7 +140,8 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
     let mut cold_name = string.from("registry-rebuild-")
     string.reserve(mut cold_name, 32)
     let cold = result.unwrap(host.mkdtemp(parent, mut cold_name))
-    let mut rebuilt = result.unwrap(store.open(tasks, cold, clock, random, options))
+    let mut rebuilt = result.unwrap(store.open(tasks, result.unwrap(directory.generation(cold,
+        true)), clock, random, options))
     let rebound = result.unwrap(store.bind_declaration(mut rebuilt, Migrate, directory.schema))
     let mut empty = directory_log.empty()
     refresh_bucket(mut rebuilt, rebound, mut empty, mut c, witnesses.a.clock_s)?
@@ -237,6 +242,15 @@ fn directory_search_latency(parent: Dir, clock: Clock, random: Random, tasks: Ta
 @test
 fn checked_signature_wildcard() -> Result[(), String] {
     let signature = "pub fn parse(take input: Bytes) -> Result[Json, Map[String, Error]]"
+    require(directory_signature.symbol_matches(signature, "Bytes -> Result"),
+        "the generic result constructor must match")?
+    require(!directory_signature.symbol_matches("pub fn parse(input: Bytes) -> ResultSet",
+        "Bytes -> Result"), "result constructor must end at a type boundary")?
+    require(!directory_signature.symbol_matches(
+        "pub fn parse(input: List[Bytes]) -> Result[u64, Error]", "Bytes -> Result"),
+        "the parameter must match its whole type")?
+    require(!directory_signature.matches(signature, "Bytes -> Result"),
+        "release search requires a complete result shape")?
     require(directory_signature.matches(signature, "Bytes -> Result[Json, _]"),
         "nested error type must match one wildcard")?
     require(!directory_signature.matches(signature, "Bytes -> Result[String, _]"),

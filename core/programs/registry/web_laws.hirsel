@@ -154,13 +154,13 @@ fn web_root_negotiation() -> Result[(), String] {
 // Fixture rows written straight into a Directory projection.
 fn web_doc(identity: String, version: String, leaf: u64, lifecycle: String, description: String) ->
     directory_facts.Document {
-    let scope = option.unwrap(pending.scope_of_identity(identity))
+    let scope = option.unwrap(registry_auth.scope_of_identity(identity))
     directory_facts.Document(identity: string.from(identity), version: string.from(version),
         scope: take scope, published: 1764374400 + leaf * 86400, leaf_index: leaf,
         source_commit: None, description: string.from(description), search_text: cat3(identity, " ",
-        description), signatures: list.new(), dependencies: list.new(), verdict: "pure",
-        kinds: list.new(), lifecycle: string.from(lifecycle), reason: None, message: None,
-        advisories: map.new())
+        description), signatures: list.new(), dependencies: list.new(), dependency_ids: list.new(),
+        reached: list.new(), verdict: "pure", kinds: list.new(), lifecycle: string.from(lifecycle),
+        reason: None, message: None, advisories: map.new())
 }
 
 fn web_export(module_path: String, signature: String, doc: String) -> directory_facts.Export {
@@ -365,8 +365,8 @@ fn web_package_states(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -
     let mut rows: List[WebRow] = list.new()
     list.push(mut rows, web_row(web_doc("acme.dev/codec@1", "1.8.0", 0, "retired", "Codecs"),
         web_facts(list.new())))
-    list.push(mut rows, web_row(web_doc("acme.dev/codec@1", "1.9.0", 1, "active", "Codecs"),
-        web_facts(list.new())))
+    list.push(mut rows, web_row(web_doc("acme.dev/codec@1", "1.9.0", 1, "active",
+        "Previous source"), web_facts(list.new())))
     list.push(mut rows, web_row(web_doc("acme.dev/codec@1", "1.10.0", 2, "active", "Codecs"),
         web_facts(list.new())))
     list.push(mut rows, web_row(web_doc("acme.dev/codec@1", "2.0.0-rc.1", 3, "active", "Codecs"),
@@ -399,6 +399,10 @@ fn web_package_states(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -
 }
 
 fn check_states(w: WebDb) -> Result[(), String] waits {
+    let historical = web_get(w, "/search", "q=Previous&pure=1")
+    require(contains(historical.body, "href=\"/p/acme.dev/codec@1/1.9.0\"") && contains(
+        historical.body, "Previous source"),
+        "package search must pin the release whose text matched")?
     let latest = web_get(w, "/p/acme.dev/codec@1", "")
     require(latest.status == 200, "the identity page did not answer 200")?
     require(contains(latest.body, "<span class=\"mono\">1.10.0</span>"),

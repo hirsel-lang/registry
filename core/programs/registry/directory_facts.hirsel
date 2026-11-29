@@ -23,6 +23,8 @@ pub type Document: codec + send {
     search_text: String,
     signatures: List[String],
     dependencies: List[String],
+    dependency_ids: List[String],
+    reached: List[String],
     verdict: String,
     kinds: List[String],
     lifecycle: String,
@@ -89,22 +91,20 @@ pub fn decode(release: pending.ReleaseFields, index: u64, data: Bytes) -> Result
         text(header, "version")? != release.version {
         return Error("checked-library sidecar disagrees with release")
     }
-    let Some(scope) = pending.scope_of_identity(release.identity) else {
+    let Some(scope) = registry_auth.scope_of_identity(release.identity) else {
         return Error("invalid scope")
     }
     let mut deps: List[String] = list.new()
+    let mut dependency_ids: List[String] = list.new()
     let bindings = member(fields, "bindings")?
-    for raw in array(bindings)? {
-        let b = strings(raw)?
-        if list.len(b) == 3 && b[2] == "toolchain" {
-            continue
-        }
-        if !((list.len(b) == 4 && b[2] == "exact") || (list.len(b) == 5 && b[2] == "floor")) ||
-            !pending.lower_hex(b[3], 64) {
-            return Error("invalid checked binding")
-        }
-        if !list.contains(deps, b[3]) {
-            list.push(mut deps, clone(b[3]))
+    for edge in directory_graph.bindings(bindings)? {
+        if let Some(root) = view edge.tested_root {
+            if !list.contains(deps, root) {
+                list.push(mut deps, clone(root))
+            }
+            if !list.contains(dependency_ids, edge.identity) {
+                list.push(mut dependency_ids, clone(edge.identity))
+            }
         }
     }
     let mut words = string.from(release.identity)
@@ -130,7 +130,19 @@ pub fn decode(release: pending.ReleaseFields, index: u64, data: Bytes) -> Result
         }
     }
     let authority = member(fields, "authority")?
-    let verdict_wire = member(object(authority)?, "verdict")?
+    let card = object(authority)?
+    let mut reached: List[String] = list.new()
+    for (_, raw) in object(member(card, "reached")?)? {
+        for take kind in strings(member(object(raw)?, "kinds")?)? {
+            if !registry_auth.authority_kind(kind) {
+                return Error("unknown reached authority")
+            }
+            if !list.contains(reached, kind) {
+                list.push(mut reached, take kind)
+            }
+        }
+    }
+    let verdict_wire = member(card, "verdict")?
     let mut kinds: List[String] = list.new()
     let verdict = match mcp.rpc.text(verdict_wire) {
         Some(v) => {
@@ -147,7 +159,8 @@ pub fn decode(release: pending.ReleaseFields, index: u64, data: Bytes) -> Result
     Ok((Document(identity: clone(release.identity), version: clone(release.version),
         scope: take scope, published: release.time, leaf_index: index, source_commit: clone(
         release.source_commit), description: clone(release.description), search_text: take words,
-        signatures: take signatures, dependencies: take deps, verdict: take verdict,
-        kinds: take kinds, lifecycle: "active", reason: None, message: None, advisories: map.new()),
-        Facts(authority: take authority, bindings: take bindings, exports: take exports)))
+        signatures: take signatures, dependencies: take deps, dependency_ids: take dependency_ids,
+        reached: take reached, verdict: take verdict, kinds: take kinds, lifecycle: "active",
+        reason: None, message: None, advisories: map.new()), Facts(authority: take authority,
+        bindings: take bindings, exports: take exports)))
 }

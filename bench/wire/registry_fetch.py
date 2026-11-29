@@ -2,7 +2,7 @@
 """Measure production registry publish/add/update with a real service and isolated S3.
 
 Linux, iproute2, util-linux, openssl, python3-cryptography, and a linker on PATH.
-Build hirsel, core-driver-runtime-pic and hirsel-core-driver-bench-package_layer.
+Build hirsel, core-driver-runtime-pic and hirsel-cli-bench-package_layer.
 Prepare with "prepare --work EMPTY_DIR --driver HIRSEL --runtime PIC --package-layer BENCH".
 Then "run --work DIR --driver HIRSEL". "smoke" measures the isolated link alone.
 The frozen socket check requires strace.

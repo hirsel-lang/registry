@@ -362,11 +362,21 @@ fn configuration(config: Dir, release_signer: Secret, status_signer: Secret) -> 
 pub fn main(c: Compiler, n: Net, clock: Clock, random: Random, tasks: Tasks, config: Dir, aws: Cred,
     release_signer: Secret, status_signer: Secret) -> Result[(), Exit] waits {
     let cfg = configuration(config, release_signer, status_signer)?
+    let invalid = Exit(status: 2)
+    let limits = std.data.Limits(input_bytes: 4096, depth: 8, nodes: 16, collection: 4,
+        decoded_bytes: 4096, comparison_bytes: 4096, diagnostics: 4)
+    let refresh = match std.file.read_bounded(config, "credentials.hcfg", limits.input_bytes) {
+        Ok(input) => std.cred.read_refresh_settings(input, limits) ?=> |_| invalid,
+        Error(ReadError(Io(NotFound))) => std.cred.RefreshSettings(refresh_lead_s: None,
+            retry_initial_ms: None),
+        Error(_) => return Error(invalid),
+    }
+    let source = std.cred.refresh_source(aws, refresh) ?=> |_| invalid
     let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 30000)
     let Ok(credentials) = std.cred.credentials(aws, At(clock, deadline)) else {
         return Error(Exit(status: 1))
     }
-    start(c, n, clock, random, tasks, take cfg, take credentials, Some(aws), deadline)
+    start(c, n, clock, random, tasks, take cfg, take credentials, Some(source), deadline)
 }
 
 pub fn static_main(c: Compiler, n: Net, clock: Clock, random: Random, tasks: Tasks, config: Dir,
@@ -382,8 +392,8 @@ pub fn static_main(c: Compiler, n: Net, clock: Clock, random: Random, tasks: Tas
 }
 
 fn start(c: Compiler, n: Net, clock: Clock, random: Random, tasks: Tasks, take configured: Settings,
-    take credentials: std.cred.Credentials, refresh: Option[Cred], deadline: u64) -> Result[(),
-    Exit] waits {
+    take credentials: std.cred.Credentials, refresh: Option[std.cred.RefreshSource],
+    deadline: u64) -> Result[(), Exit] waits {
     let down = Exit(status: 1)
     let Settings(admission: take cfg, bucket: take bucket, seq: take empty, urls: take urls, port) =
         take configured

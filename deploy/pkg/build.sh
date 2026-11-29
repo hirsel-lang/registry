@@ -19,7 +19,7 @@ build() {
     shift 2
     "$driver" build core/programs/registry --libraries core --runtime "$runtime" --cc cc \
         --entry "hirsel.ai/registry@1/$entry" --set build.root_limit=4294967296 --grant Compiler \
-        --grant Args --grant Stderr --grant Clock --grant Random --grant Tasks --dir /etc/hirsel/registry \
+        --grant Stderr --grant Clock --grant Random --grant Tasks --dir /etc/hirsel/registry \
         --output "$out/$name" "$@"
 }
 build writer main/static_main \

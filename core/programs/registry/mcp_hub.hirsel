@@ -2,7 +2,7 @@ pub type Error: send = Request(String) | Internal
 
 pub type SourceExtractor = scoped fn(Bytes, String, u64) -> Result[String, Error] waits
 
-fn request_error(take text: String) -> Error {
+pub fn request_error(take text: String) -> Error {
     Request(take text)
 }
 
@@ -14,16 +14,6 @@ pub fn message(take e: Error) -> String {
 }
 
 pub const MAX_SOURCE: u64 = 1048576
-
-pub type Call: send {
-    name: String,
-    arguments: String,
-    reply: Sender[Result[String, Error]]
-}
-
-pub type Ctx: send {
-    requests: Sender[Call]
-}
 
 pub fn source(root: String, path: String, frame: scoped fn(String) -> Result[Bytes, String] waits,
     extract: SourceExtractor) -> Result[String, Error] waits {
@@ -49,79 +39,58 @@ pub fn source(root: String, path: String, frame: scoped fn(String) -> Result[Byt
     Ok(mcp.rpc.encode_object(fields))
 }
 
-pub fn answer(reader: store.Reader, snapshot: store.Snapshot, tables: directory.Tables,
-    name: String, arguments: String, frame: scoped fn(String) -> Result[Bytes, String] waits,
-    extract: SourceExtractor) -> Result[String, Error] waits {
-    let query = result.map_err(directory_query.request(name, arguments), request_error)?
-    let Ok(Seen(seen)) = store.look(reader, snapshot, None, (store.copy_env(tables), store.copy_env(
-        query)), directory_query.answer) else {
-        return Error(Request("directory snapshot unavailable"))
-    }
-    let store.Seen(value: take value, ..) = take seen
-    let data = result.map_err(take value, request_error)?
-    if let Source(q) = query {
-        return source(q.root, q.path, frame, extract)
-    }
-    Ok(take data)
-}
-
-pub fn call(ctx: Ctx, name: String, args: String, clock: Clock) -> Result[String, Error] waits {
-    let (to, from): (Sender[Result[String, Error]], Receiver[Result[String, Error]]) = channel.new(
-        1)
-    if let Error(_) = channel.try_send(ctx.requests, Call(name: string.from(name),
-        arguments: string.from(args), reply: take to)) {
-        return Error(Request("directory busy"))
-    }
-    match channel.receive_until(from, At(clock, std.clock.deadline_after_ms(host.mono_ns(clock),
-        30000))) {
-        Ok(r) => take r,
-        Error(_) => Error(Request("directory unavailable")),
-    }
-}
-
-fn invoke(name: String, c: mcp.server.Call, clock: Clock, ctx: Ctx) -> mcp.server.Step waits {
-    match call(ctx, name, c.arguments, clock) {
+fn invoke(name: String, c: mcp.server.Call, clock: Clock, ctx: directory_service.Ctx) ->
+    mcp.server.Step waits {
+    match directory_service.tool(ctx, name, c.arguments, clock) {
         Ok(data) => Text(take data),
         Error(e) => ToolError(message(take e)),
     }
 }
 
 fn tool[T: codec](name: String, description: String, format: std.json.Format[T], handle: fn(
-    mut mcp.server.Call, Clock, mut Ctx) -> mcp.server.Step waits) -> mcp.server.Tool[Ctx] {
+    mut mcp.server.Call, Clock, mut directory_service.Ctx) -> mcp.server.Step waits) ->
+    mcp.server.Tool[directory_service.Ctx] {
     mcp.server.Tool(name: string.from(name), description: string.from(description),
         input_schema: result.unwrap(mcp.server.schema(format, list.new())), call: handle)
 }
 
-fn search_tool(mut c: mcp.server.Call, clock: Clock, mut ctx: Ctx) -> mcp.server.Step waits {
+fn search_tool(mut c: mcp.server.Call, clock: Clock, mut ctx: directory_service.Ctx) ->
+    mcp.server.Step waits {
     invoke("search", c, clock, ctx)
 }
 
-fn releases_tool(mut c: mcp.server.Call, clock: Clock, mut ctx: Ctx) -> mcp.server.Step waits {
+fn releases_tool(mut c: mcp.server.Call, clock: Clock, mut ctx: directory_service.Ctx) ->
+    mcp.server.Step waits {
     invoke("releases", c, clock, ctx)
 }
 
-fn interface_tool(mut c: mcp.server.Call, clock: Clock, mut ctx: Ctx) -> mcp.server.Step waits {
+fn interface_tool(mut c: mcp.server.Call, clock: Clock, mut ctx: directory_service.Ctx) ->
+    mcp.server.Step waits {
     invoke("interface", c, clock, ctx)
 }
 
-fn authority_tool(mut c: mcp.server.Call, clock: Clock, mut ctx: Ctx) -> mcp.server.Step waits {
+fn authority_tool(mut c: mcp.server.Call, clock: Clock, mut ctx: directory_service.Ctx) ->
+    mcp.server.Step waits {
     invoke("authority", c, clock, ctx)
 }
 
-fn diff_tool(mut c: mcp.server.Call, clock: Clock, mut ctx: Ctx) -> mcp.server.Step waits {
+fn diff_tool(mut c: mcp.server.Call, clock: Clock, mut ctx: directory_service.Ctx) ->
+    mcp.server.Step waits {
     invoke("diff", c, clock, ctx)
 }
 
-fn advisories_tool(mut c: mcp.server.Call, clock: Clock, mut ctx: Ctx) -> mcp.server.Step waits {
+fn advisories_tool(mut c: mcp.server.Call, clock: Clock, mut ctx: directory_service.Ctx) ->
+    mcp.server.Step waits {
     invoke("advisories", c, clock, ctx)
 }
 
-fn source_tool(mut c: mcp.server.Call, clock: Clock, mut ctx: Ctx) -> mcp.server.Step waits {
+fn source_tool(mut c: mcp.server.Call, clock: Clock, mut ctx: directory_service.Ctx) ->
+    mcp.server.Step waits {
     invoke("source", c, clock, ctx)
 }
 
-pub fn catalog() -> List[mcp.server.Tool[Ctx]] {
-    let mut tools: List[mcp.server.Tool[Ctx]] = list.new()
+pub fn catalog() -> List[mcp.server.Tool[directory_service.Ctx]] {
+    let mut tools: List[mcp.server.Tool[directory_service.Ctx]] = list.new()
     list.push(mut tools, tool("search",
         "Search package releases by text, signature, scope, status or dependency root.",
         (result.unwrap(std.json.interop()) : std.json.Format[directory_query.SearchArgs]),
@@ -146,9 +115,9 @@ pub fn catalog() -> List[mcp.server.Tool[Ctx]] {
     take tools
 }
 
-pub fn serve(take listener: Listener, requests: Sender[Call], clock: Clock, tasks: Tasks,
-    random: Random, origins: List[String], take stop: Option[Receiver[u64]]) -> Result[(),
-    std.http.ServeError] waits {
+pub fn serve(take listener: Listener, requests: Sender[directory_service.Call], clock: Clock,
+    tasks: Tasks, random: Random, origins: List[String], take stop: Option[Receiver[u64]]) ->
+    Result[(), std.http.ServeError] waits {
     let mut listeners: List[Listener] = list.new()
     list.push(mut listeners, take listener)
     let (take registry, _sessions) = result.unwrap(mcp.sessions.start(tasks, clock, random, 128,
@@ -156,7 +125,8 @@ pub fn serve(take listener: Listener, requests: Sender[Call], clock: Clock, task
     let state = mcp.server.Server(identity: mcp.rpc.Identity(name: "hirsel-registry", version: "1"),
         origins: clone(origins), tools: Fixed(catalog()), resources: list.new(), event_max: 8388608,
         producer_bytes: 33554432, producer_steps: 100000000)
-    let mut routes: std.router.Builder[mcp.server.Endpoint[Ctx]] = std.router.builder()
+    let mut routes: std.router.Builder[mcp.server.Endpoint[directory_service.Ctx]] =
+        std.router.builder()
     result.unwrap(mcp.server.mount(mut routes, "/mcp", 65536, 67108864))
     let mut config = std.http.defaults()
     config.streams_max = 4
@@ -167,7 +137,7 @@ pub fn serve(take listener: Listener, requests: Sender[Call], clock: Clock, task
     config.http_max = 16
     config.ip_sockets_max = 16
     mcp.server.serve(take listeners, clock, tasks, take config, result.unwrap(std.router.build(
-        take routes)), take state, take registry, 4096, 256, fn() -> Ctx {
-        Ctx(requests: channel.sender(requests))
+        take routes)), take state, take registry, 4096, 256, fn() -> directory_service.Ctx {
+        directory_service.Ctx(requests: channel.sender(requests))
     }, take stop)
 }

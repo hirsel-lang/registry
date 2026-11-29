@@ -3,6 +3,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 COPY hirsel writer discovery /opt/registry/
 COPY config/ /etc/hirsel/registry/
 RUN chmod 0644 /etc/hirsel/registry/*.json
+COPY assets/ /opt/registry/assets/
+RUN chmod -R a+rX /opt/registry/assets
 COPY nginx.conf /etc/nginx/nginx.conf
 COPY start.py /opt/registry/start.py
 ENTRYPOINT ["python3", "-u", "/opt/registry/start.py"]

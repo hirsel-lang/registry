@@ -1,11 +1,23 @@
 pub type Front: send {
-    ctx: mcp_hub.Ctx,
-    clock: Clock
+    ctx: directory_service.Ctx,
+    clock: Clock,
+    site: directory_web.Site
 }
 
 fn response(code: u16, take wire: String) -> Result[std.http.Outcome, std.http.HandlerError] {
     let mut reply = std.http.response(code, string.into_bytes(take wire), false)?
     std.http.header(mut reply, b"content-type", b"application/json")?
+    Ok(Reply(take reply))
+}
+
+fn send(take r: directory_web.Reply) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let directory_web.Reply(status, content_type: take content_type, body: take body,
+        fields: take fields) = take r
+    let mut reply = std.http.response(status, string.into_bytes(take body), false)?
+    std.http.header(mut reply, b"content-type", string.into_bytes(take content_type))?
+    for (name, value) in fields {
+        std.http.header(mut reply, string.into_bytes(clone(name)), string.into_bytes(clone(value)))?
+    }
     Ok(Reply(take reply))
 }
 
@@ -32,19 +44,51 @@ fn query(req: std.http.Request, scratch: Region, mut responder: std.http.Respond
     let Ok(raw) = string.from_utf8(take data) else {
         return response(400, "\"invalid UTF-8\"")
     }
-    match mcp_hub.call(front.ctx, segments[2], raw, front.clock) {
+    match directory_service.tool(front.ctx, segments[2], raw, front.clock) {
         Ok(value) => response(200, take value),
         Error(Request(e)) => response(422, pending.quoted(e)),
         Error(Internal) => response(500, "[\"internal\"]"),
     }
 }
 
-pub fn serve(take listener: Listener, requests: Sender[mcp_hub.Call], clock: Clock, tasks: Tasks,
-    take stop: Option[Receiver[u64]]) -> Result[(), std.http.ServeError] waits {
+fn accept_fields(req: std.http.Request) -> List[String] {
+    let mut fields: List[String] = list.new()
+    let mut i = 0u64
+    while let Some(value) = std.http.field_at(req, b"accept", i) {
+        if let Some(text) = string.view_utf8(value) {
+            list.push(mut fields, string.from(text))
+        }
+        i += 1
+    }
+    take fields
+}
+
+fn web(req: std.http.Request, scratch: Region, mut responder: std.http.Responder, front: Front) ->
+    Result[std.http.Outcome, std.http.HandlerError] waits {
+    let path = std.http.path(req)
+    let vary = path == b"/"
+    if vary {
+        if let Some(text) = directory_web.root(accept_fields(req), front.site.mode) {
+            return send(take text)
+        }
+    }
+    let html = match directory_web.parse(clone(path), clone(std.http.query(req))) {
+        Ok(page) => directory_service.render(front.ctx, take page, front.site, front.clock),
+        Error(refused) => take refused,
+    }
+    send(directory_web.html_reply(take html, vary))
+}
+
+pub fn serve(take listener: Listener, requests: Sender[directory_service.Call], clock: Clock,
+    tasks: Tasks, site: directory_web.Site, take stop: Option[Receiver[u64]]) -> Result[(),
+    std.http.ServeError] waits {
     let mut listeners: List[Listener] = list.new()
     list.push(mut listeners, take listener)
     let mut routes: std.router.Builder[Front] = std.router.builder()
     result.unwrap(std.router.add(mut routes, "POST", "/v1/discovery/{tool}", std.router.raw(query)))
+    result.unwrap(std.router.add(mut routes, "GET", "/", std.router.raw(web)))
+    result.unwrap(std.router.add(mut routes, "GET", "/search", std.router.raw(web)))
+    result.unwrap(std.router.add(mut routes, "GET", "/p/{path...}", std.router.raw(web)))
     let mut config = std.http.defaults()
     config.body_max = 65536
     config.handler_bytes = 33554432
@@ -53,6 +97,7 @@ pub fn serve(take listener: Listener, requests: Sender[mcp_hub.Call], clock: Clo
     config.http_max = 16
     std.http.serve_with_factory(take listeners, clock, tasks, take config, result.unwrap(
         std.router.build(take routes)), 256, scoped fn() -> Front {
-        Front(ctx: mcp_hub.Ctx(requests: channel.sender(requests)), clock)
+        Front(ctx: directory_service.Ctx(requests: channel.sender(requests)), clock, site: clone(
+            site))
     }, take stop)
 }

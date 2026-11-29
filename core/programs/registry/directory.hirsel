@@ -4,6 +4,7 @@ pub type Tables: shareable + send {
     text_index: search.Text[String, directory_facts.Document],
     identities: store.Index[String, String, directory_facts.Document, ()],
     dependents: store.Index[String, String, directory_facts.Document, ()],
+    recent: store.Index[u64, String, directory_facts.Document, ()],
     ready: store.Table[u8, bool],
     heads: store.Table[u8, (u64, String)]
 }
@@ -18,6 +19,13 @@ fn identity(_root: String, doc: directory_facts.Document) -> Result[List[String]
     Ok(take names)
 }
 
+// Newest first: the store has no reverse index cursor.
+fn recency(_root: String, doc: directory_facts.Document) -> Result[List[u64], Capacity] {
+    let mut keys: List[u64] = list.new()
+    list.push(mut keys, 18446744073709551615u64 - doc.leaf_index)
+    Ok(take keys)
+}
+
 fn dependencies(_root: String, doc: directory_facts.Document) -> Result[List[String], Capacity] {
     Ok(clone(doc.dependencies))
 }
@@ -30,6 +38,8 @@ pub fn schema(mut decl: store.Declare) -> Result[Tables, store.Error] {
         std.codec.key_string())?
     let dependents = store.index(mut decl, mut docs, "depends", Many, code.describe(dependencies),
         std.codec.key_string())?
+    let recent = store.index(mut decl, mut docs, "recent", Many, code.describe(recency),
+        std.codec.key_u64())?
     let facts = store.declare_table(mut decl, "facts", std.codec.key_string(),
         (std.codec.of() : std.codec.Codec[directory_facts.Facts]))?
     let ready = store.declare_table(mut decl, "complete", std.codec.key_u8(),
@@ -38,7 +48,8 @@ pub fn schema(mut decl: store.Declare) -> Result[Tables, store.Error] {
         (std.codec.of() : std.codec.Codec[(u64, String)]))?
     Ok(Tables(docs: store.finish(mut decl, take docs)?, facts: store.finish(mut decl, take facts)?,
         text_index: take text_index, identities: take identities, dependents: take dependents,
-        ready: store.finish(mut decl, take ready)?, heads: store.finish(mut decl, take heads)?))
+        recent: take recent, ready: store.finish(mut decl, take ready)?, heads: store.finish(
+        mut decl, take heads)?))
 }
 
 pub type Error = Database(store.Error) | Input(String) | Incomplete

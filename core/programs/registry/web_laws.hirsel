@@ -1,0 +1,470 @@
+// Laws for the human-readable Directory view (directory_web, directory_html).
+// The user_v1 route types, spelled as crates/hirsel-config-schema/schemas/user_v1.hirsel.
+type Config {
+    contexts: Map[String, Context],
+    default_context: Option[String],
+    routes: List[Route],
+    cache: Option[Remote]
+}
+
+type Context = Host(state: String, catalog_id: String, principal: Principal, group: Option[String],
+    incarnation: Option[u64])
+
+type Principal = Uid(u32) | Key(String)
+
+type Remote {
+    url: String,
+    trusted: List[String],
+    signing_key: Option[String],
+    record_bytes: u64,
+    blob_bytes: u64,
+    work_bytes: u64
+}
+
+type Route {
+    prefix: Prefix,
+    url: String,
+    release_key: String,
+    status_key: String,
+    legal_key: String,
+    quorum: Quorum
+}
+
+type Prefix = Global | HostPrefix(String) | Tenant(host: String, tenant: String)
+
+type Quorum = Preview | Witnessed(first: String, second: String)
+
+const WEB_RELEASE_KEY: String =
+    "pkg.hirsel.ai/log+68717913+AddamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea"
+
+const WEB_STATUS_KEY: String =
+    "pkg.hirsel.ai/status+419b7d2c+AT1AF8PoQ4lakrcKp00bfrycmCzPLsSWjMDNVfEq9GYM"
+
+const WEB_LEGAL_KEY: String = "rwdIgW0t0iNMEmbGMP1ITHVmJQVikWfmpSF89kgMimA="
+
+fn web_site() -> directory_web.Site {
+    directory_web.Site(origin: "https://pkg.hirsel.ai", mode: "preview",
+        release_key: WEB_RELEASE_KEY, status_key: WEB_STATUS_KEY, legal_key: WEB_LEGAL_KEY,
+        witness_keys: list.new())
+}
+
+// A reference unescaper for the five entities text() writes.
+fn unescape(s: String) -> Result[String, String] {
+    let mut out = string.new()
+    let mut at = 0u64
+    while let Some((c, next)) = string.next_scalar(s, at) {
+        if c != '&' {
+            string.push_char(mut out, c)
+            at = next
+            continue
+        }
+        let rest = string.slice(s, at, string.byte_len(s))
+        let entities: Inline[(String, char), 5] =[("&amp;", '&'), ("&lt;", '<'), ("&gt;", '>'), (
+            "&quot;", '"'), ("&#39;", '\'')]
+        let mut matched = false
+        for (entity, plain) in entities {
+            if std.string.starts_with(rest, entity) {
+                string.push_char(mut out, plain)
+                at += string.byte_len(entity)
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            return Error("an ampersand starts no entity")
+        }
+    }
+    Ok(take out)
+}
+
+fn escape_law(s: String) -> Result[(), String] {
+    let mut escaped = string.new()
+    directory_html.text(mut escaped, s)
+    for b in string.as_bytes(escaped) {
+        require(b != b'<' && b != b'>' && b != b'"' && b != b'\'', "raw markup byte in text")?
+    }
+    require(string.byte_len(escaped) == directory_html.escaped_len(s),
+        "escaped_len disagrees with text")?
+    let mut expected = string.new()
+    let mut at = 0u64
+    while let Some((c, next)) = string.next_scalar(s, at) {
+        let code = char.to_u32(c)
+        if (code < 32 && code != 9 && code != 10) || code == 127 {
+            string.push_char(mut expected, option.unwrap(char.from_u32(65533)))
+        } else {
+            string.push_char(mut expected, c)
+        }
+        at = next
+    }
+    require(unescape(escaped)? == expected, "unescape(text(s)) is not s")
+}
+
+/// bug: a missed or doubled escape, or a control byte left in a page.
+/// oracle: the five-entity reference unescaper above and HTML's markup bytes.
+@test
+fn web_escape_roundtrip() -> Result[(), ()] {
+    let mut parts: List[std.prop.Gen[char]] = list.new()
+    list.push(mut parts, std.prop.char_in('\u{0}', '\u{7f}'))
+    list.push(mut parts, std.prop.char_in('&', '\''))
+    list.push(mut parts, std.prop.char_in('<', '>'))
+    list.push(mut parts, std.prop.char_in('\u{80}', '\u{7ff}'))
+    list.push(mut parts, std.prop.char_in('\u{1f400}', '\u{1f4ff}'))
+    let mut c = std.prop.config()
+    c.cases = 200
+    std.prop.check(c, std.prop.string_of(std.prop.one_of(take parts), 0, 64), escape_law)
+}
+
+fn contains(s: String, needle: String) -> bool {
+    std.string.find(s, 0, needle) != None
+}
+
+/// bug: curl or probes getting HTML, q=0 treated as acceptance, or substring matching.
+/// oracle: RFC 9110 §12.5.1 by hand, and the byte-exact preview text nginx served before.
+@test
+fn web_root_negotiation() -> Result[(), String] {
+    let html: Inline[String, 3] =["text/html,application/xhtml+xml,*/*;q=0.8",
+        "application/xhtml+xml", "TEXT/HTML"]
+    for accept in html {
+        let mut fields: List[String] = list.new()
+        list.push(mut fields, string.from(accept))
+        if let Some(_) = directory_web.root(fields, "preview") {
+            return Error(cat2("expected HTML for ", accept))
+        }
+    }
+    let text: Inline[String, 6] =["*/*", "", "text/plain", "application/json", "text/html;q=0",
+        "text/htmlx"]
+    for accept in text {
+        let mut fields: List[String] = list.new()
+        if accept != "" {
+            list.push(mut fields, string.from(accept))
+        }
+        let Some(reply) = directory_web.root(fields, "preview") else {
+            return Error(cat2("expected the text notice for ", accept))
+        }
+        require(reply.status == 200 && reply.content_type == "text/plain" && reply.body ==
+            "single-operator signed-log wipeable preview (quorum 0), unwitnessed\n", cat2(
+            "text notice differs for ", accept))?
+        require(list.contains(reply.fields, ("vary", "Accept")), "text notice lacks Vary")?
+    }
+    let page = directory_web.bad_request("x")
+    let reply = directory_web.html_reply(take page, true)
+    require(list.contains(reply.fields, ("vary", "Accept")), "HTML root lacks Vary")
+}
+
+// Fixture rows written straight into a Directory projection.
+fn web_doc(identity: String, version: String, leaf: u64, lifecycle: String, description: String) ->
+    directory_facts.Document {
+    let scope = option.unwrap(pending.scope_of_identity(identity))
+    directory_facts.Document(identity: string.from(identity), version: string.from(version),
+        scope: take scope, published: 1764374400 + leaf * 86400, leaf_index: leaf,
+        source_commit: None, description: string.from(description), search_text: cat3(identity, " ",
+        description), signatures: list.new(), dependencies: list.new(), verdict: "pure",
+        kinds: list.new(), lifecycle: string.from(lifecycle), reason: None, message: None,
+        advisories: map.new())
+}
+
+fn web_export(module_path: String, signature: String, doc: String) -> directory_facts.Export {
+    let mut item: mcp.rpc.Fields = map.new()
+    mcp.rpc.put(mut item, "doc", pending.quoted(doc))
+    directory_facts.Export(module_path: string.from(module_path), name: "f", definition: "f",
+        signature: string.from(signature), item: mcp.rpc.encode_object(item))
+}
+
+fn web_facts(take exports: List[directory_facts.Export]) -> directory_facts.Facts {
+    directory_facts.Facts(authority: "{}", bindings: "[]", exports: take exports)
+}
+
+type WebRow: send {
+    root: String,
+    doc: directory_facts.Document,
+    facts: directory_facts.Facts
+}
+
+fn web_row(take doc: directory_facts.Document, take facts: directory_facts.Facts) -> WebRow {
+    let root = pending.library_root(string.as_bytes(cat3(doc.identity, ":", doc.version)))
+    WebRow(root: take root, doc: take doc, facts: take facts)
+}
+
+fn put_web_rows(mut tx: store.Tx, batch: (directory.Tables, List[WebRow])) -> Result[(),
+    store.Error] {
+    for row in batch.1 {
+        store.put(mut tx, batch.0 .docs, clone(row.root), clone(row.doc))?
+        store.put(mut tx, batch.0 .facts, clone(row.root), clone(row.facts))?
+    }
+    Ok(())
+}
+
+type WebDb {
+    db: store.Db,
+    tables: directory.Tables,
+    name: String
+}
+
+fn web_db(parent: Dir, clock: Clock, random: Random, tasks: Tasks, take rows: List[WebRow]) ->
+    WebDb waits {
+    let mut name = string.from("registry-web-")
+    string.reserve(mut name, 32)
+    let destination = result.unwrap(host.mkdtemp(parent, mut name))
+    let options = store.writer_opening(Directory, 1073741824u64, store.default_settings())
+    let mut db = result.unwrap(store.open(tasks, destination, clock, random, options))
+    let tables = result.unwrap(store.bind_declaration(mut db, Migrate, directory.schema))
+    match store.run(mut db, None, (store.copy_env(tables), take rows), put_web_rows) {
+        Ok(Committed(_)) => {},
+        _ => fail("web fixture rows did not commit"),
+    }
+    loop {
+        match store.project_step(mut db, "text", store.Limits(rows: 128, byte_limit: 1048576)) {
+            Ok(Idle) => break,
+            Ok(_) => {},
+            Error(_) => fail("web fixture text projection failed"),
+        }
+    }
+    WebDb(db: take db, tables, name: take name)
+}
+
+fn web_close(parent: Dir, take w: WebDb) waits {
+    let WebDb(db: take db, name: take name, ..) = take w
+    result.unwrap(store.close(take db))
+    result.unwrap(std.dir.remove_all(parent, name))
+}
+
+// One GET through the same parse, dispatcher and header path the HTTP front uses.
+fn web_get(w: WebDb, path: String, query: String) -> directory_web.Reply waits {
+    let html = match directory_web.parse(string.as_bytes(path), string.as_bytes(query)) {
+        Ok(page) => {
+            let reader = result.unwrap(store.reader(w.db, 0))
+            match directory_service.answer(reader, store.snapshot(w.db), w.tables, Page(take page,
+                web_site()), scoped fn(_r: String) -> Result[Bytes, String] {
+                Error("unexpected frame read")
+            }, fixture_extract) {
+                View(h) => take h,
+                Data(_) => fail("a page request answered data"),
+            }
+        },
+        Error(refused) => take refused,
+    }
+    directory_web.html_reply(take html, false)
+}
+
+fn field_value(reply: directory_web.Reply, name: String) -> String {
+    for (n, v) in reply.fields {
+        if n == name {
+            return clone(v)
+        }
+    }
+    string.new()
+}
+
+fn between(body: String, open: String, close: String) -> Result[String, String] {
+    let Some(start) = std.string.find(body, 0, open) else {
+        return Error(cat2("missing ", open))
+    }
+    let from = start + string.byte_len(open)
+    let Some(end) = std.string.find(body, from, close) else {
+        return Error(cat2("missing ", close))
+    }
+    Ok(string.from(string.slice(body, from, end)))
+}
+
+const HOSTILE_DESCRIPTION: String = "</p><script>alert(1)</script>"
+
+const HOSTILE_SIGNATURE: String = "pub fn f<T>(x: T) -> T \" onmouseover=\"steal()"
+
+const HOSTILE_DOC: String = "Takes <T>. \" onmouseover=\"steal()"
+
+const HOSTILE_QUERY: String = "\"><svg onload=1>"
+
+fn inert(body: String, page: String) -> Result[(), String] {
+    let raw: Inline[String, 5] =["<script", "<img", "<svg onload", "\" onmouseover=", "\" onload="]
+    for needle in raw {
+        require(!contains(body, needle), cat3(page, " renders raw ", needle))?
+    }
+    Ok(())
+}
+
+/// bug: one call site that pushes an untrusted field raw (stored XSS), or CSS edited without
+/// its pinned CSP hash so every page renders unstyled.
+/// oracle: the hostile literals escaped by hand, and SHA-256 over the served <style> bytes.
+@test
+fn web_hostile_fields_render_inert(parent: Dir, clock: Clock, random: Random, tasks: Tasks) ->
+    Result[(), String] waits {
+    let mut rows: List[WebRow] = list.new()
+    let mut retired = web_doc("acme.dev/evil@1", "1.0.0", 0, "retired", HOSTILE_DESCRIPTION)
+    retired.reason = Some("<script>reason</script>")
+    retired.message = Some("<img src=x>")
+    map.insert(mut retired.advisories, "OSV-<b>1</b>", "{\"summary\":\"<img src=x>\"}")
+    let mut exports: List[directory_facts.Export] = list.new()
+    list.push(mut exports, web_export("evil/a&b", HOSTILE_SIGNATURE, HOSTILE_DOC))
+    list.push(mut rows, web_row(take retired, web_facts(clone(exports))))
+    list.push(mut rows, web_row(web_doc("acme.dev/evil@1", "1.1.0", 1, "active",
+        HOSTILE_DESCRIPTION), web_facts(take exports)))
+    let w = web_db(parent, clock, random, tasks, take rows)
+    let mut q = string.from("q=")
+    std.uri.encode(mut q, string.as_bytes(HOSTILE_QUERY), QueryPart)
+    let pages: Inline[(String, String), 5] =[("/", ""), ("/search", q), ("/search", "q=alert"), (
+        "/p/acme.dev/evil@1", ""), ("/p/acme.dev/evil@1/1.0.0", "")]
+    let mut checked: Result[(), String] = Ok(())
+    for (path, query) in pages {
+        let reply = web_get(w, path, query)
+        let page = cat3(path, "?", query)
+        let outcome = check_hostile(reply, page, path, query)
+        if let Error(e) = take outcome {
+            checked = Error(take e)
+            break
+        }
+    }
+    web_close(parent, take w)
+    checked
+}
+
+fn check_hostile(reply: directory_web.Reply, page: String, path: String, query: String) -> Result[
+    (), String] {
+    require(reply.status == 200, cat2(page, " did not answer 200"))?
+    inert(reply.body, page)?
+    let style = between(reply.body, "<style>", "</style>")?
+    let digest = std.base64.encode_string(tlog.hash_bytes(std.sha256.hash(string.as_bytes(style))))
+    require(contains(field_value(reply, "content-security-policy"), cat3("style-src 'sha256-",
+        digest, "'")), "the CSP hash does not match the served <style>")?
+    if path == "/search" && query != "q=alert" {
+        require(contains(reply.body, "&quot;&gt;&lt;svg onload=1&gt;"),
+            "the search query is not echoed escaped")?
+    } else {
+        require(contains(reply.body, "&lt;/p&gt;&lt;script&gt;alert(1)&lt;/script&gt;"), cat2(page,
+            " lacks the escaped description"))?
+    }
+    if std.string.starts_with(path, "/p/") {
+        require(contains(reply.body,
+            "pub fn f&lt;T&gt;(x: T) -&gt; T &quot; onmouseover=&quot;steal()"),
+            "the signature is not escaped")?
+        require(contains(reply.body, "Takes &lt;T&gt;. &quot; onmouseover=&quot;steal()"),
+            "the export doc is not escaped")?
+        require(contains(reply.body, "evil/a&amp;b"), "the module path is not escaped")?
+    }
+    if path == "/p/acme.dev/evil@1/1.0.0" {
+        require(contains(reply.body, "&lt;script&gt;reason&lt;/script&gt;"),
+            "the retirement reason is not escaped")?
+        require(contains(reply.body, "OSV-&lt;b&gt;1&lt;/b&gt;</strong> &lt;img src=x&gt;"),
+            "the advisory is not escaped")?
+    }
+    Ok(())
+}
+
+fn status_of(w: WebDb, path: String, query: String) -> u16 waits {
+    web_get(w, path, query).status
+}
+
+/// bug: lexicographic version order, a prerelease or takedown chosen as latest, a takedown page
+/// that still offers the release, a malformed path or query reaching the Directory, a route
+/// block the user-config reader refuses, or an unbounded package page.
+/// oracle: SemVer §11 precedence by hand, DESIGN §3.3 bounds, the user_v1 schema decoded by
+/// std.data, and the fixture pins.
+@test
+fn web_package_states(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(),
+    String] waits {
+    let mut rows: List[WebRow] = list.new()
+    list.push(mut rows, web_row(web_doc("acme.dev/codec@1", "1.8.0", 0, "retired", "Codecs"),
+        web_facts(list.new())))
+    list.push(mut rows, web_row(web_doc("acme.dev/codec@1", "1.9.0", 1, "active", "Codecs"),
+        web_facts(list.new())))
+    list.push(mut rows, web_row(web_doc("acme.dev/codec@1", "1.10.0", 2, "active", "Codecs"),
+        web_facts(list.new())))
+    list.push(mut rows, web_row(web_doc("acme.dev/codec@1", "2.0.0-rc.1", 3, "active", "Codecs"),
+        web_facts(list.new())))
+    let mut gone = web_doc("acme.dev/gone@1", "1.0.0", 4, "takedown", "Gone")
+    gone.reason = Some("legal")
+    list.push(mut rows, web_row(take gone, web_facts(list.new())))
+    let mut vuln = web_doc("acme.dev/vuln@1", "1.0.0", 5, "active", "Vulnerable")
+    map.insert(mut vuln.advisories, "OSV-2026-1", "{\"summary\":\"Overflow in parse\"}")
+    list.push(mut rows, web_row(take vuln, web_facts(list.new())))
+    let mut many: List[directory_facts.Export] = list.new()
+    let mut long_doc = string.new()
+    for _ in 0u64 .. 100 {
+        string.push(mut long_doc, "<\"&'>")
+    }
+    for i in 0u64 .. 400 {
+        let mut sig = string.from("pub fn f")
+        string.push_u64(mut sig, i)
+        for _ in 0u64 .. 60 {
+            string.push(mut sig, "[\"<&>\"]")
+        }
+        list.push(mut many, web_export("big/a", sig, long_doc))
+    }
+    list.push(mut rows, web_row(web_doc("acme.dev/big@1", "1.0.0", 6, "active", "Big"), web_facts(
+        take many)))
+    let w = web_db(parent, clock, random, tasks, take rows)
+    let checked = check_states(w)
+    web_close(parent, take w)
+    checked
+}
+
+fn check_states(w: WebDb) -> Result[(), String] waits {
+    let latest = web_get(w, "/p/acme.dev/codec@1", "")
+    require(latest.status == 200, "the identity page did not answer 200")?
+    require(contains(latest.body, "<span class=\"mono\">1.10.0</span>"),
+        "the latest of 1.8.0 (retired), 1.9.0, 1.10.0 and 2.0.0-rc.1 must be 1.10.0")?
+    require(contains(latest.body, "hirsel add acme.dev/codec@1</code>"),
+        "the identity page must install by major")?
+    let bare = web_get(w, "/p/acme.dev/codec", "")
+    require(bare.status == 200 && contains(bare.body,
+        "<link rel=\"canonical\" href=\"https://pkg.hirsel.ai/p/acme.dev/codec@1\">"),
+        "the bare name must render the highest major with its canonical link")?
+    let pinned = web_get(w, "/p/acme.dev/codec@1/1.9.0", "")
+    require(pinned.status == 200 && contains(pinned.body,
+        "hirsel add acme.dev/codec@1.9.0</code>") && contains(pinned.body,
+        "The latest is <a href=\"/p/acme.dev/codec@1\">1.10.0</a>"),
+        "a version page must pin its version and point at the latest")?
+    let gone = web_get(w, "/p/acme.dev/gone@1", "")
+    require(gone.status == 410, "a takedown must answer 410")?
+    require(!contains(gone.body, "hirsel add") && !contains(gone.body, "class=\"api\"") &&
+        !contains(gone.body, "sha256:"), "a takedown page must not offer the release")?
+    let vuln = web_get(w, "/p/acme.dev/vuln@1", "")
+    require(vuln.status == 200 && contains(vuln.body,
+        "<strong>Advisory OSV-2026-1</strong> Overflow in parse"), "the advisory note is missing")?
+    let missing: Inline[(String, String), 4] =[("/p/acme.dev/nothing@1", ""), ("/p/acme.dev/codec/",
+        ""), ("/p/acme.dev/codec@1/1.10", ""), ("/p/Acme.dev/codec@1", "")]
+    for (path, query) in missing {
+        require(status_of(w, path, query) == 404, cat2("expected 404 for ", path))?
+    }
+    let mut long_q = string.from("q=")
+    for _ in 0u64 .. 201 {
+        string.push(mut long_q, "a")
+    }
+    let refused: Inline[(String, String), 3] =[("/search", long_q), ("/search", "q=codec&page=6"), (
+        "/search", "q=a&q=b")]
+    for (path, query) in refused {
+        let reply = web_get(w, path, query)
+        require(reply.status == 400 && field_value(reply, "cache-control") == "no-store", cat2(
+            "expected an uncached 400 for ", query))?
+    }
+    check_route_block(latest.body)?
+    let big = web_get(w, "/p/acme.dev/big@1", "")
+    require(big.status == 200 && string.byte_len(big.body) <= 524288,
+        "a package page must stay within 512 KiB")?
+    require(contains(big.body, " more exports. The <code>interface</code> discovery tool"),
+        "a capped API must say how many exports it left out")
+}
+
+fn check_route_block(body: String) -> Result[(), String] {
+    let details = between(body, "<details class=\"route\">", "</details>")?
+    let block = unescape(between(details, "<pre><code>", "</code></pre>")?)?
+    let witness: std.data.Witness[Config] = std.data.witness("user_v1")
+    let limits = std.data.Limits(input_bytes: 65536, depth: 32, nodes: 4096, collection: 256,
+        decoded_bytes: 65536, comparison_bytes: 65536, diagnostics: 4)
+    let Ok(config) = std.data.decode(witness, string.as_bytes(block), limits) else {
+        return Error(cat2("the route block does not decode as user_v1.Config: ", block))
+    }
+    require(list.len(config.routes) == 1, "the route block must hold one route")?
+    let route = view config.routes[0]
+    let scoped_to_acme = match view route.prefix {
+        HostPrefix(host) => host == "acme.dev",
+        _ => false,
+    }
+    let preview = match view route.quorum {
+        Preview => true,
+        _ => false,
+    }
+    require(scoped_to_acme && preview && route.url == "https://pkg.hirsel.ai" &&
+        route.release_key == WEB_RELEASE_KEY && route.status_key == WEB_STATUS_KEY &&
+        route.legal_key == WEB_LEGAL_KEY,
+        "the route block must pin the deployed keys for the package scope")
+}

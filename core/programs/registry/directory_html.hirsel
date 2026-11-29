@@ -1,0 +1,395 @@
+// The only ways bytes enter a registry page. Doc is opaque, so a page exists
+// only through this builder. text escapes every element content and attribute
+// value; mark takes this program's own literal markup and never data.
+pub opaque type Html: send {
+    status: u16,
+    body: String
+}
+
+pub opaque type Doc: send {
+    out: String,
+    status: u16
+}
+
+pub fn status(h: Html) -> u16 {
+    h.status
+}
+
+pub fn into_body(take h: Html) -> String {
+    let Html(body: take body, ..) = take h
+    take body
+}
+
+const REPLACEMENT: u32 = 65533
+
+/// Escapes the five HTML specials and replaces C0 controls other than tab and
+/// newline, and DEL, with U+FFFD.
+pub fn text(mut out: String, s: String) {
+    let mut at = 0u64
+    while let Some((c, next)) = string.next_scalar(s, at) {
+        let code = char.to_u32(c)
+        if code == 38 {
+            string.push(mut out, "&amp;")
+        } else if code == 60 {
+            string.push(mut out, "&lt;")
+        } else if code == 62 {
+            string.push(mut out, "&gt;")
+        } else if code == 34 {
+            string.push(mut out, "&quot;")
+        } else if code == 39 {
+            string.push(mut out, "&#39;")
+        } else if (code < 32 && code != 9 && code != 10) || code == 127 {
+            string.push_char(mut out, option.unwrap(char.from_u32(REPLACEMENT)))
+        } else {
+            string.push_char(mut out, c)
+        }
+        at = next
+    }
+}
+
+/// The byte length text(_, s) appends.
+pub fn escaped_len(s: String) -> u64 {
+    let mut n = 0u64
+    for b in string.as_bytes(s) {
+        n += if b == b'&' || b == b'"' {
+            if b == b'&' {
+                5
+            } else {
+                6
+            }
+        } else if b == b'<' || b == b'>' {
+            4
+        } else if b == b'\'' {
+            5
+        } else if (b < 32 && b != 9 && b != 10) || b == 127 {
+            3
+        } else {
+            1
+        }
+    }
+    n
+}
+
+/// Percent-encodes q for one query value, then escapes it as text.
+pub fn href_query(mut out: String, q: String) {
+    let mut encoded = string.new()
+    std.uri.encode(mut encoded, string.as_bytes(q), QueryPart)
+    text(mut out, encoded)
+}
+
+fn css() -> String {
+    let mut s = string.new()
+    string.push(mut s,
+        "@font-face{font-family:'Archivo Black';font-style:normal;font-weight:400;font-display:swap;src:url(/assets/fonts/archivo-black-latin.woff2) format('woff2')}\n")
+    string.push(mut s,
+        "@font-face{font-family:'Inter';font-style:normal;font-weight:400 600;font-display:swap;src:url(/assets/fonts/inter-latin.woff2) format('woff2')}\n")
+    string.push(mut s,
+        ":root{--ink:#11110F;--body:#2B2A26;--cream:#FBF6EC;--paper:#F4EDE0;--ground:#ECE3CF;--code-bg:#F2EBD9;--red:#CB271F;--red-soft:rgba(203,39,31,.08);--mute:#5E5A50;--rule:rgba(17,17,15,.14);--rule-strong:rgba(17,17,15,.26);--umber:#80552A;--moss:#4F6A2E;--faint:rgba(17,17,15,.48);--ease:cubic-bezier(.16,1,.3,1);--t-press:110ms;--t-state:220ms;--top:58px;--mono:ui-monospace,\"SF Mono\",SFMono-Regular,Menlo,Consolas,\"DejaVu Sans Mono\",\"Liberation Mono\",monospace;--display:\"Archivo Black\",\"Arial Black\",Inter,system-ui,sans-serif;--sans:Inter,system-ui,-apple-system,\"Segoe UI\",sans-serif;color-scheme:light;}\n")
+    string.push(mut s, "::selection{background:rgba(203,39,31,.16);color:var(--ink)}\n")
+    string.push(mut s, "*{box-sizing:border-box}\n")
+    string.push(mut s,
+        "html{background:var(--cream);color:var(--ink);-webkit-text-size-adjust:100%}\n")
+    string.push(mut s,
+        "body{margin:0;min-height:100vh;background:var(--cream);color:var(--body);font:400 16px/1.64 var(--sans);font-kerning:normal;-webkit-font-smoothing:antialiased}\n")
+    string.push(mut s, "a{color:inherit}\n")
+    string.push(mut s, ":focus-visible{outline:2px solid var(--ink);outline-offset:2px}\n")
+    string.push(mut s,
+        ".wmfont{font-family:var(--display);font-weight:400;font-synthesis:none;letter-spacing:-.035em}\n")
+    string.push(mut s, "\n")
+    string.push(mut s,
+        "header.top{position:sticky;top:0;z-index:30;height:var(--top);display:flex;align-items:center;gap:24px;padding:0 32px;background:rgba(251,246,236,.92);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);border-bottom:1px solid var(--rule)}\n")
+    string.push(mut s,
+        "header.top .brand{display:inline-flex;align-items:center;gap:9px;text-decoration:none;color:var(--ink);flex:none}\n")
+    string.push(mut s, "header.top .brand .mark{width:24px;height:24px;display:block;flex:none}\n")
+    string.push(mut s, "header.top .brand .wm{font-size:20px;line-height:1}\n")
+    string.push(mut s,
+        "header.top .nav{margin-left:auto;display:flex;align-items:center;gap:22px;min-width:0}\n")
+    string.push(mut s,
+        "header.top .nav a{position:relative;font-size:14px;font-weight:500;color:var(--mute);text-decoration:none;padding:5px 0 6px;white-space:nowrap;transition:color var(--t-state) var(--ease);flex:none}\n")
+    string.push(mut s,
+        "header.top .nav a::after{content:\"\";position:absolute;left:0;right:0;bottom:0;height:1.5px;background:currentColor;transform:scaleX(0);transform-origin:left;opacity:.4;transition:transform var(--t-state) var(--ease),opacity var(--t-state) var(--ease)}\n")
+    string.push(mut s,
+        "header.top .nav a:hover,header.top .nav a:focus-visible{color:var(--ink)}\n")
+    string.push(mut s,
+        "header.top .nav a:hover::after,header.top .nav a:focus-visible::after{transform:scaleX(1)}\n")
+    string.push(mut s, "header.top .nav a[aria-current=\"page\"]{color:var(--ink)}\n")
+    string.push(mut s,
+        "header.top .nav a[aria-current=\"page\"]::after{transform:scaleX(1);opacity:1;background:var(--red)}\n")
+    string.push(mut s, "\n")
+    string.push(mut s, "main.reg{max-width:780px;margin:0 auto;padding:48px 28px 88px}\n")
+    string.push(mut s,
+        ".hero-doc{padding:0 0 28px;margin-bottom:32px;border-bottom:1px solid var(--rule)}\n")
+    string.push(mut s,
+        ".hero-doc h1{margin:0 0 12px;font-family:var(--display);font-weight:400;font-synthesis:none;font-size:clamp(34px,5vw,48px);line-height:1.02;letter-spacing:-.03em;color:var(--ink);overflow-wrap:anywhere}\n")
+    string.push(mut s,
+        ".hero-doc .lead{margin:0;font-size:17px;line-height:1.58;color:var(--body);max-width:58ch;text-wrap:pretty}\n")
+    string.push(mut s,
+        ".eyebrow{margin:0 0 12px;font:500 12px/1 var(--mono);color:var(--mute);overflow-wrap:anywhere}\n")
+    string.push(mut s, ".facts{margin:14px 0 0;font-size:13.5px;color:var(--mute)}\n")
+    string.push(mut s, ".mono,.ver,.n{font-family:var(--mono)}\n")
+    string.push(mut s, ".dot{margin:0 8px;color:var(--faint)}\n")
+    string.push(mut s, "\n")
+    string.push(mut s,
+        ".find{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px;margin-top:24px}\n")
+    string.push(mut s,
+        ".find .q{flex:1 1 280px;min-width:0;padding:10px 14px;border-radius:8px;border:1px solid var(--rule-strong);background:var(--cream);color:var(--ink);font:400 15px/1.3 var(--sans)}\n")
+    string.push(mut s, ".find .q::placeholder{color:var(--mute)}\n")
+    string.push(mut s,
+        ".find .q:focus{outline:2px solid var(--ink);outline-offset:-1px;border-color:var(--ink)}\n")
+    string.push(mut s,
+        ".find .pure{display:inline-flex;align-items:center;gap:7px;font-size:13.5px;font-weight:500;color:var(--mute);cursor:pointer}\n")
+    string.push(mut s, ".find .pure input{accent-color:var(--ink);margin:0}\n")
+    string.push(mut s,
+        ".find button{font:500 14px/1 var(--sans);color:var(--ink);background:none;border:0;border-bottom:1.5px solid var(--ink);padding:4px 0 5px;cursor:pointer}\n")
+    string.push(mut s,
+        ".find button:hover,.find button:focus-visible{color:var(--red);border-bottom-color:var(--red)}\n")
+    string.push(mut s, "\n")
+    string.push(mut s,
+        ".note{margin:18px 0 0;padding:11px 14px;border-radius:8px;background:var(--paper);border-left:3px solid var(--rule-strong);font-size:14px;line-height:1.56;color:var(--body);max-width:62ch}\n")
+    string.push(mut s, "main.reg>.note{margin:0 0 28px}\n")
+    string.push(mut s, ".note.alert{border-left-color:var(--red)}\n")
+    string.push(mut s, ".note strong{font-weight:600;color:var(--ink)}\n")
+    string.push(mut s, "\n")
+    string.push(mut s,
+        ".count{margin:0 0 4px;font:500 12px/1 var(--mono);letter-spacing:.07em;text-transform:uppercase;color:var(--mute)}\n")
+    string.push(mut s, ".pkgs{list-style:none;margin:0;padding:0}\n")
+    string.push(mut s,
+        ".pkg{position:relative;padding:18px 0;border-bottom:1px solid var(--rule)}\n")
+    string.push(mut s, ".pkg:last-child{border-bottom:0}\n")
+    string.push(mut s,
+        ".pkg-head{display:flex;align-items:baseline;justify-content:space-between;gap:16px}\n")
+    string.push(mut s,
+        ".pkg-name{font:600 16.5px/1.3 var(--sans);color:var(--ink);text-decoration:none;overflow-wrap:anywhere}\n")
+    string.push(mut s, ".pkg-name::after{content:\"\";position:absolute;inset:0}\n")
+    string.push(mut s, ".pkg-name .scope{font-weight:400;color:var(--mute)}\n")
+    string.push(mut s,
+        ".pkg:hover .pkg-name,.pkg-name:focus-visible{text-decoration:underline;text-decoration-color:rgba(203,39,31,.42);text-underline-offset:3px;text-decoration-thickness:1.5px}\n")
+    string.push(mut s, ".pkg .ver{flex:none;font-size:12.5px;color:var(--mute)}\n")
+    string.push(mut s,
+        ".pkg .desc{margin:4px 0 0;font-size:15px;line-height:1.55;color:var(--body);max-width:64ch;text-wrap:pretty}\n")
+    string.push(mut s, ".pkg .meta{margin:6px 0 0;font-size:13px;color:var(--mute)}\n")
+    string.push(mut s, ".empty{margin:8px 0 6px;font-size:16px;color:var(--ink)}\n")
+    string.push(mut s, ".hint{margin:0;font-size:14px;color:var(--mute)}\n")
+    string.push(mut s,
+        ".pager{display:flex;justify-content:space-between;margin-top:28px;padding-top:16px;border-top:1px solid var(--rule);font-size:14px;font-weight:500}\n")
+    string.push(mut s, ".pager a{color:var(--mute);text-decoration:none}\n")
+    string.push(mut s, ".pager a:hover,.pager a:focus-visible{color:var(--ink)}\n")
+    string.push(mut s, ".pager [rel=next]{margin-left:auto}\n")
+    string.push(mut s, "\n")
+    string.push(mut s,
+        ".auth{display:inline-flex;align-items:center;gap:6px;font-family:var(--mono);font-size:12px}\n")
+    string.push(mut s,
+        ".auth i,.card-title i{width:8px;height:8px;flex:none;clip-path:polygon(50% 0,100% 50%,50% 100%,0 50%);background:var(--faint)}\n")
+    string.push(mut s,
+        ".auth.pure,.card.pure .card-title{color:var(--moss)} .auth.pure i,.card.pure i{background:var(--moss)}\n")
+    string.push(mut s,
+        ".auth.kinds,.card.kinds .card-title{color:var(--umber)} .auth.kinds i,.card.kinds i{background:var(--umber)}\n")
+    string.push(mut s, "\n")
+    string.push(mut s, ".block{margin:0 0 44px}\n")
+    string.push(mut s,
+        ".block h2{margin:0 0 14px;font-family:var(--display);font-weight:400;font-synthesis:none;font-size:22px;line-height:1.18;letter-spacing:-.022em;color:var(--ink)}\n")
+    string.push(mut s,
+        ".block h2 .n{margin-left:8px;font-size:12.5px;letter-spacing:0;color:var(--mute);vertical-align:middle}\n")
+    string.push(mut s,
+        ".block p{margin:0 0 12px;font-size:15.5px;line-height:1.62;max-width:64ch}\n")
+    string.push(mut s,
+        ":not(pre)>code{font-family:var(--mono);font-size:.86em;background:rgba(17,17,15,.055);border:1px solid rgba(17,17,15,.08);padding:.08em .34em;border-radius:4px;color:var(--ink)}\n")
+    string.push(mut s,
+        ".block a,.note a,.reg-foot a{color:var(--ink);text-decoration:underline;text-decoration-color:rgba(203,39,31,.42);text-underline-offset:3px;text-decoration-thickness:1.5px;transition:color var(--t-state) var(--ease),text-decoration-color var(--t-state) var(--ease)}\n")
+    string.push(mut s,
+        ".block a:hover,.note a:hover{color:var(--red);text-decoration-color:var(--red)}\n")
+    string.push(mut s, "\n")
+    string.push(mut s,
+        ".code-block{margin:0 0 14px;border-radius:10px;overflow:hidden;background:var(--code-bg);border:1px solid rgba(17,17,15,.13)}\n")
+    string.push(mut s,
+        ".code-bar{display:flex;align-items:center;min-height:34px;padding:4px 14px;background:rgba(17,17,15,.038);border-bottom:1px solid rgba(17,17,15,.08)}\n")
+    string.push(mut s,
+        ".code-lang{font:500 11.5px/1 var(--mono);letter-spacing:.03em;color:var(--mute)}\n")
+    string.push(mut s,
+        ".code-block pre{margin:0;padding:14px 16px;overflow-x:auto;font:400 13.5px/1.62 var(--mono);color:var(--ink);font-variant-ligatures:none}\n")
+    string.push(mut s,
+        ".code-block pre code{background:none;border:0;padding:0;font-size:inherit}\n")
+    string.push(mut s, ".install pre{padding:16px;font-size:14.5px}\n")
+    string.push(mut s, ".install code{user-select:all;-webkit-user-select:all;cursor:text}\n")
+    string.push(mut s,
+        ".route summary{cursor:pointer;font-size:13.5px;font-weight:500;color:var(--mute);width:max-content}\n")
+    string.push(mut s, ".route summary:hover{color:var(--ink)}\n")
+    string.push(mut s, ".route[open] summary{margin-bottom:10px;color:var(--ink)}\n")
+    string.push(mut s, "\n")
+    string.push(mut s,
+        ".card{padding:16px 18px;border-radius:10px;background:var(--paper);border:1px solid var(--rule)}\n")
+    string.push(mut s,
+        ".card-title{display:flex;align-items:center;gap:8px;margin:0 0 6px!important;font:600 15px/1.3 var(--sans)}\n")
+    string.push(mut s, ".card p{font-size:14.5px;color:var(--body)}\n")
+    string.push(mut s, ".card p:last-child{margin-bottom:0}\n")
+    string.push(mut s,
+        ".card ul.kinds{display:flex;flex-wrap:wrap;gap:6px;list-style:none;margin:2px 0 12px;padding:0}\n")
+    string.push(mut s, "\n")
+    string.push(mut s, ".mod{margin:22px 0 8px;font:600 13px/1.4 var(--mono);color:var(--mute)}\n")
+    string.push(mut s, ".block h2+.mod{margin-top:0}\n")
+    string.push(mut s,
+        ".api{list-style:none;margin:0;padding:0;border-top:1px solid var(--rule)}\n")
+    string.push(mut s, ".api li{padding:10px 0;border-bottom:1px solid var(--rule)}\n")
+    string.push(mut s,
+        ".api .sig{display:block;background:none;border:0;padding:0 0 0 2ch;text-indent:-2ch;font:400 13.5px/1.62 var(--mono);color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere}\n")
+    string.push(mut s,
+        ".api .doc{margin:4px 0 0;font-size:14px;line-height:1.55;color:var(--mute)}\n")
+    string.push(mut s, "\n")
+    string.push(mut s, ".deps{list-style:none;margin:0;padding:0}\n")
+    string.push(mut s, ".deps li{padding:6px 0;font-size:15px}\n")
+    string.push(mut s, ".deps .ver{margin-left:6px;font-size:12.5px;color:var(--mute)}\n")
+    string.push(mut s,
+        "table.versions{width:100%;border-collapse:collapse;font-size:14.5px;line-height:1.5}\n")
+    string.push(mut s,
+        ".versions th{text-align:left;font-weight:600;font-size:12.5px;color:var(--mute);padding:0 12px 8px 0;border-bottom:1px solid var(--rule-strong)}\n")
+    string.push(mut s,
+        ".versions td{padding:9px 12px 9px 0;border-bottom:1px solid var(--rule);color:var(--body)}\n")
+    string.push(mut s, ".versions td:first-child{font-family:var(--mono);font-size:13.5px}\n")
+    string.push(mut s,
+        ".versions tr[aria-current] td:first-child a{font-weight:600;text-decoration-color:var(--red)}\n")
+    string.push(mut s,
+        ".versions .num{text-align:right;font-family:var(--mono);font-size:12.5px;color:var(--mute)}\n")
+    string.push(mut s, ".versions .st{font-size:13px;color:var(--mute)}\n")
+    string.push(mut s,
+        ".details{display:grid;grid-template-columns:max-content 1fr;gap:8px 20px;margin:0;font-size:14.5px}\n")
+    string.push(mut s, ".details dt{color:var(--mute)}\n")
+    string.push(mut s, ".details dd{margin:0;min-width:0}\n")
+    string.push(mut s, ".hash{overflow-wrap:anywhere;white-space:normal}\n")
+    string.push(mut s, "\n")
+    string.push(mut s,
+        ".reg-foot{margin-top:56px;padding-top:18px;border-top:1px solid var(--rule);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;font-size:13px;color:var(--mute)}\n")
+    string.push(mut s, ".reg-foot a{color:var(--mute);text-decoration-color:var(--rule)}\n")
+    string.push(mut s, ".reg-foot a:hover{color:var(--ink);text-decoration-color:var(--ink)}\n")
+    string.push(mut s, "\n")
+    string.push(mut s, "@media (max-width:640px){\n")
+    string.push(mut s, "  header.top{padding:0 16px;gap:12px}\n")
+    string.push(mut s, "  header.top .brand .wm{font-size:18px}\n")
+    string.push(mut s, "  header.top .nav{gap:14px}\n")
+    string.push(mut s, "  header.top .nav a{font-size:13.5px}\n")
+    string.push(mut s, "  main.reg{padding:32px 18px 64px}\n")
+    string.push(mut s, "  .hero-doc{margin-bottom:24px;padding-bottom:22px}\n")
+    string.push(mut s, "  .pkg-head{flex-direction:column;gap:2px}\n")
+    string.push(mut s, "  .api .sig{font-size:12.5px}\n")
+    string.push(mut s, "  .code-block pre{font-size:12.5px;padding:12px 14px}\n")
+    string.push(mut s, "  .install pre{font-size:13px}\n")
+    string.push(mut s, "  .details{grid-template-columns:1fr;gap:2px}\n")
+    string.push(mut s, "  .details dd{margin-bottom:10px}\n")
+    string.push(mut s, "  .versions th:nth-child(3),.versions td:nth-child(3){display:none}\n")
+    string.push(mut s, "}\n")
+    string.push(mut s, "@media (max-width:380px){header.top .nav .gh{display:none}}\n")
+    string.push(mut s,
+        "@media (prefers-reduced-motion:reduce){header.top .nav a::after,.block a{transition:none}}\n")
+    take s
+}
+
+pub const REGISTRY_CSS: String = css()
+
+fn csp() -> String {
+    let digest = std.sha256.hash(string.as_bytes(REGISTRY_CSS))
+    let mut s = string.from("default-src 'none'; style-src 'sha256-")
+    string.push(mut s, std.base64.encode_string(tlog.hash_bytes(digest)))
+    string.push(mut s,
+        "'; font-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+    take s
+}
+
+/// The Content-Security-Policy value. It pins the hash of REGISTRY_CSS.
+pub const CSP: String = csp()
+
+const RAM_MARK_SVG: String =
+    "<svg class=\"mark\" viewBox=\"0 0 512 512\" width=\"24\" height=\"24\" aria-hidden=\"true\"><rect width=\"512\" height=\"512\" rx=\"96\" fill=\"#CB271F\"/><path d=\"M96.91,16.08 Q95.84,15.44 94.76,16.07 L27.58,55.01 Q26.50,55.64 26.50,56.89 L26.50,122.73 Q26.50,123.98 27.54,124.67 L63.64,148.42 Q64.69,149.11 64.69,150.36 L64.69,204.13 Q64.69,205.38 65.76,206.02 L80.69,214.80 Q81.77,215.44 83.00,215.23 L86.57,214.64 Q87.80,214.43 87.84,213.18 L88.77,183.52 Q88.81,182.27 90.04,182.45 L94.60,183.10 Q95.84,183.27 96.88,183.97 L112.89,194.64 Q113.93,195.33 113.93,196.58 L113.93,231.27 Q113.93,232.52 114.97,233.21 L125.03,239.92 Q125.99,240.56 127.15,240.56 L129.86,240.56 Q131.01,240.56 131.96,239.90 L140.04,234.24 Q141.06,233.52 141.06,232.27 L141.06,200.61 Q141.06,199.36 142.15,198.74 L200.64,165.60 Q201.36,165.19 202.06,165.65 L203.69,166.73 Q204.38,167.19 204.38,168.03 L204.38,202.13 Q204.38,203.38 205.54,203.84 L208.25,204.92 Q209.40,205.38 210.51,204.81 L227.39,195.92 Q228.50,195.33 228.52,194.09 L229.48,135.28 Q229.50,134.03 228.44,133.38 L186.27,107.50 Q185.28,106.89 184.13,106.89 L181.42,106.89 Q180.26,106.89 179.26,107.47 L116.02,143.46 Q114.94,144.08 113.88,143.41 L63.38,111.36 Q62.67,110.92 62.21,110.22 L61.13,108.59 Q60.66,107.90 60.69,107.07 L61.64,71.96 Q61.67,70.72 62.73,70.06 L94.78,50.27 Q95.84,49.61 96.93,50.22 L119.87,63.07 Q120.96,63.68 120.96,64.93 L120.96,80.52 Q120.96,81.77 119.92,82.46 L106.71,91.28 Q105.89,91.82 105.20,91.13 L103.57,89.50 Q102.88,88.81 102.88,87.82 L102.88,76.90 Q102.88,75.74 101.95,75.05 L99.78,73.42 Q98.85,72.73 97.72,72.95 L94.99,73.50 Q93.83,73.73 92.84,74.36 L83.83,80.09 Q82.78,80.77 82.83,82.01 L83.72,101.63 Q83.78,102.88 84.84,103.54 L101.90,114.32 Q102.88,114.94 104.03,114.94 L106.74,114.94 Q107.90,114.94 108.89,114.34 L145.02,92.47 Q146.09,91.82 146.09,90.57 L146.09,46.84 Q146.09,45.59 145.02,44.95 L96.91,16.08 Z\" transform=\"translate(50 44) scale(1.609375)\" fill=\"#FBF6EC\"/></svg>"
+
+const MONTHS: String = "JanFebMarAprMayJunJulAugSepOctNovDec"
+
+pub fn open(code: u16, title: String, description: String, origin: String, canonical: String) ->
+    Doc {
+    let mut out = string.with_capacity(32768)
+    string.push(mut out,
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n<title>")
+    text(mut out, title)
+    if title != "Hirsel packages" {
+        string.push(mut out, " — Hirsel packages")
+    }
+    string.push(mut out, "</title>\n<meta name=\"description\" content=\"")
+    text(mut out, description)
+    string.push(mut out,
+        "\">\n<meta name=\"theme-color\" content=\"#FBF6EC\">\n<link rel=\"icon\" href=\"/assets/favicon.svg\" type=\"image/svg+xml\">\n<link rel=\"canonical\" href=\"")
+    text(mut out, origin)
+    text(mut out, canonical)
+    string.push(mut out,
+        "\">\n<link rel=\"preload\" href=\"/assets/fonts/inter-latin.woff2\" as=\"font\" type=\"font/woff2\" crossorigin>\n<link rel=\"preload\" href=\"/assets/fonts/archivo-black-latin.woff2\" as=\"font\" type=\"font/woff2\" crossorigin>\n<style>")
+    string.push(mut out, REGISTRY_CSS)
+    string.push(mut out,
+        "</style>\n</head>\n<body>\n<header class=\"top\">\n  <a class=\"brand\" href=\"https://hirsel.ai/\" aria-label=\"Hirsel home\">")
+    string.push(mut out, RAM_MARK_SVG)
+    string.push(mut out,
+        "<span class=\"wm wmfont\">hirsel</span></a>\n  <nav class=\"nav\" aria-label=\"Site\">\n    <a href=\"/\" aria-current=\"page\">Packages</a>\n    <a href=\"https://hirsel.ai/docs/\">Docs</a>\n    <a href=\"https://hirsel.ai/gallery/\">Gallery</a>\n    <a class=\"gh\" href=\"https://github.com/hirsel-lang/hirsel\">GitHub</a>\n  </nav>\n</header>\n<main class=\"reg\">\n")
+    Doc(out: take out, status: code)
+}
+
+/// Appends this program's own literal markup. Never pass data here.
+pub fn mark(mut d: Doc, literal: String) {
+    string.push(mut d.out, literal)
+}
+
+pub fn put(mut d: Doc, s: String) {
+    text(mut d.out, s)
+}
+
+pub fn put_query(mut d: Doc, q: String) {
+    href_query(mut d.out, q)
+}
+
+pub fn num(mut d: Doc, n: u64) {
+    string.push_u64(mut d.out, n)
+}
+
+fn civil(secs: u64) -> Option[std.time.Date] {
+    if secs > 253402300799 {
+        return None
+    }
+    let t = std.time.from_unix(int.narrow(secs), 0)?
+    Some(std.time.date_of(std.time.civil(t, 0)?))
+}
+
+fn push_day(mut out: String, d: std.time.Date) {
+    string.push_u64(mut out, int.widen(std.time.day(d)))
+    string.push(mut out, " ")
+    let m: u64 = int.widen(std.time.month(d))
+    string.push(mut out, string.slice(MONTHS, (m - 1) * 3, m * 3))
+    string.push(mut out, " ")
+    string.push_u64(mut out, int.widen(std.time.year(d)))
+}
+
+/// A UTC log time as a time element, 29 Nov 2026.
+pub fn date(mut d: Doc, secs: u64) {
+    let Some(when) = civil(secs) else {
+        return
+    }
+    string.push(mut d.out, "<time datetime=\"")
+    std.time.push_date(mut d.out, when)
+    string.push(mut d.out, "\">")
+    push_day(mut d.out, when)
+    string.push(mut d.out, "</time>")
+}
+
+/// A UTC log time as plain text, 29 Nov 2026.
+pub fn day(mut d: Doc, secs: u64) {
+    if let Some(when) = civil(secs) {
+        push_day(mut d.out, when)
+    }
+}
+
+pub fn close(take d: Doc, mode: String) -> Html {
+    let Doc(out: take out, status: code) = take d
+    let mut body = take out
+    string.push(mut body, "<footer class=\"reg-foot\">\n  <span>")
+    string.push(mut body, if mode == "witnessed" {
+        "Witnessed registry · quorum 2"
+    } else {
+        "Preview registry · one operator, unwitnessed"
+    })
+    string.push(mut body,
+        " · <a href=\"/log/checkpoint\">checkpoint</a></span>\n  <span><a href=\"https://hirsel.ai/\">hirsel.ai</a> · <a href=\"https://hirsel.ai/docs/spec/registry/\">Registry spec</a> · <a href=\"https://github.com/hirsel-lang/hirsel\">GitHub</a></span>\n</footer>\n</main>\n</body>\n</html>\n")
+    Html(status: code, body: take body)
+}

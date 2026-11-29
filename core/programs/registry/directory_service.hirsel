@@ -1,0 +1,79 @@
+// The one Directory dispatcher. MCP, the JSON listener, the HTML view and
+// discovery_cli all reach the single DB-owning loop through these calls.
+pub type Request: send = Tool(String, String) | Page(directory_web.Page, directory_web.Site)
+
+pub type Answer: send = Data(Result[String, mcp_hub.Error]) | View(directory_html.Html)
+
+pub type Call: send {
+    request: Request,
+    reply: Sender[Answer]
+}
+
+pub type Ctx: send {
+    requests: Sender[Call]
+}
+
+pub fn tool_answer(reader: store.Reader, snapshot: store.Snapshot, tables: directory.Tables,
+    name: String, arguments: String, frame: scoped fn(String) -> Result[Bytes, String] waits,
+    extract: mcp_hub.SourceExtractor) -> Result[String, mcp_hub.Error] waits {
+    let query = result.map_err(directory_query.request(name, arguments), mcp_hub.request_error)?
+    let Ok(Seen(seen)) = store.look(reader, snapshot, None, (store.copy_env(tables), store.copy_env(
+        query)), directory_query.answer) else {
+        return Error(Request("directory snapshot unavailable"))
+    }
+    let store.Seen(value: take value, ..) = take seen
+    let data = result.map_err(take value, mcp_hub.request_error)?
+    if let Source(q) = query {
+        return mcp_hub.source(q.root, q.path, frame, extract)
+    }
+    Ok(take data)
+}
+
+fn page_answer(reader: store.Reader, snapshot: store.Snapshot, tables: directory.Tables,
+    wanted: directory_web.Page, site: directory_web.Site) -> directory_html.Html waits {
+    let Ok(Seen(seen)) = store.look(reader, snapshot, None, (store.copy_env(tables), store.copy_env(
+        wanted), store.copy_env(site)), directory_web.answer) else {
+        return directory_web.unavailable()
+    }
+    let store.Seen(value: take value, ..) = take seen
+    take value
+}
+
+pub fn answer(reader: store.Reader, snapshot: store.Snapshot, tables: directory.Tables,
+    request: Request, frame: scoped fn(String) -> Result[Bytes, String] waits,
+    extract: mcp_hub.SourceExtractor) -> Answer waits {
+    match request {
+        Tool(name, arguments) => Data(tool_answer(reader, snapshot, tables, name, arguments, frame,
+            extract)),
+        Page(wanted, site) => View(page_answer(reader, snapshot, tables, wanted, site)),
+    }
+}
+
+pub fn call(ctx: Ctx, take request: Request, clock: Clock) -> Result[Answer, mcp_hub.Error] waits {
+    let (to, from): (Sender[Answer], Receiver[Answer]) = channel.new(1)
+    if let Error(_) = channel.try_send(ctx.requests, Call(request: take request, reply: take to)) {
+        return Error(Request("directory busy"))
+    }
+    match channel.receive_until(from, At(clock, std.clock.deadline_after_ms(host.mono_ns(clock),
+        30000))) {
+        Ok(a) => Ok(take a),
+        Error(_) => Error(Request("directory unavailable")),
+    }
+}
+
+pub fn tool(ctx: Ctx, name: String, args: String, clock: Clock) -> Result[String,
+    mcp_hub.Error] waits {
+    match call(ctx, Tool(string.from(name), string.from(args)), clock) {
+        Ok(Data(r)) => take r,
+        Ok(View(_)) => Error(Internal),
+        Error(e) => Error(take e),
+    }
+}
+
+pub fn render(ctx: Ctx, take wanted: directory_web.Page, site: directory_web.Site, clock: Clock) ->
+    directory_html.Html waits {
+    match call(ctx, Page(take wanted, clone(site)), clock) {
+        Ok(View(html)) => take html,
+        _ => directory_web.unavailable(),
+    }
+}

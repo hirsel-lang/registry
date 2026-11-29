@@ -1,6 +1,6 @@
 type DiscoveryListener: send {
     site: Listener,
-    requests: Sender[mcp_hub.Call],
+    requests: Sender[directory_service.Call],
     stop: Receiver[u64],
     clock: Clock,
     tasks: Tasks,
@@ -16,7 +16,7 @@ fn serve_discovery(take job: DiscoveryListener) -> Result[(), std.http.ServeErro
 }
 
 type DiscoveryReader: send {
-    calls: Receiver[mcp_hub.Call],
+    calls: Receiver[directory_service.Call],
     compiler: Compiler,
     reader: store.Reader,
     snapshot: store.Snapshot,
@@ -26,7 +26,8 @@ type DiscoveryReader: send {
 
 fn read_calls(take job: DiscoveryReader) waits {
     while let Ok(call) = channel.receive(job.calls) {
-        let value = mcp_hub.answer(job.reader, job.snapshot, job.tables, call.name, call.arguments,
+        let directory_service.Call(request: take request, reply: take reply) = take call
+        let value = directory_service.answer(job.reader, job.snapshot, job.tables, request,
             scoped fn(root: String) -> Result[Bytes, String] {
             if root != pending.library_root(fixture_content()) {
                 return Error("wrong frame key")
@@ -39,7 +40,7 @@ fn read_calls(take job: DiscoveryReader) waits {
             }
             discovery.compiler_source(job.compiler, content, path, limit)
         })
-        let _ = channel.try_send(call.reply, take value)
+        let _ = channel.try_send(reply, take value)
     }
 }
 
@@ -143,7 +144,7 @@ fn check_tools(n: Net, clock: Clock, address: Addr, roots: SampleRoots, out: Std
 fn serve_test_json(take job: DiscoveryListener) -> Result[(), std.http.ServeError] waits {
     let DiscoveryListener(site: take site, requests: take requests, stop: take stop, clock, tasks,
         ..) = take job
-    directory_http.serve(take site, requests, clock, tasks, Some(take stop))
+    directory_http.serve(take site, requests, clock, tasks, web_site(), Some(take stop))
 }
 
 fn check_json_queries(n: Net, clock: Clock, tasks: Tasks, address: Addr, roots: SampleRoots,
@@ -181,7 +182,8 @@ fn dispatch_law(compiler: Compiler, n: Net, c: Clock, random: Random, tasks: Tas
     tables: directory.Tables, roots: SampleRoots, frame: Bytes, out: Stdout) -> Result[(),
     String] waits {
     let (listener, address) = result.unwrap(host.listen(n, Addr(ip: V4(2130706433), port: 0), 8))
-    let (to, from): (Sender[mcp_hub.Call], Receiver[mcp_hub.Call]) = channel.new(8)
+    let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
+        channel.new(8)
     let worker = task.spawn(tasks, bytes 67108864, DiscoveryReader(calls: take from, compiler,
         reader: result.unwrap(store.reader(db, 0)), snapshot: store.snapshot(db),
         tables: store.copy_env(tables), frame: clone(frame)), read_calls)
@@ -208,4 +210,28 @@ fn dispatch_law(compiler: Compiler, n: Net, c: Clock, random: Random, tasks: Tas
         return Ok(())
     }
     Error("MCP server failed")
+}
+
+/// bug: a web route that captures a protocol path, or a protocol path that serves the web view.
+/// oracle: the disjoint path sets of DESIGN §1.1 and registry.md §4.
+@test
+fn web_route_partition() -> Result[(), String] {
+    let web: Inline[String, 4] =["/", "/search", "/p/hirsel.ai/archive@1",
+        "/assets/fonts/inter-latin.woff2"]
+    for path in web {
+        match static.parse_path(path) {
+            NotFound => {},
+            _ => return Error(cat2("the bucket plane serves ", path)),
+        }
+    }
+    let protocol: Inline[String, 4] =["/log/checkpoint",
+        "/c/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.zst", "/versions/x",
+        "/v1/submit"]
+    for path in protocol {
+        match directory_web.parse(string.as_bytes(path), b"") {
+            Error(page) if directory_html.status(page) == 404 => {},
+            _ => return Error(cat2("the web view serves ", path)),
+        }
+    }
+    Ok(())
 }

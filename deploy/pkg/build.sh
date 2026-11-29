@@ -27,4 +27,4 @@ build discovery discovery/main --dir /data/projection --grant Stderr \
     --grant 'Net=Listen 127.0.0.1/32 8112-8113;Connect 0.0.0.0/0 443-443 public;Connect ::/0 443-443 public;Resolve pkg.hirsel.ai;Tls pkg.hirsel.ai 443-443 System'
 install -m 755 "$driver" "$out/hirsel"
 strip "$out/hirsel"
-cp -r deploy/pkg/.dockerignore deploy/pkg/config deploy/pkg/Dockerfile deploy/pkg/fly.toml deploy/pkg/nginx.conf deploy/pkg/start.py "$out/"
+cp -r deploy/pkg/.dockerignore deploy/pkg/assets deploy/pkg/config deploy/pkg/Dockerfile deploy/pkg/fly.toml deploy/pkg/nginx.conf deploy/pkg/start.py "$out/"

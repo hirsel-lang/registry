@@ -4,6 +4,7 @@ type Settings: codec {
     origin: String,
     release_key: String,
     status_key: String,
+    legal_key: String,
     mode: String,
     witness_keys: List[String],
     allowed_origins: List[String],
@@ -31,6 +32,10 @@ fn trust(cfg: Settings) -> Result[directory_log.Trust, String] {
     }
     let Ok(status) = tlog.note.verifier_key(cfg.status_key) else {
         return Error("invalid status verifier")
+    }
+    match std.base64.decode(string.as_bytes(cfg.legal_key)) {
+        Some(key) if list.len(key) == 32 => {},
+        _ => return Error("invalid legal key"),
     }
     let mut witnesses: List[tlog.note.VerifierKey] = list.new()
     for pin in cfg.witness_keys {
@@ -129,22 +134,23 @@ pub fn compiler_source(c: Compiler, content: Bytes, path: String, limit: u64) ->
 
 type ListenerJob: send {
     site: Listener,
-    ctx: mcp_hub.Ctx,
+    ctx: directory_service.Ctx,
     clock: Clock,
     tasks: Tasks,
     random: Random,
-    origins: List[String]
+    origins: List[String],
+    web: directory_web.Site
 }
 
 fn serve_mcp(take job: ListenerJob) -> Result[(), std.http.ServeError] waits {
-    let ListenerJob(site: take site, ctx: take ctx, clock, tasks, random, origins: take origins) =
-        take job
+    let ListenerJob(site: take site, ctx: take ctx, clock, tasks, random, origins: take origins,
+        ..) = take job
     mcp_hub.serve(take site, ctx.requests, clock, tasks, random, origins, None)
 }
 
 fn serve_json(take job: ListenerJob) -> Result[(), std.http.ServeError] waits {
-    let ListenerJob(site: take site, ctx: take ctx, clock, tasks, ..) = take job
-    directory_http.serve(take site, ctx.requests, clock, tasks, None)
+    let ListenerJob(site: take site, ctx: take ctx, clock, tasks, web: take web, ..) = take job
+    directory_http.serve(take site, ctx.requests, clock, tasks, web, None)
 }
 
 pub fn main(c: Compiler, n: Net, clock: Clock, tasks: Tasks, random: Random, config: Dir,
@@ -162,9 +168,14 @@ pub fn main(c: Compiler, n: Net, clock: Clock, tasks: Tasks, random: Random, con
         return Error(invalid)
     }
     if cfg.mode == "preview" {
-        let _ = stderr.write(err,
-            "registry discovery: single-operator signed-log wipeable preview (quorum 0), unwitnessed\n")
+        let mut line = string.from("registry discovery: ")
+        string.push(mut line, directory_web.PREVIEW_LABEL)
+        string.push(mut line, "\n")
+        let _ = stderr.write(err, line)
     }
+    let site = directory_web.Site(origin: clone(cfg.origin), mode: clone(cfg.mode),
+        release_key: clone(cfg.release_key), status_key: clone(cfg.status_key), legal_key: clone(
+        cfg.legal_key), witness_keys: clone(cfg.witness_keys))
     let mut limits = std.http_client.limits(pending.MAX_COMPRESSED_FRAME)
     limits.redirects = Return
     limits.decode = false
@@ -189,12 +200,14 @@ pub fn main(c: Compiler, n: Net, clock: Clock, tasks: Tasks, random: Random, con
         32) else {
         return Error(down)
     }
-    let (to, from): (Sender[mcp_hub.Call], Receiver[mcp_hub.Call]) = channel.new(32)
+    let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
+        channel.new(32)
     let mcp_job = task.spawn(tasks, bytes 1073741824, ListenerJob(site: take mcp_site,
-        ctx: mcp_hub.Ctx(requests: channel.sender(to)), clock, tasks, random, origins: clone(
-        cfg.allowed_origins)), serve_mcp)
+        ctx: directory_service.Ctx(requests: channel.sender(to)), clock, tasks, random,
+        origins: clone(cfg.allowed_origins), web: clone(site)), serve_mcp)
     let json_job = task.spawn(tasks, bytes 1073741824, ListenerJob(site: take json_site,
-        ctx: mcp_hub.Ctx(requests: take to), clock, tasks, random, origins: list.new()), serve_json)
+        ctx: directory_service.Ctx(requests: take to), clock, tasks, random, origins: list.new(),
+        web: take site), serve_json)
     let mut history = directory_log.empty()
     let mut ready = false
     let mut next = 0u64
@@ -216,18 +229,22 @@ pub fn main(c: Compiler, n: Net, clock: Clock, tasks: Tasks, random: Random, con
         }
         match channel.receive_until(from, At(clock, next)) {
             Ok(msg) => {
+                let directory_service.Call(request: take request, reply: take reply) = take msg
                 let value = if ready {
-                    mcp_hub.answer(reader, store.snapshot(db), tables, msg.name, msg.arguments,
-                        scoped fn(root: String) -> Result[Bytes, String] waits {
+                    directory_service.answer(reader, store.snapshot(db), tables, request, scoped fn(
+                        root: String) -> Result[Bytes, String] waits {
                         frame(std.http_client.handle(pool), cfg.origin, root, clock)
                     }, scoped fn(content: Bytes, path: String, limit: u64) -> Result[String,
                         mcp_hub.Error] waits {
                         compiler_source(c, content, path, limit)
                     })
                 } else {
-                    Error(Request("directory replay unavailable"))
+                    match request {
+                        Tool(..) => Data(Error(Request("directory replay unavailable"))),
+                        Page(..) => View(directory_web.catching_up()),
+                    }
                 }
-                let _ = channel.try_send(msg.reply, take value)
+                let _ = channel.try_send(reply, take value)
             },
             Error(Closed) => break,
             Error(Empty) => {},

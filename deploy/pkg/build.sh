@@ -1,14 +1,18 @@
 #!/bin/sh
 # Build both services from the checkout containing this script.
 set -eu
-driver=$(realpath "$1")
+toolchain=$(realpath "$1")
 runtime=$(realpath "$2")
 mkdir -p "$3"
 out=$(realpath "$3")
 repo=$(CDPATH='' cd -- "$(dirname "$0")/../.." && pwd)
+driver="$toolchain/hirsel"
 cd "$repo"
 PATH="$repo/tools/buck2/toolchains/llvm-files/bin:$PATH"
 export PATH
+mkdir "$out/toolchain"
+cp -R "$toolchain"/. "$out/toolchain/"
+chmod -R a+rX "$out/toolchain"
 build() {
     name=$1
     entry=$2
@@ -25,6 +29,4 @@ build writer main/static_main \
     --grant 'Secret:status_signer=file:/run/registry-keys/status sign(ed25519)'
 build discovery discovery/main --dir /data/projection --grant Stderr \
     --grant 'Net=Listen 127.0.0.1/32 8112-8113;Connect 0.0.0.0/0 443-443 public;Connect ::/0 443-443 public;Resolve pkg.hirsel.ai;Tls pkg.hirsel.ai 443-443 System'
-install -m 755 "$driver" "$out/hirsel"
-strip "$out/hirsel"
 cp -r deploy/pkg/.dockerignore deploy/pkg/assets deploy/pkg/config deploy/pkg/Dockerfile deploy/pkg/fly.toml deploy/pkg/nginx.conf deploy/pkg/start.py "$out/"

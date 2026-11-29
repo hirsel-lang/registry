@@ -2,10 +2,10 @@
 
 Fly terminates TLS. A single Machine runs the registry writer, the discovery service and nginx. The private Tigris bucket holds both logs and package objects. The volume at `/data` holds the rebuildable discovery projection. The public config pins the operator keys and selects zero witnesses. The enrollment document authorizes the publisher for `pkg.hirsel.ai`.
 
-From the repository root, prepare Buck2 and build `//:hirsel-core-driver-bin-hirsel` and `//:core-driver-runtime-pic` with `--show-output`. Pass the resulting driver and archive paths to the build script. Use an empty image directory outside the checkout.
+From the repository root, prepare Buck2 and build `//:hirsel-toolchain-host` and `//:core-driver-runtime-pic` with `--show-output`. Pass the resulting toolchain directory and runtime archive paths to the build script. Use an empty image directory outside the checkout. The host bundle uses the release installation layout and supplies both services' compiler worker at `/opt/hirsel/hirsel`, beside the registration and all bundled packages.
 
 ```sh
-deploy/pkg/build.sh "$driver" "$runtime" "$image_dir"
+deploy/pkg/build.sh "$toolchain" "$runtime" "$image_dir"
 (cd "$image_dir" && fly deploy --local-only --ha=false)
 ```
 

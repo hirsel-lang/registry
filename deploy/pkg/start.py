@@ -10,7 +10,7 @@ import time
 
 WRITER = 11001
 DISCOVERY = 11002
-WORKER = "--hirsel-compiler-worker=/opt/registry/hirsel"
+WORKER = "--hirsel-compiler-worker=/opt/hirsel/hirsel"
 BASE_ENV = {"PATH": os.defpath, "LANG": "C.UTF-8"}
 
 

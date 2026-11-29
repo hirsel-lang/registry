@@ -660,9 +660,22 @@ fn check_states(w: WebDb) -> Result[(), String] waits {
         "the bare name must render the highest major with its canonical link")?
     let pinned = web_get(w, "/p/acme.dev/codec@1/1.9.0", "")
     require(pinned.status == 200 && contains(pinned.body,
-        "hirsel add acme.dev/codec@1.9.0</code>") && contains(pinned.body,
         "The latest is <a href=\"/p/acme.dev/codec@1\">1.10.0</a>"),
-        "a version page must pin its version and point at the latest")?
+        "a version page must point at the latest")?
+    // The major add stays the default; the exact add is labelled with the age wait it skips.
+    require(contains(pinned.body,
+        "<pre><code>hirsel add acme.dev/codec@1</code></pre>\n        </div>\n        <p class=\"hint\"><code>hirsel add acme.dev/codec@1 --plan</code> shows the version it resolves to. To take this exact version:</p>\n        <div class=\"code-block install\">\n          <div class=\"code-bar\"><span class=\"code-lang\">Exact version · skips the default 72-hour age wait</span>") &&
+        contains(pinned.body, "<pre><code>hirsel add acme.dev/codec@1.9.0</code></pre>"),
+        "a version page must offer the major add first, then the exact add labelled as skipping the age wait")?
+    require(!contains(latest.body, "--plan") && !contains(latest.body, "age wait"),
+        "the identity page must offer only the major add")?
+    let witnessed_pin = page_get(w.db, w.tables, site_in("witnessed"), "/p/acme.dev/codec@1/1.9.0",
+        "")
+    require(contains(witnessed_pin.body,
+        "<pre><code>hirsel add acme.dev/codec@1</code></pre>\n    </div>\n    <p class=\"hint\">") &&
+        contains(witnessed_pin.body, "skips the default 72-hour age wait</span>") && contains(
+        witnessed_pin.body, "<pre><code>hirsel add acme.dev/codec@1.9.0</code></pre>"),
+        "a witnessed version page must label the exact add too")?
     let gone = web_get(w, "/p/acme.dev/gone@1", "")
     require(gone.status == 410, "a takedown must answer 410")?
     require(!contains(gone.body, "hirsel add") && !contains(gone.body, "class=\"api\"") &&

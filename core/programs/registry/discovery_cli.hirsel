@@ -5,9 +5,8 @@ pub fn query(name: String, arguments: String, projection: Dir, config: Dir, c: C
     let wanted = directory_query.request(name, arguments)?
     let profile = policy.read(config, c, values)?
     policy.fund_source(profile)?
-    let options = directory.opening()
     let space = directory.generation(projection, false) ?=> |_| "cannot open discovery generation"
-    let Ok(captured) = store.open_read_only(space, clock, options) else {
+    let Ok(captured) = directory.open_serving(space, clock) else {
         return Error("cannot open discovery Directory")
     }
     let Ok(tables) = store.bind_read_only(captured, directory.schema) else {
@@ -17,9 +16,6 @@ pub fn query(name: String, arguments: String, projection: Dir, config: Dir, c: C
         return Error("cannot read discovery Directory")
     }
     let snapshot = store.read_only_snapshot(captured)
-    if let Ok(Some(true)) = store.cell_get(reader, snapshot, tables.ready) {} else {
-        return Error("incomplete discovery replay")
-    }
     let cfg = discovery.settings(config)?
     let pins = discovery.trust(profile, cfg)?
     let mut limits = std.http_client.limits(policy.upload_frame_bytes(profile))

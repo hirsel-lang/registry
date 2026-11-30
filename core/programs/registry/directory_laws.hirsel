@@ -447,8 +447,8 @@ fn directory_search_latency(worker: Compiler, parent: Dir, clock: Clock, random:
         let _ = result.unwrap(tlog.append(mut history.logs.release, make_release_entry(id, version,
             root, 1, digest, 1730000000 + i, SUB_A, intent_digest)))
     }
-    let result_replay = directory.replay(mut db, tables, history, "https://pkg.example", scoped fn(
-        hash: String, cap: u64) -> Result[Bytes, String] {
+    let result_replay = directory.replay(mut db, tables, mut history, "https://pkg.example",
+        scoped fn(hash: String, cap: u64) -> Result[Bytes, String] {
         let Some(data) = map.get(sidecars, hash) else {
             return Error("missing fixture evidence")
         }
@@ -458,6 +458,8 @@ fn directory_search_latency(worker: Compiler, parent: Dir, clock: Clock, random:
             return Error("unknown latency fixture frame")
         }
         directory_project.load(worker, policy.defaults(), root, clone(frame))
+    }, scoped fn(mut _latest: directory_log.History) -> Result[(), String] {
+        Ok(())
     }, directory.uninterrupted)
     if let Error(_) = result_replay {
         return Error("latency fixture replay failed")
@@ -631,5 +633,188 @@ fn source_checks_frame_before_extraction() -> Result[(), String] waits {
         Internal => {},
         _ => return Error("internal worker error did not return the internal refusal"),
     }
+    Ok(())
+}
+
+type CatchupFixture {
+    log: tlog.Log,
+    objects: Map[String, Bytes],
+    roots: List[String],
+    trust: directory_log.Trust
+}
+
+fn catchup_fixture(worker: Compiler) -> Result[CatchupFixture, String] waits {
+    let mut log = tlog.empty()
+    let mut objects: Map[String, Bytes] = map.new()
+    let mut roots: List[String] = list.new()
+    for i in 0u64 .. 29 {
+        let id = cat3("acme.dev/catchup", pending.decimal(i), "@1")
+        let release = discovery_publish(worker, latency_archive(id, 0, "catchup fixture", 5, true),
+            None, i == 0, false)?
+        if let Some(entry) = release.scope_bind_entry {
+            let _ = tlog.append(mut log, clone(entry)) ?=> |_| "cannot append scope"
+        }
+        let _ = tlog.append(mut log, clone(release.release_entry)) ?=> |_| "cannot append release"
+        list.push(mut roots, clone(release.root))
+        for item in release.evidence {
+            map.insert(mut objects, cat2("e/", item.digest), clone(item.data))
+        }
+        for frame in release.frames {
+            map.insert(mut objects, cat3("c/", frame.root, ".zst"), clone(frame.compressed))
+        }
+    }
+    let mut trust = discovery_trust()
+    trust.witnesses = list.new()
+    Ok(CatchupFixture(log: take log, objects: take objects, roots: take roots, trust: take trust))
+}
+
+fn replay_catchup(worker: Compiler, mut db: store.Db, tables: directory.Tables,
+    mut history: directory_log.History, fixture: CatchupFixture, limit: u64, mut observed_size: u64,
+    random: Random, control: directory.ReplayControl) -> Result[(), String] waits {
+    let release = make_log_config(Release)
+    let state = make_log_config(Status)
+    let empty = tlog.note.sign(state.origin, 0, tlog.empty_root(), state.log_key, state.signing_key,
+        random) ?=> |_| "cannot sign status genesis"
+    discovery.refresh(policy.defaults(), worker, mut db, tables, mut history, fixture.trust,
+        1730000000, scoped fn(key: String, _cap: u64) -> Result[Bytes, String] {
+        if key == checkpoint.checkpoint_key(Status) {
+            return Ok(clone(string.as_bytes(tlog.note.envelope(empty))))
+        }
+        if key == checkpoint.checkpoint_key(Release) {
+            observed_size = order.min(observed_size + 1, limit)
+            let root = option.unwrap(tlog.root_at(fixture.log, observed_size))
+            let head = tlog.note.sign(release.origin, observed_size, root, release.log_key,
+                release.signing_key, random) ?=> |_| "cannot sign observed_size release head"
+            return Ok(clone(string.as_bytes(tlog.note.envelope(head))))
+        }
+        if let Some(tile) = tlog.tiles.entry_bundle(fixture.log, observed_size, 0) {
+            if key == checkpoint.tile_key(Release, tile.path) {
+                return Ok(clone(tile.body))
+            }
+        }
+        let Some(data) = map.get(fixture.objects, key) else {
+            return Error(cat2("missing catch-up object ", key))
+        }
+        Ok(clone(data))
+    }, control)
+}
+
+fn complete_catalog(reader: store.Reader, snapshot: store.Snapshot, tables: directory.Tables,
+    fixture: CatchupFixture, expected: u64) -> Result[(), String] waits {
+    let head = directory_service.release_head(reader, snapshot,
+        tables) ?=> |_| "cannot read serving head"
+    require(head.size == expected + 1 && head.hash == pending.hash_to_hex(option.unwrap(
+        tlog.root_at(fixture.log, expected + 1))), "served the wrong signed release head")?
+    let received = directory_service.answer(policy.defaults(), reader, snapshot, tables, JsonTool(
+        "search", "{\"query\":\"fixture\",\"limit\":100}"), scoped fn(_root: String) -> Result[
+        Bytes, String] {
+        Error("unexpected frame")
+    }, fixture_extract)
+    let guarded = directory_service.fenced(reader, snapshot, tables, take received, scoped fn() ->
+        Result[directory_graph.Head, String] {
+        Ok(directory_graph.empty_head())
+    }, scoped fn() {})
+    let Data(Ok(data)) = take guarded else {
+        return Error("a completed catalog became unavailable")
+    }
+    let roots = hit_roots(data)
+    require(list.len(roots) == expected, "served a partial catalog")?
+    for i in 0u64 .. expected {
+        require(list.contains(roots, fixture.roots[i]), "served a mixed catalog")?
+    }
+    Ok(())
+}
+
+fn assert_serving(db: store.Db, tables: directory.Tables, destination: Dir, clock: Clock,
+    fixture: CatchupFixture, expected: u64) -> Result[(), String] waits {
+    let Some(serving) = directory.serving(db) else {
+        return Error("restart lost the last complete generation")
+    }
+    let reader = store.reader(db, 0) ?=> |_| "cannot open serving reader"
+    complete_catalog(reader, serving, tables, fixture, expected)?
+    let captured = directory.open_serving(destination, clock) ?=> |_| "cannot open serving pin"
+    let read_tables = store.bind_read_only(captured, directory.schema) ?=> |_| "bind serving schema"
+    let read_only = store.read_only_reader(captured, 0) ?=> |_| "cannot open read-only reader"
+    complete_catalog(read_only, store.read_only_snapshot(captured), read_tables, fixture, expected)
+}
+
+fn catchup_boundary(take attempt: Result[(), String]) -> Result[(), String] {
+    match take attempt {
+        Error(reason) if reason == "restart at projection boundary" => Ok(()),
+        Error(reason) => Error(take reason),
+        Ok(()) => Error("projection skipped the requested boundary"),
+    }
+}
+
+@test
+fn directory_projection_catchup(worker: Compiler, parent: Dir, clock: Clock, random: Random,
+    tasks: Tasks) -> Result[(), String] waits {
+    let fixture = catchup_fixture(worker)?
+    let mut name = string.from("registry-catchup-")
+    string.reserve(mut name, 32)
+    let destination = host.mkdtemp(parent, mut name) ?=> |_| "create catch-up Store"
+    let mut db = store.open(tasks, destination, clock, random,
+        directory.opening()) ?=> |_| "open catch-up Store"
+    let mut tables = store.bind_declaration(mut db, Migrate,
+        directory.schema) ?=> |_| "bind catch-up schema"
+    let mut history = directory_log.empty()
+    let mut observed_size = 0u64
+    replay_catchup(worker, mut db, tables, mut history, fixture, 2, mut observed_size, random,
+        directory.uninterrupted)?
+    assert_serving(db, tables, destination, clock, fixture, 1)?
+    // Leave retired rows behind before the next fold opens.
+    let _ = store.rebuild(mut db, "text") ?=> |_| "schedule first text rebuild"
+    replay_catchup(worker, mut db, tables, mut history, fixture, 2, mut observed_size, random,
+        directory.uninterrupted)?
+    let _ = store.rebuild(mut db, "text") ?=> |_| "schedule next text rebuild"
+    let mut folds = 0u64
+    let stops: Inline[directory.ReplayPhase, 4] =[Fold, Fold, Ready, Swap]
+    for stop in stops {
+        catchup_boundary(replay_catchup(worker, mut db, tables, mut history, fixture, 30,
+            mut observed_size, random, scoped fn(phase: directory.ReplayPhase) -> Result[(),
+            String] {
+            if phase == Fold {
+                folds += 1
+            }
+            if phase == stop {
+                return Error("restart at projection boundary")
+            }
+            Ok(())
+        }))?
+        let _ = store.close(take db)
+        db = store.open(tasks, destination, clock, random,
+            directory.opening()) ?=> |_| "reopen at projection boundary"
+        tables = store.bind_declaration(mut db, Migrate,
+            directory.schema) ?=> |_| "bind recovered schema"
+        directory.recover_serving(mut db, tables) ?=> |_| "recover serving generation"
+        assert_serving(db, tables, destination, clock, fixture, if stop == Swap {
+            29u64
+        } else {
+            1u64
+        })?
+    }
+    require(observed_size == 30 && folds <= 16, "cold catch-up folded intermediate release heads")?
+    let maintenance: Inline[directory.ReplayPhase, 2] =[Drop, Merge]
+    for stop in maintenance {
+        let cleaned = directory.maintain(mut db, scoped fn(phase: directory.ReplayPhase) -> Result[
+            (), String] {
+            if phase == stop {
+                return Error("restart at projection boundary")
+            }
+            Ok(())
+        })
+        match take cleaned {
+            Error(Input(reason)) if reason == "restart at projection boundary" => {},
+            _ => return Error("maintenance skipped a requested boundary"),
+        }
+        let _ = store.close(take db)
+        db = store.open(tasks, destination, clock, random,
+            directory.opening()) ?=> |_| "reopen after maintenance"
+        tables = store.bind_declaration(mut db, Migrate,
+            directory.schema) ?=> |_| "bind schema after maintenance"
+        assert_serving(db, tables, destination, clock, fixture, 29)?
+    }
+    let _ = store.close(take db)
+    std.dir.remove_all(parent, name) ?=> |_| "remove catch-up Store"
     Ok(())
 }

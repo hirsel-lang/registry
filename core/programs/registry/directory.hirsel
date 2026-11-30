@@ -109,6 +109,7 @@ pub fn schema(mut decl: store.Declare) -> Result[Tables, store.Error] {
 
 // Replay can yield at durable boundaries when a response discovers a newer status head.
 pub type ReplayPhase: key = Metadata | Edges | Winner | Inventory | Rows | Removal | Fold | Ready
+    | Swap | Merge | Drop
 
 pub type ReplayControl = scoped fn(ReplayPhase) -> Result[(), String]
 
@@ -194,14 +195,10 @@ fn commit_metadata(mut db: store.Db, tables: Tables, log: tlog.Log, kind: checkp
     }
 }
 
-// The caller supplies the verified Phase 1 log pair. Each transaction advances
-// its log position alongside the rows. Serve a snapshot only after both finish.
-pub fn replay(mut db: store.Db, tables: Tables, history: directory_log.History, origin: String,
-    evidence: scoped fn(String, u64) -> Result[Bytes, String] waits,
-    loader: directory_project.Loader, control: ReplayControl) -> Result[(), Error] waits {
-    let Ok(reader) = store.reader(db, 0) else {
-        return Error(Incomplete)
-    }
+// Stage both verified logs before reconciling derived rows and folding.
+fn ingest(mut db: store.Db, tables: Tables, reader: store.Reader, history: directory_log.History,
+    origin: String, evidence: scoped fn(String, u64) -> Result[Bytes, String] waits,
+    control: ReplayControl) -> Result[(), Error] waits {
     let kinds: Inline[checkpoint.LogKind, 2] =[Release, Status]
     for kind in kinds {
         let log = commit.selected(history.logs, kind)
@@ -263,37 +260,114 @@ pub fn replay(mut db: store.Db, tables: Tables, history: directory_log.History, 
             control(Metadata) ?=> |e| Input(take e)
         }
     }
-    directory_graph_index.reconcile(mut db, tables, reader, control)?
-    directory_project.reconcile(mut db, tables, reader, loader, control) ?=> |e| Input(take e)
-    for projection in["text", "code_text", "symbol_text", "symbol_grams"] {
-        loop {
-            match store.project_step(mut db, projection, store.Limits(rows: 128,
-                byte_limit: 1048576)) {
-                Ok(Idle) => break,
-                Ok(_) => {
-                    control(Fold) ?=> |e| Input(take e)
-                },
-                Error(Store(e)) => return Error(Database(take e)),
-                Error(Apply(e)) => return Error(Database(take e)),
-                Error(Stopped(_)) => return Error(Input(
-                    "directory projection exceeded its step budget")),
-            }
+    Ok(())
+}
+
+const SERVING: String = "registry-complete"
+
+fn projection_limits() -> store.Limits {
+    store.Limits(rows: 128, byte_limit: 1048576)
+}
+
+fn project_error(take error: store.ProjectError[store.Error]) -> Error {
+    match take error {
+        Store(e) => Database(take e),
+        Apply(e) => Database(take e),
+        Stopped(_) => Input("directory projection exceeded its step budget"),
+    }
+}
+
+pub fn replay(mut db: store.Db, tables: Tables, mut history: directory_log.History, origin: String,
+    evidence: scoped fn(String, u64) -> Result[Bytes, String] waits,
+    loader: directory_project.Loader, advance: scoped fn(mut directory_log.History) -> Result[(),
+    String] waits, control: ReplayControl) -> Result[(), Error] waits {
+    let reader = store.reader(db, 0) ?=> Database
+    loop {
+        let head = tlog.size(history.logs.release)
+        ingest(mut db, tables, reader, history, origin, evidence, control)?
+        advance(mut history) ?=> |e| Input(take e)
+        if tlog.size(history.logs.release) == head {
+            break
         }
     }
-    match store.cell_get(reader, store.snapshot(db), tables.ready) {
-        Ok(Some(true)) => return Ok(()),
-        Error(e) => return Error(Database(take e)),
-        _ => {},
+    directory_graph_index.reconcile(mut db, tables, reader, control)?
+    directory_project.reconcile(mut db, tables, reader, loader, control) ?=> |e| Input(take e)
+    for projection in store.projector_names(db) {
+        loop {
+            let step = store.project_fold_step(mut db, projection,
+                projection_limits()) ?=> project_error
+            if let Idle = step {
+                break
+            }
+            control(Fold) ?=> |e| Input(take e)
+        }
     }
-    control(Ready) ?=> |e| Input(take e)
-    match store.run(mut db, Some(50000000), store.copy_env(tables), fn(mut tx, t) -> Result[(),
-        store.Error] {
-        store.cell_set(mut tx, t.ready, true)
-    }) {
-        Ok(Committed(_)) => Ok(()),
-        Error(e) => Error(Database(take e)),
-        _ => Error(Incomplete),
+    if (store.cell_get(reader, store.snapshot(db), tables.ready) ?=> Database) != Some(true) {
+        control(Ready) ?=> |e| Input(take e)
+        match store.run(mut db, Some(50000000), store.copy_env(tables), fn(mut tx, t) -> Result[(),
+            store.Error] {
+            store.cell_set(mut tx, t.ready, true)
+        }) {
+            Ok(Committed(_)) => {},
+            Error(e) => return Error(Database(take e)),
+            _ => return Error(Incomplete),
+        }
     }
+    if publish(mut db) ?=> Database {
+        control(Swap) ?=> |e| Input(take e)
+    }
+    Ok(())
+}
+
+fn publish(mut db: store.Db) -> Result[bool, store.Error] waits {
+    let next = store.snapshot(db)
+    if let Some(old) = store.pinned(db, SERVING) {
+        if store.version(old) == store.version(next) {
+            return Ok(false)
+        }
+    }
+    let _ = store.set_pin(mut db, SERVING, next)?
+    Ok(true)
+}
+
+pub fn serving(db: store.Db) -> Option[store.Snapshot] {
+    store.pinned(db, SERVING)
+}
+
+pub fn open_serving(dir: Dir, clock: Clock) -> Result[store.ReadOnly, store.Error] waits {
+    store.open_read_only_pin(dir, clock, opening(), SERVING)
+}
+
+// A complete Store that was closed before publication can be exposed immediately.
+pub fn recover_serving(mut db: store.Db, tables: Tables) -> Result[(), store.Error] waits {
+    if let None = serving(db) {
+        let reader = store.reader(db, 0)?
+        if store.cell_get(reader, store.snapshot(db), tables.ready)? == Some(true) {
+            let _ = publish(mut db)?
+        }
+    }
+    Ok(())
+}
+
+// One bounded maintenance step per projector. The caller schedules these
+// steps between signed checkpoint polls, after publishing the serving pin.
+pub fn maintain(mut db: store.Db, control: ReplayControl) -> Result[bool, Error] waits {
+    let mut worked = false
+    for projection in store.projector_names(db) {
+        let step = store.project_step(mut db, projection, projection_limits()) ?=> project_error
+        if let Idle = step {
+            continue
+        }
+        worked = true
+        let phase = match step {
+            Dropped(_) => Drop,
+            Merging => Merge,
+            Merged(_) => Merge,
+            _ => Fold,
+        }
+        control(phase) ?=> |e| Input(take e)
+    }
+    Ok(worked)
 }
 
 // Schema and analyzer revisions select the disposable Directory beneath the grant.

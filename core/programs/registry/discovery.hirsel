@@ -164,17 +164,21 @@ pub fn refresh(profile: policy.Bound, c: Compiler, mut db: store.Db, tables: dir
     mut history: directory_log.History, pins: directory_log.Trust, now: u64, get: scoped fn(String,
     u64) -> Result[Bytes, String] waits, control: directory.ReplayControl) -> Result[(),
     String] waits {
-    directory_log.advance(mut history, pins, Status, now, get)?
-    directory_log.advance(mut history, pins, Release, now, get)?
-    project(profile, c, mut db, tables, history, pins.origin, get, control)
+    let time = scoped fn() -> u64 {
+        now
+    }
+    directory_log.advance(mut history, pins, Status, time, get)?
+    directory_log.advance(mut history, pins, Release, time, get)?
+    project(profile, c, mut db, tables, mut history, pins, time, get, control)
 }
 
 fn project(profile: policy.Bound, c: Compiler, mut db: store.Db, tables: directory.Tables,
-    history: directory_log.History, host_name: String, get: scoped fn(String, u64) -> Result[Bytes,
-    String] waits, control: directory.ReplayControl) -> Result[(), String] waits {
+    mut history: directory_log.History, pins: directory_log.Trust, now: scoped fn() -> u64,
+    get: scoped fn(String, u64) -> Result[Bytes, String] waits, control: directory.ReplayControl) ->
+    Result[(), String] waits {
     let mut origin = string.from("https://")
-    string.push(mut origin, host_name)
-    match directory.replay(mut db, tables, history, origin, scoped fn(digest: String, limit: u64) ->
+    string.push(mut origin, pins.origin)
+    directory.replay(mut db, tables, mut history, origin, scoped fn(digest: String, limit: u64) ->
         Result[Bytes, String] waits {
         let mut key = string.from("e/")
         string.push(mut key, digest)
@@ -185,14 +189,20 @@ fn project(profile: policy.Bound, c: Compiler, mut db: store.Db, tables: directo
         string.push(mut key, ".zst")
         let data = get(key, policy.upload_frame_bytes(profile))?
         directory_project.load(c, profile, root, take data)
-    }, control) {
-        Ok(()) => Ok(()),
-        Error(Input(e)) => Error(take e),
-        Error(Database(MigrationFault)) => Error("directory schema or index invariant failed"),
-        Error(Database(Limit(_))) => Error("directory Store limit exceeded"),
-        Error(Database(Full(_))) => Error("directory Store capacity exhausted"),
-        Error(Database(_)) => Error("directory Store operation failed"),
-        Error(Incomplete) => Error("directory replay incomplete"),
+    }, scoped fn(mut latest: directory_log.History) -> Result[(), String] waits {
+        directory_log.advance(mut latest, pins, Release, now, get)
+    }, control) ?=> replay_error
+    Ok(())
+}
+
+fn replay_error(take error: directory.Error) -> String {
+    match take error {
+        Input(e) => take e,
+        Database(MigrationFault) => "directory schema or index invariant failed",
+        Database(Limit(_)) => "directory Store limit exceeded",
+        Database(Full(_)) => "directory Store capacity exhausted",
+        Database(_) => "directory Store operation failed",
+        Incomplete => "directory replay incomplete",
     }
 }
 
@@ -260,6 +270,50 @@ type RefreshJob: send {
     err: Stderr
 }
 
+fn announce(job: RefreshJob, db: store.Db, tables: directory.Tables, mut sent: Option[u64]) ->
+    Result[(), String] waits {
+    let Some(snapshot) = directory.serving(db) else {
+        return Ok(())
+    }
+    let version = store.version(snapshot)
+    if sent == Some(version) {
+        return Ok(())
+    }
+    let reader = store.reader(db, 0) ?=> |_| "cannot open projection reader"
+    let head = directory_service.release_head(reader, snapshot,
+        tables) ?=> |_| "cannot read projection release head"
+    channel.send(job.events, Projection(directory_service.Ready(reader: take reader,
+        snapshot: take snapshot, tables: store.copy_env(tables),
+        head: take head))) ?=> |_| "dispatcher closed"
+    sent = Some(version)
+    Ok(())
+}
+
+fn wait_for_refresh(job: RefreshJob, mut db: store.Db, maintain: bool) -> bool waits {
+    let due = std.clock.deadline_after_ms(host.mono_ns(job.clock), 5000)
+    if maintain {
+        while host.mono_ns(job.clock) < due {
+            match channel.try_receive(job.urgent) {
+                Ok(()) => return true,
+                Error(Closed) => return false,
+                Error(Empty) => {},
+            }
+            match directory.maintain(mut db, directory.uninterrupted) {
+                Ok(true) => {},
+                Ok(false) => break,
+                Error(e) => {
+                    let _ = stderr.write(job.err, replay_error(take e))
+                    break
+                },
+            }
+        }
+    }
+    match channel.receive_until(job.urgent, At(job.clock, due)) {
+        Error(Closed) => false,
+        _ => true,
+    }
+}
+
 fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
     let space = directory.generation(job.projection,
         true) ?=> |_| "cannot open projection generation"
@@ -267,65 +321,53 @@ fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
         directory.opening()) ?=> |_| "cannot open projection database"
     let tables = store.bind_declaration(mut db, Migrate,
         directory.schema) ?=> |_| "cannot bind projection schema"
+    directory.recover_serving(mut db, tables) ?=> |_| "cannot recover projection generation"
+    let mut sent: Option[u64] = None
+    announce(job, db, tables, mut sent)?
     let mut history = directory_log.empty()
-    let mut ready = false
+    let mut pending_work = true
     let get = scoped fn(key: String, limit: u64) -> Result[Bytes, String] waits {
         fetch(job.client, job.origin, key, limit, job.clock)
     }
+    let now = scoped fn() -> u64 {
+        host.wall_ms(job.clock) / 1000
+    }
     loop {
-        let now = host.wall_ms(job.clock) / 1000
         let old = (tlog.size(history.logs.release), tlog.size(history.logs.status))
         let synced = directory_log.advance(mut history, job.pins, Status, now, get)
         let advanced = match take synced {
             Ok(()) => directory_log.advance(mut history, job.pins, Release, now, get),
             Error(e) => Error(take e),
         }
-        let advanced_pair = old != (tlog.size(history.logs.release), tlog.size(history.logs.status))
+        pending_work = pending_work || old != (tlog.size(history.logs.release), tlog.size(
+            history.logs.status))
         let mut superseded = false
-        let work = match take advanced {
+        match take advanced {
             Ok(()) => {
-                if !ready || advanced_pair {
-                    if ready {
-                        channel.send(job.events, Projection(None)) ?=> |_| "dispatcher closed"
-                        ready = false
-                    }
-                    project(job.profile, job.compiler, mut db, tables, history, job.pins.origin,
-                        get, scoped fn(_phase: directory.ReplayPhase) -> Result[(), String] {
+                if pending_work {
+                    match project(job.profile, job.compiler, mut db, tables, mut history, job.pins,
+                        now, get, scoped fn(_phase: directory.ReplayPhase) -> Result[(), String] {
                         if let Ok(()) = channel.try_receive(job.urgent) {
                             superseded = true
                             return Error("refresh requested a new status checkpoint")
                         }
                         Ok(())
-                    })
-                } else {
-                    Ok(())
-                }
-            },
-            Error(e) => Error(take e),
-        }
-        if superseded {
-            continue
-        }
-        match take work {
-            Ok(()) => {
-                if !ready {
-                    let reader = store.reader(db, 0) ?=> |_| "cannot open projection reader"
-                    channel.send(job.events, Projection(Some(directory_service.Ready(
-                        reader: take reader, snapshot: store.snapshot(db), tables: store.copy_env(
-                        tables))))) ?=> |_| "dispatcher closed"
-                    ready = true
+                    }) {
+                        Ok(()) => {
+                            pending_work = false
+                        },
+                        Error(e) => if !superseded {
+                            let _ = stderr.write(job.err, e)
+                        },
+                    }
+                    announce(job, db, tables, mut sent)?
                 }
             },
             Error(e) => {
-                if ready {
-                    channel.send(job.events, Projection(None)) ?=> |_| "dispatcher closed"
-                }
-                ready = false
                 let _ = stderr.write(job.err, e)
             },
         }
-        if let Error(Closed) = channel.receive_until(job.urgent, At(job.clock,
-            std.clock.deadline_after_ms(host.mono_ns(job.clock), 5000))) {
+        if !superseded && !wait_for_refresh(job, mut db, !pending_work) {
             break
         }
     }
@@ -336,7 +378,6 @@ fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
 fn run_refresh(take job: RefreshJob) waits {
     if let Error(e) = refresh_loop(job) {
         let _ = stderr.write(job.err, e)
-        let _ = channel.send(job.events, Projection(None))
     }
 }
 
@@ -397,7 +438,7 @@ pub fn main(argv: Args, c: Compiler, n: Net, clock: Clock, tasks: Tasks, random:
         match take msg {
             ClosedListener => break,
             Projection(viewpoint) => {
-                active = take viewpoint
+                active = Some(take viewpoint)
             },
             Call(request: take request, reply: take reply) => {
                 let value = if let Some(v) = view active {
@@ -408,18 +449,20 @@ pub fn main(argv: Args, c: Compiler, n: Net, clock: Clock, tasks: Tasks, random:
                         mcp_hub.Error] waits {
                         compiler_source(c, content, path, limit)
                     })
-                    directory_service.fenced(v.reader, v.snapshot, v.tables, take prepared,
-                        scoped fn() -> Result[directory_graph.Head, String] waits {
+                    let answer = directory_service.fenced(v.reader, v.snapshot, v.tables,
+                        take prepared, scoped fn() -> Result[directory_graph.Head, String] waits {
                         fresh_status(std.http_client.handle(pool), cfg, pins, clock)
                     }, scoped fn() {
                         let _ = channel.try_send(wake, ())
                     })
+                    directory_service.Response(answer: take answer, head: Some(clone(v.head)))
                 } else {
-                    match request {
+                    let answer: directory_service.Answer = match request {
                         Tool(_) => Data(Error(Temporary("directory replay unavailable"))),
                         JsonTool(..) => Data(Error(Temporary("directory replay unavailable"))),
                         Page(..) => View(directory_web.catching_up()),
                     }
+                    directory_service.Response(answer: take answer, head: None)
                 }
                 let _ = channel.try_send(reply, take value)
             },

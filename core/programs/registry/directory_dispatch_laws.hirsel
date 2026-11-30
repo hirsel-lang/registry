@@ -56,7 +56,9 @@ fn read_calls(take job: DiscoveryReader) waits {
             scoped fn() -> Result[directory_graph.Head, String] waits {
             discovery.fresh_status(job.client, cfg, pins, job.clock)
         }, scoped fn() {})
-        let _ = channel.try_send(reply, take guarded)
+        let stamped = directory_service.release_head(job.reader, job.snapshot, job.tables)
+        let _ = channel.try_send(reply, directory_service.Response(answer: take guarded, head: Some(
+            result.unwrap(take stamped))))
     }
 }
 
@@ -207,7 +209,7 @@ fn serve_test_json(take job: DiscoveryListener) -> Result[(), std.http.ServeErro
 }
 
 fn check_json_queries(n: Net, clock: Clock, tasks: Tasks, address: Addr, roots: SampleRoots,
-    expected: List[String], revoked: bool) -> Result[(), String] waits {
+    expected: List[String], release_head: String, revoked: bool) -> Result[(), String] waits {
     let pool = result.unwrap(std.http_client.pool(n, clock, tasks, System, std.http_client.limits(
         1048576)))
     let mut queries = sample_queries(roots)
@@ -235,6 +237,14 @@ fn check_json_queries(n: Net, clock: Clock, tasks: Tasks, address: Addr, roots: 
         } else {
             require(std.http_client.status(head) == 200 && data == string.as_bytes(expected[i]),
                 "HTTP JSON twin disagrees with Directory")?
+            let mut stamped = false
+            for field in 0u64 .. std.http_client.field_count(head) {
+                let (name, value) = option.unwrap(std.http_client.field_at(head, field))
+                if std.http1.equal_ascii(name, b"hirsel-release-head") {
+                    stamped = value == string.as_bytes(release_head)
+                }
+            }
+            require(stamped, "HTTP JSON twin omitted the served release head")?
         }
     }
     if revoked {
@@ -334,10 +344,16 @@ fn dispatch_law(compiler: Compiler, n: Net, c: Clock, random: Random, tasks: Tas
     let server = task.spawn(tasks, bytes 805306368, DiscoveryListener(site: take listener,
         requests: take to, stop: take stopping, clock: c, tasks, random), serve_discovery)
     let expected = sample_answers(db, tables, roots)?
-    let checked_json = check_json_queries(n, c, tasks, json_address, roots, expected, false)
+    let reader = store.reader(db, 0) ?=> |_| "cannot open dispatch reader"
+    let head = directory_service.release_head(reader, store.snapshot(db),
+        tables) ?=> |_| "cannot read dispatch head"
+    let expected_head = cat3(pending.decimal(head.size), " ", head.hash)
+    let checked_json = check_json_queries(n, c, tasks, json_address, roots, expected, expected_head,
+        false)
     let load = warm_load(n, c, tasks, json_address, roots.latest, out)
     let checked = check_tools(n, c, address, roots, expected, out, cfg_dir, newer)
-    let revoked = check_json_queries(n, c, tasks, json_address, roots, expected, true)
+    let revoked = check_json_queries(n, c, tasks, json_address, roots, expected, expected_head,
+        true)
     let _ = channel.try_send(end_json, 1u64)
     let _ = task.join(take json_server)
     let _ = channel.try_send(stop, 1u64)

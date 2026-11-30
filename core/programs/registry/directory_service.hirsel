@@ -5,13 +5,19 @@ pub type Request: send = Tool(directory_query.Query) | JsonTool(String, String) 
 
 pub type Answer: send = Data(Result[String, mcp_hub.Error]) | View(directory_html.Html)
 
+pub type Response: send {
+    answer: Answer,
+    head: Option[directory_graph.Head]
+}
+
 pub type Ready: send {
     reader: store.Reader,
     snapshot: store.Snapshot,
-    tables: directory.Tables
+    tables: directory.Tables,
+    head: directory_graph.Head
 }
 
-pub type Call: send = Call(request: Request, reply: Sender[Answer]) | Projection(Option[Ready])
+pub type Call: send = Call(request: Request, reply: Sender[Response]) | Projection(Ready)
     | ClosedListener
 
 pub type Ctx: send {
@@ -125,8 +131,17 @@ pub fn fenced(reader: store.Reader, snapshot: store.Snapshot, tables: directory.
     }
 }
 
-pub fn call(ctx: Ctx, take request: Request, clock: Clock) -> Result[Answer, mcp_hub.Error] waits {
-    let (to, from): (Sender[Answer], Receiver[Answer]) = channel.new(1)
+pub fn release_head(reader: store.Reader, snapshot: store.Snapshot, tables: directory.Tables) ->
+    Result[directory_graph.Head, store.Error] waits {
+    match store.get(reader, snapshot, tables.heads, Release)? {
+        Some(take head) => Ok(take head),
+        None => Ok(directory_graph.empty_head()),
+    }
+}
+
+pub fn call(ctx: Ctx, take request: Request, clock: Clock) -> Result[Response,
+    mcp_hub.Error] waits {
+    let (to, from): (Sender[Response], Receiver[Response]) = channel.new(1)
     if let Error(_) = channel.try_send(ctx.requests, Call(request: take request, reply: take to)) {
         return Error(Temporary("directory busy"))
     }
@@ -139,26 +154,28 @@ pub fn call(ctx: Ctx, take request: Request, clock: Clock) -> Result[Answer, mcp
 
 pub fn tool(ctx: Ctx, take query: directory_query.Query, clock: Clock) -> Result[String,
     mcp_hub.Error] waits {
-    tool_call(ctx, Tool(take query), clock)
+    let (take data, _) = tool_call(ctx, Tool(take query), clock)?
+    Ok(take data)
 }
 
-pub fn json_tool(ctx: Ctx, name: String, arguments: String, clock: Clock) -> Result[String,
-    mcp_hub.Error] waits {
+pub fn json_tool(ctx: Ctx, name: String, arguments: String, clock: Clock) -> Result[(String, Option[
+    directory_graph.Head]), mcp_hub.Error] waits {
     tool_call(ctx, JsonTool(string.from(name), string.from(arguments)), clock)
 }
 
-fn tool_call(ctx: Ctx, take request: Request, clock: Clock) -> Result[String, mcp_hub.Error] waits {
-    match call(ctx, take request, clock) {
-        Ok(Data(r)) => take r,
-        Ok(View(_)) => Error(Internal),
-        Error(e) => Error(take e),
+fn tool_call(ctx: Ctx, take query: Request, clock: Clock) -> Result[(String, Option[
+    directory_graph.Head]), mcp_hub.Error] waits {
+    let response = call(ctx, take query, clock)?
+    match take response {
+        Response(answer: Data(data), head: take head) => Ok(((take data)?, take head)),
+        _ => Error(Internal),
     }
 }
 
 pub fn render(ctx: Ctx, take wanted: directory_web.Page, site: directory_web.Site, clock: Clock) ->
-    directory_html.Html waits {
+    (directory_html.Html, Option[directory_graph.Head]) waits {
     match call(ctx, Page(take wanted, clone(site)), clock) {
-        Ok(View(html)) => take html,
-        _ => directory_web.unavailable(),
+        Ok(Response(answer: View(take html), head: take head)) => (take html, take head),
+        _ => (directory_web.unavailable(), None),
     }
 }

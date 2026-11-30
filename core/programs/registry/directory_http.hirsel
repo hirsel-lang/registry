@@ -16,13 +16,28 @@ fn response(code: u16, take wire: String) -> Result[std.http.Outcome, std.http.H
     Ok(Reply(take reply))
 }
 
-fn send(take r: directory_web.Reply) -> Result[std.http.Outcome, std.http.HandlerError] {
+fn set_head(mut reply: std.http.Response, head: Option[directory_graph.Head]) -> Result[(),
+    std.http.HandlerError] {
+    if let Some(h) = head {
+        let mut value = pending.decimal(h.size)
+        string.push(mut value, " ")
+        string.push(mut value, h.hash)
+        std.http.header(mut reply, b"hirsel-release-head", string.into_bytes(take value))?
+    }
+    Ok(())
+}
+
+fn send(take r: directory_web.Reply, head: Option[directory_graph.Head]) -> Result[std.http.Outcome,
+    std.http.HandlerError] {
     let directory_web.Reply(status, content_type: take content_type, body: take body,
         fields: take fields) = take r
     let mut reply = std.http.response(status, string.into_bytes(take body), false)?
     std.http.header(mut reply, b"content-type", string.into_bytes(take content_type))?
     for (name, value) in fields {
         std.http.header(mut reply, string.into_bytes(clone(name)), string.into_bytes(clone(value)))?
+    }
+    if status < 500 {
+        set_head(mut reply, head)?
     }
     Ok(Reply(take reply))
 }
@@ -51,7 +66,12 @@ fn query(req: std.http.Request, scratch: Region, mut responder: std.http.Respond
         return response(400, "\"invalid UTF-8\"")
     }
     match directory_service.json_tool(front.ctx, segments[2], raw, front.clock) {
-        Ok(value) => response(200, take value),
+        Ok((take value, head)) => {
+            let mut reply = json_reply(200, take value)?
+            set_head(mut reply, head)?
+            std.http.header(mut reply, b"cache-control", b"no-store")?
+            Ok(Reply(take reply))
+        },
         Error(QueryTooBroad) => Ok(Reply(json_reply(422, pending.quoted(mcp_hub.message(
             QueryTooBroad)))?)),
         Error(Request(e)) => response(422, pending.quoted(e)),
@@ -76,19 +96,19 @@ fn web(req: std.http.Request, scratch: Region, mut responder: std.http.Responder
     Result[std.http.Outcome, std.http.HandlerError] waits {
     let path = std.http.path(req)
     if path == string.as_bytes(directory_html.COPY_SCRIPT_PATH) {
-        return send(directory_web.script_reply())
+        return send(directory_web.script_reply(), None)
     }
     let vary = path == b"/"
     if vary {
         if let Some(text) = directory_web.root(accept_fields(req), front.site.mode) {
-            return send(take text)
+            return send(take text, None)
         }
     }
-    let html = match directory_web.parse(clone(path), clone(std.http.query(req))) {
+    let (take html, head) = match directory_web.parse(clone(path), clone(std.http.query(req))) {
         Ok(page) => directory_service.render(front.ctx, take page, front.site, front.clock),
-        Error(refused) => take refused,
+        Error(refused) => (take refused, None),
     }
-    send(directory_web.html_reply(take html, vary))
+    send(directory_web.html_reply(take html, vary), head)
 }
 
 pub fn serve(take listener: Listener, requests: Sender[directory_service.Call], clock: Clock,

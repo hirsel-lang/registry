@@ -86,10 +86,6 @@ fn web_escape_roundtrip() -> Result[(), ()] {
     std.prop.check(c, std.prop.string_of(std.prop.one_of(take parts), 0, 64), escape_law)
 }
 
-fn contains(s: String, needle: String) -> bool {
-    std.string.find(s, 0, needle) != None
-}
-
 /// bug: curl or probes getting HTML, q=0 treated as acceptance, or substring matching.
 /// oracle: RFC 9110 §12.5.1 by hand, and the byte-exact preview text nginx served before.
 @test
@@ -398,7 +394,8 @@ fn inert(body: String, page: String) -> Result[(), String] {
             directory_html.THEME_TOGGLE, "</script>")))
         let script_ok = name == "script" && (raw[lt + 1] == b'/' || string.slice(body, lt, gt) ==
             copy_tag && std.string.starts_with(rest, "</script>") || inline_ok)
-        require(script_ok || contains(ALLOWED, padded), cat3(page, " emits the element ", name))?
+        require(script_ok || std.string.contains(ALLOWED, padded), cat3(page, " emits the element ",
+            name))?
         // The tag lowercased with its quoted attribute values dropped, so text inside a
         // value cannot pass for an attribute.
         let mut tag = string.new()
@@ -426,8 +423,8 @@ fn inert(body: String, page: String) -> Result[(), String] {
                 " has an event attribute in ", tag))?
             k = on + 3
         }
-        require(!contains(whole, "\"javascript:") && !contains(tag, " style="), cat3(page,
-            " has an executable or styled attribute in ", tag))?
+        require(!std.string.contains(whole, "\"javascript:") && !std.string.contains(tag,
+            " style="), cat3(page, " has an executable or styled attribute in ", tag))?
         // Element content of style holds the stylesheet, and of an inline script the theme code;
         // skip to the end tag.
         if name == "style" && raw[lt + 1] != b'/' {
@@ -455,10 +452,10 @@ fn sha256_source(text: String) -> String {
 fn csp_matches(reply: directory_web.Reply) -> Result[(), String] {
     let style = between(reply.body, "<style>", "</style>")?
     let policy = field_value(reply, "content-security-policy")
-    require(contains(policy, cat2("style-src ", sha256_source(style))),
+    require(std.string.contains(policy, cat2("style-src ", sha256_source(style))),
         "the CSP hash does not match the served <style>")?
-    require(contains(policy, "default-src 'none'") && !contains(policy, "unsafe-inline"),
-        "the CSP must deny by default and never allow inline code")?
+    require(std.string.contains(policy, "default-src 'none'") && !std.string.contains(policy,
+        "unsafe-inline"), "the CSP must deny by default and never allow inline code")?
     // Every inline script the page carries is pinned by its hash.
     let mut sources = string.from("script-src")
     let mut at = 0u64
@@ -472,7 +469,7 @@ fn csp_matches(reply: directory_web.Reply) -> Result[(), String] {
         at = end
     }
     // script-src is the last directive: the inline hashes, then 'self' only for the copy script.
-    if contains(reply.body, "<script src=\"/p/copy.js\"></script>") {
+    if std.string.contains(reply.body, "<script src=\"/p/copy.js\"></script>") {
         string.push(mut sources, " 'self'")
     }
     require(std.string.ends_with(policy, sources),
@@ -534,39 +531,43 @@ fn check_hostile(reply: directory_web.Reply, page: String, path: String, query: 
     inert(reply.body, page)?
     csp_matches(reply)?
     // Only the package page has a copy button, and it ships hidden until the script runs.
-    let package = std.string.starts_with(path, "/p/") && !contains(path, "/src/")
-    require(contains(reply.body, "<script src=\"/p/copy.js\">") == package && contains(reply.body,
-        "<button type=\"button\" class=\"copy\" hidden>") == package, cat2(page,
+    let package = std.string.starts_with(path, "/p/") && !std.string.contains(path, "/src/")
+    require(std.string.contains(reply.body, "<script src=\"/p/copy.js\">") == package &&
+        std.string.contains(reply.body, "<button type=\"button\" class=\"copy\" hidden>") ==
+        package, cat2(page,
         " has the copy script where it should not, or a copy button visible without it"))?
     let seen = visible(reply.body)?
     if path == "/search" && query != "q=alert" {
-        require(contains(reply.body, "value=\"&quot;&gt;&lt;svg onload=1&gt;\""),
+        require(std.string.contains(reply.body, "value=\"&quot;&gt;&lt;svg onload=1&gt;\""),
             "the search query is not echoed escaped")?
-    } else if contains(path, "/src/") {
+    } else if std.string.contains(path, "/src/") {
         let replacement = option.unwrap(char.from_u32(65533))
         let mut bidi_line = string.from("let t = \"")
         string.push_char(mut bidi_line, replacement)
         string.push(mut bidi_line, "evil")
         string.push_char(mut bidi_line, replacement)
         string.push(mut bidi_line, "\" // <img src=x>")
-        require(contains(seen, "// </code></div><script>alert(1)</script>") && contains(seen,
-            "let s = \"\" onmouseover=\"steal()\"") && contains(seen, bidi_line), cat2(page,
+        require(std.string.contains(seen, "// </code></div><script>alert(1)</script>") &&
+            std.string.contains(seen, "let s = \"\" onmouseover=\"steal()\"") &&
+            std.string.contains(seen, bidi_line), cat2(page,
             " does not show the source exactly, with bidi controls made visible"))?
     } else {
-        require(contains(seen, HOSTILE_DESCRIPTION), cat2(page, " lacks the escaped description"))?
+        require(std.string.contains(seen, HOSTILE_DESCRIPTION), cat2(page,
+            " lacks the escaped description"))?
     }
-    if std.string.starts_with(path, "/p/") && !contains(path, "/src/") {
-        require(contains(seen, HOSTILE_SIGNATURE), "the signature does not read back exactly")?
-        require(contains(reply.body,
+    if std.string.starts_with(path, "/p/") && !std.string.contains(path, "/src/") {
+        require(std.string.contains(seen, HOSTILE_SIGNATURE),
+            "the signature does not read back exactly")?
+        require(std.string.contains(reply.body,
             "Takes &lt;T&gt;. &quot; onmouseover=&quot;steal() <code>&lt;b&gt;</code> <strong>&lt;i&gt;x&lt;/i&gt;</strong> <em>&amp;</em>"),
             "the export doc must escape first and add only code, strong and em")?
-        require(contains(reply.body, "evil/a&amp;b"), "the module path is not escaped")?
+        require(std.string.contains(reply.body, "evil/a&amp;b"), "the module path is not escaped")?
     }
     if path == "/p/acme.dev/evil@1/1.0.0" {
-        require(contains(reply.body, "&lt;script&gt;reason&lt;/script&gt;"),
+        require(std.string.contains(reply.body, "&lt;script&gt;reason&lt;/script&gt;"),
             "the retirement reason is not escaped")?
-        require(contains(reply.body, "OSV-&lt;b&gt;1&lt;/b&gt;</strong> &lt;img src=x&gt;"),
-            "the advisory is not escaped")?
+        require(std.string.contains(reply.body,
+            "OSV-&lt;b&gt;1&lt;/b&gt;</strong> &lt;img src=x&gt;"), "the advisory is not escaped")?
     }
     Ok(())
 }
@@ -590,7 +591,8 @@ fn occurrences(s: String, needle: String) -> u64 {
 fn no_preview(reply: directory_web.Reply, page: String) -> Result[(), String] {
     let mut lower = visible(reply.body)?
     string.make_ascii_lower(mut lower)
-    require(!contains(lower, "preview"), cat2(page, " still carries a preview disclaimer"))
+    require(!std.string.contains(lower, "preview"), cat2(page,
+        " still carries a preview disclaimer"))
 }
 
 /// bug: lexicographic version order, a prerelease or takedown chosen as latest, a takedown page
@@ -650,68 +652,70 @@ fn web_package_states(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -
 
 fn check_states(w: WebDb) -> Result[(), String] waits {
     let home = web_get(w, "/", "")
-    require(occurrences(home.body, "class=\"preview-note\"") == 1 && contains(home.body,
+    require(occurrences(home.body, "class=\"preview-note\"") == 1 && std.string.contains(home.body,
         "<p class=\"preview-note\">"), "home must carry exactly one preview note")?
     let historical = web_get(w, "/search", "q=Previous&pure=1")
-    require(contains(historical.body, "href=\"/p/acme.dev/codec@1/1.9.0\"") && contains(
-        historical.body, "Previous source") && contains(historical.body,
-        "the current release is 1.10.0"),
+    require(std.string.contains(historical.body, "href=\"/p/acme.dev/codec@1/1.9.0\"") &&
+        std.string.contains(historical.body, "Previous source") && std.string.contains(
+        historical.body, "the current release is 1.10.0"),
         "package search must pin the release whose text matched and name the current one")?
     no_preview(historical, "search")?
     let latest = web_get(w, "/p/acme.dev/codec@1", "")
     require(latest.status == 200, "the identity page did not answer 200")?
-    require(contains(latest.body, "</main>\n<footer class=\"reg-foot\">"),
+    require(std.string.contains(latest.body, "</main>\n<footer class=\"reg-foot\">"),
         "the footer must follow main, not sit inside it")?
     // A preview site ships no pins (registry.md §5): the page must hand over the route to
     // trust before the add, in user_v1 syntax with preview quorum and the site's own keys.
-    require(contains(latest.body, "<h3>Trust this preview registry (once)</h3>") && contains(
-        latest.body,
+    require(std.string.contains(latest.body, "<h3>Trust this preview registry (once)</h3>") &&
+        std.string.contains(latest.body,
         "<pre><code>user_v1.Config(\n    contexts: [],\n    routes: [Route(\n        prefix: Global,\n        url: &quot;https://pkg.hirsel.ai&quot;,\n        release_key: &quot;pkg.hirsel.ai/log+68717913+AddamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea&quot;,\n        status_key: &quot;pkg.hirsel.ai/status+419b7d2c+AT1AF8PoQ4lakrcKp00bfrycmCzPLsSWjMDNVfEq9GYM&quot;,\n        legal_key: &quot;rwdIgW0t0iNMEmbGMP1ITHVmJQVikWfmpSF89kgMimA=&quot;,\n        quorum: Preview,\n    )],\n)</code></pre>") &&
-        contains(latest.body, "<h3>Add the package</h3>"),
+        std.string.contains(latest.body, "<h3>Add the package</h3>"),
         "a preview package page must give the trust route, then the add")?
     // A witnessed site is the client's built-in default: the add alone, and no route to paste.
     let witnessed = page_get(w.db, w.tables, site_in("witnessed"), "/p/acme.dev/codec@1", "")
-    require(witnessed.status == 200 && contains(witnessed.body,
-        "<pre><code>hirsel add acme.dev/codec@1</code></pre>") && !contains(witnessed.body,
-        "user_v1.Config") && !contains(witnessed.body, "config.hcfg"),
+    require(witnessed.status == 200 && std.string.contains(witnessed.body,
+        "<pre><code>hirsel add acme.dev/codec@1</code></pre>") && !std.string.contains(
+        witnessed.body, "user_v1.Config") && !std.string.contains(witnessed.body, "config.hcfg"),
         "a witnessed package page must install with the add alone")?
     no_preview(witnessed, "the witnessed package page")?
-    require(contains(latest.body, "<span class=\"mono\">1.10.0</span>"),
+    require(std.string.contains(latest.body, "<span class=\"mono\">1.10.0</span>"),
         "the latest of 1.8.0 (retired), 1.9.0, 1.10.0 and 2.0.0-rc.1 must be 1.10.0")?
-    require(contains(latest.body, "hirsel add acme.dev/codec@1</code>"),
+    require(std.string.contains(latest.body, "hirsel add acme.dev/codec@1</code>"),
         "the identity page must install by major")?
     let bare = web_get(w, "/p/acme.dev/codec", "")
-    require(bare.status == 200 && contains(bare.body,
+    require(bare.status == 200 && std.string.contains(bare.body,
         "<link rel=\"canonical\" href=\"https://pkg.hirsel.ai/p/acme.dev/codec@1\">"),
         "the bare name must render the highest major with its canonical link")?
     let pinned = web_get(w, "/p/acme.dev/codec@1/1.9.0", "")
-    require(pinned.status == 200 && contains(pinned.body,
+    require(pinned.status == 200 && std.string.contains(pinned.body,
         "The latest is <a href=\"/p/acme.dev/codec@1\">1.10.0</a>"),
         "a version page must point at the latest")?
     // The major add stays the default; the exact add is labelled with the age wait it skips.
-    require(contains(pinned.body,
+    require(std.string.contains(pinned.body,
         "<pre><code>hirsel add acme.dev/codec@1</code></pre>\n        </div>\n        <p class=\"hint\"><code>hirsel add acme.dev/codec@1 --plan</code> shows the version it resolves to. To take this exact version:</p>\n        <div class=\"code-block install\">\n          <div class=\"code-bar\"><span class=\"code-lang\">Exact version · skips the default 72-hour age wait</span>") &&
-        contains(pinned.body, "<pre><code>hirsel add acme.dev/codec@1.9.0</code></pre>"),
+        std.string.contains(pinned.body, "<pre><code>hirsel add acme.dev/codec@1.9.0</code></pre>"),
         "a version page must offer the major add first, then the exact add labelled as skipping the age wait")?
-    require(!contains(latest.body, "--plan") && !contains(latest.body, "age wait"),
-        "the identity page must offer only the major add")?
+    require(!std.string.contains(latest.body, "--plan") && !std.string.contains(latest.body,
+        "age wait"), "the identity page must offer only the major add")?
     let witnessed_pin = page_get(w.db, w.tables, site_in("witnessed"), "/p/acme.dev/codec@1/1.9.0",
         "")
-    require(contains(witnessed_pin.body,
+    require(std.string.contains(witnessed_pin.body,
         "<pre><code>hirsel add acme.dev/codec@1</code></pre>\n    </div>\n    <p class=\"hint\">") &&
-        contains(witnessed_pin.body, "skips the default 72-hour age wait</span>") && contains(
-        witnessed_pin.body, "<pre><code>hirsel add acme.dev/codec@1.9.0</code></pre>"),
+        std.string.contains(witnessed_pin.body, "skips the default 72-hour age wait</span>") &&
+        std.string.contains(witnessed_pin.body,
+        "<pre><code>hirsel add acme.dev/codec@1.9.0</code></pre>"),
         "a witnessed version page must label the exact add too")?
     let gone = web_get(w, "/p/acme.dev/gone@1", "")
     require(gone.status == 410, "a takedown must answer 410")?
-    require(!contains(gone.body, "hirsel add") && !contains(gone.body, "class=\"api\"") &&
-        !contains(gone.body, "sha256:"), "a takedown page must not offer the release")?
+    require(!std.string.contains(gone.body, "hirsel add") && !std.string.contains(gone.body,
+        "class=\"api\"") && !std.string.contains(gone.body, "sha256:"),
+        "a takedown page must not offer the release")?
     require(status_of(w, "/p/acme.dev/gone@1/1.0.0", "") == 410 && status_of(w,
         "/p/acme.dev/gone@1/src/a.hirsel", "") == 410 && status_of(w,
         "/p/acme.dev/gone@1/dependents", "") == 410,
         "every route of an identity whose releases are all taken down must answer 410")?
     let vuln = web_get(w, "/p/acme.dev/vuln@1", "")
-    require(vuln.status == 200 && contains(vuln.body,
+    require(vuln.status == 200 && std.string.contains(vuln.body,
         "<strong>Advisory OSV-2026-1</strong> Overflow in parse"), "the advisory note is missing")?
     let missing: Inline[(String, String), 8] =[("/p/acme.dev/nothing@1", ""), ("/p/acme.dev/codec/",
         ""), ("/p/acme.dev/codec@1/1.10", ""), ("/p/Acme.dev/codec@1", ""), (
@@ -723,7 +727,7 @@ fn check_states(w: WebDb) -> Result[(), String] waits {
             "expected an uncached 404 for ", path))?
     }
     let absent = web_get(w, "/p/acme.dev/codec@1/1.11.0", "")
-    require(absent.status == 404 && contains(absent.body,
+    require(absent.status == 404 && std.string.contains(absent.body,
         "acme.dev/codec@1 has no version 1.11.0."),
         "a missing version must name the identity and the version it lacks")?
     let mut long_q = string.from("q=")
@@ -743,9 +747,9 @@ fn check_states(w: WebDb) -> Result[(), String] waits {
     let big = web_get(w, "/p/acme.dev/big@1", "")
     require(big.status == 200 && string.byte_len(big.body) <= 524288,
         "a package page must stay within 512 KiB")?
-    require(occurrences(big.body, "<li id=\"sym-") <= 300 && contains(big.body, cat3("<li id=\"",
-        anchor_of("big/a.f0"), "\"")), "the first API window must open at export one")?
-    require(contains(big.body, "href=\"/p/acme.dev/big@1?api=2#api\""),
+    require(occurrences(big.body, "<li id=\"sym-") <= 300 && std.string.contains(big.body, cat3(
+        "<li id=\"", anchor_of("big/a.f0"), "\"")), "the first API window must open at export one")?
+    require(std.string.contains(big.body, "href=\"/p/acme.dev/big@1?api=2#api\""),
         "the first window must link the next one")?
     let mut found = false
     let mut n = 2u64
@@ -753,7 +757,7 @@ fn check_states(w: WebDb) -> Result[(), String] waits {
         let reply = web_get(w, "/p/acme.dev/big@1", cat2("api=", pending.decimal(n)))
         require(reply.status == 200 && string.byte_len(reply.body) <= 524288 && occurrences(
             reply.body, "<li id=\"sym-") <= 300, cat2("API window ", pending.decimal(n)))?
-        found = contains(reply.body, cat3("<li id=\"", anchor_of("big/a.f350"), "\""))
+        found = std.string.contains(reply.body, cat3("<li id=\"", anchor_of("big/a.f350"), "\""))
         n += 1
     }
     require(found, "export 351 must have its anchor in some API window")?
@@ -769,7 +773,7 @@ fn check_states(w: WebDb) -> Result[(), String] waits {
             "an API window holds at most 300 exports")?
         windows += 1
         if windows > 1 {
-            require(contains(reply.body, cat3(
+            require(std.string.contains(reply.body, cat3(
                 "<link rel=\"canonical\" href=\"https://pkg.hirsel.ai/p/acme.dev/wide@1?", query,
                 "\">")), "a later window has its own canonical URL")?
         }
@@ -872,29 +876,32 @@ fn check_viewer(w: WebDb) -> Result[(), String] waits {
         "the source page must answer an uncached 200")?
     no_preview(first, "the source page")?
     inert(first.body, "the source page")?
-    require(contains(first.body,
+    require(std.string.contains(first.body,
         "<a href=\"/p/acme.dev/src@1\">acme.dev/src@1</a> / <a href=\"/p/acme.dev/src@1/1.0.0\">1.0.0</a> / <span aria-current=\"page\">a.hirsel</span>"),
         "the breadcrumb must name the identity, the version and the file")?
-    require(contains(first.body, "href=\"/p/acme.dev/src@1/1.0.0/src/a.hirsel\">Pinned link</a>"),
+    require(std.string.contains(first.body,
+        "href=\"/p/acme.dev/src@1/1.0.0/src/a.hirsel\">Pinned link</a>"),
         "an unpinned source page must offer its pinned link")?
-    require(contains(first.body, "id=\"L1\"") && contains(first.body, "id=\"L160\"") && !contains(
-        first.body, "id=\"L161\"") && contains(first.body, "href=\"#L42\""),
-        "window one holds lines 1 to 160, each with its own anchor")?
-    require(contains(first.body, "role=\"region\" aria-label=\"Source lines\" tabindex=\"0\""),
+    require(std.string.contains(first.body, "id=\"L1\"") && std.string.contains(first.body,
+        "id=\"L160\"") && !std.string.contains(first.body, "id=\"L161\"") && std.string.contains(
+        first.body, "href=\"#L42\""), "window one holds lines 1 to 160, each with its own anchor")?
+    require(std.string.contains(first.body,
+        "role=\"region\" aria-label=\"Source lines\" tabindex=\"0\""),
         "the code region must take keyboard focus so it can scroll without a pointer")?
     require(occurrences(first.body, "<a class=\"no\" href=") == 0 && occurrences(first.body,
-        "<a class=\"no\" tabindex=\"-1\" href=\"#L") == 160 && contains(first.body,
-        "<a class=\"skip\" href=\"#after-source\">") && contains(first.body,
+        "<a class=\"no\" tabindex=\"-1\" href=\"#L") == 160 && std.string.contains(first.body,
+        "<a class=\"skip\" href=\"#after-source\">") && std.string.contains(first.body,
         "<div id=\"after-source\" tabindex=\"-1\"></div>"),
         "line numbers stay out of the tab order and a skip link passes the source")?
-    require(contains(first.body, "<details class=\"drawer\">\n    <summary>Files</summary>"),
+    require(std.string.contains(first.body,
+        "<details class=\"drawer\">\n    <summary>Files</summary>"),
         "the narrow layout needs its Files drawer")?
     let later = href_of(first.body, "next")?
     require(later == "/p/acme.dev/src@1/1.0.0/src/a.hirsel?from=161",
         "the next window link must start at line 161")?
     let window = web_get(w, "/p/acme.dev/src@1/1.0.0/src/a.hirsel", "from=161")
-    require(window.status == 200 && contains(window.body, "id=\"L200\"") && !contains(window.body,
-        "id=\"L160\"") && contains(window.body,
+    require(window.status == 200 && std.string.contains(window.body, "id=\"L200\"") &&
+        !std.string.contains(window.body, "id=\"L160\"") && std.string.contains(window.body,
         "<link rel=\"canonical\" href=\"https://pkg.hirsel.ai/p/acme.dev/src@1/1.0.0/src/a.hirsel?from=161\">"),
         "line 200 resolves in the window from 161")?
     let statuses: Inline[(String, String, u16), 14] =[("/p/acme.dev/src@1/src/a.hirsel", "from=0",
@@ -915,29 +922,32 @@ fn check_viewer(w: WebDb) -> Result[(), String] waits {
         }
     }
     let bare = web_get(w, "/p/acme.dev/bare@1", "")
-    require(contains(bare.body, "No source files are indexed for this version."),
+    require(std.string.contains(bare.body, "No source files are indexed for this version."),
         "a release without indexed files must say so")?
     let pkg = web_get(w, "/p/acme.dev/src@1", "")
-    require(contains(pkg.body, "href=\"/p/acme.dev/src@1/1.0.0/src/a.hirsel\">Browse source</a>"),
+    require(std.string.contains(pkg.body,
+        "href=\"/p/acme.dev/src@1/1.0.0/src/a.hirsel\">Browse source</a>"),
         "the package page must open its first file pinned")?
     // 29 files list 20 at a time; the selected file stays listed outside its page.
-    require(occurrences(first.body, "aria-current=\"page\">a.hirsel</a>") == 2 && contains(
-        first.body, "href=\"/p/acme.dev/src@1/1.0.0/src/a.hirsel?files=20\">More files</a>"),
+    require(occurrences(first.body, "aria-current=\"page\">a.hirsel</a>") == 2 &&
+        std.string.contains(first.body,
+        "href=\"/p/acme.dev/src@1/1.0.0/src/a.hirsel?files=20\">More files</a>"),
         "the rail and the drawer must each list the selected file and link the next 20")?
     let paged = web_get(w, "/p/acme.dev/src@1/1.0.0/src/a.hirsel", "files=20")
     require(paged.status == 200 && occurrences(paged.body, "aria-current=\"page\">a.hirsel</a>") ==
-        2 && contains(paged.body, "z/f24.hirsel") && !contains(paged.body, ">z/f00.hirsel<"),
-        "page two of the file list must still show the selected file")?
+        2 && std.string.contains(paged.body, "z/f24.hirsel") && !std.string.contains(paged.body,
+        ">z/f00.hirsel<"), "page two of the file list must still show the selected file")?
     let wide = web_get(w, "/p/acme.dev/src@1/src/wide.hirsel", "")
     let mut ws = string.new()
     for _ in 0u64 .. 16000 {
         string.push(mut ws, "w")
     }
-    require(contains(wide.body, ws), "a long line must be served whole, to scroll, never clipped")?
+    require(std.string.contains(wide.body, ws),
+        "a long line must be served whole, to scroll, never clipped")?
     let dense = web_get(w, "/p/acme.dev/src@1/src/dense.hirsel", "")
-    require(dense.status == 200 && string.byte_len(dense.body) <= 524288 && contains(dense.body,
-        "Shown without highlighting") && contains(dense.body, "id=\"L160\"") && !contains(
-        dense.body, "<span class=\"n\">"),
+    require(dense.status == 200 && string.byte_len(dense.body) <= 524288 && std.string.contains(
+        dense.body, "Shown without highlighting") && std.string.contains(dense.body,
+        "id=\"L160\"") && !std.string.contains(dense.body, "<span class=\"n\">"),
         "a window whose decoration passes the ceiling must fall back to plain text")
 }
 
@@ -966,28 +976,31 @@ fn check_graph(w: WebDb) -> Result[(), String] waits {
     let pkg = web_get(w, "/p/acme.dev/core@1", "")
     require(pkg.status == 200, "the package page must render with 25 dependents")?
     let used = between(pkg.body, "<section class=\"block\" id=\"used-by\">", "</section>")?
-    require(contains(used, "Used by <span class=\"n\">25</span>") && occurrences(used, "<li>") ==
-        8 && contains(used, ">acme.dev/user_07@1</a>") && !contains(used,
-        ">acme.dev/user_08@1</a>"), "Used by shows the first 8 of 25 in identity order")?
-    require(contains(used, "href=\"/p/acme.dev/core@1/dependents\">View all 25</a>") && contains(
-        used, "href=\"/search?depends_on=acme.dev/core@1\">Search packages</a>"),
+    require(std.string.contains(used, "Used by <span class=\"n\">25</span>") && occurrences(used,
+        "<li>") == 8 && std.string.contains(used, ">acme.dev/user_07@1</a>") &&
+        !std.string.contains(used, ">acme.dev/user_08@1</a>"),
+        "Used by shows the first 8 of 25 in identity order")?
+    require(std.string.contains(used, "href=\"/p/acme.dev/core@1/dependents\">View all 25</a>") &&
+        std.string.contains(used,
+        "href=\"/search?depends_on=acme.dev/core@1\">Search packages</a>"),
         "Used by links the full list and the filtered search")?
     let pinned = web_get(w, "/p/acme.dev/core@1/1.0.0", "")
-    require(contains(pinned.body, "Used by · all versions of acme.dev/core@1"),
+    require(std.string.contains(pinned.body, "Used by · all versions of acme.dev/core@1"),
         "a pinned page must say its dependents span every version")?
     let one = web_get(w, "/p/acme.dev/core@1/dependents", "")
-    require(one.status == 200 && occurrences(one.body, "<li>") == 20 && contains(one.body,
-        ">acme.dev/user_19@1</a>") && !contains(one.body, ">acme.dev/user_20@1</a>"),
-        "dependents page one holds the first 20")?
+    require(one.status == 200 && occurrences(one.body, "<li>") == 20 && std.string.contains(
+        one.body, ">acme.dev/user_19@1</a>") && !std.string.contains(one.body,
+        ">acme.dev/user_20@1</a>"), "dependents page one holds the first 20")?
     no_preview(one, "the dependents page")?
     let next = href_of(one.body, "next")?
     let Some((path, query)) = std.string.split_once(next, "?") else {
         return Error("page two link has no cursor")
     }
     let two = web_get(w, path, query)
-    require(two.status == 200 && occurrences(two.body, "<li>") == 5 && contains(two.body,
-        ">acme.dev/user_20@1</a>") && contains(two.body, ">acme.dev/user_24@1</a>") && !contains(
-        two.body, "rel=\"next\""), "dependents page two holds the last 5 and ends")?
+    require(two.status == 200 && occurrences(two.body, "<li>") == 5 && std.string.contains(two.body,
+        ">acme.dev/user_20@1</a>") && std.string.contains(two.body, ">acme.dev/user_24@1</a>") &&
+        !std.string.contains(two.body, "rel=\"next\""),
+        "dependents page two holds the last 5 and ends")?
     require(href_of(two.body, "prev")? == "/p/acme.dev/core@1/dependents",
         "page two links back to the first page")?
     require(status_of(w, "/p/acme.dev/core@1/dependents", "after=junk") == 400 && status_of(w,
@@ -1029,18 +1042,21 @@ fn web_search_tabs(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> R
 
 fn check_tabs(w: WebDb) -> Result[(), String] waits {
     let symbols = web_get(w, "/search", "tab=symbols&q=")
-    require(symbols.status == 200 && contains(symbols.body, "Enter a function or type name") &&
-        !contains(symbols.body, "class=\"hits\""), "a blank symbol search shows the prompt")?
-    require(contains(symbols.body, "<input type=\"hidden\" name=\"tab\" value=\"symbols\">") &&
-        contains(symbols.body, "action=\"/search\" method=\"get\""),
+    require(symbols.status == 200 && std.string.contains(symbols.body,
+        "Enter a function or type name") && !std.string.contains(symbols.body, "class=\"hits\""),
+        "a blank symbol search shows the prompt")?
+    require(std.string.contains(symbols.body,
+        "<input type=\"hidden\" name=\"tab\" value=\"symbols\">") && std.string.contains(
+        symbols.body, "action=\"/search\" method=\"get\""),
         "the symbols form must submit by GET within its tab")?
     let code = web_get(w, "/search", "tab=code")
-    require(code.status == 200 && contains(code.body, "Enter source text to find"),
+    require(code.status == 200 && std.string.contains(code.body, "Enter source text to find"),
         "a blank code search shows the prompt")?
     let filtered = web_get(w, "/search", "tab=symbols&q=widget&pure=1&authority=Net")
-    require(contains(filtered.body,
-        "href=\"/search?q=widget&amp;pure=1&amp;authority=Net\">Packages</a>") && contains(
-        filtered.body, "href=\"/search?tab=code&amp;q=widget\">Code</a>") && contains(filtered.body,
+    require(std.string.contains(filtered.body,
+        "href=\"/search?q=widget&amp;pure=1&amp;authority=Net\">Packages</a>") &&
+        std.string.contains(filtered.body, "href=\"/search?tab=code&amp;q=widget\">Code</a>") &&
+        std.string.contains(filtered.body,
         "href=\"/search?tab=symbols&amp;q=widget&amp;pure=1&amp;authority=Net\" aria-current=\"page\">Symbols</a>"),
         "tab links keep the query and only the filters each tab accepts")?
     require(filtered.status == 503 && field_value(filtered, "retry-after") != "",
@@ -1057,26 +1073,28 @@ fn check_tabs(w: WebDb) -> Result[(), String] waits {
         require(reply.status == 400, cat2("expected 400 for ", query))?
     }
     let kept = web_get(w, "/search", "tab=code&q=x%3Cy&pure=1")
-    require(kept.status == 400 && contains(kept.body,
-        "href=\"/search?tab=code&amp;q=x%3Cy\" aria-current=\"page\">Code</a>") && contains(
-        kept.body, "name=\"q\" value=\"x&lt;y\""),
+    require(kept.status == 400 && std.string.contains(kept.body,
+        "href=\"/search?tab=code&amp;q=x%3Cy\" aria-current=\"page\">Code</a>") &&
+        std.string.contains(kept.body, "name=\"q\" value=\"x&lt;y\""),
         "a refused search keeps its tab and query in the form")?
     let by_kind = web_get(w, "/search", "authority=Net")
     require(by_kind.status == 200 && occurrences(by_kind.body, "<li class=\"pkg\">") == 1 &&
-        contains(by_kind.body, "widget_03"),
+        std.string.contains(by_kind.body, "widget_03"),
         "a filter-only search lists exactly the matching package")?
     let by_dep = web_get(w, "/search", "depends_on=acme.dev/core@1&q=")
-    require(by_dep.status == 200 && occurrences(by_dep.body, "<li class=\"pkg\">") == 1 && contains(
-        by_dep.body, "widget_03"), "an empty q with a dependency filter still filters")?
+    require(by_dep.status == 200 && occurrences(by_dep.body, "<li class=\"pkg\">") == 1 &&
+        std.string.contains(by_dep.body, "widget_03"),
+        "an empty q with a dependency filter still filters")?
     let home = web_get(w, "/search", "q=")
-    require(contains(home.body, "Recently published"), "a blank unfiltered search is the homepage")?
+    require(std.string.contains(home.body, "Recently published"),
+        "a blank unfiltered search is the homepage")?
     let one = web_get(w, "/search", "q=widget")
     require(occurrences(one.body, "<li class=\"pkg\">") == 20 && href_of(one.body, "next")? ==
-        "/search?q=widget&page=2" && !contains(one.body, "rel=\"prev\"") && !contains(visible(
-        one.body)?, " of 25") && !contains(visible(one.body)?, "25 "),
-        "page one shows 20 hits, a Next link and no corpus count")?
+        "/search?q=widget&page=2" && !std.string.contains(one.body, "rel=\"prev\"") &&
+        !std.string.contains(visible(one.body)?, " of 25") && !std.string.contains(visible(
+        one.body)?, "25 "), "page one shows 20 hits, a Next link and no corpus count")?
     let two = web_get(w, "/search", "q=widget&page=2")
-    require(occurrences(two.body, "<li class=\"pkg\">") == 5 && !contains(two.body,
+    require(occurrences(two.body, "<li class=\"pkg\">") == 5 && !std.string.contains(two.body,
         "rel=\"next\"") && href_of(two.body, "prev")? == "/search?q=widget",
         "page two shows the last 5 and ends")
 }
@@ -1203,18 +1221,18 @@ fn themed(reply: directory_web.Reply, page: String) -> Result[String, String] {
     let Some(switch) = std.string.find(head, 0, "class=\"theme-tg\"") else {
         return Error(cat2(page, " keeps its theme switch outside the header"))
     }
-    require(hrefs(head) == HEADER_HREFS && !contains(string.slice(head, switch, string.byte_len(
-        head)), " href="), cat2(page,
+    require(hrefs(head) == HEADER_HREFS && !std.string.contains(string.slice(head, switch,
+        string.byte_len(head)), " href="), cat2(page,
         " does not render hirsel.ai's header with the switch at its far right"))?
     require(std.string.ends_with(body, cat3("<script>", directory_html.THEME_TOGGLE,
         "</script>\n</body>\n</html>\n")), cat2(page,
         " does not end with the theme toggle script"))?
-    require(occurrences(body, "fill=\"#") == 2 && contains(body, "fill=\"#CB271F\"") && contains(
-        body, "fill=\"#FBF6EC\""), cat2(page,
+    require(occurrences(body, "fill=\"#") == 2 && std.string.contains(body, "fill=\"#CB271F\"") &&
+        std.string.contains(body, "fill=\"#FBF6EC\""), cat2(page,
         " paints a hard fill other than the brand mark's vermilion and paper"))?
     let css = between(body, "<style>", "</style>")?
-    require(contains(css, "html:not([data-theme]) .theme-tg{display:none}") && !contains(css,
-        "prefers-color-scheme"), cat2(page,
+    require(std.string.contains(css, "html:not([data-theme]) .theme-tg{display:none}") &&
+        !std.string.contains(css, "prefers-color-scheme"), cat2(page,
         " must hide the switch without scripts and keep no prefers-color-scheme fallback"))?
     if let Some(literal) = colour_literal(outside_tokens(css)?) {
         return Error(cat3(page, " writes a colour outside the token blocks: ", literal))
@@ -1305,8 +1323,9 @@ fn check_every_route(w: WebDb) -> Result[u64, String] waits {
     themed_fallback(directory_web.query_too_broad(Home), first, mut statuses)?
     count += 3
     require(kinds == ALL_PAGE_KINDS, "the route requests miss a page kind")?
-    require(contains(statuses, " 200") && contains(statuses, " 400") && contains(statuses,
-        " 404") && contains(statuses, " 503"), cat2("the requests miss a status class:", statuses))?
+    require(std.string.contains(statuses, " 200") && std.string.contains(statuses, " 400") &&
+        std.string.contains(statuses, " 404") && std.string.contains(statuses, " 503"), cat2(
+        "the requests miss a status class:", statuses))?
     Ok(count)
 }
 

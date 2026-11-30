@@ -26,6 +26,19 @@ def headroom(volume):
     return capacity - reserve, available - reserve
 
 
+def reserve(image, size):
+    with image.open("r+b") as handle:
+        os.posix_fallocate(handle.fileno(), 0, size)
+        os.fsync(handle.fileno())
+
+
+def filesystem_bytes(image):
+    header = subprocess.run(["dumpe2fs", "-h", str(image)], check=True,
+                            capture_output=True, text=True).stdout
+    fields = dict(map(str.strip, line.split(":", 1)) for line in header.splitlines() if ":" in line)
+    return int(fields["Block count"]) * int(fields["Block size"])
+
+
 def provision(volume, uid, maximum=MAX_BYTES):
     # The backing file lives outside the discovery grant. Reserve its entire
     # capacity before serving so compaction and journals share the same ceiling.
@@ -43,23 +56,37 @@ def provision(volume, uid, maximum=MAX_BYTES):
     stage.unlink(missing_ok=True)
     allowance, spare = headroom(volume)
     limit = min(maximum, allowance) - allocated(target)
-    if image.exists():
+    existing = image.exists()
+    owned = 0
+    if existing:
         info = image.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1:
             raise OSError("unexpected projection backing file")
         if info.st_size > limit:
             raise OSError("existing projection exceeds its budget")
+        owned = info.st_blocks * 512
+    # One sizing rule for a new and a reopened image: the spare space plus what the image
+    # already holds, less room for allocation metadata on the outer filesystem.
+    size = (min(limit, spare + owned) - (1 << 20)) // 4096 * 4096
+    if existing:
+        # Never shrink in place; a smaller budget keeps the current reservation.
+        size = max(size, info.st_size)
         # The loop device turns the inner filesystem's zeroing writes into hole punches,
         # so restore the whole reservation before every mount and then verify it.
-        with image.open("r+b") as handle:
-            os.posix_fallocate(handle.fileno(), 0, info.st_size)
-            os.fsync(handle.fileno())
+        reserve(image, size)
+        if filesystem_bytes(image) < size:
+            # Grow offline. A crash after the reservation leaves the file larger than the
+            # filesystem, and the next open finishes the resize.
+            check = subprocess.run(["e2fsck", "-f", "-p", str(image)])
+            if check.returncode not in (0, 1):
+                raise OSError(f"e2fsck failed on the projection image ({check.returncode})")
+            subprocess.run(["resize2fs", str(image)], check=True)
+            # resize2fs may punch holes when zeroing new metadata on a regular file.
+            reserve(image, size)
         headroom(volume)
-        if not info.st_size <= image.stat().st_blocks * 512 <= limit:
+        if not size <= image.stat().st_blocks * 512 <= limit:
             raise OSError("cannot restore the complete projection reservation")
     else:
-        # Leave room for allocation metadata on the outer filesystem.
-        size = (min(limit, spare) - (1 << 20)) // 4096 * 4096
         if size < 16 << 20:
             raise OSError("insufficient free space for a discovery filesystem")
         try:

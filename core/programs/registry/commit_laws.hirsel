@@ -322,6 +322,11 @@ type SimBucket {
 }
 
 fn start_bucket(tasks: Tasks, seed: u64, take holds: List[std.sim.s3.Hold]) -> SimBucket {
+    start_bucket_sized(tasks, seed, take holds, 262144, 16777216)
+}
+
+fn start_bucket_sized(tasks: Tasks, seed: u64, take holds: List[std.sim.s3.Hold], max_body: u64,
+    service_bytes: u64) -> SimBucket {
     let address = std.net.localhost(8080)
     let mut net_model = std.sim.net.new(std.sim.net.defaults())
     let mut ips: List[Ip] = list.with_capacity(1)
@@ -336,16 +341,21 @@ fn start_bucket(tasks: Tasks, seed: u64, take holds: List[std.sim.s3.Hold]) -> S
         after_resolve: None, credential: string.from(
         "AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request"), signing_key: take verify,
         faults: take faults, holds: take holds, exists_status: 412, fragment_bytes: 4096,
-        max_body: 262144)
+        max_body: max_body)
     let (world, clock) = std.sim.world.new(seed, 0, 1369353600000)
     let driver = task.spawn(tasks, bytes 65536, take world, live_clock)
     let (endpoint, server) = std.sim.s3.start_service(tasks, take cfg, take plan, clock, 262144,
-        16777216)
+        service_bytes)
     SimBucket(endpoint: endpoint, clock: clock, server: take server, driver: take driver)
 }
 
 fn connect_client(endpoint: std.sim.s3.Endpoint, tasks: Tasks, clock: Clock, seed: u64) ->
     std.object.Client waits {
+    connect_client_sized(endpoint, tasks, clock, seed, 524288)
+}
+
+fn connect_client_sized(endpoint: std.sim.s3.Endpoint, tasks: Tasks, clock: Clock, seed: u64,
+    lane_bytes: u64) -> std.object.Client waits {
     let root = result.unwrap(secret.seal(string.into_bytes(string.from(
         "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")), "kdf"))
     let bucket = std.object.Bucket(endpoint: string.from("http://s3.test:8080"),
@@ -353,7 +363,7 @@ fn connect_client(endpoint: std.sim.s3.Endpoint, tasks: Tasks, clock: Clock, see
         ""), style: Virtual)
     let creds = std.cred.from_secret("AKIAIOSFODNN7EXAMPLE", take root, "")
     result.unwrap(std.object.start_simulated(endpoint, tasks, take bucket, take creds, clock,
-        provide.random(seed), std.object.LaneConfig(requested_lanes: 2, lane_bytes: 524288),
+        provide.random(seed), std.object.LaneConfig(requested_lanes: 2, lane_bytes: lane_bytes),
         DEADLINE))
 }
 

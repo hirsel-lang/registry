@@ -36,6 +36,7 @@ build discovery_cli discovery_cli/main --dir /data/projection --grant Stdout \
     --entry hirsel.ai/registry@1/directory_prepare/main --set build.root_limit=4294967296 \
     --grant Compiler --grant Stderr --grant Clock --grant Tasks --grant Random \
     --dir config --dir projection \
-    --grant 'Net=Connect 0.0.0.0/0 443-443 public;Connect ::/0 443-443 public;Resolve pkg.hirsel.ai;Tls pkg.hirsel.ai 443-443 System' \
+    --grant 'Net=Connect 0.0.0.0/0 443-443 public;Connect ::/0 443-443 public;Resolve *;Tls * 443-443 System' \
+    --grant 'Env=SNAPSHOT_ACCESS_KEY_ID' --grant 'Secret:snapshot_secret=env:SNAPSHOT_SECRET_ACCESS_KEY kdf' \
     --output "$out/prepare_directory"
 cp -r deploy/pkg/.dockerignore deploy/pkg/assets deploy/pkg/config deploy/pkg/Dockerfile deploy/pkg/fly.toml deploy/pkg/nginx.conf deploy/pkg/start.py deploy/pkg/prepare-directory.sh deploy/pkg/projection_volume.py "$out/"

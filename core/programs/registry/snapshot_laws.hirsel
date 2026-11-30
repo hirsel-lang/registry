@@ -1,0 +1,225 @@
+const SNAPSHOT_GENERATION: String = "registry-search-law"
+
+fn law_head(size: u64, fill: String) -> directory_graph.Head {
+    directory_graph.Head(size: size, hash: string.repeat(fill, 64))
+}
+
+// The pointer must name a stored object with the length and digest it records.
+fn pointed_bytes(mut client: std.object.Client) -> Result[Bytes, String] waits {
+    let Some((_, pointer)) = directory_snapshot.read_pointer(mut client,
+        SNAPSHOT_GENERATION)? else {
+        return Error("no snapshot pointer")
+    }
+    let (_, data) = checkpoint.fetch_object(mut client, pointer.key, 4096, 1048576,
+        DEADLINE) ?=> |_| "pointer names a missing snapshot"
+    require(list.len(data) == pointer.length && directory_snapshot.digest(data) == pointer.sha256,
+        "pointer does not describe the snapshot it names")?
+    Ok(take data)
+}
+
+fn present(mut client: std.object.Client, key: String) -> bool waits {
+    match checkpoint.fetch_object(mut client, key, 4096, 1048576, DEADLINE) {
+        Ok(_) => true,
+        _ => false,
+    }
+}
+
+/// bug: a publisher that finds its head's snapshot already stored points at its own bytes,
+/// or retention deletes the target a reader may have just read from the old pointer.
+/// oracle: the stored object's own length and SHA-256; §4's retention rule.
+@test
+fn snapshot_publishers_share_one_pointer(tasks: Tasks) -> Result[(), String] waits {
+    let bucket = start_bucket(tasks, 3939, list.new())
+    let mut c = connect_client(bucket.endpoint, tasks, bucket.clock, 3940)
+    let status = law_head(0, "0")
+    let first = law_head(2, "a")
+    let run = scoped fn() -> Result[(), String] waits {
+        // The first publisher stored its snapshot and stopped before advancing the pointer.
+        let key = directory_snapshot.snapshot_key(SNAPSHOT_GENERATION, first, status)
+        let (stored, _) = std.object.store_if(mut c, key, Absent, b"first publisher", DEADLINE)
+        let Ok(Applied(_)) = take stored else {
+            return Error("cannot store the first snapshot")
+        }
+        require(directory_snapshot.publish(mut c, SNAPSHOT_GENERATION, first, status,
+            b"second publisher, other bytes")?, "second publisher left no pointer")?
+        require(pointed_bytes(mut c)? == b"first publisher",
+            "pointer names bytes the bucket does not hold")?
+        require(!directory_snapshot.publish(mut c, SNAPSHOT_GENERATION, first, status,
+            b"third publisher")?, "pointer moved without a larger release head")?
+        require(pointed_bytes(mut c)? == b"first publisher",
+            "same-head publish replaced the pointer")?
+        let older = directory_snapshot.snapshot_key(SNAPSHOT_GENERATION, law_head(1, "b"), status)
+        let (_, _) = std.object.store_if(mut c, older, Absent, b"older", DEADLINE)
+        let second = law_head(3, "c")
+        require(directory_snapshot.publish(mut c, SNAPSHOT_GENERATION, second, status,
+            b"head three")?, "larger head did not advance")?
+        require(present(mut c, key), "retention deleted the previous target")?
+        require(!present(mut c, older), "a snapshot older than the previous target was kept")?
+        require(directory_snapshot.publish(mut c, SNAPSHOT_GENERATION, law_head(4, "d"), status,
+            b"head four")?, "head four did not advance")?
+        require(pointed_bytes(mut c)? == b"head four", "pointer missed head four")?
+        require(!present(mut c, key), "a snapshot older than the previous target was kept")?
+        require(present(mut c, directory_snapshot.snapshot_key(SNAPSHOT_GENERATION, second,
+            status)), "retention deleted the previous target")
+    }
+    let checked = run()
+    let _ = take c
+    let _ = finish_bucket(take bucket)
+    take checked
+}
+
+fn fixture_object(fixture: CatchupFixture, size: u64, random: Random, key: String) -> Result[Bytes,
+    String] {
+    if key == checkpoint.checkpoint_key(Status) {
+        let state = make_log_config(Status)
+        let empty = tlog.note.sign(state.origin, 0, tlog.empty_root(), state.log_key,
+            state.signing_key, random) ?=> |_| "cannot sign status genesis"
+        return Ok(clone(string.as_bytes(tlog.note.envelope(empty))))
+    }
+    if key == checkpoint.checkpoint_key(Release) {
+        let release = make_log_config(Release)
+        let root = option.unwrap(tlog.root_at(fixture.log, size))
+        let head = tlog.note.sign(release.origin, size, root, release.log_key, release.signing_key,
+            random) ?=> |_| "cannot sign release head"
+        return Ok(clone(string.as_bytes(tlog.note.envelope(head))))
+    }
+    if let Some(tile) = tlog.tiles.entry_bundle(fixture.log, size, 0) {
+        if key == checkpoint.tile_key(Release, tile.path) {
+            return Ok(clone(tile.body))
+        }
+    }
+    let Some(data) = map.get(fixture.objects, key) else {
+        return Error(cat2("missing fixture object ", key))
+    }
+    Ok(clone(data))
+}
+
+// Prepares a fresh projection directory against the fixture's whole signed log.
+fn prepare_fixture(worker: Compiler, parent: Dir, fixture: CatchupFixture,
+    mut client: std.object.Client, clock: Clock, tasks: Tasks, random: Random) -> Result[(
+    directory_prepare.Prepared, String), String] waits {
+    let mut name = string.from("registry-snapshot-")
+    string.reserve(mut name, host.TEMP_NAME_SPARE_BYTES)
+    let projection = host.mkdtemp(parent, mut name) ?=> |_| "create projection"
+    let size = tlog.size(fixture.log)
+    let prepared = directory_prepare.prepare(policy.defaults(), worker, projection, 536870912,
+        fixture.trust, mut client, clock, tasks, random, 1730000000, scoped fn(key: String,
+        _limit: u64) -> Result[Bytes, String] {
+        fixture_object(fixture, size, random, key)
+    })?
+    Ok((take prepared, take name))
+}
+
+// The prepared generation serves exactly the fixture's catalog at its signed head.
+fn serves_fixture(parent: Dir, name: String, fixture: CatchupFixture, clock: Clock) -> Result[(),
+    String] waits {
+    let projection = std.dir.narrow(parent, name) ?=> |_| "open projection"
+    let generation = directory.generation(projection, false) ?=> |_| "open generation"
+    let captured = directory.open_serving(generation, clock,
+        536870912) ?=> |_| "prepared Directory has no serving pin"
+    let tables = store.bind_read_only(captured, directory.schema) ?=> |_| "bind serving schema"
+    let reader = store.read_only_reader(captured, 0) ?=> |_| "open serving reader"
+    let releases = list.len(fixture.roots)
+    complete_catalog(reader, store.read_only_snapshot(captured), tables, fixture, releases)?
+    std.dir.remove_all(parent, name) ?=> |_| "remove projection"
+    Ok(())
+}
+
+fn published(p: directory_prepare.Prepared) -> bool {
+    match p.published {
+        Ok(true) => true,
+        _ => false,
+    }
+}
+
+fn cold_because(start: directory_snapshot.Start, reason: String) -> Result[(), String] {
+    match start {
+        Cold(why) if why == reason => Ok(()),
+        Cold(why) => Error(cat2("started cold for another reason: ", why)),
+        Hydrated(_) => Error(cat2("hydrated a snapshot that should be refused: ", reason)),
+    }
+}
+
+/// bug: a truncated or altered snapshot is unpacked and served, or its refusal leaves no Directory.
+/// oracle: the pointer's length and SHA-256; a cold replay serves the whole signed catalog.
+@test
+fn snapshot_refused_falls_back_to_replay(worker: Compiler, parent: Dir, clock: Clock, tasks: Tasks,
+    random: Random) -> Result[(), String] waits {
+    let fixture = catchup_fixture(worker, 2)?
+    let bucket = start_bucket_sized(tasks, 3941, list.new(), 67108864, 268435456)
+    let mut c = connect_client_sized(bucket.endpoint, tasks, bucket.clock, 3942, 134217728)
+    let run = scoped fn() -> Result[(), String] waits {
+        let (seeded, name) = prepare_fixture(worker, parent, fixture, mut c, clock, tasks, random)?
+        cold_because(seeded.start, "no snapshot")?
+        require(published(seeded), "cold replay did not publish a snapshot")?
+        serves_fixture(parent, name, fixture, clock)?
+        let generation = directory.generation_name()
+        let Some((_, pointer)) = directory_snapshot.read_pointer(mut c, generation)? else {
+            return Error("no pointer after publishing")
+        }
+        let (_, original) = checkpoint.fetch_object(mut c, pointer.key, pointer.length,
+            pointer.length, DEADLINE) ?=> |_| "published snapshot unavailable"
+        let (warm, warm_name) = prepare_fixture(worker, parent, fixture, mut c, clock, tasks,
+            random)?
+        match warm.start {
+            Hydrated(_) => {},
+            Cold(_) => return Error("an intact snapshot was not hydrated"),
+        }
+        serves_fixture(parent, warm_name, fixture, clock)?
+        let mut truncated: Bytes = clone(original)
+        list.truncate(mut truncated, list.len(original) - 1)
+        let mut altered: Bytes = clone(original)
+        let last = list.len(altered) - 1
+        let flipped = altered[last] ^ 1u8
+        let _ = list.set(mut altered, last, flipped)
+        let mut cases: List[(Bytes, String)] = list.new()
+        list.push(mut cases, (take truncated, "snapshot is truncated"))
+        list.push(mut cases, (take altered, "snapshot digest does not match its pointer"))
+        for (body, reason) in cases {
+            let (put, _) = std.object.store(mut c, pointer.key, clone(body), DEADLINE)
+            if let Error(_) = put {
+                return Error("cannot replace snapshot")
+            }
+            let (refused, refused_name) = prepare_fixture(worker, parent, fixture, mut c, clock,
+                tasks, random)?
+            cold_because(refused.start, reason)?
+            serves_fixture(parent, refused_name, fixture, clock)?
+        }
+        Ok(())
+    }
+    let checked = run()
+    let _ = take c
+    let _ = finish_bucket(take bucket)
+    take checked
+}
+
+/// bug: a snapshot whose heads are not a prefix of the signed logs is opened and served.
+/// oracle: a Directory prepared from a forked log of the same length and keys.
+@test
+fn snapshot_off_log_never_served(worker: Compiler, parent: Dir, clock: Clock, tasks: Tasks,
+    random: Random) -> Result[(), String] waits {
+    let fixture = catchup_fixture(worker, 2)?
+    let mut fork = empty_catchup_fixture()
+    for i in 0u64 .. 2 {
+        let id = cat3("acme.dev/fork", pending.decimal(i), "@1")
+        let release = discovery_publish(worker, latency_archive(id, 0, "fork fixture", 5, true),
+            None, i == 0, false)?
+        add_catchup_release(mut fork, release)?
+    }
+    let bucket = start_bucket_sized(tasks, 3943, list.new(), 67108864, 268435456)
+    let mut c = connect_client_sized(bucket.endpoint, tasks, bucket.clock, 3944, 134217728)
+    let run = scoped fn() -> Result[(), String] waits {
+        require(tlog.size(fork.log) == tlog.size(fixture.log), "fork must match the log length")?
+        let (forked, fork_name) = prepare_fixture(worker, parent, fork, mut c, clock, tasks,
+            random)?
+        require(published(forked), "forked Directory was not published")?
+        std.dir.remove_all(parent, fork_name) ?=> |_| "remove fork projection"
+        let (real, name) = prepare_fixture(worker, parent, fixture, mut c, clock, tasks, random)?
+        cold_because(real.start, "snapshot heads are not on the signed logs")?
+        serves_fixture(parent, name, fixture, clock)
+    }
+    let checked = run()
+    let _ = take c
+    let _ = finish_bucket(take bucket)
+    take checked
+}

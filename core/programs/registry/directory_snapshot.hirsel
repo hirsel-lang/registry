@@ -1,0 +1,488 @@
+// Directory snapshots: a closed generation packed as one zstd stream in a private bucket.
+// A snapshot is not signed evidence. Hydration checks the pointer's digest, and the
+// Directory's heads must still be a prefix of the signed logs before replay continues.
+/// The snapshot a generation's pointer names, with the heads the Directory was closed at.
+pub type Pointer: codec + send {
+    key: String,
+    length: u64,
+    sha256: String,
+    release: directory_graph.Head,
+    status: directory_graph.Head
+}
+
+/// How a generation started: from a verified snapshot, or empty with the reason.
+pub type Start: send = Hydrated(Pointer) | Cold(String)
+
+const LEVEL: u8 = 3
+
+// Each frame is encoded alone, so packing holds one frame of archive beside the output.
+const FRAME_BYTES: u64 = 4194304
+
+const CHUNK_BYTES: u64 = 1048576
+
+const BLOCK_BYTES: u64 = 4096
+
+const WINDOW_BYTES: u64 = 8388608
+
+const POINTER_BYTES: u64 = 4096
+
+const MAGIC: String = "hirsel-directory-snapshot-1\n"
+
+const TAG_DIR: u8 = 68
+
+const TAG_FILE: u8 = 70
+
+const TAG_END: u8 = 90
+
+pub fn prefix(generation: String) -> String {
+    let mut key = string.from("directory/")
+    string.push(mut key, generation)
+    string.push(mut key, "/")
+    take key
+}
+
+pub fn head_key(generation: String) -> String {
+    let mut key = prefix(generation)
+    string.push(mut key, "head")
+    take key
+}
+
+pub fn snapshot_key(generation: String, release: directory_graph.Head,
+    status: directory_graph.Head) -> String {
+    let mut key = prefix(generation)
+    string.push_u64(mut key, release.size)
+    string.push(mut key, "-")
+    string.push(mut key, release.hash)
+    string.push(mut key, "-")
+    string.push_u64(mut key, status.size)
+    string.push(mut key, "-")
+    string.push(mut key, status.hash)
+    take key
+}
+
+pub fn digest(data: Bytes) -> String {
+    let hash = std.sha256.hash(data)
+    let mut raw: Bytes = list.with_capacity(32)
+    for i in 0u64 .. 32u64 {
+        list.push(mut raw, hash[i])
+    }
+    std.hex.encode(raw)
+}
+
+fn put_path(mut archive: Bytes, tag: u8, path: String) -> Result[(), String] {
+    let n = string.byte_len(path)
+    if n == 0 || n > 65535 {
+        return Error("Directory path cannot be packed")
+    }
+    list.push(mut archive, tag)
+    let width: u16 = int.narrow(n)
+    list.put_word_le(mut archive, width)
+    list.append(mut archive, string.as_bytes(path))
+    Ok(())
+}
+
+fn flush(mut archive: Bytes, mut out: Bytes, force: bool) {
+    if list.len(archive) >= FRAME_BYTES || (force && list.len(archive) > 0) {
+        list.append(mut out, std.zstd.encode(archive, LEVEL))
+        list.clear(mut archive)
+    }
+}
+
+fn zero_block(data: Bytes, lo: u64, hi: u64) -> bool {
+    for i in lo .. hi {
+        if data[i] != 0 {
+            return false
+        }
+    }
+    true
+}
+
+// A file is its length and the extents of its nonzero blocks, so sparse Store files stay small.
+fn pack_file(root: Dir, path: String, mut archive: Bytes, mut out: Bytes) -> Result[(),
+    String] waits {
+    let mut f = std.file.open(root, path, Read) ?=> |_| "cannot open Directory file"
+    let size = match std.file.stat(mut f) {
+        Ok(Stat(kind: File, size, ..)) => size,
+        _ => return Error("Directory entry is not a regular file"),
+    }
+    put_path(mut archive, TAG_FILE, path)?
+    list.put_word_le(mut archive, size)
+    let mut chunk: Bytes = list.with_capacity(CHUNK_BYTES)
+    let mut at = 0u64
+    while at < size {
+        list.clear(mut chunk)
+        let want = order.min(CHUNK_BYTES, size - at)
+        while list.len(chunk) < want {
+            let n = std.file.read_at(mut f, at + list.len(chunk),
+                mut chunk) ?=> |_| "cannot read Directory file"
+            if n == 0 {
+                return Error("Directory file shrank while packing")
+            }
+        }
+        list.truncate(mut chunk, want)
+        let mut lo = 0u64
+        while lo < want {
+            let hi = order.min(lo + BLOCK_BYTES, want)
+            if zero_block(chunk, lo, hi) {
+                lo = hi
+                continue
+            }
+            let mut end = hi
+            while end < want && !zero_block(chunk, end, order.min(end + BLOCK_BYTES, want)) {
+                end = order.min(end + BLOCK_BYTES, want)
+            }
+            list.put_word_le(mut archive, at + lo)
+            list.put_word_le(mut archive, end - lo)
+            list.append(mut archive, list.slice(chunk, lo, end))
+            flush(mut archive, mut out, false)
+            lo = end
+        }
+        at += want
+    }
+    list.put_word_le(mut archive, 0u64)
+    list.put_word_le(mut archive, 0u64)
+    let _ = std.file.close(take f)
+    Ok(())
+}
+
+/// Packs a closed generation directory as concatenated zstd frames.
+pub fn pack(root: Dir) -> Result[Bytes, String] waits {
+    let mut archive: Bytes = list.with_capacity(FRAME_BYTES + CHUNK_BYTES + 65536)
+    let mut out: Bytes = list.new()
+    list.append(mut archive, string.as_bytes(MAGIC))
+    let mut walk = std.dir.walk(root, None)
+    loop {
+        let Some(entry) = std.dir.next(mut walk) ?=> |_| "cannot list Directory" else {
+            break
+        }
+        match entry.kind {
+            Directory => put_path(mut archive, TAG_DIR, entry.name)?,
+            File => pack_file(root, entry.name, mut archive, mut out)?,
+            _ => return Error("Directory holds an entry that is not a file or directory"),
+        }
+        flush(mut archive, mut out, false)
+    }
+    list.push(mut archive, TAG_END)
+    flush(mut archive, mut out, true)
+    Ok(take out)
+}
+
+type Unpacking {
+    root: Dir,
+    file: Option[HostFile],
+    size: u64,
+    end: u64,
+    started: bool,
+    ended: bool
+}
+
+fn finish_file(mut u: Unpacking) -> Result[(), String] waits {
+    let Some(f) = replace(mut u.file, None) else {
+        return Ok(())
+    }
+    let mut file = take f
+    // Restore the length past the last nonzero extent without allocating the hole.
+    if u.end < u.size {
+        let mut zero: Bytes = list.new()
+        list.push(mut zero, 0u8)
+        std.file.write_at(mut file, u.size - 1, zero) ?=> |_| "cannot write Directory file"
+    }
+    std.file.close(take file) ?=> |_| "cannot close Directory file"
+    Ok(())
+}
+
+fn path_at(buf: Bytes, at: u64) -> Option[(String, u64)] {
+    if list.len(buf) < at + 2 {
+        return None
+    }
+    let n: u16 = list.word_le(buf, at)
+    let end = at + 2 + int.widen(n)
+    if list.len(buf) < end {
+        return None
+    }
+    let mut raw: Bytes = list.with_capacity(int.widen(n))
+    list.append(mut raw, list.slice(buf, at + 2, end))
+    match string.from_utf8(take raw) {
+        Ok(path) => Some((take path, end)),
+        Error(_) => Some((string.new(), end)),
+    }
+}
+
+// Consumes every complete record at the front of buf.
+fn parse(mut u: Unpacking, mut buf: Bytes) -> Result[(), String] waits {
+    let mut at = 0u64
+    if !u.started {
+        let magic = string.as_bytes(MAGIC)
+        if list.len(buf) < list.len(magic) {
+            return Ok(())
+        }
+        if list.slice(buf, 0, list.len(magic)) != magic {
+            return Error("snapshot is not a Directory archive")
+        }
+        u.started = true
+        at = list.len(magic)
+    }
+    loop {
+        if u.ended {
+            if at != list.len(buf) {
+                return Error("snapshot has data after its end")
+            }
+            break
+        }
+        if let Some(_) = u.file {
+            if list.len(buf) < at + 16 {
+                break
+            }
+            let offset: u64 = list.word_le(buf, at)
+            let n: u64 = list.word_le(buf, at + 8)
+            if n == 0 {
+                at += 16
+                finish_file(mut u)?
+                continue
+            }
+            if offset < u.end || n > u.size || offset > u.size - n {
+                return Error("snapshot extent lies outside its file")
+            }
+            if list.len(buf) < at + 16 + n {
+                break
+            }
+            let Some(f) = replace(mut u.file, None) else {
+                return Error("snapshot file closed")
+            }
+            let mut file = take f
+            std.file.write_at(mut file, offset, list.slice(buf, at + 16, at + 16 +
+                n)) ?=> |_| "cannot write Directory file"
+            u.file = Some(take file)
+            u.end = offset + n
+            at += 16 + n
+            continue
+        }
+        if list.len(buf) < at + 1 {
+            break
+        }
+        let tag = buf[at]
+        if tag == TAG_END {
+            u.ended = true
+            at += 1
+            continue
+        }
+        if tag != TAG_DIR && tag != TAG_FILE {
+            return Error("snapshot has an unknown record")
+        }
+        let Some((path, end)) = path_at(buf, at + 1) else {
+            break
+        }
+        if string.byte_len(path) == 0 {
+            return Error("snapshot path is not UTF-8")
+        }
+        if tag == TAG_DIR {
+            std.dir.create_dir(u.root, path) ?=> |_| "cannot create Directory folder"
+            at = end
+            continue
+        }
+        if list.len(buf) < end + 8 {
+            break
+        }
+        let size: u64 = list.word_le(buf, end)
+        let file = std.file.open(u.root, path, CreateNew) ?=> |_| "cannot create Directory file"
+        u.file = Some(take file)
+        u.size = size
+        u.end = 0
+        at = end + 8
+    }
+    list.drop_prefix(mut buf, at)
+    Ok(())
+}
+
+/// Unpacks a snapshot into an empty directory, decoding at most limit archive bytes.
+pub fn unpack(data: Bytes, root: Dir, limit: u64) -> Result[(), String] waits {
+    let mut decoder = std.zstd.decoder_bounded(WINDOW_BYTES, limit)
+    let mut buf: Bytes = list.with_capacity(FRAME_BYTES)
+    let mut u = Unpacking(root: root, file: None, size: 0, end: 0, started: false, ended: false)
+    let mut at = 0u64
+    let n = list.len(data)
+    loop {
+        let step = std.zstd.decode_step(mut decoder, data, at, n,
+            mut buf) ?=> |_| "snapshot is not a valid zstd stream"
+        at += step.consumed
+        parse(mut u, mut buf)?
+        if at == n && (step.ended || step.produced == 0) {
+            break
+        }
+        if step.consumed == 0 && step.produced == 0 && !step.ended {
+            return Error("snapshot record exceeds the unpack buffer")
+        }
+    }
+    let _ = finish_file(mut u)
+    if !u.ended || list.len(buf) != 0 {
+        return Error("snapshot is truncated")
+    }
+    Ok(())
+}
+
+fn deadline(client: std.object.Client) -> u64 {
+    std.object.deadline_after_ms(client, 300000)
+}
+
+/// Reads a generation's pointer with the entity tag a pointer advance must match.
+pub fn read_pointer(mut client: std.object.Client, generation: String) -> Result[Option[(
+    std.object.ETag, Pointer)], String] waits {
+    let fetched = checkpoint.fetch_object(mut client, head_key(generation), POINTER_BYTES,
+        POINTER_BYTES, deadline(client))
+    let (meta, raw) = match take fetched {
+        Ok(take found) => take found,
+        Error(NotFound) => return Ok(None),
+        Error(_) => return Error("snapshot pointer unavailable"),
+    }
+    let format: std.json.Format[Pointer] = result.unwrap(std.json.interop())
+    let text = string.from_utf8(take raw) ?=> |_| "snapshot pointer is not UTF-8"
+    let pointer = std.json.from_string(format, text,
+        POINTER_BYTES) ?=> |_| "invalid snapshot pointer"
+    Ok(Some((meta.etag, take pointer)))
+}
+
+fn newer(a: Pointer, release: directory_graph.Head) -> bool {
+    a.release.size >= release.size
+}
+
+fn key_heads(prefix_len: u64, key: String) -> Option[(u64, u64)] {
+    let name = string.slice(key, prefix_len, string.byte_len(key))
+    let Some((release, rest)) = std.string.split_once(name, "-") else {
+        return None
+    }
+    let Some((_, after)) = std.string.split_once(rest, "-") else {
+        return None
+    }
+    let Some((status, _)) = std.string.split_once(after, "-") else {
+        return None
+    }
+    let Ok(r) = (int.parse(release) : Result[u64, ParseError]) else {
+        return None
+    }
+    let Ok(s) = (int.parse(status) : Result[u64, ParseError]) else {
+        return None
+    }
+    Some((r, s))
+}
+
+// Deletes snapshots older than the pointer's previous target. A reader that loses the race
+// gets 404 and reads the pointer again.
+fn retire(mut client: std.object.Client, generation: String, previous: Pointer) waits {
+    let base = prefix(generation)
+    let floor = (previous.release.size, previous.status.size)
+    let mut after = string.new()
+    loop {
+        let mut entries: List[std.object.Entry] = list.with_capacity(std.object.LIST_PAGE_MAX)
+        let Ok(page) = std.object.list(mut client, base, after, mut entries, deadline(
+            client)) else {
+            return
+        }
+        for entry in entries {
+            let key = std.object.key_text(entry.key)
+            if let Some(heads) = key_heads(string.byte_len(base), key) {
+                if heads.0 < floor.0 || (heads.0 == floor.0 && heads.1 < floor.1) {
+                    let _ = std.object.erase(mut client, key, deadline(client))
+                }
+            }
+        }
+        if !page.truncated {
+            return
+        }
+        after = std.object.key_text(page.after)
+    }
+}
+
+/// Publishes a snapshot taken at the given heads. The object is created once per head;
+/// a publisher that finds it already there points at the bytes that won. The pointer
+/// advances by entity tag, only to a larger release head. Returns whether it advanced.
+pub fn publish(mut client: std.object.Client, generation: String, release: directory_graph.Head,
+    status: directory_graph.Head, take data: Bytes) -> Result[bool, String] waits {
+    if let Some((_, current)) = read_pointer(mut client, generation)? {
+        if newer(current, release) {
+            return Ok(false)
+        }
+    }
+    let key = snapshot_key(generation, release, status)
+    let mut length = list.len(data)
+    let mut sha = digest(data)
+    let (created, _) = std.object.store_if(mut client, key, Absent, take data, deadline(client))
+    match take created {
+        Ok(Applied(_)) => {},
+        Ok(Mismatch) => {
+            let (_, winner) = checkpoint.fetch_object(mut client, key, 65536, 4294967296, deadline(
+                client)) ?=> |_| "published snapshot unavailable"
+            length = list.len(winner)
+            sha = digest(winner)
+        },
+        Error(_) => return Error("cannot store snapshot"),
+    }
+    let pointer = Pointer(key: take key, length: length, sha256: take sha, release: clone(release),
+        status: clone(status))
+    let format: std.json.Format[Pointer] = result.unwrap(std.json.interop())
+    let body = std.json.to_string(format, pointer) ?=> |_| "cannot encode snapshot pointer"
+    for _ in 0u64 .. 8 {
+        let mut pre: std.object.Precondition = Absent
+        let mut previous: Option[Pointer] = None
+        if let Some((tag, current)) = read_pointer(mut client, generation)? {
+            if newer(current, release) {
+                return Ok(false)
+            }
+            pre = Match(tag)
+            previous = Some(clone(current))
+        }
+        let (advanced, _) = std.object.store_if(mut client, head_key(generation), pre,
+            string.into_bytes(clone(body)), deadline(client))
+        match take advanced {
+            Ok(Applied(_)) => {
+                if let Some(old) = previous {
+                    retire(mut client, generation, old)
+                }
+                return Ok(true)
+            },
+            Ok(Mismatch) => {},
+            Error(_) => return Error("cannot advance snapshot pointer"),
+        }
+    }
+    Error("snapshot pointer kept moving")
+}
+
+/// Fills an absent generation directory below parent from its pointer's snapshot.
+/// Every refusal leaves the directory absent and reports why the Directory starts cold.
+pub fn hydrate(mut client: std.object.Client, parent: Dir, generation: String, limit: u64) ->
+    Start waits {
+    for _ in 0u64 .. 2 {
+        let pointer = match read_pointer(mut client, generation) {
+            Ok(Some((_, take p))) => take p,
+            Ok(None) => return Cold("no snapshot"),
+            Error(e) => return Cold(take e),
+        }
+        let data = match checkpoint.fetch_object(mut client, pointer.key, pointer.length,
+            pointer.length, deadline(client)) {
+            Ok((_, take d)) => take d,
+            Error(NotFound) => continue,
+            Error(TooLarge) => return Cold("snapshot is larger than its pointer"),
+            Error(_) => return Cold("snapshot unavailable"),
+        }
+        if list.len(data) != pointer.length {
+            return Cold("snapshot is truncated")
+        }
+        if digest(data) != pointer.sha256 {
+            return Cold("snapshot digest does not match its pointer")
+        }
+        if let Error(_) = std.dir.create_dir(parent, generation) {
+            return Cold("cannot create Directory generation")
+        }
+        let unpacked = match std.dir.narrow(parent, generation) {
+            Ok(take root) => unpack(data, root, limit),
+            Error(_) => Error("cannot open Directory generation"),
+        }
+        match take unpacked {
+            Ok(()) => return Hydrated(take pointer),
+            Error(take e) => {
+                let _ = std.dir.remove_all(parent, generation)
+                return Cold(take e)
+            },
+        }
+    }
+    Cold("snapshot was retired while reading")
+}

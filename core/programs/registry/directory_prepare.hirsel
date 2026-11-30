@@ -1,6 +1,147 @@
-// Build a closed serving generation with the candidate Store format and compiler.
+// Boot and release step: hydrate the Directory from its newest snapshot, replay the
+// signed tail, close it, and publish a snapshot when the pointer is behind.
+/// The private bucket that holds Directory snapshots.
+pub type SnapshotBucket: codec {
+    endpoint: String,
+    aws_region: String,
+    bucket: String,
+    prefix: String
+}
+
+pub type Prepared: send {
+    start: directory_snapshot.Start,
+    release: directory_graph.Head,
+    status: directory_graph.Head,
+    published: Result[bool, String]
+}
+
+fn heads(db: store.Db, tables: directory.Tables) -> Result[(directory_graph.Head,
+    directory_graph.Head), String] waits {
+    let reader = store.reader(db, 0) ?=> |e| directory.store_error(take e,
+        "cannot read Directory heads")
+    let snapshot = store.snapshot(db)
+    let mut found: List[directory_graph.Head] = list.with_capacity(2)
+    let kinds: Inline[checkpoint.LogKind, 2] =[Release, Status]
+    for kind in kinds {
+        let head = store.get(reader, snapshot, tables.heads, kind) ?=> |e| directory.store_error(
+            take e, "cannot read Directory heads")
+        list.push(mut found, match take head {
+            Some(take h) => take h,
+            None => directory_graph.empty_head(),
+        })
+    }
+    let status = list.pop(mut found)
+    let release = list.pop(mut found)
+    Ok((option.unwrap(take release), option.unwrap(take status)))
+}
+
+fn on_log(log: tlog.Log, head: directory_graph.Head) -> bool {
+    if head.size == 0 {
+        return true
+    }
+    match tlog.root_at(log, head.size) {
+        Some(root) => pending.hash_to_hex(root) == head.hash,
+        None => false,
+    }
+}
+
+fn open_generation(projection: Dir, projection_bytes: u64, clock: Clock, tasks: Tasks,
+    random: Random) -> Result[(Dir, store.Db, directory.Tables), String] waits {
+    let space = directory.generation(projection, true) ?=> |_| "cannot create Directory generation"
+    let mut db = store.open(tasks, space, clock, random, directory.opening(
+        projection_bytes)) ?=> |e| directory.store_error(take e, "cannot open Directory")
+    let tables = store.bind_declaration(mut db, Migrate,
+        directory.schema) ?=> |e| directory.store_error(take e, "cannot bind Directory schema")
+    Ok((space, take db, take tables))
+}
+
+/// Builds the closed generation below projection. Publishing failures are reported in
+/// the result; the Directory is complete without them.
+pub fn prepare(profile: policy.Bound, c: Compiler, projection: Dir, projection_bytes: u64,
+    pins: directory_log.Trust, mut snapshots: std.object.Client, clock: Clock, tasks: Tasks,
+    random: Random, now: u64, get: scoped fn(String, u64) -> Result[Bytes, String] waits) -> Result[
+    Prepared, String] waits {
+    let name = directory.generation_name()
+    match std.dir.remove_all(projection, name) {
+        Ok(()) => {},
+        Error(NotFound) => {},
+        Error(_) => return Error("cannot clear Directory generation"),
+    }
+    let mut history = directory_log.empty()
+    let time = scoped fn() -> u64 {
+        now
+    }
+    directory_log.advance(mut history, pins, Status, time, get)?
+    directory_log.advance(mut history, pins, Release, time, get)?
+    let mut start = directory_snapshot.hydrate(mut snapshots, projection, name, projection_bytes)
+    let (space0, db0, tables0) = open_generation(projection, projection_bytes, clock, tasks,
+        random)?
+    let mut space = space0
+    let mut db = take db0
+    let mut tables = take tables0
+    if let Hydrated(_) = start {
+        let (release, status) = heads(db, tables)?
+        if !on_log(history.logs.release, release) || !on_log(history.logs.status, status) {
+            let _ = store.close(take db)
+            std.dir.remove_all(projection, name) ?=> |_| "cannot clear Directory generation"
+            start = Cold("snapshot heads are not on the signed logs")
+            let (s, d, t) = open_generation(projection, projection_bytes, clock, tasks, random)?
+            space = s
+            db = take d
+            tables = take t
+        }
+    }
+    discovery.refresh(profile, c, mut db, tables, mut history, pins, now, get,
+        directory.uninterrupted)?
+    let (release, status) = heads(db, tables)?
+    store.close(take db) ?=> |e| directory.store_error(take e, "cannot close prepared Directory")
+    let current = match start {
+        Hydrated(pointer) => pointer.release.size >= release.size,
+        Cold(_) => false,
+    }
+    let published: Result[bool, String] = if current {
+        Ok(false)
+    } else {
+        match directory_snapshot.pack(space) {
+            Ok(data) => directory_snapshot.publish(mut snapshots, name, release, status, take data),
+            Error(e) => Error(take e),
+        }
+    }
+    Ok(Prepared(start: take start, release: take release, status: take status,
+        published: take published))
+}
+
+fn snapshot_client(n: Net, config: Dir, vars: Env, key: Secret, clock: Clock, tasks: Tasks,
+    random: Random) -> Result[std.object.Client, String] waits {
+    let raw = std.file.read_string_bounded(config, "snapshots.json",
+        65536) ?=> |_| "cannot read snapshots.json"
+    let format: std.json.Format[SnapshotBucket] = result.unwrap(std.json.interop())
+    let cfg = std.json.from_string(format, raw, 65536) ?=> |_| "invalid snapshots.json"
+    let Ok(Some(id)) = env.get(vars, "SNAPSHOT_ACCESS_KEY_ID") else {
+        return Error("SNAPSHOT_ACCESS_KEY_ID is unset")
+    }
+    let credentials = std.cred.from_secret(string.from(id), secret.share(key), "")
+    let bucket = std.object.Bucket(endpoint: clone(cfg.endpoint), aws_region: clone(cfg.aws_region),
+        bucket: clone(cfg.bucket), prefix: clone(cfg.prefix), style: Virtual)
+    // One lane carries a whole snapshot body.
+    let client = std.object.start(n, tasks, take bucket, take credentials, None, System, clock,
+        random, std.object.LaneConfig(requested_lanes: 1, lane_bytes: 1073741824),
+        std.clock.deadline_after_ms(host.mono_ns(clock),
+        30000)) ?=> |_| "snapshot bucket unavailable"
+    Ok(take client)
+}
+
+fn line(err: Stderr, a: String, b: String) waits {
+    let mut text = string.from("directory snapshot: ")
+    string.push(mut text, a)
+    string.push(mut text, b)
+    string.push(mut text, "\n")
+    let _ = stderr.write(err, text)
+}
+
 pub fn main(argv: Args, compiler: Compiler, config: Dir, projection: Dir, n: Net, clock: Clock,
-    tasks: Tasks, random: Random, err: Stderr) -> Result[(), Exit] waits {
+    tasks: Tasks, random: Random, err: Stderr, vars: Env, snapshot_secret: Secret) -> Result[(),
+    Exit] waits {
     let values = policy.arguments(argv, 0) ?=> |reason| policy.report(err, reason)
     let run = scoped fn() -> Result[(), String] waits {
         let profile = policy.read(config, compiler, values)?
@@ -8,19 +149,22 @@ pub fn main(argv: Args, compiler: Compiler, config: Dir, projection: Dir, n: Net
         let pins = discovery.trust(profile, cfg)?
         let origin = discovery.writer_origin(cfg)
         let pool = discovery.connection_pool(profile, n, clock, tasks)?
-        let space = directory.generation(projection,
-            true) ?=> |_| "cannot create Directory generation"
-        let mut db = store.open(tasks, space, clock, random, directory.opening(
-            cfg.projection_bytes)) ?=> |e| directory.store_error(take e, "cannot open Directory")
-        let tables = store.bind_declaration(mut db, Migrate,
-            directory.schema) ?=> |e| directory.store_error(take e, "cannot bind Directory schema")
-        let mut history = directory_log.empty()
-        discovery.refresh(profile, compiler, mut db, tables, mut history, pins, host.wall_ms(
-            clock) / 1000, scoped fn(key: String, limit: u64) -> Result[Bytes, String] waits {
+        let mut snapshots = snapshot_client(n, config, vars, snapshot_secret, clock, tasks, random)?
+        let prepared = prepare(profile, compiler, projection, cfg.projection_bytes, pins,
+            mut snapshots, clock, tasks, random, host.wall_ms(clock) / 1000, scoped fn(key: String,
+            limit: u64) -> Result[Bytes, String] waits {
             discovery.fetch(std.http_client.handle(pool), origin, key, limit, clock)
-        }, directory.uninterrupted)?
-        store.close(take db) ?=> |e| directory.store_error(take e,
-            "cannot close prepared Directory")
+        })?
+        match prepared.start {
+            Hydrated(pointer) => line(err, "hydrated ", pointer.key),
+            Cold(reason) => line(err, "replayed from empty: ", reason),
+        }
+        match prepared.published {
+            Ok(true) => line(err, "published at release head ", pending.decimal(
+                prepared.release.size)),
+            Ok(false) => {},
+            Error(reason) => line(err, "not published: ", reason),
+        }
         Ok(())
     }
     match run() {

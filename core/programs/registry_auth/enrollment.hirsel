@@ -166,7 +166,8 @@ fn enrollment_value(i: Intent) -> Result[String, Refusal] {
     field(mut out, quoted(i.origin))
     field(mut out, quoted(i.scope))
     field(mut out, subject_set(initial(i)?)?)
-    Ok(cat(out, "]"))
+    string.push(mut out, "]")
+    Ok(take out)
 }
 
 fn source(i: Intent, v: Verified) -> Result[(String, String), Refusal] {
@@ -180,9 +181,9 @@ fn source(i: Intent, v: Verified) -> Result[(String, String), Refusal] {
         if org.host != host || std.string.to_lower(org.login) != tenant {
             return Error(EnrollmentRefused)
         }
-        return Ok((clone(issuer), cat(cat(org.org_api, "/orgs/"), tenant)))
+        return Ok((clone(issuer), "\(org.org_api)/orgs/\(tenant)"))
     }
-    Ok((string.from("domain"), cat(cat("https://", i.scope), "/.well-known/hirsel-registry.json")))
+    Ok((string.from("domain"), "https://\(i.scope)/.well-known/hirsel-registry.json"))
 }
 
 type OrgRecord {
@@ -213,7 +214,7 @@ fn read_record(s: String, mut c: std.json.Cursor) -> Result[OrgRecord, std.json.
 }
 
 fn endorsement(description: String, hash: String) -> bool {
-    let line = cat("hirsel-enroll-v1=", hash)
+    let line = "hirsel-enroll-v1=\(hash)"
     let mut at: u64 = 0
     while let Some((s, next)) = std.string.next_line(description, at) {
         if s == line {
@@ -257,11 +258,9 @@ fn confirm_document(i: Intent, v: Verified, document: String) -> Result[Enrollme
             return Error(EnrollmentRefused)
         }
     }
-    let mut evidence = cat("[", quoted(profile))
-    field(mut evidence, quoted(url))
-    field(mut evidence, value)
+    let evidence = "[\(quoted(profile)),\(quoted(url)),\(value)]"
     Ok(Enrollment(intent_digest: clone(v.intent_digest), signer: subject_wire(v.subject),
-        evidence: cat(evidence, "]")))
+        evidence: take evidence))
 }
 
 pub fn fetch_enrollment(mut client: Lookup, i: Intent, v: Verified, deadline_ns: u64) -> Result[

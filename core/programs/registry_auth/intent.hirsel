@@ -29,16 +29,8 @@ pub type Intent: shareable + send {
 pub type Refusal: key = InvalidIntent | InvalidSubjects | Unauthorized | StaleGeneration
     | EnrollmentRefused | RateLimited | Unavailable
 
-fn cat(a: String, b: String) -> String {
-    let mut out = string.from(a)
-    string.push(mut out, b)
-    take out
-}
-
 pub fn decimal(n: u64) -> String {
-    let mut out = string.new()
-    string.push_u64(mut out, n)
-    take out
+    "\(n)"
 }
 
 pub fn quoted(s: String) -> String {
@@ -96,7 +88,7 @@ fn dns_label(s: String, limit: u64) -> bool {
 }
 
 fn dns_name(s: String) -> bool {
-    if string.byte_len(s) > 253 || std.string.find(s, 0, ".") == None {
+    if string.byte_len(s) > 253 || !std.string.contains(s, ".") {
         return false
     }
     let mut at: u64 = 0
@@ -145,20 +137,13 @@ fn field(mut out: String, raw: String) {
 }
 
 fn pair(a: String, b: String) -> String {
-    let mut out = cat("[", a)
-    field(mut out, b)
-    cat(out, "]")
+    "[\(a),\(b)]"
 }
 
 fn subject_wire(s: Subject) -> String {
     match s {
-        Workload(issuer, id, workflow) => {
-            let mut out = string.from("[\"oidc\"")
-            field(mut out, quoted(issuer))
-            field(mut out, quoted(id))
-            field(mut out, quoted(workflow))
-            cat(out, "]")
-        },
+        Workload(issuer, id, workflow) =>
+            "[\"oidc\",\(quoted(issuer)),\(quoted(id)),\(quoted(workflow))]",
         SigningKey(key) => pair("\"ed25519\"", quoted(std.base64.encode_string(key))),
     }
 }
@@ -203,7 +188,7 @@ fn status_payload(s: Status) -> Result[String, Refusal] {
             }
             Ok(pair(quoted(reason), quoted(message)))
         },
-        Reinstate(message) => Ok(cat(cat("[", quoted(message)), "]")),
+        Reinstate(message) => Ok("[\(quoted(message))]"),
         Advise(id, hash) => {
             if id == "" || !lower_hex(hash, 64) {
                 return Error(InvalidIntent)
@@ -224,7 +209,7 @@ fn scoped_identity(scope: String, identity: String) -> bool {
     if n > 4294967295 || decimal(n) != major {
         return false
     }
-    let Some(local) = std.string.strip_prefix(name, cat(scope, "/")) else {
+    let Some(local) = std.string.strip_prefix(name, "\(scope)/") else {
         return false
     }
     let b = string.as_bytes(local)
@@ -296,7 +281,7 @@ fn package_label(scope: String, identity: String, version: String) -> bool {
     let Some((version_major, _)) = std.string.split_once(version, ".") else {
         return false
     }
-    version_major == major && std.string.find(version, 0, "+") == None
+    version_major == major && !std.string.contains(version, "+")
 }
 
 pub fn binding_alias(name: String) -> bool {
@@ -357,7 +342,8 @@ fn action_fields(i: Intent) -> Result[(String, Option[String], String), Refusal]
             field(mut body, nullable(p.source_commit))
             field(mut body, enrollment)
             field(mut body, ceiling_wire(p.ceilings)?)
-            Ok((string.from("publish"), Some(clone(p.root)), cat(body, "]")))
+            string.push(mut body, "]")
+            Ok((string.from("publish"), Some(clone(p.root)), take body))
         },
         Rebind(next) => Ok((string.from("scope-rebind"), None, subject_set(next)?)),
         ChangeStatus(root, prev, status) => {
@@ -387,7 +373,8 @@ pub fn intent_wire(i: Intent) -> Result[String, Refusal] {
     field(mut out, quoted(decimal(i.generation)))
     field(mut out, nullable(root))
     field(mut out, body)
-    Ok(cat(out, "]"))
+    string.push(mut out, "]")
+    Ok(take out)
 }
 
 pub fn audience(i: Intent) -> Result[String, Refusal] {
@@ -396,13 +383,8 @@ pub fn audience(i: Intent) -> Result[String, Refusal] {
         Some(hash) => clone(hash),
         None => string.from("-"),
     }
-    let mut out = cat(i.origin, "/intent/")
-    string.push(mut out, tag)
-    string.push(mut out, "/")
-    string.push(mut out, p)
-    string.push(mut out, "/")
-    string.push(mut out, digest(intent_wire(i)?))
-    Ok(take out)
+    let wire = intent_wire(i)?
+    Ok("\(i.origin)/intent/\(tag)/\(p)/\(digest(wire))")
 }
 
 fn array_items(raw: String) -> Result[List[String], Refusal] {

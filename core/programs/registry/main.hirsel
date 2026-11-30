@@ -31,6 +31,14 @@ fn refusal(e: submit.Error) -> static.StaticResponse {
     match e {
         Invalid => json(422, b"[\"invalid-input\"]"),
         Forbidden => json(403, b"[\"unauthorized\"]"),
+        ByteLimit(key, limit) => {
+            let mut detail = string.from("[\"too-large\",")
+            string.push(mut detail, pending.quoted(key))
+            string.push(mut detail, ",")
+            string.push(mut detail, pending.quoted(pending.decimal(limit)))
+            string.push(mut detail, "]")
+            json(413, string.into_bytes(take detail))
+        },
         Size => json(413, b"[\"too-large\"]"),
         CpuLimit => json(413, b"[\"limit.cpu\"]"),
         MemoryLimit => json(413, b"[\"limit.memory\"]"),
@@ -99,13 +107,16 @@ fn streamed(profile: policy.Bound, take rx: Receiver[Bytes]) -> Result[submit.Su
     let s = submit.read_submission(profile, scoped fn(max: u64) -> Result[Bytes,
         submit.Error] waits {
         if remaining < 4 {
-            return Error(Size)
+            return Error(ByteLimit("host.registry.max_body", policy.max_body(profile)))
         }
         remaining -= 4
         let prefix = exact(rx, mut buf, 4)?
         let count: u32 = list.word_be(prefix, 0)
         let n: u64 = int.widen(count)
-        if n > max || n > remaining {
+        if n > remaining {
+            return Error(ByteLimit("host.registry.max_body", policy.max_body(profile)))
+        }
+        if n > max {
             return Error(Size)
         }
         remaining -= n

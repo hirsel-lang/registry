@@ -1,7 +1,7 @@
 // The live proof is held only by the decoded submission. All durable rows are
 // assembled from the public evidence returned by registry_auth.authorize.
-pub type Error = Invalid | Size | CpuLimit | MemoryLimit | OutputLimit | Forbidden | Conflict
-    | Unavailable | Internal | Readmit
+pub type Error = Invalid | Size | ByteLimit(String, u64) | CpuLimit | MemoryLimit | OutputLimit
+    | Forbidden | Conflict | Unavailable | Internal | Readmit
 
 pub type Submission: send {
     intent: registry_auth.Intent,
@@ -234,8 +234,16 @@ pub fn read_submission(profile: policy.Bound, read_chunk: scoped fn(u64) -> Resu
     let mut s = take base
     let mut total = 0u64
     for root in roots {
-        let frame = read_chunk(order.min(policy.upload_frame_bytes(profile),
-            policy.upload_total_bytes(profile) - total))?
+        let frame_max = policy.upload_frame_bytes(profile)
+        let total_max = policy.upload_total_bytes(profile)
+        let remaining = total_max - total
+        let frame = match read_chunk(order.min(frame_max, remaining)) {
+            Ok(take data) => take data,
+            Error(Size) if remaining < frame_max => return Error(ByteLimit(
+                "host.registry.upload.total_bytes", total_max)),
+            Error(Size) => return Error(ByteLimit("host.registry.upload.frame_bytes", frame_max)),
+            Error(e) => return Error(e),
+        }
         total += list.len(frame)
         list.push(mut s.frames, commit.FrameInput(root: clone(root), compressed: take frame))
     }

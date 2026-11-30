@@ -2,8 +2,8 @@
 // readback, helper completion, quiet-log heartbeat, and takedown deletion markers.
 pub type Error: send = InvalidInput | LabelConflict | EnrollmentConflict | StaleGeneration
     | Unauthorized | UnknownRoot | PredecessorConflict | TerminalStatus | TakenDown
-    | NeedsReadmission | IntegrityFailure | WitnessFork | WitnessFailed | Uncertain | Interrupted
-    | Storage(std.object.Error) | Checkpoint(checkpoint.CheckpointError)
+    | PurgeUnconfirmed | NeedsReadmission | IntegrityFailure | WitnessFork | WitnessFailed
+    | Uncertain | Interrupted | Storage(std.object.Error) | Checkpoint(checkpoint.CheckpointError)
 
 pub type StepPoint: key + send = AfterAdmit | AfterScopeEvidence | AfterScopeReserve
     | AfterLabelReserve | AfterBlobPut | AfterPending | AfterTilePut | AfterWitnessReply(u64)
@@ -88,6 +88,8 @@ pub type Sequencer: send {
     registry_origin: String,
     legal_key: Bytes,
     folded: pending.Fold,
+    purge: Option[cdn.Target],
+    cleaned: Map[String, ()],
 }
 
 pub fn new(profile: policy.Bound, take release_cfg: checkpoint.LogConfig,
@@ -97,7 +99,7 @@ pub fn new(profile: policy.Bound, take release_cfg: checkpoint.LogConfig,
         witness_sizes: list.new()), status: LogState(cfg: take status_cfg, log: tlog.empty(),
         witness_sizes: list.new()))
     Sequencer(profile, logs: take logs, registry_origin: take registry_origin,
-        legal_key: take legal_key, folded: pending.empty_fold())
+        legal_key: take legal_key, folded: pending.empty_fold(), purge: None, cleaned: map.new())
 }
 
 pub fn scope_state(seq: Sequencer, scope: String) -> Option[pending.ScopeRecord] {
@@ -911,7 +913,23 @@ pub fn install_deletion_marker(mut client: std.object.Client, root: String, dead
     }
 }
 
-/// Resumes deletion marker cleanup for every committed takedown in status log after a crash.
+/// Completes one committed takedown: the deletion marker first, then the CDN purge of the
+/// frame URL when a purge target is configured. A sequencer records the roots it completed.
+fn withdraw(mut seq: Sequencer, mut client: std.object.Client, root: String, deadline_ns: u64) ->
+    Result[(), Error] waits {
+    if map.contains(seq.cleaned, root) {
+        return Ok(())
+    }
+    install_deletion_marker(mut client, root, deadline_ns)?
+    if let Some(target) = view seq.purge {
+        cdn.evict(target, seq.registry_origin, root, deadline_ns)?
+    }
+    map.insert(mut seq.cleaned, string.from(root), ())
+    Ok(())
+}
+
+/// Resumes cleanup for every committed takedown in the status log after a crash or a failed
+/// purge. Returns the takedowns this pass completed.
 pub fn reconcile_takedowns(mut seq: Sequencer, mut client: std.object.Client, deadline_ns: u64) ->
     Result[u64, Error] waits {
     let _ = sync_status(mut seq, mut client, deadline_ns)?
@@ -919,11 +937,13 @@ pub fn reconcile_takedowns(mut seq: Sequencer, mut client: std.object.Client, de
     let mut roots: List[String] = list.new()
     for (root, st) in seq.folded.statuses {
         if let TakenDown(_, _) = view st.state {
-            list.push(mut roots, string.from(root))
+            if !map.contains(seq.cleaned, root) {
+                list.push(mut roots, string.from(root))
+            }
         }
     }
     for root in roots {
-        install_deletion_marker(mut client, root, deadline_ns)?
+        withdraw(mut seq, mut client, root, deadline_ns)?
         cleaned += 1
     }
     Ok(cleaned)
@@ -976,7 +996,7 @@ pub fn commit_status_with_hook(mut seq: Sequencer, mut client: std.object.Client
     if let Some(take receipt) = check_status_included(seq, req.intent_digest, req.previous_event,
         initial_parent.wire) {
         if takedown {
-            install_deletion_marker(mut client, req.root, deadline_ns)?
+            withdraw(mut seq, mut client, req.root, deadline_ns)?
         }
         return Ok(take receipt)
     }
@@ -999,7 +1019,7 @@ pub fn commit_status_with_hook(mut seq: Sequencer, mut client: std.object.Client
             req.previous_event, parent.wire) {
             if takedown {
                 on_step(AfterTakedownStatusBeforeMarker)?
-                install_deletion_marker(mut client, req.root, deadline_ns)?
+                withdraw(mut seq, mut client, req.root, deadline_ns)?
             }
             return Ok(take receipt)
         }
@@ -1015,7 +1035,7 @@ pub fn commit_status_with_hook(mut seq: Sequencer, mut client: std.object.Client
                 req.previous_event, cp.wire) {
                 if takedown {
                     on_step(AfterTakedownStatusBeforeMarker)?
-                    install_deletion_marker(mut client, req.root, deadline_ns)?
+                    withdraw(mut seq, mut client, req.root, deadline_ns)?
                 }
                 return Ok(take receipt)
             }

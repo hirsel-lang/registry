@@ -1078,8 +1078,9 @@ fn case_100_contenders_and_rebind(tasks: Tasks, random: Random) -> Result[(), St
         final_w.b.release_state, acked)
 }
 
-// --- G14 Row 7: Takedown vs delayed step-2 PUT + crash before cleanup + Static Read Plane ---
-fn case_takedown_and_static_plane(tasks: Tasks, random: Random) -> Result[(), String] waits {
+// G14 takedown rows share a committed frame, two independent origin readers and a CDN.
+@test
+fn takedown_and_static_plane(tasks: Tasks, random: Random) -> Result[(), String] waits {
     let bucket = start_bucket(tasks, 801, list.new())
     let mut w = new_witness_pair(1730004000)
     let mut c = connect_client(bucket.endpoint, tasks, bucket.clock, 802)
@@ -1099,6 +1100,21 @@ fn case_takedown_and_static_plane(tasks: Tasks, random: Random) -> Result[(), St
     require(before_td.status == 200 && before_td.content_type == static.CT_FRAME &&
         before_td.cache_control == "public, max-age=0, must-revalidate" && list.len(
         before_td.body) > 0, "static frame before takedown")?
+    let (events, inbox): (Sender[EdgeEvent], Receiver[EdgeEvent]) = channel.new(8)
+    let cache = task.spawn(tasks, bytes 1048576, EdgeCache(events: take inbox, url: cat2(
+        seq.registry_origin, frame_url)), edge_cache)
+    let (network, link, take server) = edge_network(tasks, bucket.clock, events)
+    let mut limits = std.http_client.limits(65536)
+    limits.redirects = Return
+    let pool = result.unwrap(std.http_client.pool(network, bucket.clock, tasks, System, limits))
+    reader.purge = edge_target(pool)
+    seq.purge = edge_target(pool)
+    let mut settings = policy.empty()
+    settings.cache_immutable_s = Some(73)
+    reader.profile = result.unwrap(policy.resolve(settings))
+    let warm = edge_get(events, mut reader, mut c, frame_url, 100)
+    require(warm.cache_control == "public, max-age=0, must-revalidate, s-maxage=73" && warm.body ==
+        before_td.body, "configured frame TTL and downstream revalidation")?
     require(static.serve_get(mut reader, mut c, "/log/checkpoint", DEADLINE).content_type ==
         static.CT_CHECKPOINT, "static checkpoint CT")?
     let t_resp = static.serve_get(mut reader, mut c, "/log/tile/0/000.p/2", DEADLINE)
@@ -1147,8 +1163,21 @@ fn case_takedown_and_static_plane(tasks: Tasks, random: Random) -> Result[(), St
         std.string.find(during_body, 0, "court order 42") != None, "static 410 before cleanup")?
     let _ = result.unwrap(static.to_http_response(take during))
     let mut cleanup_seq = new_sequencer()
-    require(result.unwrap(commit.reconcile_takedowns(mut cleanup_seq, mut c, DEADLINE)) == 1,
-        "reconcile_takedowns")?
+    cleanup_seq.purge = edge_target(pool)
+    require(edge_get(events, mut reader, mut c, frame_url, 101).body == before_td.body,
+        "crash leaves a fresh CDN copy before reconciliation")?
+    let failed = commit.reconcile_takedowns(mut cleanup_seq, mut c, DEADLINE)
+    let withheld = match view failed {
+        Error(PurgeUnconfirmed) => true,
+        _ => false
+    }
+    let stale = edge_get(events, mut reader, mut c, frame_url, 102)
+    let recovered = commit.reconcile_takedowns(mut cleanup_seq, mut c, DEADLINE)
+    let denied = edge_get(events, mut reader, mut c, frame_url, 103)
+    require(denied.status == 410 && denied.body == string.as_bytes(during_body),
+        "completed takedown still serves cached frame bytes")?
+    require(withheld && stale.body == before_td.body, "failed purge must withhold completion")?
+    require(result.unwrap(take recovered) == 1, "restart retries purge to confirmation")?
     list.push(mut acked_st, result.unwrap(do_status(mut seq, mut c, mut w, take td_req, None,
         random)))
     require(err_tag(do_pub(mut seq, mut c, mut w, build_publish_req("acme.dev", "acme.dev/td@1",
@@ -1158,7 +1187,7 @@ fn case_takedown_and_static_plane(tasks: Tasks, random: Random) -> Result[(), St
     let (raw_delayed, _) = std.object.store_no_clobber(mut c, fkey, clone(
         req_td.frames[0].compressed), DEADLINE)
     require(is_exists(raw_delayed), "zero-byte marker fences raw PUT")?
-    let after = static.serve_get(mut reader, mut c, frame_url, DEADLINE)
+    let after = edge_get(events, mut reader, mut c, frame_url, 104)
     let after_body = result.unwrap(string.from_utf8(clone(after.body)))
     require(after.status == 410 && std.string.find(after_body, 0, "dmca") != None,
         "static 410 after cleanup")?
@@ -1177,6 +1206,19 @@ fn case_takedown_and_static_plane(tasks: Tasks, random: Random) -> Result[(), St
     let (res_abs, _) = std.object.store_no_clobber(mut c, cat3("c/", absent_root, ".zst"), clone(
         req_td.frames[0].compressed), DEADLINE)
     require(is_exists(res_abs), "absent deletion marker fences delayed PUT")?
+    let _ = take reader
+    let _ = take seq
+    let _ = take cleanup_seq
+    let _ = take pool
+    let mut serving = take server
+    task.cancel(mut serving)
+    let _ = task.join(take serving)
+    let _ = take network
+    let mut driving = take link
+    task.cancel(mut driving)
+    let _ = task.join(take driving)
+    let _ = take events
+    let _ = task.join(take cache)
     let _ = take c
     let report = finish_bucket(take bucket)
     let Some(m_obj) = map.get(report.objects, fkey) else {
@@ -1195,7 +1237,6 @@ fn g14_fault_matrix(tasks: Tasks, random: Random) -> Result[(), String] waits {
     case_uncertain_puts(tasks, random)?
     case_two_writers_and_heartbeat(tasks, random)?
     case_100_contenders_and_rebind(tasks, random)?
-    case_takedown_and_static_plane(tasks, random)?
     Ok(())
 }
 

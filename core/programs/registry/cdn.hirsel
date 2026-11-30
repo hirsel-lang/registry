@@ -1,0 +1,89 @@
+// The purge endpoint confirms eviction of the public frame URL.
+const INVALID: String = "host.registry.purge requires an HTTPS endpoint with a DNS host"
+
+pub opaque type Target: send {
+    http: std.http_client.Client,
+    endpoint: String,
+    token: Secret,
+}
+
+pub fn bind(take http: std.http_client.Client, endpoint: String, take token: Bytes) -> Result[
+    Target, String] {
+    let uri = std.uri.parse(endpoint) ?=> |_| INVALID
+    let Some(Name(span)) = uri.host else {
+        return Error(INVALID)
+    }
+    if !std.string.starts_with(endpoint, "https://") || uri.userinfo != None || uri.fragment !=
+        None || span.start == span.end {
+        return Error(INVALID)
+    }
+    let host = string.to_lower(string.slice(endpoint, span.start, span.end))
+    for b in string.as_bytes(host) {
+        if !(int.is_ascii_alpha(b) || int.is_ascii_digit(b) || b == b'.' || b == b'-') {
+            return Error(INVALID)
+        }
+    }
+    let mut uses = string.from("tls_send(")
+    string.push(mut uses, host)
+    string.push(mut uses, ")")
+    let mut raw = take token
+    if list.len(raw) > 0 && raw[list.len(raw) - 1] == 10 {
+        let _ = list.pop(mut raw)
+    }
+    if list.len(raw) == 0 {
+        return Error("empty CDN purge token")
+    }
+    for b in raw {
+        if b <= 32 || b >= 127 {
+            return Error("invalid CDN purge token")
+        }
+    }
+    let sealed = secret.seal(take raw, uses) ?=> |_| "invalid CDN purge credential"
+    Ok(Target(http: take http, endpoint: string.from(endpoint), token: take sealed))
+}
+
+fn confirmation(s: String, mut c: std.json.Cursor) -> Result[Option[bool], std.json.Error] {
+    let initial: Option[bool] = None
+    std.json.record_of(s, mut c, initial, fn(key: String, text: String, mut value: std.json.Cursor,
+        mut success: Option[bool]) -> Result[(), std.json.Error] {
+        if key == "success" {
+            if success != None {
+                return Error(Syntax(0))
+            }
+            success = Some(std.json.read_bool(text, mut value)?)
+        } else {
+            std.json.skip_value(text, mut value)?
+        }
+        Ok(())
+    })
+}
+
+pub fn evict(target: Target, origin: String, root: String, deadline: u64) -> Result[(),
+    commit.Error] waits {
+    let mut url = string.from(origin)
+    string.push(mut url, "/c/")
+    string.push(mut url, root)
+    string.push(mut url, ".zst")
+    let mut payload = string.from("{\"files\":[")
+    string.push(mut payload, pending.quoted(url))
+    string.push(mut payload, "]}")
+    let mut body: List[std.http_client.Segment] = list.new()
+    list.push(mut body, Plain(string.into_bytes(take payload)))
+    let mut headers: List[std.http_client.Header] = list.new()
+    list.push(mut headers, std.http_client.Header(name: "Content-Type", value: Public(
+        b"application/json")))
+    list.push(mut headers, std.http_client.Header(name: "Authorization", value: Protected(
+        b"Bearer ", secret.share(target.token))))
+    let request = std.http_client.Fetch(method: "POST", url: clone(target.endpoint),
+        headers: take headers, body: take body)
+    let mut data: Bytes = list.new()
+    let head = std.http_client.fetch_all(target.http, request, mut data,
+        deadline) ?=> |_| PurgeUnconfirmed
+    let text = string.from_utf8(take data) ?=> |_| PurgeUnconfirmed
+    if std.http_client.status(head) == 200 {
+        if let Ok(Some(true)) = std.json.decode(text, confirmation) {
+            return Ok(())
+        }
+    }
+    Error(PurgeUnconfirmed)
+}

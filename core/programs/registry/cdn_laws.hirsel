@@ -1,0 +1,156 @@
+// G14's shared cache stores a frame for the TTL on the origin response. Its
+// purge handler receives the sequencer's real HTTP request over std.sim.net.
+type EdgeEvent: send = Read(String, u64, Sender[Option[static.StaticResponse]]) | Fill(String, u64,
+    static.StaticResponse) | Evict(Bytes, Sender[bool])
+
+type EdgeCache: send {
+    events: Receiver[EdgeEvent],
+    url: String,
+}
+
+fn edge_cache(take job: EdgeCache) waits {
+    let EdgeCache(events: take events, url: take url) = take job
+    let mut cached: Option[static.StaticResponse] = None
+    let mut expires = 0u64
+    let mut refuse = true
+    let expected = cat3("{\"files\":[", pending.quoted(url), "]}")
+    while let Ok(e) = channel.receive(events) {
+        match take e {
+            Fill(key, now, response) => {
+                if key == url && response.status == 200 {
+                    let mut ttl: Option[u64] = None
+                    if let Some((_, text)) = std.string.split_once(response.cache_control,
+                        ", s-maxage=") {
+                        if let Ok(s) = (int.parse(text) : Result[u64, ParseError]) {
+                            ttl = Some(s)
+                        }
+                    }
+                    if let Some(s) = ttl {
+                        expires = now + s
+                        cached = Some(take response)
+                    }
+                }
+            },
+            Read(key, now, reply) => {
+                let hit: Option[static.StaticResponse] = if key == url && now < expires {
+                    clone(cached)
+                } else {
+                    None
+                }
+                let _ = channel.send(reply, take hit)
+            },
+            Evict(payload, reply) => {
+                let confirmed = !refuse && payload == string.as_bytes(expected)
+                if confirmed {
+                    cached = None
+                }
+                refuse = false
+                let _ = channel.send(reply, confirmed)
+            },
+        }
+    }
+}
+
+fn edge_get(events: Sender[EdgeEvent], mut reader: commit.Sequencer, mut client: std.object.Client,
+    path: String, now: u64) -> static.StaticResponse waits {
+    let key = cat2(reader.registry_origin, path)
+    let (tx, rx): (Sender[Option[static.StaticResponse]], Receiver[Option[static.StaticResponse]]) =
+        channel.new(1)
+    result.unwrap(channel.send(events, Read(clone(key), now, take tx)))
+    if let Some(take response) = result.unwrap(channel.receive(rx)) {
+        return take response
+    }
+    let response = static.serve_get(mut reader, mut client, path, DEADLINE)
+    result.unwrap(channel.send(events, Fill(take key, now, clone(response))))
+    take response
+}
+
+type EdgeSite: send {
+    site: Listener,
+    events: Sender[EdgeEvent],
+    clock: Clock,
+}
+
+fn find_bytes(xs: Bytes, from: u64, pattern: Bytes) -> Option[u64] {
+    let mut at = from
+    while at + list.len(pattern) <= list.len(xs) {
+        if list.slice(xs, at, at + list.len(pattern)) == pattern {
+            return Some(at)
+        }
+        at += 1
+    }
+    None
+}
+
+// Returns the JSON body of one purge request. The simulated network withholds the
+// request head because it carries the sealed credential, so only the body arrives.
+fn edge_request(mut reader: ReadHalf, clock: Clock) -> Option[Bytes] waits {
+    let mut input: Bytes = list.with_capacity(16384)
+    loop {
+        let Ok(n) = host.recv_bounded(mut reader, mut input, 16384 - list.len(input), At(clock,
+            DEADLINE)) else {
+            return None
+        }
+        if n == 0 {
+            return None
+        }
+        let Some(open) = find_bytes(input, 0, b"{") else {
+            continue
+        }
+        if let Some(close) = find_bytes(input, open, b"]}") {
+            return Some(clone(list.slice(input, open, close + 2)))
+        }
+    }
+}
+
+fn serve_edge(take job: EdgeSite) waits {
+    let EdgeSite(site: take site, events: take events, clock) = take job
+    let mut listener = take site
+    loop {
+        let Ok((sock, _)) = host.accept(mut listener, At(clock, DEADLINE)) else {
+            return
+        }
+        let (rx, tx) = net.split(take sock)
+        let mut reader = take rx
+        let mut writer = take tx
+        let Some(take payload) = edge_request(mut reader, clock) else {
+            return
+        }
+        let (reply, answer): (Sender[bool], Receiver[bool]) = channel.new(1)
+        result.unwrap(channel.send(events, Evict(take payload, take reply)))
+        let data = if result.unwrap(channel.receive(answer)) {
+            "{\"success\":true}"
+        } else {
+            "{\"success\":false}"
+        }
+        let mut msg = string.from(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ")
+        string.push_u64(mut msg, string.byte_len(data))
+        string.push(mut msg, "\r\n\r\n")
+        string.push(mut msg, data)
+        let _ = std.http.write_wire(mut writer, string.as_bytes(msg), b"", clock, DEADLINE)
+    }
+}
+
+fn edge_network(tasks: Tasks, clock: Clock, events: Sender[EdgeEvent]) -> (Net, Task[()], Task[
+    ()]) waits {
+    let (root, port) = provide.net(bytes 65536)
+    let mut network = std.sim.net.new(std.sim.net.defaults())
+    let ip = V4(8, 8, 8, 8)
+    let mut ips: List[Ip] = list.new()
+    list.push(mut ips, ip)
+    std.sim.net.resolve_as(mut network, "edge.example", take ips)
+    std.sim.net.handshake_as(mut network, "edge.example", Ok(Handshake(protocol: Some(0), peer: (0,
+        0, 0, 0))))
+    let driver = task.spawn(tasks, bytes 8388608, DocumentNetwork(network: take network,
+        port: take port, clock: clock), drive_documents)
+    let (site, _) = result.unwrap(host.listen(root, Addr(ip: ip, port: 443), 8))
+    let server = task.spawn(tasks, bytes 1048576, EdgeSite(site: take site, events: channel.sender(
+        events), clock: clock), serve_edge)
+    (root, take driver, take server)
+}
+
+fn edge_target(pool: std.http_client.Pool) -> Option[cdn.Target] {
+    Some(result.unwrap(cdn.bind(std.http_client.handle(pool), "https://edge.example/purge",
+        b"test-token")))
+}

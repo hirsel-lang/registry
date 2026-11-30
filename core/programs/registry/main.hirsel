@@ -66,6 +66,9 @@ fn read_route(req: std.http.Request, r: Region, mut body: std.http.Responder, fr
     let Ok(path) = string.from_utf8(clone(std.http.path(req))) else {
         return Ok(Reply(static.to_http_response(refusal(Invalid))?))
     }
+    if std.string.starts_with(path, "/c/") && std.http.target(req) != std.http.path(req) {
+        return Ok(Reply(static.to_http_response(json(404, b""))?))
+    }
     Ok(Reply(static.to_http_response(dispatch(front.tx, std.http.handler_deadline(req), Get(
         take path)))?))
 }
@@ -226,7 +229,12 @@ pub fn restart(mut seq: commit.Sequencer, mut client: std.object.Client, random:
         tlog.witness.Error] waits {
         post(Status, i, p, b)
     })?
-    let _ = commit.reconcile_takedowns(mut seq, mut client, deadline)?
+    // An unconfirmed purge leaves its takedown incomplete. The serving loop repeats it.
+    match commit.reconcile_takedowns(mut seq, mut client, deadline) {
+        Ok(_) => (),
+        Error(PurgeUnconfirmed) => (),
+        Error(take e) => return Error(take e),
+    }
     version_hints.rebuild(mut seq, mut client, deadline)
 }
 
@@ -236,6 +244,12 @@ type Settings {
     seq: commit.Sequencer,
     urls: List[String],
     port: u16,
+    purge: Option[PurgeSecret],
+}
+
+type PurgeSecret {
+    endpoint: String,
+    token: Bytes,
 }
 
 fn log_config(profile: policy.Bound, kind: checkpoint.LogKind, host: String, key: String,
@@ -336,7 +350,7 @@ fn settings(profile: policy.Bound, raw: String, release: Secret, status_key: Sec
     }
     Ok(Settings(admission: submit.Config(forges: take forges, namespaces: take namespaces),
         bucket: take bucket, seq: commit.new(profile, take rc, take sc, clone(origin), take legal),
-        urls: take urls, port: port))
+        urls: take urls, port: port, purge: None))
 }
 
 fn witness(cl: std.http_client.Client, base: String, p: String, b: String, deadline: u64) -> Result[
@@ -376,12 +390,19 @@ fn configuration(argv: Args, err: Stderr, c: Compiler, config: Dir, release_sign
         return Error(invalid)
     }
     let values = policy.arguments(argv, 0) ?=> |reason| policy.report(err, reason)
-    let profile = policy.read(config, c, values) ?=> |reason| policy.report(err, reason)
+    let (profile, purge) = policy.read_with_purge(config, c, values) ?=> |reason| policy.report(err,
+        reason)
     policy.fund_http(profile, HANDLER_BYTES) ?=> |reason| policy.report(err, reason)
     let Ok(cfg) = settings(profile, raw, release_signer, status_signer) else {
         return Error(invalid)
     }
-    Ok(take cfg)
+    let mut configured = take cfg
+    if let Some(p) = purge {
+        let token = std.file.read_bounded(config, p.credential, 65536) ?=> |_| policy.report(err,
+            "cannot read host.registry.purge credential")
+        configured.purge = Some(PurgeSecret(endpoint: clone(p.endpoint), token: take token))
+    }
+    Ok(take configured)
 }
 
 pub fn main(argv: Args, err: Stderr, c: Compiler, n: Net, clock: Clock, random: Random,
@@ -421,8 +442,8 @@ fn start(c: Compiler, n: Net, clock: Clock, random: Random, tasks: Tasks, err: S
     take configured: Settings, take credentials: std.cred.Credentials, refresh: Option[
     std.cred.RefreshSource], deadline: u64) -> Result[(), Exit] waits {
     let down = Exit(status: 1)
-    let Settings(admission: take cfg, bucket: take bucket, seq: take empty, urls: take urls, port) =
-        take configured
+    let Settings(admission: take cfg, bucket: take bucket, seq: take empty, urls: take urls, port,
+        purge: take purge) = take configured
     let mut seq = take empty
     let Ok(started) = std.object.start(n, tasks, take bucket, take credentials, refresh, System,
         clock, random, std.object.LaneConfig(requested_lanes: 2, lane_bytes: 83886080),
@@ -437,6 +458,12 @@ fn start(c: Compiler, n: Net, clock: Clock, random: Random, tasks: Tasks, err: S
     limits.redirects = Return
     let Ok(pool) = std.http_client.pool(n, clock, tasks, System, limits) else {
         return Error(down)
+    }
+    if let Some(take p) = take purge {
+        let PurgeSecret(endpoint: take endpoint, token: take token) = take p
+        let target = cdn.bind(std.http_client.handle(pool), endpoint,
+            take token) ?=> |reason| policy.report(err, reason)
+        seq.purge = Some(take target)
     }
     let post: scoped fn(checkpoint.LogKind, u64, String, String) -> Result[
         tlog.witness.HttpResponse, tlog.witness.Error] waits = fn(kind: checkpoint.LogKind, i: u64,
@@ -488,6 +515,9 @@ pub fn serve(take site: Listener, mut seq: commit.Sequencer, mut client: std.obj
                 if let Error(_) = result {
                     refreshed = false
                 }
+            }
+            if let Error(_) = commit.reconcile_takedowns(mut seq, mut client, until) {
+                refreshed = false
             }
             next_refresh = std.clock.deadline_after_ms(host.mono_ns(clock), if refreshed {
                 43200000u64

@@ -62,7 +62,7 @@ pub fn check_packages(p: Bound) -> u64 {
 }
 
 pub fn empty() -> Registry {
-    Registry(zstd_window_bytes: None, witness_fresh_s: None, cache_immutable_s: None,
+    Registry(zstd_window_bytes: None, witness_fresh_s: None, cache_immutable_s: None, purge: None,
         checkpoint_cache_s: None, mcp_source_bytes: None, http_slots: None, max_body: None,
         upload: None, check: None)
 }
@@ -269,6 +269,13 @@ pub fn report(err: Stderr, message: String) -> Exit waits {
 }
 
 pub fn read(config: Dir, c: Compiler, values: List[String]) -> Result[Bound, String] waits {
+    let (profile, _) = read_with_purge(config, c, values)?
+    Ok(profile)
+}
+
+/// The registry writer also binds the purge target. Other registry programs never purge.
+pub fn read_with_purge(config: Dir, c: Compiler, values: List[String]) -> Result[(Bound, Option[
+    Purge]), String] waits {
     let grant = compiler.limits(c)?
     let s = match std.file.read_bounded(config, "settings.hcfg", 65536) {
         Ok(data) => decode(data)?,
@@ -287,14 +294,16 @@ pub fn read(config: Dir, c: Compiler, values: List[String]) -> Result[Bound, Str
             }
         }
     }
-    let mut r = match s.host.registry {
-        Some(registry) => registry,
+    let Settings(host: Host(registry: take found, compiler: _)) = take s
+    let mut r = match take found {
+        Some(take registry) => take registry,
         None => empty(),
     }
     for value in values {
         assign(mut r, value)?
     }
-    with_grant(r, grant)
+    let profile = with_grant(r, grant)?
+    Ok((profile, clone(r.purge)))
 }
 
 fn decode(input: Bytes) -> Result[Settings, String] {
@@ -365,7 +374,7 @@ fn with_grant(s: Registry, grant: compiler.Limits) -> Result[Bound, String] {
             }
         }
     }
-    let mut effective = s
+    let mut effective: Registry = clone(s)
     effective.check = Some(Check(cpu_seconds: Some(grant.cpu_seconds), memory_bytes: Some(
         grant.memory_bytes), wall_ms: Some(grant.wall_ms), history_bytes: Some(grant.history_bytes),
         output_bytes: Some(grant.output_bytes), diagnostics_bytes: Some(grant.diagnostics_bytes),

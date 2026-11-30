@@ -16,6 +16,12 @@ def allocated(tree):
     return total
 
 
+def require_fit(generation, available):
+    size = allocated(generation)
+    if size > available:
+        raise OSError(f"prepared Directory requires {size} bytes, target has {available}")
+
+
 def headroom(volume):
     fs = os.statvfs(volume)
     capacity = fs.f_blocks * fs.f_frsize
@@ -128,6 +134,8 @@ def install_prepared(target, prepared, uid):
     stage = target / (".install-" + generation.name)
     if stage.exists():
         shutil.rmtree(stage)
+    fs = os.statvfs(target)
+    require_fit(generation, fs.f_bavail * fs.f_frsize)
     # cp preserves sparse Store files. Run it with the discovery service's access.
     try:
         subprocess.run(["cp", "-a", "--sparse=always", str(generation), str(stage)],

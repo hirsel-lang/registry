@@ -119,6 +119,29 @@ pub fn uninterrupted(_phase: ReplayPhase) -> Result[(), String] {
 
 pub type Error = Database(store.Error) | Input(String) | Incomplete
 
+pub fn store_error(take error: store.Error, reason: String) -> String {
+    match take error {
+        Full(cause) => {
+            let mut message = string.from(reason)
+            string.push(mut message, " ")
+            string.push(mut message, store.full_refusal(cause))
+            take message
+        },
+        _ => clone(reason),
+    }
+}
+
+pub fn commit_value[R](take result: Result[store.Outcome[R, store.Error], store.Error],
+    reason: String) -> Result[R, String] {
+    match take result {
+        Ok(Committed(store.Done(value: take value, ..))) => Ok(take value),
+        Ok(Refused(cause)) => Error(store_error(Full(take cause), reason)),
+        Ok(Aborted(store.Undone(value: take e, ..))) => Error(store_error(take e, reason)),
+        Error(e) => Error(store_error(take e, reason)),
+        _ => Error(clone(reason)),
+    }
+}
+
 type Change: codec + send = Published(String, directory_facts.Document, directory_facts.Facts)
     | Disposition(String, pending.LifecycleState, Map[String, String])
 
@@ -188,7 +211,7 @@ fn commit_metadata(mut db: store.Db, tables: Tables, log: tlog.Log, kind: checkp
         directory_graph.Head(size: at, hash: take hash)), apply) {
         Ok(Committed(_)) => Ok(()),
         Ok(Aborted(abort)) => Error(Database(clone(abort.value))),
-        Ok(Refused(_)) => Error(Input("release metadata exceeded Store capacity")),
+        Ok(Refused(c)) => Error(Database(Full(take c))),
         Ok(Stopped(_)) => Error(Input("release metadata exhausted its step budget")),
         Ok(Failed(_)) => Error(Input("release metadata transaction failed")),
         Error(e) => Error(Database(take e)),
@@ -309,6 +332,8 @@ pub fn replay(mut db: store.Db, tables: Tables, mut history: directory_log.Histo
             store.cell_set(mut tx, t.ready, true)
         }) {
             Ok(Committed(_)) => {},
+            Ok(Refused(c)) => return Error(Database(Full(take c))),
+            Ok(Aborted(store.Undone(value: take e, ..))) => return Error(Database(take e)),
             Error(e) => return Error(Database(take e)),
             _ => return Error(Incomplete),
         }
@@ -334,8 +359,9 @@ pub fn serving(db: store.Db) -> Option[store.Snapshot] {
     store.pinned(db, SERVING)
 }
 
-pub fn open_serving(dir: Dir, clock: Clock) -> Result[store.ReadOnly, store.Error] waits {
-    store.open_read_only_pin(dir, clock, opening(), SERVING)
+pub fn open_serving(dir: Dir, clock: Clock, projection_bytes: u64) -> Result[store.ReadOnly,
+    store.Error] waits {
+    store.open_read_only_pin(dir, clock, opening(projection_bytes), SERVING)
 }
 
 // A complete Store that was closed before publication can be exposed immediately.
@@ -389,6 +415,6 @@ pub fn generation(parent: Dir, writer: bool) -> Result[Dir, IoError] waits {
     std.dir.narrow(parent, name)
 }
 
-pub fn opening() -> store.Opening {
-    store.writer_opening(Directory, 536870912u64, store.default_settings())
+pub fn opening(projection_bytes: u64) -> store.Opening {
+    store.writer_opening(Directory, projection_bytes, store.default_settings())
 }

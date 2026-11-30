@@ -6,11 +6,16 @@ From the repository root, prepare Buck2 and build `//:hirsel-toolchain` and `//:
 
 ```sh
 deploy/pkg/build.sh "$toolchain" "$runtime" "$image_dir"
-"$image_dir/prepare-directory.sh"
+"$image_dir/prepare-directory.sh" "$projection_capacity_bytes" "$install_available_bytes"
 (cd "$image_dir" && fly deploy --local-only --ha=false)
 ```
 
 Finalize the image's discovery settings before running `prepare-directory.sh` on the Linux release host.
+Measure the mounted target projection filesystem before preparing. Pass its total data bytes
+(`statvfs.f_blocks * f_frsize`) and the bytes available to install the new generation
+(`f_bavail * f_frsize`, less any required rollback reserve). Preparation and discovery both use
+the total as the Store writer share. Preparation checks the closed generation against the install
+allowance, and installation checks current free space again.
 The candidate reads public signed objects from the still-serving Registry, folds the search indexes
 and closes the Store. The image build requires this prepared Directory. Release preparation uses
 a systemd user service with delegated memory and PID controllers for the compiler worker.

@@ -233,10 +233,8 @@ fn store_rows(mut tx: store.Tx, env: (directory.Tables, Batch)) -> Result[(), st
 fn flush(mut db: store.Db, tables: directory.Tables, identity: String, root: String, next: u64,
     take rows: List[SourceRow], control: directory.ReplayControl) -> Result[(), String] waits {
     let batch = Batch(identity: clone(identity), root: clone(root), next: next, rows: take rows)
-    let Ok(Committed(_)) = store.run(mut db, Some(50000000), (store.copy_env(tables), take batch),
-        store_rows) else {
-        return Error("source batch unavailable")
-    }
+    let _ = directory.commit_value(store.run(mut db, Some(50000000), (store.copy_env(tables),
+        take batch), store_rows), "source batch unavailable")?
     control(Rows)
 }
 
@@ -264,14 +262,10 @@ fn erase[K: key, V: codec + send](mut db: store.Db, table: store.Table[K, V], ro
             }
             Ok(list.len(keys) < 120)
         })
-        match take result {
-            Ok(Committed(done)) => {
-                control(Removal)?
-                if done.value {
-                    return Ok(())
-                }
-            },
-            _ => return Error("cannot remove obsolete index rows"),
+        let done = directory.commit_value(take result, "cannot remove obsolete index rows")?
+        control(Removal)?
+        if done {
+            return Ok(())
         }
     }
 }
@@ -416,25 +410,27 @@ pub fn reconcile(mut db: store.Db, tables: directory.Tables, reader: store.Reade
     control: directory.ReplayControl) -> Result[(), String] waits {
     loop {
         let snapshot = store.snapshot(db)
-        let Ok(Seen(answer)) = store.look(reader, snapshot, Some(50000000), store.copy_env(tables),
-            plan) else {
-            return Error("cannot select index winner")
+        let answer = match store.look(reader, snapshot, Some(50000000), store.copy_env(tables),
+            plan) {
+            Ok(Seen(found)) => take found,
+            Ok(Refused(c, _)) => return Error(directory.store_error(Full(take c),
+                "cannot select index winner")),
+            Error(e) => return Error(directory.store_error(take e, "cannot select index winner")),
+            _ => return Error("cannot select index winner"),
         }
         let store.Seen(value: take value, ..) = take answer
-        let Some((id, cursor, prior, best, done)) =
-            value ?=> |_| "cannot read dirty identities" else {
+        let Some((id, cursor, prior, best, done)) = value ?=> |e| directory.store_error(take e,
+            "cannot read dirty identities") else {
             return Ok(())
         }
         if done {
             let input: (store.Table[String, u64], String) = (store.copy_env(
                 tables.graph.dirty_identities), clone(id))
-            let Ok(Committed(_)) = store.run(mut db, Some(50000000), take input, fn(
+            let _ = directory.commit_value(store.run(mut db, Some(50000000), take input, fn(
                 mut tx: store.Tx, env: (store.Table[String, u64], String)) -> Result[bool,
                 store.Error] {
                 store.delete(mut tx, env.0, env.1)
-            }) else {
-                return Error("cannot finish unchanged winner")
-            }
+            }), "cannot finish unchanged winner")?
             continue
         }
         let same = match view best {
@@ -445,18 +441,15 @@ pub fn reconcile(mut db: store.Db, tables: directory.Tables, reader: store.Reade
             if let Some(old) = view prior {
                 let removing: (directory.Tables, String, String) = (store.copy_env(tables), clone(
                     id), clone(old))
-                let Ok(Committed(_)) = store.run(mut db, Some(50000000), take removing,
-                    invalidate) else {
-                    return Error("cannot invalidate previous winner")
-                }
+                let _ = directory.commit_value(store.run(mut db, Some(50000000), take removing,
+                    invalidate), "cannot invalidate previous winner")?
                 drop_code(mut db, tables.index, old, control)?
                 erase(mut db, tables.index.symbols, old, control)?
             }
             let input: (directory.Tables, String, Option[directory_graph.Link]) = (store.copy_env(
                 tables), clone(id), clone(best))
-            let Ok(Committed(_)) = store.run(mut db, Some(50000000), take input, change) else {
-                return Error("cannot change index winner")
-            }
+            let _ = directory.commit_value(store.run(mut db, Some(50000000), take input, change),
+                "cannot change index winner")?
             control(Winner)?
         }
         let Some(link) = view best else {
@@ -468,11 +461,11 @@ pub fn reconcile(mut db: store.Db, tables: directory.Tables, reader: store.Reade
             0u64
         }
         let Some(doc) = store.get(reader, snapshot, tables.docs,
-            link.root) ?=> |_| "missing document" else {
+            link.root) ?=> |e| directory.store_error(take e, "missing document") else {
             return Error("missing document")
         }
         let Some(facts) = store.get(reader, snapshot, tables.facts,
-            link.root) ?=> |_| "missing facts" else {
+            link.root) ?=> |e| directory.store_error(take e, "missing facts") else {
             return Error("missing facts")
         }
         let result = loader(link.root)?
@@ -491,10 +484,9 @@ pub fn reconcile(mut db: store.Db, tables: directory.Tables, reader: store.Reade
                 (take code, take symbols)
             },
         }
-        let Ok(Committed(_)) = store.run(mut db, Some(50000000), Finish(tables: store.copy_env(
-            tables), identity: take id, root: clone(link.root), code: outcome(code),
-            symbols: outcome(symbols)), finish) else {
-            return Error("cannot publish index coverage")
-        }
+        let _ = directory.commit_value(store.run(mut db, Some(50000000), Finish(
+            tables: store.copy_env(tables), identity: take id, root: clone(link.root),
+            code: outcome(code), symbols: outcome(symbols)), finish),
+            "cannot publish index coverage")?
     }
 }

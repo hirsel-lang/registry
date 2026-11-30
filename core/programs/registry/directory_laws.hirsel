@@ -6,7 +6,7 @@ fn discovery_public_preview(parent: Dir) -> Result[(), String] waits {
     let mut name = string.from("registry-discovery-preview-")
     string.reserve(mut name, 32)
     let config = result.unwrap(host.mkdtemp(parent, mut name))
-    let mut prefix = string.from("{\"origin\":")
+    let mut prefix = string.from("{\"projection_bytes\":536870912,\"origin\":")
     string.push(mut prefix, pending.quoted(origin))
     string.push(mut prefix, ",\"release_key\":")
     string.push(mut prefix, pending.quoted(release_key))
@@ -137,7 +137,7 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
         first.root)), false, true)?
     let roots = SampleRoots(old: clone(first.root), latest: clone(second.root), reader: clone(
         third.root))
-    let options = directory.opening()
+    let options = directory.opening(536870912)
     let mut live_name = string.from("registry-projection-")
     string.reserve(mut live_name, 32)
     let live = result.unwrap(host.mkdtemp(parent, mut live_name))
@@ -417,7 +417,7 @@ fn directory_search_latency(worker: Compiler, parent: Dir, clock: Clock, random:
     let mut name = string.from("registry-search-")
     string.reserve(mut name, 32)
     let destination = result.unwrap(host.mkdtemp(parent, mut name))
-    let options = directory.opening()
+    let options = directory.opening(536870912)
     let mut db = result.unwrap(store.open(tasks, destination, clock, random, options))
     let tables = result.unwrap(store.bind_declaration(mut db, Migrate, directory.schema))
     let mut history = directory_log.empty()
@@ -625,6 +625,15 @@ fn source_checks_frame_before_extraction() -> Result[(), String] waits {
         return Error("wrong package returned source")
     }
     require(msg == "invalid package frame", "wrong corrupt-frame refusal")?
+    let room = Capacity(requested: 31, available: 17)
+    let cases: Inline[(store.StoreCapacity, String), 8] =[(Journal(room), "Journal"), (Resident(
+        room), "Resident"), (Allocation(room), "Allocation"), (Cache(room), "Cache"), (Slots(room),
+        "Slots"), (Pins(room), "Pins"), (Register(room), "Register"), (OpeningShare(room),
+        "OpeningShare")]
+    for (cause, name) in cases {
+        let expected = cat3("directory Store Full(", name, "(requested: 31, available: 17))")
+        require(discovery.replay_error(Database(Full(clone(cause)))) == expected, expected)?
+    }
     match discovery.source_error(Busy) {
         Temporary(busy) if busy == "compiler busy" => {},
         _ => return Error("busy worker did not return the temporary compiler-busy refusal"),
@@ -643,29 +652,38 @@ type CatchupFixture {
     trust: directory_log.Trust
 }
 
+fn add_catchup_release(mut fixture: CatchupFixture, release: commit.PublishRequest) -> Result[(),
+    String] {
+    if let Some(entry) = release.scope_bind_entry {
+        let _ = tlog.append(mut fixture.log, clone(entry)) ?=> |_| "cannot append scope"
+    }
+    let _ = tlog.append(mut fixture.log, clone(
+        release.release_entry)) ?=> |_| "cannot append release"
+    list.push(mut fixture.roots, clone(release.root))
+    for item in release.evidence {
+        map.insert(mut fixture.objects, cat2("e/", item.digest), clone(item.data))
+    }
+    for frame in release.frames {
+        map.insert(mut fixture.objects, cat3("c/", frame.root, ".zst"), clone(frame.compressed))
+    }
+    Ok(())
+}
+
+fn empty_catchup_fixture() -> CatchupFixture {
+    let mut trust = discovery_trust()
+    trust.witnesses = list.new()
+    CatchupFixture(log: tlog.empty(), objects: map.new(), roots: list.new(), trust: take trust)
+}
+
 fn catchup_fixture(worker: Compiler, releases: u64) -> Result[CatchupFixture, String] waits {
-    let mut log = tlog.empty()
-    let mut objects: Map[String, Bytes] = map.new()
-    let mut roots: List[String] = list.new()
+    let mut fixture = empty_catchup_fixture()
     for i in 0u64 .. releases {
         let id = cat3("acme.dev/catchup", pending.decimal(i), "@1")
         let release = discovery_publish(worker, latency_archive(id, 0, "catchup fixture", 5, true),
             None, i == 0, false)?
-        if let Some(entry) = release.scope_bind_entry {
-            let _ = tlog.append(mut log, clone(entry)) ?=> |_| "cannot append scope"
-        }
-        let _ = tlog.append(mut log, clone(release.release_entry)) ?=> |_| "cannot append release"
-        list.push(mut roots, clone(release.root))
-        for item in release.evidence {
-            map.insert(mut objects, cat2("e/", item.digest), clone(item.data))
-        }
-        for frame in release.frames {
-            map.insert(mut objects, cat3("c/", frame.root, ".zst"), clone(frame.compressed))
-        }
+        add_catchup_release(mut fixture, release)?
     }
-    let mut trust = discovery_trust()
-    trust.witnesses = list.new()
-    Ok(CatchupFixture(log: take log, objects: take objects, roots: take roots, trust: take trust))
+    Ok(take fixture)
 }
 
 fn replay_catchup(worker: Compiler, mut db: store.Db, tables: directory.Tables,
@@ -732,7 +750,8 @@ fn assert_serving(db: store.Db, tables: directory.Tables, destination: Dir, cloc
     }
     let reader = store.reader(db, 0) ?=> |_| "cannot open serving reader"
     complete_catalog(reader, serving, tables, fixture, expected)?
-    let captured = directory.open_serving(destination, clock) ?=> |_| "cannot open serving pin"
+    let captured = directory.open_serving(destination, clock,
+        536870912) ?=> |_| "cannot open serving pin"
     let read_tables = store.bind_read_only(captured, directory.schema) ?=> |_| "bind serving schema"
     let read_only = store.read_only_reader(captured, 0) ?=> |_| "cannot open read-only reader"
     complete_catalog(read_only, store.read_only_snapshot(captured), read_tables, fixture, expected)
@@ -753,8 +772,8 @@ fn directory_projection_catchup(worker: Compiler, parent: Dir, clock: Clock, ran
     let mut name = string.from("registry-catchup-")
     string.reserve(mut name, 32)
     let destination = host.mkdtemp(parent, mut name) ?=> |_| "create catch-up Store"
-    let mut db = store.open(tasks, destination, clock, random,
-        directory.opening()) ?=> |_| "open catch-up Store"
+    let mut db = store.open(tasks, destination, clock, random, directory.opening(
+        536870912)) ?=> |_| "open catch-up Store"
     let mut tables = store.bind_declaration(mut db, Migrate,
         directory.schema) ?=> |_| "bind catch-up schema"
     let mut history = directory_log.empty()
@@ -782,8 +801,8 @@ fn directory_projection_catchup(worker: Compiler, parent: Dir, clock: Clock, ran
             Ok(())
         }))?
         let _ = store.close(take db)
-        db = store.open(tasks, destination, clock, random,
-            directory.opening()) ?=> |_| "reopen at projection boundary"
+        db = store.open(tasks, destination, clock, random, directory.opening(
+            536870912)) ?=> |_| "reopen at projection boundary"
         tables = store.bind_declaration(mut db, Migrate,
             directory.schema) ?=> |_| "bind recovered schema"
         directory.recover_serving(mut db, tables) ?=> |_| "recover serving generation"
@@ -808,13 +827,60 @@ fn directory_projection_catchup(worker: Compiler, parent: Dir, clock: Clock, ran
             _ => return Error("maintenance skipped a requested boundary"),
         }
         let _ = store.close(take db)
-        db = store.open(tasks, destination, clock, random,
-            directory.opening()) ?=> |_| "reopen after maintenance"
+        db = store.open(tasks, destination, clock, random, directory.opening(
+            536870912)) ?=> |_| "reopen after maintenance"
         tables = store.bind_declaration(mut db, Migrate,
             directory.schema) ?=> |_| "bind schema after maintenance"
         assert_serving(db, tables, destination, clock, fixture, 29)?
     }
     let _ = store.close(take db)
     std.dir.remove_all(parent, name) ?=> |_| "remove catch-up Store"
+    Ok(())
+}
+
+// STORE-SPEC §1.1 charges the cut output and 16,715,776-byte cut step beside resident rows.
+// A 488 MiB pack leaves less than 9 MiB for rows at a 512 MiB share. Each distinct
+// (line, term) has a posting, score and block row, each charged at least 62 bytes
+// plus the 64-byte root in its full-key base (§§1.3, 1.11). 576 * 48 * 3 * 126 > 9 MiB.
+@test
+fn directory_projection_budget(worker: Compiler, parent: Dir, clock: Clock, random: Random,
+    tasks: Tasks) -> Result[(), String] waits {
+    let mib = 1048576u64
+    let mut topic = string.from("fixture")
+    for _ in 0u64 .. 576 {
+        string.push(mut topic, "\n//")
+        for word in 0u64 .. 48 {
+            string.push(mut topic, " term")
+            string.push_u64(mut topic, word)
+        }
+    }
+    let release = discovery_publish(worker, latency_archive("acme.dev/budget@1", 0, topic, 1, true),
+        None, true, false)?
+    let mut fixture = empty_catchup_fixture()
+    add_catchup_release(mut fixture, release)?
+    let mut name = string.from("registry-budget-")
+    string.reserve(mut name, 32)
+    let destination = result.unwrap(host.mkdtemp(parent, mut name))
+    let mut opening = directory.opening(576 * mib)
+    opening.settings.pack_bytes = Some(488 * mib)
+    let mut db = store.open(tasks, destination, clock, random,
+        opening) ?=> |e| discovery.replay_error(Database(take e))
+    let tables = result.unwrap(store.bind_declaration(mut db, Migrate, directory.schema))
+    let mut history = directory_log.empty()
+    let mut head = 2u64
+    replay_catchup(worker, mut db, tables, mut history, fixture, 2, mut head, random,
+        directory.uninterrupted)?
+    let logical = store.accounts(db).logical
+    require(logical >= 576 * 48 * 3 * 126 && logical < 512 * mib,
+        "completed fold must contain the posting rows within the steady Directory budget")?
+    result.unwrap(store.close(take db))
+    let reopened = result.unwrap(store.open(tasks, destination, clock, random, directory.opening(
+        640 * mib)))
+    let captured = result.unwrap(directory.open_serving(destination, clock, 640 * mib))
+    let schema = result.unwrap(store.bind_read_only(captured, directory.schema))
+    complete_catalog(result.unwrap(store.read_only_reader(captured, 0)), store.read_only_snapshot(
+        captured), schema, fixture, 1)?
+    result.unwrap(store.close(take reopened))
+    result.unwrap(std.dir.remove_all(parent, name))
     Ok(())
 }

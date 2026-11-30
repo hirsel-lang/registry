@@ -10,16 +10,17 @@ pub fn main(argv: Args, compiler: Compiler, config: Dir, projection: Dir, n: Net
         let pool = discovery.connection_pool(profile, n, clock, tasks)?
         let space = directory.generation(projection,
             true) ?=> |_| "cannot create Directory generation"
-        let mut db = store.open(tasks, space, clock, random,
-            directory.opening()) ?=> |_| "cannot open Directory"
+        let mut db = store.open(tasks, space, clock, random, directory.opening(
+            cfg.projection_bytes)) ?=> |e| directory.store_error(take e, "cannot open Directory")
         let tables = store.bind_declaration(mut db, Migrate,
-            directory.schema) ?=> |_| "cannot bind Directory schema"
+            directory.schema) ?=> |e| directory.store_error(take e, "cannot bind Directory schema")
         let mut history = directory_log.empty()
         discovery.refresh(profile, compiler, mut db, tables, mut history, pins, host.wall_ms(
             clock) / 1000, scoped fn(key: String, limit: u64) -> Result[Bytes, String] waits {
             discovery.fetch(std.http_client.handle(pool), origin, key, limit, clock)
         }, directory.uninterrupted)?
-        store.close(take db) ?=> |_| "cannot close prepared Directory"
+        store.close(take db) ?=> |e| directory.store_error(take e,
+            "cannot close prepared Directory")
         Ok(())
     }
     match run() {

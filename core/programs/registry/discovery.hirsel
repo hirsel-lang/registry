@@ -1,6 +1,7 @@
 // Read-only discovery daemon. Both listeners bind loopback. The only network
 // reads upstream are public checkpoints, entry bundles, evidence and frames.
 pub type Settings: codec {
+    projection_bytes: u64,
     origin: String,
     release_key: String,
     status_key: String,
@@ -207,12 +208,12 @@ fn project(profile: policy.Bound, c: Compiler, mut db: store.Db, tables: directo
     Ok(())
 }
 
-fn replay_error(take error: directory.Error) -> String {
+pub fn replay_error(take error: directory.Error) -> String {
     match take error {
         Input(e) => take e,
         Database(MigrationFault) => "directory schema or index invariant failed",
         Database(Limit(_)) => "directory Store limit exceeded",
-        Database(Full(_)) => "directory Store capacity exhausted",
+        Database(Full(c)) => directory.store_error(Full(take c), "directory Store"),
         Database(_) => "directory Store operation failed",
         Incomplete => "directory replay incomplete",
     }
@@ -270,6 +271,7 @@ fn serve_json(take job: ListenerJob) -> Result[(), std.http.ServeError] waits {
 }
 
 type RefreshJob: send {
+    projection_bytes: u64,
     projection: Dir,
     compiler: Compiler,
     profile: policy.Bound,
@@ -293,9 +295,10 @@ pub fn announce(events: Sender[directory_service.Call], db: store.Db, tables: di
     if sent == Some(version) {
         return Ok(())
     }
-    let reader = store.reader(db, 0) ?=> |_| "cannot open projection reader"
+    let reader = store.reader(db, 0) ?=> |e| directory.store_error(take e,
+        "cannot open projection reader")
     let head = directory_service.release_head(reader, snapshot,
-        tables) ?=> |_| "cannot read projection release head"
+        tables) ?=> |e| directory.store_error(take e, "cannot read projection release head")
     // A release image can carry a pin prepared against an earlier signed head.
     let Some(prefix) = tlog.root_at(verified, head.size) else {
         return Ok(())
@@ -338,11 +341,13 @@ fn wait_for_refresh(job: RefreshJob, mut db: store.Db, maintain: bool) -> bool w
 fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
     let space = directory.generation(job.projection,
         true) ?=> |_| "cannot open projection generation"
-    let mut db = store.open(job.tasks, space, job.clock, job.random,
-        directory.opening()) ?=> |_| "cannot open projection database"
+    let mut db = store.open(job.tasks, space, job.clock, job.random, directory.opening(
+        job.projection_bytes)) ?=> |e| directory.store_error(take e,
+        "cannot open projection database")
     let tables = store.bind_declaration(mut db, Migrate,
-        directory.schema) ?=> |_| "cannot bind projection schema"
-    directory.recover_serving(mut db, tables) ?=> |_| "cannot recover projection generation"
+        directory.schema) ?=> |e| directory.store_error(take e, "cannot bind projection schema")
+    directory.recover_serving(mut db, tables) ?=> |e| directory.store_error(take e,
+        "cannot recover projection generation")
     let mut sent: Option[u64] = None
     let mut history = directory_log.empty()
     let mut pending_work = true
@@ -411,11 +416,7 @@ pub fn main(argv: Args, c: Compiler, n: Net, clock: Clock, tasks: Tasks, random:
     policy.fund_source(profile) ?=> |reason| policy.report(err, reason)
     let down = Exit(status: 1)
     let invalid = Exit(status: 2)
-    let Ok(raw) = std.file.read_string_bounded(config, "discovery.json", 65536) else {
-        return Error(invalid)
-    }
-    let format: std.json.Format[Settings] = result.unwrap(std.json.interop())
-    let Ok(cfg) = std.json.from_string(format, raw, 65536) else {
+    let Ok(cfg) = settings(config) else {
         return Error(invalid)
     }
     let Ok(pins) = trust(profile, cfg) else {
@@ -443,10 +444,10 @@ pub fn main(argv: Args, c: Compiler, n: Net, clock: Clock, tasks: Tasks, random:
     let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
         channel.new(32)
     let (wake, urgent): (Sender[()], Receiver[()]) = channel.new(1)
-    let refresh_job = task.spawn(tasks, bytes 1073741824, RefreshJob(projection, compiler: c,
-        profile, clock, tasks, random, origin: writer_origin(cfg), pins: clone(pins),
-        client: std.http_client.handle(pool), events: channel.sender(to), urgent: take urgent, err),
-        run_refresh)
+    let refresh_job = task.spawn(tasks, bytes 1073741824, RefreshJob(
+        projection_bytes: cfg.projection_bytes, projection, compiler: c, profile, clock, tasks,
+        random, origin: writer_origin(cfg), pins: clone(pins), client: std.http_client.handle(pool),
+        events: channel.sender(to), urgent: take urgent, err), run_refresh)
     let mcp_job = task.spawn(tasks, bytes 1073741824, ListenerJob(errors: err, site: take mcp_site,
         ctx: directory_service.Ctx(requests: channel.sender(to)), clock, tasks, random,
         origins: clone(cfg.allowed_origins), web: clone(site)), serve_mcp)

@@ -1,5 +1,6 @@
 """Launch the Fly preview writer, discovery projection and ingress."""
 import base64
+import json
 import os
 from pathlib import Path
 import signal
@@ -115,8 +116,16 @@ def main():
     }
     try:
         projection_volume.provision(Path("/data"), DISCOVERY)
-        projection_volume.install_prepared(Path("/data/projection"), Path("/opt/registry/prepared"),
-                                           DISCOVERY)
+        target = Path("/data/projection")
+        config_path = Path("/etc/hirsel/registry/discovery.json")
+        config = json.loads(config_path.read_text())
+        fs = os.statvfs(target)
+        config["projection_bytes"] = fs.f_blocks * fs.f_frsize
+        staged_config = config_path.with_suffix(".tmp")
+        staged_config.write_text(json.dumps(config))
+        staged_config.chmod(0o644)
+        staged_config.replace(config_path)
+        projection_volume.install_prepared(target, Path("/opt/registry/prepared"), DISCOVERY)
         services["discovery"] = launch("discovery", DISCOVERY, compiler)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"discovery unavailable: {error}", file=sys.stderr, flush=True)

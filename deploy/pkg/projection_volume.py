@@ -1,10 +1,19 @@
-"""Provision the discovery filesystem on the dedicated Fly volume."""
+"""Create the discovery filesystem as a loop image on the Machine's root filesystem."""
 import os
-import shutil
 import stat
 import subprocess
 
-MAX_BYTES = 1 << 30
+# Measured on format 21: binding the 448,655,360 B generation's schema requested
+# 802,599,366 resident bytes (1.79 per generation byte), and a share of 1,020,702,720 B
+# (a 1 GiB image) funded 802,599,325 (78.6 percent of the share).
+RESIDENT_PER_GENERATION = (9, 5)
+RESIDENT_PER_SHARE = (78, 100)
+# ext4 keeps 4 to 5 percent of a 1 to 4 GiB image for inode tables and the journal.
+EXT4_DATA = (95, 100)
+# The generation may double before the bind is refused.
+MARGIN = 2
+MIN_BYTES = 1 << 30
+ALIGN = 256 << 20
 
 
 def allocated(tree):
@@ -22,131 +31,46 @@ def require_fit(generation, available):
         raise OSError(f"prepared Directory requires {size} bytes, target has {available}")
 
 
-def headroom(volume):
-    fs = os.statvfs(volume)
-    capacity = fs.f_blocks * fs.f_frsize
-    available = fs.f_bavail * fs.f_frsize
-    reserve = (capacity * 3 + 9) // 10
-    if available < reserve:
-        raise OSError("projection volume has less than 30 percent free")
-    return capacity - reserve, available - reserve
+def scale(value, ratio):
+    numerator, denominator = ratio
+    return -(-value * numerator // denominator)
 
 
-def reserve(image, size):
-    with image.open("r+b") as handle:
-        os.posix_fallocate(handle.fileno(), 0, size)
-        os.fsync(handle.fileno())
+def image_bytes(generation):
+    # The Store writer's share is the mounted filesystem's size, and its resident
+    # ceiling is a fraction of that share.
+    resident = scale(generation, RESIDENT_PER_GENERATION) * MARGIN
+    share = scale(resident, (RESIDENT_PER_SHARE[1], RESIDENT_PER_SHARE[0]))
+    image = scale(share, (EXT4_DATA[1], EXT4_DATA[0]))
+    return max(MIN_BYTES, -(-image // ALIGN) * ALIGN)
 
 
-def filesystem_bytes(image):
-    header = subprocess.run(["dumpe2fs", "-h", str(image)], check=True,
-                            capture_output=True, text=True).stdout
-    fields = dict(map(str.strip, line.split(":", 1)) for line in header.splitlines() if ":" in line)
-    return int(fields["Block count"]) * int(fields["Block size"])
-
-
-def provision(volume, uid, maximum=MAX_BYTES):
-    # The backing file lives outside the discovery grant. Reserve its entire
-    # capacity before serving so compaction and journals share the same ceiling.
-    if not volume.is_mount():
-        raise ValueError(f"{volume} must be a mounted volume")
-    parent = volume.stat()
-    if parent.st_uid != 0 or parent.st_mode & 0o022:
-        raise OSError("projection backing directory must be controlled by root")
-    target = volume / "projection"
-    target.mkdir(mode=0o700, exist_ok=True)
+def provision(image, target, uid, size):
+    # A fresh, fully reserved ext4 image is the Directory's ceiling: Store files, the
+    # journal and compaction fail inside it instead of filling the root filesystem.
+    # The root filesystem resets on every boot, so nothing is reopened or resized.
+    parent = image.parent
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = parent.stat()
+    if info.st_uid != 0 or info.st_mode & 0o022:
+        raise OSError("projection image directory must be controlled by root")
     if target.is_symlink() or target.is_mount():
         raise ValueError(f"unexpected projection mount at {target}")
-    image = volume / "registry-search.ext4"
-    stage = volume / ".registry-search.ext4.building"
-    stage.unlink(missing_ok=True)
-    allowance, spare = headroom(volume)
-    limit = min(maximum, allowance) - allocated(target)
-    existing = image.exists()
-    owned = 0
-    if existing:
-        info = image.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1:
-            raise OSError("unexpected projection backing file")
-        if info.st_size > limit:
-            raise OSError("existing projection exceeds its budget")
-        owned = info.st_blocks * 512
-    # One sizing rule for a new and a reopened image: the spare space plus what the image
-    # already holds, less room for allocation metadata on the outer filesystem.
-    size = (min(limit, spare + owned) - (1 << 20)) // 4096 * 4096
-    if existing:
-        # Never shrink in place; a smaller budget keeps the current reservation.
-        size = max(size, info.st_size)
-        # The loop device turns the inner filesystem's zeroing writes into hole punches,
-        # so restore the whole reservation before every mount and then verify it.
-        reserve(image, size)
-        if filesystem_bytes(image) < size:
-            # Grow offline. A crash after the reservation leaves the file larger than the
-            # filesystem, and the next open finishes the resize.
-            check = subprocess.run(["e2fsck", "-f", "-p", str(image)])
-            if check.returncode not in (0, 1):
-                raise OSError(f"e2fsck failed on the projection image ({check.returncode})")
-            subprocess.run(["resize2fs", str(image)], check=True)
-            # resize2fs may punch holes when zeroing new metadata on a regular file.
-            reserve(image, size)
-        headroom(volume)
-        if not size <= image.stat().st_blocks * 512 <= limit:
-            raise OSError("cannot restore the complete projection reservation")
-    else:
-        if size < 16 << 20:
-            raise OSError("insufficient free space for a discovery filesystem")
-        try:
-            with stage.open("xb") as handle:
-                stage.chmod(0o600)
-                os.posix_fallocate(handle.fileno(), 0, size)
-                # Initialize inode tables and the journal now; lazy initialization
-                # after mount would punch holes in the reservation through the loop device.
-                subprocess.run(["mkfs.ext4", "-q", "-F", "-m", "0", "-E",
-                                "nodiscard,lazy_itable_init=0,lazy_journal_init=0",
-                                str(stage)], check=True)
-                # mkfs may punch holes when zeroing metadata on a regular file.
-                os.posix_fallocate(handle.fileno(), 0, size)
-                os.fsync(handle.fileno())
-            actual = stage.stat()
-            headroom(volume)
-            if not size <= actual.st_blocks * 512 <= limit:
-                raise OSError("cannot fund the complete projection reservation")
-            stage.rename(image)
-        finally:
-            stage.unlink(missing_ok=True)
-        directory = os.open(volume, os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+    target.mkdir(mode=0o700, parents=True, exist_ok=True)
+    image.unlink(missing_ok=True)
+    with image.open("xb") as handle:
+        image.chmod(0o600)
+        os.posix_fallocate(handle.fileno(), 0, size)
+        # Initialize inode tables and the journal now; lazy initialization after mount
+        # would punch holes in the reservation through the loop device.
+        subprocess.run(["mkfs.ext4", "-q", "-F", "-m", "0", "-E",
+                        "nodiscard,lazy_itable_init=0,lazy_journal_init=0", str(image)],
+                       check=True)
+        # mkfs may punch holes when zeroing metadata on a regular file.
+        os.posix_fallocate(handle.fileno(), 0, size)
+    if image.stat().st_blocks * 512 < size:
+        raise OSError("cannot reserve the projection image")
     subprocess.run(["mount", "-t", "ext4", "-o", "loop,nodev,nosuid,noexec,nodiscard,noinit_itable",
                     str(image), str(target)], check=True)
     os.chown(target, uid, uid)
     target.chmod(0o700)
-
-
-def install_prepared(target, prepared, uid):
-    # Keep local commits on restart. Each format and schema has its own generation.
-    generation, = prepared.iterdir()
-    destination = target / generation.name
-    if destination.is_dir():
-        return
-    stage = target / (".install-" + generation.name)
-    if stage.exists():
-        shutil.rmtree(stage)
-    fs = os.statvfs(target)
-    require_fit(generation, fs.f_bavail * fs.f_frsize)
-    # cp preserves sparse Store files. Run it with the discovery service's access.
-    try:
-        subprocess.run(["cp", "-a", "--sparse=always", str(generation), str(stage)],
-                       user=uid, group=uid, extra_groups=[], check=True)
-        subprocess.run(["sync", "-f", str(stage)], check=True)
-        stage.rename(destination)
-        fd = os.open(target, os.O_DIRECTORY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-    finally:
-        if stage.exists():
-            shutil.rmtree(stage)

@@ -20,13 +20,12 @@ The candidate reads public signed objects from the still-serving Registry, folds
 and closes the Store. The image build requires this prepared Directory. Release preparation uses
 a systemd user service with delegated memory and PID controllers for the compiler worker.
 
-At cutover the supervisor installs the prepared generation on the projection volume with an atomic
-rename. Restarts reuse the installed generation. A Store format or Directory schema change selects
-a new directory. Check that the mounted projection filesystem has space for the prepared directory
-alongside any generations retained for rollback before replacing the Machine.
-The single volume requires a Machine restart. Fly checks `GET /v1/discovery/ready` through nginx.
-Discovery reads the writer on loopback during startup, verifies the pin's release prefix, and applies
-the same fresh signed status check to health and queries.
+Every boot starts discovery on an empty projection, and discovery replays the signed logs into it.
+The image's prepared Directory only sizes the projection filesystem. Fly checks
+`GET /v1/discovery/ready` through nginx. Discovery reads the writer on loopback during startup,
+verifies the pin's release prefix, and stays unready until its pin reaches the release head it
+verified at boot, so a restarted Machine replays its tail before it serves. A Store that refuses to
+bind its schema leaves discovery unready. Bluegreen covers deploys only.
 
 Fly attaches the bucket's `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` secrets. Supply the release and status signers through `REGISTRY_LOG_DER` and `REGISTRY_STATUS_DER` as base64-encoded Ed25519 PKCS#8 DER. The launcher delivers each signer to the writer through a private FIFO. The legal signer stays in operator custody and Fly secrets. Discovery receives a Compiler grant for the `source` tool and reads the writer on loopback.
 
@@ -42,15 +41,14 @@ Use `/opt/hirsel/hirsel launcher run /opt/registry/discovery_cli -- ...` for one
 the discovery UID. The writer supplies the signed status checkpoint on loopback port 8111.
 The discovery daemon and CLI use the same versioned Store generation.
 
-At startup the supervisor reserves a private ext4 image on `/data` for discovery.
-The kernel enforces one capacity across Store files, the journal and compaction.
-The reservation, including older projection files on the volume, fits within 1 GiB
-and 70 percent of the volume. It leaves 30 percent free after sibling allocations.
-The supervisor checks free space every second while discovery runs. It stops
-discovery if sibling allocations consume the reserve. The guest needs ext4
-and loop-device support. If the reservation or mount fails,
-the writer and nginx continue serving and the discovery routes return 503.
-The original flat projection remains on the outer volume. A restart reopens the
-same image, restores its full reservation and verifies it before mounting it. The
-image is created with its inode tables and journal initialized, because lazy
-initialization would punch holes in the reservation through the loop device.
+At startup the supervisor creates a fresh, fully reserved ext4 image at
+`/var/lib/registry/search.ext4` on the root filesystem and mounts it at `/data/projection`.
+The kernel enforces one capacity across Store files, the journal and compaction. The image
+size comes from the generation's allocated bytes: the Store's resident need at schema bind
+(1.8 bytes per generation byte), doubled, divided by the share the Store funds as resident
+(78 percent) and the ext4 data fraction (95 percent), rounded up to 256 MiB, and at least
+1 GiB. A 448,655,360 B generation gets a 2.25 GiB image. The guest needs ext4 and
+loop-device support. If the reservation or mount fails, the writer and nginx continue
+serving and the discovery routes return 503. The image is created with its inode tables
+and journal initialized, because lazy initialization would punch holes in the reservation
+through the loop device.

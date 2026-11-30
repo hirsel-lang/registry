@@ -115,8 +115,12 @@ def main():
                                   start_new_session=True),
     }
     try:
-        projection_volume.provision(Path("/data"), DISCOVERY)
         target = Path("/data/projection")
+        # Until the snapshot pointer carries it, the image's prepared Directory measures
+        # the generation discovery replays at boot.
+        size = projection_volume.image_bytes(
+            projection_volume.allocated(Path("/opt/registry/prepared")))
+        projection_volume.provision(Path("/var/lib/registry/search.ext4"), target, DISCOVERY, size)
         config_path = Path("/etc/hirsel/registry/discovery.json")
         config = json.loads(config_path.read_text())
         fs = os.statvfs(target)
@@ -125,12 +129,11 @@ def main():
         staged_config.write_text(json.dumps(config))
         staged_config.chmod(0o644)
         staged_config.replace(config_path)
-        projection_volume.install_prepared(target, Path("/opt/registry/prepared"), DISCOVERY)
         services["discovery"] = launch("discovery", DISCOVERY, compiler)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"discovery unavailable: {error}", file=sys.stderr, flush=True)
 
-    return supervise(services, Path("/data"))
+    return supervise(services)
 
 
 def terminate(service):
@@ -141,7 +144,7 @@ def terminate(service):
         pass
 
 
-def supervise(services, volume):
+def supervise(services):
     def stop(*_):
         for service in services.values():
             terminate(service)
@@ -151,12 +154,6 @@ def supervise(services, volume):
     while True:
         pid, status = os.waitpid(-1, os.WNOHANG)
         if pid == 0:
-            if "discovery" in services:
-                try:
-                    projection_volume.headroom(volume)
-                except OSError as error:
-                    print(f"discovery unavailable: {error}", file=sys.stderr, flush=True)
-                    terminate(services["discovery"])
             time.sleep(1)
             continue
         name = next((n for n, p in services.items() if p.pid == pid), "child")

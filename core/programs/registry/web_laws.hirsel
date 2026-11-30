@@ -359,7 +359,7 @@ fn visible(body: String) -> Result[String, String] {
 
 // Every element this view may emit. Nothing here runs code.
 const ALLOWED: String =
-    " !doctype html head meta title link style body header a svg rect path span nav main div h1 h2 h3 p form input label select option button ol ul li code pre time section table thead tbody tr th td dl dt dd details summary footer strong em mark i "
+    " !doctype html head meta title link style body header a svg rect path circle span nav main div h1 h2 h3 p form input label select option button ol ul li code pre time section table thead tbody tr th td dl dt dd details summary footer strong em mark i "
 
 fn lower_byte(b: u8) -> u8 {
     if b >= b'A' && b <= b'Z' {
@@ -389,11 +389,15 @@ fn inert(body: String, page: String) -> Result[(), String] {
         let mut padded = string.from(" ")
         string.push(mut padded, name)
         string.push(mut padded, " ")
-        // The one script is the same-origin copy script, with no inline body.
+        // The scripts are the same-origin copy script, with no inline body, and the two theme
+        // scripts, byte for byte.
         let copy_tag = "<script src=\"/p/copy.js\""
+        let rest = string.slice(body, gt + 1, string.byte_len(body))
+        let inline_ok = string.slice(body, lt, gt) == "<script" && (std.string.starts_with(rest,
+            cat2(directory_html.THEME_BOOT, "</script>")) || std.string.starts_with(rest, cat2(
+            directory_html.THEME_TOGGLE, "</script>")))
         let script_ok = name == "script" && (raw[lt + 1] == b'/' || string.slice(body, lt, gt) ==
-            copy_tag && std.string.starts_with(string.slice(body, gt + 1, string.byte_len(body)),
-            "</script>"))
+            copy_tag && std.string.starts_with(rest, "</script>") || inline_ok)
         require(script_ok || contains(ALLOWED, padded), cat3(page, " emits the element ", name))?
         // The tag lowercased with its quoted attribute values dropped, so text inside a
         // value cannot pass for an attribute.
@@ -424,10 +428,16 @@ fn inert(body: String, page: String) -> Result[(), String] {
         }
         require(!contains(whole, "\"javascript:") && !contains(tag, " style="), cat3(page,
             " has an executable or styled attribute in ", tag))?
-        // Element content of style holds the stylesheet; skip to its end tag.
+        // Element content of style holds the stylesheet, and of an inline script the theme code;
+        // skip to the end tag.
         if name == "style" && raw[lt + 1] != b'/' {
             let Some(end) = std.string.find(body, gt, "</style>") else {
                 return Error("unterminated style")
+            }
+            at = end
+        } else if name == "script" && raw[lt + 1] != b'/' {
+            let Some(end) = std.string.find(body, gt, "</script>") else {
+                return Error("unterminated script")
             }
             at = end
         } else {
@@ -437,17 +447,36 @@ fn inert(body: String, page: String) -> Result[(), String] {
     Ok(())
 }
 
+fn sha256_source(text: String) -> String {
+    cat3("'sha256-", std.base64.encode_string(tlog.hash_bytes(std.sha256.hash(string.as_bytes(
+        text)))), "'")
+}
+
 fn csp_matches(reply: directory_web.Reply) -> Result[(), String] {
     let style = between(reply.body, "<style>", "</style>")?
-    let digest = std.base64.encode_string(tlog.hash_bytes(std.sha256.hash(string.as_bytes(style))))
     let policy = field_value(reply, "content-security-policy")
-    require(contains(policy, cat3("style-src 'sha256-", digest, "'")),
+    require(contains(policy, cat2("style-src ", sha256_source(style))),
         "the CSP hash does not match the served <style>")?
     require(contains(policy, "default-src 'none'") && !contains(policy, "unsafe-inline"),
         "the CSP must deny by default and never allow inline code")?
-    let loads = contains(reply.body, "<script src=\"/p/copy.js\"></script>")
-    require(contains(policy, "script-src") == loads && (!loads || contains(policy,
-        "script-src 'self'")), "only a page that loads the copy script may allow script-src 'self'")
+    // Every inline script the page carries is pinned by its hash.
+    let mut sources = string.from("script-src")
+    let mut at = 0u64
+    while let Some(open) = std.string.find(reply.body, at, "<script>") {
+        let from = open + string.byte_len("<script>")
+        let Some(end) = std.string.find(reply.body, from, "</script>") else {
+            return Error("unterminated inline script")
+        }
+        string.push(mut sources, " ")
+        string.push(mut sources, sha256_source(string.slice(reply.body, from, end)))
+        at = end
+    }
+    // script-src is the last directive: the inline hashes, then 'self' only for the copy script.
+    if contains(reply.body, "<script src=\"/p/copy.js\"></script>") {
+        string.push(mut sources, " 'self'")
+    }
+    require(std.string.ends_with(policy, sources),
+        "the CSP script-src must be exactly the inline hashes, plus 'self' only with the copy script")
 }
 
 /// bug: one call site that pushes an untrusted field or source line raw (stored XSS), a doc
@@ -1050,4 +1079,255 @@ fn check_tabs(w: WebDb) -> Result[(), String] waits {
     require(occurrences(two.body, "<li class=\"pkg\">") == 5 && !contains(two.body,
         "rel=\"next\"") && href_of(two.body, "prev")? == "/search?q=widget",
         "page two shows the last 5 and ends")
+}
+
+// PALETTE.md §1, verbatim: the boot script that picks the theme before the first paint.
+const SPEC_BOOT: String =
+    "<script>(function(){var d=document.documentElement,t=null;try{var m=document.cookie.match(/(?:^|;\\s*)hirsel_theme=(dark|light)(?:;|$)/);t=m?m[1]:localStorage.getItem('hirsel-theme')}catch(e){}if(t!=='dark'&&t!=='light')t=matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light';d.dataset.theme=t;d.style.colorScheme=t;var c=document.querySelector('meta[name=\"theme-color\"]');if(c)c.content=t==='dark'?'#141311':'#FBF6EC'})();</script>"
+
+// The links of hirsel.ai's reading-page header (hirsel-site ad23d08), left to right: the brand,
+// Docs, Packages, Gallery and Blog, then X and GitHub. The theme switch closes the row.
+const HEADER_HREFS: String =
+    " https://hirsel.ai/ https://hirsel.ai/docs/ / https://hirsel.ai/gallery/ https://hirsel.ai/blog/ https://x.com/hirselai https://github.com/hirsel-lang/hirsel"
+
+fn hex_digit(b: u8) -> bool {
+    (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f') || (b >= b'A' && b <= b'F')
+}
+
+fn word_byte(b: u8) -> bool {
+    hex_digit(b) || (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_' || b == b'-'
+}
+
+// The first colour written as a literal: a #hex colour, an rgb(), rgba(), hsl() or hsla() call
+// on numbers rather than channel tokens, or a named colour keyword.
+fn colour_literal(css: String) -> Option[String] {
+    let raw = string.as_bytes(css)
+    let n = list.len(raw)
+    for i in 0u64 .. n {
+        if raw[i] != b'#' {
+            continue
+        }
+        let mut e = i + 1
+        while e < n && hex_digit(raw[e]) {
+            e += 1
+        }
+        let len = e - i - 1
+        if (len == 3 || len == 4 || len == 6 || len == 8) && (e >= n || !word_byte(raw[e])) {
+            return Some(string.from(string.slice(css, i, e)))
+        }
+    }
+    let calls: Inline[String, 4] =["rgb(", "rgba(", "hsl(", "hsla("]
+    for call in calls {
+        let mut at = 0u64
+        while let Some(k) = std.string.find(css, at, call) {
+            let after = k + string.byte_len(call)
+            if (k == 0 || !word_byte(raw[k - 1])) && !std.string.starts_with(string.slice(css,
+                after, n), "var(") {
+                return Some(string.from(string.slice(css, k, after)))
+            }
+            at = after
+        }
+    }
+    let names: Inline[String, 3] =["white", "black", "red"]
+    for name in names {
+        let mut at = 0u64
+        while let Some(k) = std.string.find(css, at, name) {
+            let after = k + string.byte_len(name)
+            let before_ok = k > 0 && (raw[k - 1] == b':' || raw[k - 1] == b' ' || raw[k - 1] ==
+                b',' || raw[k - 1] == b'(')
+            if before_ok && (after >= n || !word_byte(raw[after])) {
+                return Some(string.from(name))
+            }
+            at = after
+        }
+    }
+    None
+}
+
+// The stylesheet without its two token blocks, the only place a colour value may be written.
+fn outside_tokens(css: String) -> Result[String, String] {
+    let mut rest = string.from(css)
+    let blocks: Inline[String, 2] =[":root{--ink:#11110F;",
+        ":root[data-theme=\"dark\"]{--ink:#EEE8DE;"]
+    for block in blocks {
+        let Some(start) = std.string.find(rest, 0, block) else {
+            return Error(cat2("the stylesheet lacks the PALETTE token block ", block))
+        }
+        let Some(end) = std.string.find(rest, start, "}\n") else {
+            return Error("an unterminated token block")
+        }
+        let mut cut = string.from(string.slice(rest, 0, start))
+        string.push(mut cut, string.slice(rest, end + 2, string.byte_len(rest)))
+        rest = take cut
+    }
+    Ok(take rest)
+}
+
+fn hrefs(markup: String) -> String {
+    let mut out = string.new()
+    let mut at = 0u64
+    while let Some(k) = std.string.find(markup, at, " href=\"") {
+        let from = k + 7
+        let end = option.unwrap(std.string.find(markup, from, "\""))
+        string.push(mut out, " ")
+        string.push(mut out, string.slice(markup, from, end))
+        at = end
+    }
+    take out
+}
+
+// One page's theme contract; answers its header so every route can be compared.
+fn themed(reply: directory_web.Reply, page: String) -> Result[String, String] {
+    let body = view reply.body
+    require(reply.content_type == "text/html; charset=utf-8", cat2(page, " is not HTML"))?
+    let metas =
+        "<meta name=\"theme-color\" content=\"#FBF6EC\">\n<meta name=\"color-scheme\" content=\"light dark\">\n"
+    let Some(meta) = std.string.find(body, 0, metas) else {
+        return Error(cat2(page, " lacks the theme-color and color-scheme metas"))
+    }
+    let Some(boot) = std.string.find(body, 0, SPEC_BOOT) else {
+        return Error(cat2(page, " lacks the PALETTE boot script"))
+    }
+    let Some(style) = std.string.find(body, 0, "<style") else {
+        return Error(cat2(page, " has no stylesheet"))
+    }
+    let sheet = match std.string.find(body, 0, "rel=\"stylesheet\"") {
+        Some(k) => k,
+        None => style,
+    }
+    require(meta < boot && boot < style && boot < sheet, cat2(page,
+        " must run the boot script after the theme-color meta and before the first style"))?
+    require(occurrences(body, "<header") == 1 && occurrences(body, "class=\"theme-tg\"") == 1, cat2(
+        page, " must have one header with one theme switch"))?
+    let head = between(body, "<header class=\"top\">", "</header>")?
+    let Some(switch) = std.string.find(head, 0, "class=\"theme-tg\"") else {
+        return Error(cat2(page, " keeps its theme switch outside the header"))
+    }
+    require(hrefs(head) == HEADER_HREFS && !contains(string.slice(head, switch, string.byte_len(
+        head)), " href="), cat2(page,
+        " does not render hirsel.ai's header with the switch at its far right"))?
+    require(std.string.ends_with(body, cat3("<script>", directory_html.THEME_TOGGLE,
+        "</script>\n</body>\n</html>\n")), cat2(page,
+        " does not end with the theme toggle script"))?
+    require(occurrences(body, "fill=\"#") == 2 && contains(body, "fill=\"#CB271F\"") && contains(
+        body, "fill=\"#FBF6EC\""), cat2(page,
+        " paints a hard fill other than the brand mark's vermilion and paper"))?
+    let css = between(body, "<style>", "</style>")?
+    require(contains(css, "html:not([data-theme]) .theme-tg{display:none}") && !contains(css,
+        "prefers-color-scheme"), cat2(page,
+        " must hide the switch without scripts and keep no prefers-color-scheme fallback"))?
+    if let Some(literal) = colour_literal(outside_tokens(css)?) {
+        return Error(cat3(page, " writes a colour outside the token blocks: ", literal))
+    }
+    Ok(string.from(head))
+}
+
+// Concrete requests for one published GET pattern. A pattern added to the router without
+// requests here fails the law.
+fn route_samples(pattern: String) -> Result[List[(String, String)], String] {
+    let mut out: List[(String, String)] = list.new()
+    if pattern == "/" {
+        list.push(mut out, (string.from("/"), string.new()))
+    } else if pattern == "/search" {
+        list.push(mut out, (string.from("/search"), string.new()))
+        list.push(mut out, (string.from("/search"), string.from("q=theme")))
+        list.push(mut out, (string.from("/search"), string.from("tab=code&q=pub")))
+        list.push(mut out, (string.from("/search"), string.from("tab=symbols&q=theme")))
+        list.push(mut out, (string.from("/search"), string.from("tab=nope")))
+    } else if pattern == "/p/{path...}" {
+        let paths: Inline[(String, String), 10] =[("/p/acme.dev/theme@1", ""), (
+            "/p/acme.dev/theme@1/1.0.0", ""), ("/p/acme.dev/theme@1/src/lib.hirsel", ""), (
+            "/p/acme.dev/theme@1/1.0.0/src/lib.hirsel", ""), ("/p/acme.dev/theme@1/dependents", ""),
+            ("/p/acme.dev/absent@1", ""), ("/p/acme.dev/theme@1/9.9.9", ""), (
+            "/p/acme.dev/theme@1/src/absent.hirsel", ""), ("/p/acme.dev/theme@1", "api=0"), (
+            "/p/not a name", "")]
+        for (path, query) in paths {
+            list.push(mut out, (string.from(path), string.from(query)))
+        }
+    } else {
+        return Error(cat2("no themed-page requests for the route ", pattern))
+    }
+    Ok(take out)
+}
+
+fn page_kind(p: directory_web.Page) -> u64 {
+    match p {
+        Home => 1u64,
+        Search(_) => 2u64,
+        Package(..) => 4u64,
+        Source(..) => 8u64,
+        Dependents(..) => 16u64,
+    }
+}
+
+const ALL_PAGE_KINDS: u64 = 31
+
+fn themed_fallback(take page: directory_html.Html, first: String, mut statuses: String) -> Result[
+    (), String] {
+    let reply = directory_web.html_reply(take page, false)
+    string.push(mut statuses, " ")
+    string.push_u64(mut statuses, int.widen(reply.status))
+    require(themed(reply, "a service fallback page")? == first,
+        "a service fallback page renders another header")
+}
+
+fn check_every_route(w: WebDb) -> Result[u64, String] waits {
+    let mut first = string.new()
+    let mut kinds = 0u64
+    let mut statuses = string.new()
+    let mut count = 0u64
+    let routes = std.router.published_routes(directory_http.routes())
+    for (method, pattern) in routes {
+        if method != "GET" {
+            continue
+        }
+        let requests = route_samples(pattern)?
+        for (path, query) in requests {
+            if let Ok(page) = directory_web.parse(string.as_bytes(path), string.as_bytes(query)) {
+                kinds = kinds | page_kind(page)
+            }
+            let reply = web_get(w, path, query)
+            string.push(mut statuses, " ")
+            string.push_u64(mut statuses, int.widen(reply.status))
+            let head = themed(reply, cat3(path, "?", query))?
+            if count == 0 {
+                first = take head
+            } else {
+                require(head == first, cat3(path, "?", cat2(query, " renders another header")))?
+            }
+            count += 1
+        }
+    }
+    // The pages the service answers for any route: the generation catch-up, the unavailable
+    // Directory and an over-broad read.
+    themed_fallback(directory_web.catching_up(), first, mut statuses)?
+    themed_fallback(directory_web.unavailable(), first, mut statuses)?
+    themed_fallback(directory_web.query_too_broad(Home), first, mut statuses)?
+    count += 3
+    require(kinds == ALL_PAGE_KINDS, "the route requests miss a page kind")?
+    require(contains(statuses, " 200") && contains(statuses, " 400") && contains(statuses,
+        " 404") && contains(statuses, " 503"), cat2("the requests miss a status class:", statuses))?
+    Ok(count)
+}
+
+/// bug: a page, error page or fallback that ships without the theme (no boot script before the
+/// styles, no theme-color or color-scheme meta, no switch or two), a stale hard-coded colour that
+/// stays light in dark mode, a prefers-color-scheme fallback that strands a dead switch, or a
+/// header that drifts from hirsel.ai's.
+/// oracle: PALETTE.md §1, §2 and §5 (the boot script verbatim, the metas, the token blocks, the
+/// no-script rule), hirsel-site ad23d08's reading-page header links, and the GET routes the
+/// discovery router publishes.
+@test
+fn web_every_route_themed(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(),
+    String] waits {
+    let mut row = web_row(web_doc("acme.dev/theme@1", "1.0.0", 0, Active, "Themes"), web_facts(
+        list.new()))
+    add_file(mut row, "lib.hirsel", "pub fn f() -> u64 {\n    1\n}\n")
+    let mut rows: List[WebRow] = list.new()
+    list.push(mut rows, take row)
+    let w = web_db(parent, clock, random, tasks, take rows)
+    let checked = check_every_route(w)
+    web_close(parent, take w)
+    let _ = checked?
+    Ok(())
 }

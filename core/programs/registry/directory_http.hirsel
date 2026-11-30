@@ -100,24 +100,29 @@ fn web(req: std.http.Request, scratch: Region, mut responder: std.http.Responder
     send(directory_web.html_reply(take html, vary), head)
 }
 
+/// Every route the discovery front serves. The web laws take their page list from it.
+pub fn routes() -> std.router.Router[Front] {
+    let mut table: std.router.Builder[Front] = std.router.builder()
+    result.unwrap(std.router.add(mut table, "POST", "/v1/discovery/{tool}", std.router.raw(query)))
+    result.unwrap(std.router.add(mut table, "GET", "/", std.router.raw(web)))
+    result.unwrap(std.router.add(mut table, "GET", "/search", std.router.raw(web)))
+    result.unwrap(std.router.add(mut table, "GET", "/p/{path...}", std.router.raw(web)))
+    result.unwrap(std.router.build(take table))
+}
+
 pub fn serve(take listener: Listener, requests: Sender[directory_service.Call], clock: Clock,
     errors: Stderr, tasks: Tasks, site: directory_web.Site, take stop: Option[Receiver[u64]]) ->
     Result[(), std.http.ServeError] waits {
     let mut listeners: List[Listener] = list.new()
     list.push(mut listeners, take listener)
-    let mut routes: std.router.Builder[Front] = std.router.builder()
-    result.unwrap(std.router.add(mut routes, "POST", "/v1/discovery/{tool}", std.router.raw(query)))
-    result.unwrap(std.router.add(mut routes, "GET", "/", std.router.raw(web)))
-    result.unwrap(std.router.add(mut routes, "GET", "/search", std.router.raw(web)))
-    result.unwrap(std.router.add(mut routes, "GET", "/p/{path...}", std.router.raw(web)))
     let mut config = std.http.defaults(errors)
     config.body_max = 65536
     config.handler_bytes = 33554432
     config.sockets_max = 16
     config.conns_max = 16
     config.http_max = 16
-    std.http.serve_with_factory(take listeners, clock, tasks, take config, result.unwrap(
-        std.router.build(take routes)), 256, scoped fn() -> Front {
+    std.http.serve_with_factory(take listeners, clock, tasks, take config, routes(), 256,
+        scoped fn() -> Front {
         Front(ctx: directory_service.Ctx(requests: channel.sender(requests)), clock, site: clone(
             site))
     }, take stop)

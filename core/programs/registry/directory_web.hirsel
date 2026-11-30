@@ -198,7 +198,7 @@ fn param(query: Bytes, name: String) -> Result[Option[String], ()] {
     let mut found: Option[String] = None
     while let Some((key, value, next)) = std.uri.next_pair(query, at) {
         string.truncate(mut decoded, 0)
-        if let Error(_) = std.uri.decode_text(query, key, mut decoded) {
+        if let Error(_) = std.uri.form_decode_text(query, key, mut decoded) {
             return Error(())
         }
         if decoded == name {
@@ -206,7 +206,7 @@ fn param(query: Bytes, name: String) -> Result[Option[String], ()] {
                 return Error(())
             }
             let mut v = string.new()
-            if let Error(_) = std.uri.decode_text(query, value, mut v) {
+            if let Error(_) = std.uri.form_decode_text(query, value, mut v) {
                 return Error(())
             }
             found = Some(take v)
@@ -238,29 +238,16 @@ fn number(query: Bytes, name: String, fallback: u64, floor: u64) -> Result[u64, 
     }
 }
 
-// HTML forms send a space as '+'.
-fn form_query(raw: Bytes) -> Bytes {
-    let mut out: Bytes = list.with_capacity(list.len(raw))
-    for b in raw {
-        if b == b'+' {
-            list.append(mut out, b"%20")
-        } else {
-            list.push(mut out, b)
-        }
-    }
-    take out
-}
-
 // The first decodable value of name, for re-rendering a refused search.
 fn first_param(query: Bytes, name: String) -> Option[String] {
     let mut at = 0u64
     let mut decoded = string.new()
     while let Some((key, value, next)) = std.uri.next_pair(query, at) {
         string.truncate(mut decoded, 0)
-        if let Ok(_) = std.uri.decode_text(query, key, mut decoded) {
+        if let Ok(_) = std.uri.form_decode_text(query, key, mut decoded) {
             if decoded == name {
                 let mut v = string.new()
-                if let Ok(_) = std.uri.decode_text(query, value, mut v) {
+                if let Ok(_) = std.uri.form_decode_text(query, value, mut v) {
                     return Some(take v)
                 }
             }
@@ -323,8 +310,7 @@ fn tab_of(value: Option[String]) -> Option[Tab] {
     }
 }
 
-fn search_page(raw: Bytes) -> Result[Page, directory_html.Html] {
-    let query = form_query(raw)
+fn search_page(query: Bytes) -> Result[Page, directory_html.Html] {
     let back = draft(query)
     let Ok(q_param) = param(query, "q") else {
         return Error(search_refused("The search query is malformed or repeated.", back))

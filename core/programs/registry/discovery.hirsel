@@ -286,8 +286,11 @@ type RefreshJob: send {
     err: Stderr
 }
 
+/// Offers the serving pin once its release head is on the verified log and has reached floor,
+/// the signed release size this process first verified. A restarted Machine stays unready
+/// until it has replayed the tail it was missing.
 pub fn announce(events: Sender[directory_service.Call], db: store.Db, tables: directory.Tables,
-    verified: tlog.Log, mut sent: Option[u64]) -> Result[(), String] waits {
+    verified: tlog.Log, floor: u64, mut sent: Option[u64]) -> Result[(), String] waits {
     let Some(snapshot) = directory.serving(db) else {
         return Ok(())
     }
@@ -299,6 +302,9 @@ pub fn announce(events: Sender[directory_service.Call], db: store.Db, tables: di
         "cannot open projection reader")
     let head = directory_service.release_head(reader, snapshot,
         tables) ?=> |e| directory.store_error(take e, "cannot read projection release head")
+    if head.size < floor {
+        return Ok(())
+    }
     // A release image can carry a pin prepared against an earlier signed head.
     let Some(prefix) = tlog.root_at(verified, head.size) else {
         return Ok(())
@@ -349,6 +355,7 @@ fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
     directory.recover_serving(mut db, tables) ?=> |e| directory.store_error(take e,
         "cannot recover projection generation")
     let mut sent: Option[u64] = None
+    let mut floor: Option[u64] = None
     let mut history = directory_log.empty()
     let mut pending_work = true
     let get = scoped fn(key: String, limit: u64) -> Result[Bytes, String] waits {
@@ -369,8 +376,13 @@ fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
         let mut superseded = false
         match take advanced {
             Ok(()) => {
+                let boot = match floor {
+                    Some(size) => size,
+                    None => tlog.size(history.logs.release),
+                }
+                floor = Some(boot)
                 if sent == None {
-                    announce(job.events, db, tables, history.logs.release, mut sent)?
+                    announce(job.events, db, tables, history.logs.release, boot, mut sent)?
                 }
                 if pending_work {
                     match project(job.profile, job.compiler, mut db, tables, mut history, job.pins,
@@ -383,7 +395,7 @@ fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
                     }) {
                         Ok(()) => {
                             pending_work = false
-                            announce(job.events, db, tables, history.logs.release, mut sent)?
+                            announce(job.events, db, tables, history.logs.release, boot, mut sent)?
                         },
                         Error(e) => if !superseded {
                             let _ = stderr.write(job.err, e)

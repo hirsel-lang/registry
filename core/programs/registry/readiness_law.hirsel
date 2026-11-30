@@ -17,12 +17,14 @@ fn probe_page(client: std.http_client.Client, base: String, path: String, clock:
     Ok((std.http_client.status(head), string.from_utf8(take body) ?=> |_| "invalid UTF-8"))
 }
 
-/// bug: Fly admits a cold Directory before discovery can answer.
-/// oracle: interrupt replay before publication, then complete it and read the indexed package.
+/// bug: Fly admits a cold Directory before discovery can answer, or admits a restarted Machine
+/// whose Directory is behind the signed release head it verified at boot.
+/// oracle: interrupt replay before publication, hold a published pin one release behind the
+/// signed log, then replay that release and read the indexed package.
 @test
 fn directory_cold_readiness(compiler: Compiler, net: Net, parent: Dir, clock: Clock, tasks: Tasks,
     random: Random) -> Result[(), String] waits {
-    let fixture = catchup_fixture(compiler, 1)?
+    let fixture = catchup_fixture(compiler, 2)?
     let mut name = string.from("registry-ready-")
     string.reserve(mut name, host.TEMP_NAME_SPARE_BYTES)
     let dir = result.unwrap(host.mkdtemp(parent, mut name))
@@ -52,7 +54,7 @@ fn directory_cold_readiness(compiler: Compiler, net: Net, parent: Dir, clock: Cl
             }
             Ok(())
         }))?
-        discovery.announce(to, db, tables, history.logs.release, mut sent)?
+        discovery.announce(to, db, tables, history.logs.release, 0, mut sent)?
         let (status, _) = probe_page(client, base, probe, clock)?
         require(status == 503, cat2("cold readiness returned ", pending.decimal(int.widen(
             status))))?
@@ -60,10 +62,16 @@ fn directory_cold_readiness(compiler: Compiler, net: Net, parent: Dir, clock: Cl
         require(cold_page == 503, "served an incomplete Directory")?
         replay_catchup(compiler, mut db, tables, mut history, fixture, 2, mut observed, random,
             directory.uninterrupted)?
-        discovery.announce(to, db, tables, tlog.empty(), mut sent)?
+        let boot = tlog.size(fixture.log)
+        discovery.announce(to, db, tables, fixture.log, boot, mut sent)?
+        let (behind, _) = probe_page(client, base, probe, clock)?
+        require(behind == 503, "served a Directory behind the boot-time signed head")?
+        discovery.announce(to, db, tables, tlog.empty(), 0, mut sent)?
         let (ahead, _) = probe_page(client, base, probe, clock)?
         require(ahead == 503, "served a prepared pin ahead of the writer")?
-        discovery.announce(to, db, tables, history.logs.release, mut sent)?
+        replay_catchup(compiler, mut db, tables, mut history, fixture, boot, mut observed, random,
+            directory.uninterrupted)?
+        discovery.announce(to, db, tables, history.logs.release, boot, mut sent)?
         let (warm, _) = probe_page(client, base, probe, clock)?
         require(warm == 200, "completed Directory refused readiness")?
         let (code, body) = probe_page(client, base, page, clock)?

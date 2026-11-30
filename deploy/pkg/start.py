@@ -1,9 +1,10 @@
-"""Launch the Fly preview writer, discovery projection and ingress."""
+"""Launch the Fly preview writer, discovery projection and ingress, or prepare a release."""
 import base64
 import json
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -15,6 +16,12 @@ WRITER = 11001
 DISCOVERY = 11002
 HIRSEL = "/opt/hirsel/hirsel"
 BASE_ENV = {"PATH": os.defpath, "LANG": "C.UTF-8"}
+CONFIG = Path("/etc/hirsel/registry/discovery.json")
+PROJECTION = Path("/data/projection")
+IMAGE = Path("/var/lib/registry/search.ext4")
+SNAPSHOT_ENV = ("SNAPSHOT_ACCESS_KEY_ID", "SNAPSHOT_SECRET_ACCESS_KEY")
+# The writer replays its signed logs from the bucket before it listens.
+WRITER_START_SECONDS = 120
 
 
 def private_dir(path, uid):
@@ -40,7 +47,7 @@ def signer(name, variable):
     threading.Thread(target=deliver, daemon=True).start()
 
 
-def launch(name, uid, compiler, extra=None):
+def launch(name, uid, compiler, extra=None, stdout=None):
     work = Path("/tmp") / ("registry-" + name)
     private_dir(work, uid)
     env = BASE_ENV | {"HOME": str(work)} | (extra or {})
@@ -49,7 +56,7 @@ def launch(name, uid, compiler, extra=None):
     try:
         args = [HIRSEL, "launcher", "run", f"/opt/registry/{name}", "--", *compiler]
         return subprocess.Popen(args, env=env, cwd=work, user=uid, group=uid, extra_groups=[],
-                                start_new_session=True)
+                                stdout=stdout, start_new_session=True)
     finally:
         Path("/sys/fs/cgroup/cgroup.procs").write_text("0")
 
@@ -99,15 +106,71 @@ def compiler_group(name, uid):
     return leaf
 
 
+def update_config(**fields):
+    config = json.loads(CONFIG.read_text())
+    config.update(fields)
+    staged = CONFIG.with_suffix(".tmp")
+    staged.write_text(json.dumps(config))
+    staged.chmod(0o644)
+    staged.replace(CONFIG)
+
+
+def snapshot_env():
+    return {k: os.environ[k] for k in SNAPSHOT_ENV}
+
+
+def wait_for_writer(port):
+    end = time.monotonic() + WRITER_START_SECONDS
+    while True:
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+            return
+        except OSError:
+            if time.monotonic() >= end:
+                raise
+            time.sleep(0.2)
+
+
+def prepare(compiler):
+    """Mount a projection sized for the published snapshot and fill it for this release.
+
+    `directory_prepare` hydrates the snapshot and replays its tail, or replays the signed
+    logs from empty when no usable snapshot exists, then publishes when it advanced the
+    pointer. Returns its exit status.
+    """
+    # The length probe holds no Compiler grant, so it takes no compiler settings.
+    probe = launch("snapshot_length", DISCOVERY, [], snapshot_env(), stdout=subprocess.PIPE)
+    out, _ = probe.communicate()
+    if probe.returncode != 0:
+        raise OSError(f"snapshot_length exited with {probe.returncode}")
+    size = projection_volume.image_bytes(int(out))
+    projection_volume.provision(IMAGE, PROJECTION, DISCOVERY, size)
+    fs = os.statvfs(PROJECTION)
+    update_config(projection_bytes=fs.f_blocks * fs.f_frsize)
+    return launch("prepare_directory", DISCOVERY, compiler, snapshot_env()).wait()
+
+
+def compiler_settings():
+    settings = Path("/etc/hirsel/registry/settings.hcfg")
+    return [f"--hirsel-compiler-settings={settings}"] if settings.exists() else []
+
+
+def release():
+    # Fly's release Machine has the app's secrets but no running writer, so the
+    # candidate reads the still-serving Registry's public signed objects.
+    prepare_controllers()
+    update_config(writer_port=None)
+    status = prepare(compiler_settings())
+    print(f"directory_prepare exited with {status}", file=sys.stderr, flush=True)
+    return status
+
+
 def main():
     prepare_controllers()
     private_dir(Path("/run/registry-keys"), WRITER)
     signer("log", "REGISTRY_LOG_DER")
     signer("status", "REGISTRY_STATUS_DER")
-    compiler = []
-    settings = Path("/etc/hirsel/registry/settings.hcfg")
-    if settings.exists():
-        compiler.append(f"--hirsel-compiler-settings={settings}")
+    compiler = compiler_settings()
     services = {
         "writer": launch("writer", WRITER, compiler,
                          {k: os.environ[k] for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")}),
@@ -115,20 +178,11 @@ def main():
                                   start_new_session=True),
     }
     try:
-        target = Path("/data/projection")
-        # Until the snapshot pointer carries it, the image's prepared Directory measures
-        # the generation discovery replays at boot.
-        size = projection_volume.image_bytes(
-            projection_volume.allocated(Path("/opt/registry/prepared")))
-        projection_volume.provision(Path("/var/lib/registry/search.ext4"), target, DISCOVERY, size)
-        config_path = Path("/etc/hirsel/registry/discovery.json")
-        config = json.loads(config_path.read_text())
-        fs = os.statvfs(target)
-        config["projection_bytes"] = fs.f_blocks * fs.f_frsize
-        staged_config = config_path.with_suffix(".tmp")
-        staged_config.write_text(json.dumps(config))
-        staged_config.chmod(0o644)
-        staged_config.replace(config_path)
+        wait_for_writer(json.loads(CONFIG.read_text())["writer_port"])
+        status = prepare(compiler)
+        if status != 0:
+            # Discovery replays whatever the projection lacks.
+            print(f"directory_prepare exited with {status}", file=sys.stderr, flush=True)
         services["discovery"] = launch("discovery", DISCOVERY, compiler)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"discovery unavailable: {error}", file=sys.stderr, flush=True)
@@ -168,4 +222,8 @@ def supervise(services):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["release"]:
+        sys.exit(release())
+    if sys.argv[1:]:
+        sys.exit("usage: start.py [release]")
     sys.exit(main())

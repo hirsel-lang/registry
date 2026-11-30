@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the registry writer, discovery service and read-only CLI.
+# Build the registry writer, discovery service, read-only CLI and Directory preparation.
 set -eu
 toolchain=$(realpath "$1")
 runtime=$(realpath "$2")
@@ -31,12 +31,15 @@ build discovery discovery/main --dir /data/projection --grant Random \
     --grant 'Net=Listen 127.0.0.1/32 8112-8113;Connect 127.0.0.1/32 8111-8111;Connect 0.0.0.0/0 443-443 public;Connect ::/0 443-443 public;Resolve pkg.hirsel.ai;Tls pkg.hirsel.ai 443-443 System'
 build discovery_cli discovery_cli/main --dir /data/projection --grant Stdout \
     --grant 'Net=Connect 127.0.0.1/32 8111-8111;Connect 0.0.0.0/0 443-443 public;Connect ::/0 443-443 public;Resolve pkg.hirsel.ai;Tls pkg.hirsel.ai 443-443 System'
-# Relative grants resolve inside the release preparation's private working directory.
+# The writer's loopback port serves the guest; a release Machine reads the public origin.
+snapshots='Connect 127.0.0.1/32 8111-8111;Connect 0.0.0.0/0 443-443 public;Connect ::/0 443-443 public;Resolve pkg.hirsel.ai;Resolve *.fly.storage.tigris.dev;Tls pkg.hirsel.ai 443-443 System;Tls *.fly.storage.tigris.dev 443-443 System'
+build prepare_directory directory_prepare/main --dir /data/projection --grant Random \
+    --grant "Net=$snapshots" \
+    --grant 'Env=SNAPSHOT_ACCESS_KEY_ID' --grant 'Secret:snapshot_secret=env:SNAPSHOT_SECRET_ACCESS_KEY kdf'
 "$driver" build core/programs/registry --libraries core --runtime "$runtime" --cc cc \
-    --entry hirsel.ai/registry@1/directory_prepare/main --set build.root_limit=4294967296 \
-    --grant Compiler --grant Stderr --grant Clock --grant Tasks --grant Random \
-    --dir config --dir projection \
-    --grant 'Net=Connect 0.0.0.0/0 443-443 public;Connect ::/0 443-443 public;Resolve *;Tls * 443-443 System' \
+    --entry hirsel.ai/registry@1/directory_prepare/length --set build.root_limit=4294967296 \
+    --grant Stdout --grant Stderr --grant Clock --grant Tasks --grant Random --dir /etc/hirsel/registry \
+    --grant "Net=$snapshots" \
     --grant 'Env=SNAPSHOT_ACCESS_KEY_ID' --grant 'Secret:snapshot_secret=env:SNAPSHOT_SECRET_ACCESS_KEY kdf' \
-    --output "$out/prepare_directory"
-cp -r deploy/pkg/.dockerignore deploy/pkg/assets deploy/pkg/config deploy/pkg/Dockerfile deploy/pkg/fly.toml deploy/pkg/settings.hcfg deploy/pkg/nginx.conf deploy/pkg/start.py deploy/pkg/prepare-directory.sh deploy/pkg/projection_volume.py "$out/"
+    --output "$out/snapshot_length"
+cp -r deploy/pkg/.dockerignore deploy/pkg/assets deploy/pkg/config deploy/pkg/Dockerfile deploy/pkg/fly.toml deploy/pkg/settings.hcfg deploy/pkg/nginx.conf deploy/pkg/start.py deploy/pkg/projection_volume.py "$out/"

@@ -175,3 +175,32 @@ pub fn main(argv: Args, compiler: Compiler, config: Dir, projection: Dir, n: Net
         },
     }
 }
+
+/// Prints the byte length of the current generation's snapshot, or 0 when none is published.
+/// The supervisor sizes the projection filesystem from it before `main` runs.
+pub fn length(argv: Args, config: Dir, n: Net, clock: Clock, tasks: Tasks, random: Random,
+    out: Stdout, err: Stderr, vars: Env, snapshot_secret: Secret) -> Result[(), Exit] waits {
+    if args.len(argv) != 0 {
+        let _ = stderr.write(err, "usage: snapshot_length\n")
+        return Error(Exit(status: 2))
+    }
+    let run = scoped fn() -> Result[u64, String] waits {
+        let mut snapshots = snapshot_client(n, config, vars, snapshot_secret, clock, tasks, random)?
+        match directory_snapshot.read_pointer(mut snapshots, directory.generation_name())? {
+            Some((_, pointer)) => Ok(pointer.length),
+            None => Ok(0),
+        }
+    }
+    match run() {
+        Ok(size) => {
+            let mut text = pending.decimal(size)
+            string.push(mut text, "\n")
+            let _ = stdout.write(out, text)
+            Ok(())
+        },
+        Error(reason) => {
+            line(err, "cannot read the pointer: ", reason)
+            Error(Exit(status: 1))
+        },
+    }
+}

@@ -1,6 +1,5 @@
 """Create the discovery filesystem as a loop image on the Machine's root filesystem."""
 import os
-import stat
 import subprocess
 
 # Measured on format 21: binding the 448,655,360 B generation's schema requested
@@ -13,22 +12,11 @@ EXT4_DATA = (95, 100)
 # The generation may double before the bind is refused.
 MARGIN = 2
 MIN_BYTES = 1 << 30
+# Fly's root filesystem is 8 GB. The image takes at most half, leaving the rest for the
+# image layers and service working directories. With no snapshot the generation's size
+# is unknown, so a cold replay gets the whole allowance.
+MAX_BYTES = 4 << 30
 ALIGN = 256 << 20
-
-
-def allocated(tree):
-    info = tree.lstat()
-    total = info.st_blocks * 512
-    if stat.S_ISDIR(info.st_mode):
-        for child in tree.iterdir():
-            total += allocated(child)
-    return total
-
-
-def require_fit(generation, available):
-    size = allocated(generation)
-    if size > available:
-        raise OSError(f"prepared Directory requires {size} bytes, target has {available}")
 
 
 def scale(value, ratio):
@@ -36,13 +24,22 @@ def scale(value, ratio):
     return -(-value * numerator // denominator)
 
 
-def image_bytes(generation):
-    # The Store writer's share is the mounted filesystem's size, and its resident
-    # ceiling is a fraction of that share.
-    resident = scale(generation, RESIDENT_PER_GENERATION) * MARGIN
+def image_bytes(snapshot):
+    """Size the image for a generation whose snapshot is this many bytes, 0 for none.
+
+    A snapshot stores the generation's nonzero blocks uncompressed, so its length stands
+    for the generation's size. The Store writer's share is the mounted filesystem's size,
+    and its resident ceiling is a fraction of that share.
+    """
+    if snapshot == 0:
+        return MAX_BYTES
+    resident = scale(snapshot, RESIDENT_PER_GENERATION) * MARGIN
     share = scale(resident, (RESIDENT_PER_SHARE[1], RESIDENT_PER_SHARE[0]))
     image = scale(share, (EXT4_DATA[1], EXT4_DATA[0]))
-    return max(MIN_BYTES, -(-image // ALIGN) * ALIGN)
+    size = max(MIN_BYTES, -(-image // ALIGN) * ALIGN)
+    if size > MAX_BYTES:
+        raise OSError(f"a {snapshot} B Directory needs a {size} B image, over the root filesystem allowance")
+    return size
 
 
 def provision(image, target, uid, size):

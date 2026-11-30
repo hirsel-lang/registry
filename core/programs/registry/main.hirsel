@@ -183,7 +183,7 @@ fn http_server(take job: Server) -> Result[(), std.http.ServeError] waits {
     let mut routes: std.router.Builder[Front] = std.router.builder()
     result.unwrap(std.router.add(mut routes, "GET", "/{path...}", std.router.raw(read_route)))
     result.unwrap(std.router.add(mut routes, "POST", "/v1/submit", std.router.raw(upload)))
-    let mut cfg = std.http.defaults(errors)
+    let mut cfg = std.http.defaults()
     cfg.body_max = policy.max_body(profile)
     cfg.handler_bytes = handler_bytes / policy.http_slots(profile)
     cfg.conns_max = policy.http_slots(profile)
@@ -191,8 +191,8 @@ fn http_server(take job: Server) -> Result[(), std.http.ServeError] waits {
     let (uploads, jobs): (Sender[Upload], Receiver[Upload]) = channel.new(1)
     let decoder = task.spawn(tasks, bytes handler_bytes, Decoder(profile, jobs: take jobs,
         tx: channel.sender(tx)), decode_uploads)
-    let result = std.http.serve_with_factory(take sites, clock, tasks, take cfg, result.unwrap(
-        std.router.build(take routes)), 256, scoped fn() -> Front {
+    let result = std.http.serve_with_factory(take sites, clock, tasks, errors, take cfg,
+        result.unwrap(std.router.build(take routes)), 256, scoped fn() -> Front {
         Front(tx: channel.sender(tx), uploads: channel.sender(uploads))
     }, None)
     let _ = take uploads

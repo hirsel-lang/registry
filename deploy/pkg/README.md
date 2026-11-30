@@ -15,7 +15,9 @@ Browsers get a read-only view of the Directory. Discovery's JSON listener on por
 
 The single-container Fly guest starts with memory and PID controls on cgroup v1. The launcher checks that both guest hierarchies are empty and unlimited before moving their controllers to v2. It delegates a separate subtree to each service UID so the existing compiler worker can enforce its memory, swap and process limits. Fly continues to enforce the Machine's allocation outside the guest.
 
-The image includes `/opt/registry/discovery_cli` for one-shot read-only queries under
+The supervisor starts each prebuilt service with `/opt/hirsel/hirsel launcher run` under
+its service UID. The launcher supplies the resolver channel using the image’s network grants.
+Use `/opt/hirsel/hirsel launcher run /opt/registry/discovery_cli -- ...` for one-shot read-only queries under
 the discovery UID. The writer supplies the signed status checkpoint on loopback port 8111.
 The discovery daemon and CLI use the same versioned Store generation.
 

@@ -12,7 +12,7 @@ import projection_volume
 
 WRITER = 11001
 DISCOVERY = 11002
-WORKER = "--hirsel-compiler-worker=/opt/hirsel/hirsel"
+HIRSEL = "/opt/hirsel/hirsel"
 BASE_ENV = {"PATH": os.defpath, "LANG": "C.UTF-8"}
 
 
@@ -39,14 +39,16 @@ def signer(name, variable):
     threading.Thread(target=deliver, daemon=True).start()
 
 
-def launch(name, uid, args, extra=None):
+def launch(name, uid, compiler, extra=None):
     work = Path("/tmp") / ("registry-" + name)
     private_dir(work, uid)
     env = BASE_ENV | {"HOME": str(work)} | (extra or {})
     group = compiler_group(name, uid)
     (group / "cgroup.procs").write_text("0")
     try:
-        return subprocess.Popen(args, env=env, cwd=work, user=uid, group=uid, extra_groups=[])
+        args = [HIRSEL, "launcher", "run", f"/opt/registry/{name}", "--", *compiler]
+        return subprocess.Popen(args, env=env, cwd=work, user=uid, group=uid, extra_groups=[],
+                                start_new_session=True)
     finally:
         Path("/sys/fs/cgroup/cgroup.procs").write_text("0")
 
@@ -101,28 +103,37 @@ def main():
     private_dir(Path("/run/registry-keys"), WRITER)
     signer("log", "REGISTRY_LOG_DER")
     signer("status", "REGISTRY_STATUS_DER")
-    compiler = [WORKER]
+    compiler = [f"--hirsel-compiler-worker={HIRSEL}"]
     settings = Path("/etc/hirsel/registry/settings.hcfg")
     if settings.exists():
         compiler.append(f"--hirsel-compiler-settings={settings}")
     services = {
-        "writer": launch("writer", WRITER, ["/opt/registry/writer", *compiler],
+        "writer": launch("writer", WRITER, compiler,
                          {k: os.environ[k] for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")}),
-        "nginx": subprocess.Popen(["/usr/sbin/nginx", "-g", "daemon off;"], env=BASE_ENV),
+        "nginx": subprocess.Popen(["/usr/sbin/nginx", "-g", "daemon off;"], env=BASE_ENV,
+                                  start_new_session=True),
     }
     try:
         projection_volume.provision(Path("/data"), DISCOVERY)
-        services["discovery"] = launch("discovery", DISCOVERY, ["/opt/registry/discovery", *compiler])
+        services["discovery"] = launch("discovery", DISCOVERY, compiler)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"discovery unavailable: {error}", file=sys.stderr, flush=True)
 
     return supervise(services, Path("/data"))
 
 
+def terminate(service):
+    # The launcher and its child share this service's process group.
+    try:
+        os.killpg(service.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+
+
 def supervise(services, volume):
     def stop(*_):
         for service in services.values():
-            service.terminate()
+            terminate(service)
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
@@ -134,13 +145,13 @@ def supervise(services, volume):
                     projection_volume.headroom(volume)
                 except OSError as error:
                     print(f"discovery unavailable: {error}", file=sys.stderr, flush=True)
-                    services["discovery"].terminate()
+                    terminate(services["discovery"])
             time.sleep(1)
             continue
         name = next((n for n, p in services.items() if p.pid == pid), "child")
         if name == "discovery":
             print(f"discovery exited with {os.waitstatus_to_exitcode(status)}", file=sys.stderr, flush=True)
-            del services[name]
+            terminate(services.pop(name))
         elif name in ("writer", "nginx"):
             break
     print(f"{name} exited with {os.waitstatus_to_exitcode(status)}", file=sys.stderr)

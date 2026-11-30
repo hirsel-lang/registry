@@ -39,4 +39,4 @@ build discovery_cli discovery_cli/main --dir /data/projection --grant Stdout \
     --grant 'Net=Connect 0.0.0.0/0 443-443 public;Connect ::/0 443-443 public;Resolve *;Tls * 443-443 System' \
     --grant 'Env=SNAPSHOT_ACCESS_KEY_ID' --grant 'Secret:snapshot_secret=env:SNAPSHOT_SECRET_ACCESS_KEY kdf' \
     --output "$out/prepare_directory"
-cp -r deploy/pkg/.dockerignore deploy/pkg/assets deploy/pkg/config deploy/pkg/Dockerfile deploy/pkg/fly.toml deploy/pkg/nginx.conf deploy/pkg/start.py deploy/pkg/prepare-directory.sh deploy/pkg/projection_volume.py "$out/"
+cp -r deploy/pkg/.dockerignore deploy/pkg/assets deploy/pkg/config deploy/pkg/Dockerfile deploy/pkg/fly.toml deploy/pkg/settings.hcfg deploy/pkg/nginx.conf deploy/pkg/start.py deploy/pkg/prepare-directory.sh deploy/pkg/projection_volume.py "$out/"

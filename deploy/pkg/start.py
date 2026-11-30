@@ -115,6 +115,8 @@ def main():
     }
     try:
         projection_volume.provision(Path("/data"), DISCOVERY)
+        projection_volume.install_prepared(Path("/data/projection"), Path("/opt/registry/prepared"),
+                                           DISCOVERY)
         services["discovery"] = launch("discovery", DISCOVERY, compiler)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"discovery unavailable: {error}", file=sys.stderr, flush=True)

@@ -49,7 +49,15 @@ pub fn trust(profile: policy.Bound, cfg: Settings) -> Result[directory_log.Trust
         host), release_key: take release, status_key: take status, witnesses: take witnesses))
 }
 
-fn fetch(cl: std.http_client.Client, origin: String, key: String, limit: u64, clock: Clock) ->
+pub fn connection_pool(profile: policy.Bound, n: Net, clock: Clock, tasks: Tasks) -> Result[
+    std.http_client.Pool, String] {
+    let mut limits = std.http_client.limits(policy.upload_frame_bytes(profile))
+    limits.redirects = Return
+    limits.decode = false
+    Ok(std.http_client.pool(n, clock, tasks, System, limits) ?=> |_| "registry fetch unavailable")
+}
+
+pub fn fetch(cl: std.http_client.Client, origin: String, key: String, limit: u64, clock: Clock) ->
     Result[Bytes, String] waits {
     let mut url = string.from(origin)
     string.push(mut url, "/")
@@ -106,9 +114,8 @@ pub fn public_origin(profile: policy.Bound, config: Dir) -> Result[String, Strin
     Ok(clone(cfg.origin))
 }
 
-pub fn fresh_status(cl: std.http_client.Client, cfg: Settings, pins: directory_log.Trust,
-    clock: Clock) -> Result[directory_graph.Head, String] waits {
-    let mut url = match cfg.writer_port {
+pub fn writer_origin(cfg: Settings) -> String {
+    match cfg.writer_port {
         Some(port) => {
             let mut local_url = string.from("http://127.0.0.1:")
             string.push_u64(mut local_url, int.widen(port))
@@ -116,6 +123,11 @@ pub fn fresh_status(cl: std.http_client.Client, cfg: Settings, pins: directory_l
         },
         None => clone(cfg.origin),
     }
+}
+
+pub fn fresh_status(cl: std.http_client.Client, cfg: Settings, pins: directory_log.Trust,
+    clock: Clock) -> Result[directory_graph.Head, String] waits {
+    let mut url = writer_origin(cfg)
     string.push(mut url, "/status/checkpoint")
     let mut headers: List[std.http_client.Header] = list.new()
     list.push(mut headers, std.http_client.Header(name: "Cache-Control", value: Public(
@@ -272,8 +284,8 @@ type RefreshJob: send {
     err: Stderr
 }
 
-fn announce(job: RefreshJob, db: store.Db, tables: directory.Tables, mut sent: Option[u64]) ->
-    Result[(), String] waits {
+pub fn announce(events: Sender[directory_service.Call], db: store.Db, tables: directory.Tables,
+    verified: tlog.Log, mut sent: Option[u64]) -> Result[(), String] waits {
     let Some(snapshot) = directory.serving(db) else {
         return Ok(())
     }
@@ -284,7 +296,14 @@ fn announce(job: RefreshJob, db: store.Db, tables: directory.Tables, mut sent: O
     let reader = store.reader(db, 0) ?=> |_| "cannot open projection reader"
     let head = directory_service.release_head(reader, snapshot,
         tables) ?=> |_| "cannot read projection release head"
-    channel.send(job.events, Projection(directory_service.Ready(reader: take reader,
+    // A release image can carry a pin prepared against an earlier signed head.
+    let Some(prefix) = tlog.root_at(verified, head.size) else {
+        return Ok(())
+    }
+    if pending.hash_to_hex(prefix) != head.hash {
+        return Ok(())
+    }
+    channel.send(events, Projection(directory_service.Ready(reader: take reader,
         snapshot: take snapshot, tables: store.copy_env(tables),
         head: take head))) ?=> |_| "dispatcher closed"
     sent = Some(version)
@@ -325,7 +344,6 @@ fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
         directory.schema) ?=> |_| "cannot bind projection schema"
     directory.recover_serving(mut db, tables) ?=> |_| "cannot recover projection generation"
     let mut sent: Option[u64] = None
-    announce(job, db, tables, mut sent)?
     let mut history = directory_log.empty()
     let mut pending_work = true
     let get = scoped fn(key: String, limit: u64) -> Result[Bytes, String] waits {
@@ -346,6 +364,9 @@ fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
         let mut superseded = false
         match take advanced {
             Ok(()) => {
+                if sent == None {
+                    announce(job.events, db, tables, history.logs.release, mut sent)?
+                }
                 if pending_work {
                     match project(job.profile, job.compiler, mut db, tables, mut history, job.pins,
                         now, get, scoped fn(_phase: directory.ReplayPhase) -> Result[(), String] {
@@ -357,12 +378,12 @@ fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
                     }) {
                         Ok(()) => {
                             pending_work = false
+                            announce(job.events, db, tables, history.logs.release, mut sent)?
                         },
                         Error(e) => if !superseded {
                             let _ = stderr.write(job.err, e)
                         },
                     }
-                    announce(job, db, tables, mut sent)?
                 }
             },
             Error(e) => {
@@ -409,10 +430,7 @@ pub fn main(argv: Args, c: Compiler, n: Net, clock: Clock, tasks: Tasks, random:
     let site = directory_web.Site(origin: clone(cfg.origin), mode: clone(cfg.mode),
         release_key: clone(cfg.release_key), status_key: clone(cfg.status_key), legal_key: clone(
         cfg.legal_key))
-    let mut limits = std.http_client.limits(policy.upload_frame_bytes(profile))
-    limits.redirects = Return
-    limits.decode = false
-    let Ok(pool) = std.http_client.pool(n, clock, tasks, System, limits) else {
+    let Ok(pool) = connection_pool(profile, n, clock, tasks) else {
         return Error(down)
     }
     let Ok((mcp_site, _)) = host.listen(n, Addr(ip: V4(2130706433), port: cfg.mcp_port), 32) else {
@@ -426,7 +444,7 @@ pub fn main(argv: Args, c: Compiler, n: Net, clock: Clock, tasks: Tasks, random:
         channel.new(32)
     let (wake, urgent): (Sender[()], Receiver[()]) = channel.new(1)
     let refresh_job = task.spawn(tasks, bytes 1073741824, RefreshJob(projection, compiler: c,
-        profile, clock, tasks, random, origin: clone(cfg.origin), pins: clone(pins),
+        profile, clock, tasks, random, origin: writer_origin(cfg), pins: clone(pins),
         client: std.http_client.handle(pool), events: channel.sender(to), urgent: take urgent, err),
         run_refresh)
     let mcp_job = task.spawn(tasks, bytes 1073741824, ListenerJob(errors: err, site: take mcp_site,
@@ -435,6 +453,25 @@ pub fn main(argv: Args, c: Compiler, n: Net, clock: Clock, tasks: Tasks, random:
     let json_job = task.spawn(tasks, bytes 1073741824, ListenerJob(errors: err,
         site: take json_site, ctx: directory_service.Ctx(requests: take to), clock, tasks, random,
         origins: list.new(), web: take site), serve_json)
+    dispatch(take from, profile, scoped fn(root: String) -> Result[Bytes, String] waits {
+        frame(profile, std.http_client.handle(pool), writer_origin(cfg), root, clock)
+    }, scoped fn(content: Bytes, path: String, limit: u64) -> Result[String, mcp_hub.Error] waits {
+        compiler_source(c, content, path, limit)
+    }, scoped fn() -> Result[directory_graph.Head, String] waits {
+        fresh_status(std.http_client.handle(pool), cfg, pins, clock)
+    }, scoped fn() {
+        let _ = channel.try_send(wake, ())
+    })
+    let _ = take wake
+    let _ = std.task.cancel_join(take mcp_job)
+    let _ = std.task.cancel_join(take json_job)
+    let _ = task.join(take refresh_job)
+    Error(down)
+}
+
+pub fn dispatch(take from: Receiver[directory_service.Call], profile: policy.Bound,
+    frame_read: scoped fn(String) -> Result[Bytes, String] waits, extract: mcp_hub.SourceExtractor,
+    current_status: directory_service.FreshHead, refresh_needed: scoped fn()) waits {
     let mut active: Option[directory_service.Ready] = None
     while let Ok(msg) = channel.receive(from) {
         match take msg {
@@ -445,24 +482,14 @@ pub fn main(argv: Args, c: Compiler, n: Net, clock: Clock, tasks: Tasks, random:
             Call(request: take request, reply: take reply) => {
                 let value = if let Some(v) = view active {
                     let prepared = directory_service.answer(profile, v.reader, v.snapshot, v.tables,
-                        request, scoped fn(root: String) -> Result[Bytes, String] waits {
-                        frame(profile, std.http_client.handle(pool), cfg.origin, root, clock)
-                    }, scoped fn(content: Bytes, path: String, limit: u64) -> Result[String,
-                        mcp_hub.Error] waits {
-                        compiler_source(c, content, path, limit)
-                    })
+                        request, frame_read, extract)
                     let answer = directory_service.fenced(v.reader, v.snapshot, v.tables,
-                        take prepared, scoped fn() -> Result[directory_graph.Head, String] waits {
-                        fresh_status(std.http_client.handle(pool), cfg, pins, clock)
-                    }, scoped fn() {
-                        let _ = channel.try_send(wake, ())
-                    })
+                        take prepared, current_status, refresh_needed)
                     directory_service.Response(answer: take answer, head: Some(clone(v.head)))
                 } else {
                     let answer: directory_service.Answer = match request {
-                        Tool(_) => Data(Error(Temporary("directory replay unavailable"))),
-                        JsonTool(..) => Data(Error(Temporary("directory replay unavailable"))),
                         Page(..) => View(directory_web.catching_up()),
+                        _ => Data(Error(Temporary("directory replay unavailable"))),
                     }
                     directory_service.Response(answer: take answer, head: None)
                 }
@@ -470,10 +497,4 @@ pub fn main(argv: Args, c: Compiler, n: Net, clock: Clock, tasks: Tasks, random:
             },
         }
     }
-    let _ = take from
-    let _ = take wake
-    let _ = std.task.cancel_join(take mcp_job)
-    let _ = std.task.cancel_join(take json_job)
-    let _ = task.join(take refresh_job)
-    Error(down)
 }

@@ -31,4 +31,11 @@ build discovery discovery/main --dir /data/projection --grant Random \
     --grant 'Net=Listen 127.0.0.1/32 8112-8113;Connect 127.0.0.1/32 8111-8111;Connect 0.0.0.0/0 443-443 public;Connect ::/0 443-443 public;Resolve pkg.hirsel.ai;Tls pkg.hirsel.ai 443-443 System'
 build discovery_cli discovery_cli/main --dir /data/projection --grant Stdout \
     --grant 'Net=Connect 127.0.0.1/32 8111-8111;Connect 0.0.0.0/0 443-443 public;Connect ::/0 443-443 public;Resolve pkg.hirsel.ai;Tls pkg.hirsel.ai 443-443 System'
-cp -r deploy/pkg/.dockerignore deploy/pkg/assets deploy/pkg/config deploy/pkg/Dockerfile deploy/pkg/fly.toml deploy/pkg/nginx.conf deploy/pkg/start.py deploy/pkg/projection_volume.py "$out/"
+# Relative grants resolve inside the release preparation's private working directory.
+"$driver" build core/programs/registry --libraries core --runtime "$runtime" --cc cc \
+    --entry hirsel.ai/registry@1/directory_prepare/main --set build.root_limit=4294967296 \
+    --grant Compiler --grant Stderr --grant Clock --grant Tasks --grant Random \
+    --dir config --dir projection \
+    --grant 'Net=Connect 0.0.0.0/0 443-443 public;Connect ::/0 443-443 public;Resolve pkg.hirsel.ai;Tls pkg.hirsel.ai 443-443 System' \
+    --output "$out/prepare_directory"
+cp -r deploy/pkg/.dockerignore deploy/pkg/assets deploy/pkg/config deploy/pkg/Dockerfile deploy/pkg/fly.toml deploy/pkg/nginx.conf deploy/pkg/start.py deploy/pkg/prepare-directory.sh deploy/pkg/projection_volume.py "$out/"

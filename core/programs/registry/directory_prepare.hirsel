@@ -1,0 +1,32 @@
+// Build a closed serving generation with the candidate Store format and compiler.
+pub fn main(argv: Args, compiler: Compiler, config: Dir, projection: Dir, n: Net, clock: Clock,
+    tasks: Tasks, random: Random, err: Stderr) -> Result[(), Exit] waits {
+    let values = policy.arguments(argv, 0) ?=> |reason| policy.report(err, reason)
+    let run = scoped fn() -> Result[(), String] waits {
+        let profile = policy.read(config, compiler, values)?
+        let cfg = discovery.settings(config)?
+        let pins = discovery.trust(profile, cfg)?
+        let origin = discovery.writer_origin(cfg)
+        let pool = discovery.connection_pool(profile, n, clock, tasks)?
+        let space = directory.generation(projection,
+            true) ?=> |_| "cannot create Directory generation"
+        let mut db = store.open(tasks, space, clock, random,
+            directory.opening()) ?=> |_| "cannot open Directory"
+        let tables = store.bind_declaration(mut db, Migrate,
+            directory.schema) ?=> |_| "cannot bind Directory schema"
+        let mut history = directory_log.empty()
+        discovery.refresh(profile, compiler, mut db, tables, mut history, pins, host.wall_ms(
+            clock) / 1000, scoped fn(key: String, limit: u64) -> Result[Bytes, String] waits {
+            discovery.fetch(std.http_client.handle(pool), origin, key, limit, clock)
+        }, directory.uninterrupted)?
+        store.close(take db) ?=> |_| "cannot close prepared Directory"
+        Ok(())
+    }
+    match run() {
+        Ok(()) => Ok(()),
+        Error(reason) => {
+            let _ = stderr.write(err, reason)
+            Error(Exit(status: 1))
+        },
+    }
+}

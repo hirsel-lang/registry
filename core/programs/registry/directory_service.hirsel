@@ -1,6 +1,6 @@
 // The one Directory dispatcher. MCP, the JSON listener, the HTML view and
 // discovery_cli all reach the single DB-owning loop through these calls.
-pub type Request: send = Tool(directory_query.Query) | JsonTool(String, String) | Page(
+pub type Request: send = Readiness | Tool(directory_query.Query) | JsonTool(String, String) | Page(
     directory_web.Page, directory_web.Site)
 
 pub type Answer: send = Data(Result[String, mcp_hub.Error]) | View(directory_html.Html)
@@ -88,6 +88,7 @@ pub fn answer(profile: policy.Bound, reader: store.Reader, snapshot: store.Snaps
     tables: directory.Tables, request: Request, frame: scoped fn(String) -> Result[Bytes,
     String] waits, extract: mcp_hub.SourceExtractor) -> Answer waits {
     match request {
+        Readiness => Data(Ok("true")),
         Tool(query) => {
             if let Error(take reason) = directory_query.validate(query) {
                 return Data(Error(Request(take reason)))
@@ -163,7 +164,7 @@ pub fn json_tool(ctx: Ctx, name: String, arguments: String, clock: Clock) -> Res
     tool_call(ctx, JsonTool(string.from(name), string.from(arguments)), clock)
 }
 
-fn tool_call(ctx: Ctx, take query: Request, clock: Clock) -> Result[(String, Option[
+pub fn tool_call(ctx: Ctx, take query: Request, clock: Clock) -> Result[(String, Option[
     directory_graph.Head]), mcp_hub.Error] waits {
     let response = call(ctx, take query, clock)?
     match take response {

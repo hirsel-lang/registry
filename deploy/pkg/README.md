@@ -6,10 +6,24 @@ From the repository root, prepare Buck2 and build `//:hirsel-toolchain` and `//:
 
 ```sh
 deploy/pkg/build.sh "$toolchain" "$runtime" "$image_dir"
+"$image_dir/prepare-directory.sh"
 (cd "$image_dir" && fly deploy --local-only --ha=false)
 ```
 
-Fly attaches the bucket's `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` secrets. Supply the release and status signers through `REGISTRY_LOG_DER` and `REGISTRY_STATUS_DER` as base64-encoded Ed25519 PKCS#8 DER. The launcher delivers each signer to the writer through a private FIFO. The legal signer stays in operator custody and Fly secrets. Discovery receives a Compiler grant for the `source` tool and reads the public registry over HTTPS.
+Finalize the image's discovery settings before running `prepare-directory.sh` on the Linux release host.
+The candidate reads public signed objects from the still-serving Registry, folds the search indexes
+and closes the Store. The image build requires this prepared Directory. Release preparation uses
+a systemd user service with delegated memory and PID controllers for the compiler worker.
+
+At cutover the supervisor installs the prepared generation on the projection volume with an atomic
+rename. Restarts reuse the installed generation. A Store format or Directory schema change selects
+a new directory. Check that the mounted projection filesystem has space for the prepared directory
+alongside any generations retained for rollback before replacing the Machine.
+The single volume requires a Machine restart. Fly checks `GET /v1/discovery/ready` through nginx.
+Discovery reads the writer on loopback during startup, verifies the pin's release prefix, and applies
+the same fresh signed status check to health and queries.
+
+Fly attaches the bucket's `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` secrets. Supply the release and status signers through `REGISTRY_LOG_DER` and `REGISTRY_STATUS_DER` as base64-encoded Ed25519 PKCS#8 DER. The launcher delivers each signer to the writer through a private FIFO. The legal signer stays in operator custody and Fly secrets. Discovery receives a Compiler grant for the `source` tool and reads the writer on loopback.
 
 Browsers get a read-only view of the Directory. Discovery's JSON listener on port 8113 answers `GET /` with HTML when the `Accept` field names `text/html`, and with the preview text otherwise. It also answers `/search` and `/p/<name>@<major>[/<version>]`. nginx serves `/assets/` from the image: the Inter and Archivo Black fonts (SIL Open Font License 1.1, copied from hirsel-site) and the favicon. If discovery is down, `/` falls back to the preview text.
 

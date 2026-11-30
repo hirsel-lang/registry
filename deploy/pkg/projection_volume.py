@@ -1,5 +1,6 @@
 """Provision the discovery filesystem on the dedicated Fly volume."""
 import os
+import shutil
 import stat
 import subprocess
 
@@ -89,3 +90,28 @@ def provision(volume, uid, maximum=MAX_BYTES):
                     str(image), str(target)], check=True)
     os.chown(target, uid, uid)
     target.chmod(0o700)
+
+
+def install_prepared(target, prepared, uid):
+    # Keep local commits on restart. Each format and schema has its own generation.
+    generation, = prepared.iterdir()
+    destination = target / generation.name
+    if destination.is_dir():
+        return
+    stage = target / (".install-" + generation.name)
+    if stage.exists():
+        shutil.rmtree(stage)
+    # cp preserves sparse Store files. Run it with the discovery service's access.
+    try:
+        subprocess.run(["cp", "-a", "--sparse=always", str(generation), str(stage)],
+                       user=uid, group=uid, extra_groups=[], check=True)
+        subprocess.run(["sync", "-f", str(stage)], check=True)
+        stage.rename(destination)
+        fd = os.open(target, os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage)

@@ -1,0 +1,81 @@
+fn readiness_dispatch(take calls: Receiver[directory_service.Call]) waits {
+    discovery.dispatch(take calls, policy.defaults(), scoped fn(_root: String) -> Result[Bytes,
+        String] {
+        Error("unexpected frame read")
+    }, fixture_extract, scoped fn() -> Result[directory_graph.Head, String] {
+        Ok(directory_graph.empty_head())
+    }, scoped fn() {})
+}
+
+fn probe_page(client: std.http_client.Client, base: String, path: String, clock: Clock) -> Result[(
+    u16, String), String] waits {
+    let req = std.http_client.Fetch(method: "GET", url: cat2(base, path), headers: list.new(),
+        body: list.new())
+    let mut body: Bytes = list.new()
+    let head = std.http_client.fetch_all(client, req, mut body, std.clock.deadline_after_ms(
+        host.mono_ns(clock), 5000)) ?=> |_| "discovery listener unavailable"
+    Ok((std.http_client.status(head), string.from_utf8(take body) ?=> |_| "invalid UTF-8"))
+}
+
+/// bug: Fly admits a cold Directory before discovery can answer.
+/// oracle: interrupt replay before publication, then complete it and read the indexed package.
+@test
+fn directory_cold_readiness(compiler: Compiler, net: Net, parent: Dir, clock: Clock, tasks: Tasks,
+    random: Random) -> Result[(), String] waits {
+    let fixture = catchup_fixture(compiler, 1)?
+    let mut name = string.from("registry-ready-")
+    string.reserve(mut name, 32)
+    let dir = result.unwrap(host.mkdtemp(parent, mut name))
+    let mut db = result.unwrap(store.open(tasks, dir, clock, random, directory.opening()))
+    let tables = result.unwrap(store.bind_declaration(mut db, Migrate, directory.schema))
+    let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
+        channel.new(8)
+    let worker = task.spawn(tasks, bytes 268435456, take from, readiness_dispatch)
+    let (site, addr) = result.unwrap(host.listen(net, Addr(ip: V4(2130706433), port: 0), 8))
+    let (stop, stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let server = task.spawn(tasks, bytes 536870912, DiscoveryListener(site: take site,
+        requests: channel.sender(to), stop: take stopping, clock, tasks, random), serve_test_json)
+    let pool = result.unwrap(std.http_client.pool(net, clock, tasks, System, std.http_client.limits(
+        1048576)))
+    let client = std.http_client.handle(pool)
+    let base = cat2("http://127.0.0.1:", pending.decimal(int.widen(addr.port)))
+    let probe = "/v1/discovery/ready"
+    let page = "/search?q=fixture"
+    let mut sent: Option[u64] = None
+    let mut history = directory_log.empty()
+    let mut observed = 2u64
+    let run = scoped fn() -> Result[(), String] waits {
+        catchup_boundary(replay_catchup(compiler, mut db, tables, mut history, fixture, 2,
+            mut observed, random, scoped fn(phase: directory.ReplayPhase) -> Result[(), String] {
+            if phase == Ready {
+                return Error("restart at projection boundary")
+            }
+            Ok(())
+        }))?
+        discovery.announce(to, db, tables, history.logs.release, mut sent)?
+        let (status, _) = probe_page(client, base, probe, clock)?
+        require(status == 503, cat2("cold readiness returned ", pending.decimal(int.widen(
+            status))))?
+        let (cold_page, _) = probe_page(client, base, page, clock)?
+        require(cold_page == 503, "served an incomplete Directory")?
+        replay_catchup(compiler, mut db, tables, mut history, fixture, 2, mut observed, random,
+            directory.uninterrupted)?
+        discovery.announce(to, db, tables, tlog.empty(), mut sent)?
+        let (ahead, _) = probe_page(client, base, probe, clock)?
+        require(ahead == 503, "served a prepared pin ahead of the writer")?
+        discovery.announce(to, db, tables, history.logs.release, mut sent)?
+        let (warm, _) = probe_page(client, base, probe, clock)?
+        require(warm == 200, "completed Directory refused readiness")?
+        let (code, body) = probe_page(client, base, page, clock)?
+        require(code == 200 && std.string.find(body, 0, "acme.dev/catchup0") != None,
+            "ready discovery did not serve the indexed package")
+    }
+    let checked = run()
+    let _ = channel.try_send(stop, 1u64)
+    let _ = task.join(take server)
+    let _ = channel.send(to, ClosedListener)
+    let _ = task.join(take worker)
+    result.unwrap(store.close(take db))
+    result.unwrap(std.dir.remove_all(parent, name))
+    take checked
+}

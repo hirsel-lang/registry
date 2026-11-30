@@ -69,6 +69,14 @@ fn query(req: std.http.Request, scratch: Region, mut responder: std.http.Respond
     }
 }
 
+fn readiness(_req: std.http.Request, _scratch: Region, mut _responder: std.http.Responder,
+    front: Front) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    match directory_service.tool_call(front.ctx, Readiness, front.clock) {
+        Ok((value, _)) => response(200, take value),
+        Error(_) => response(503, "false"),
+    }
+}
+
 fn accept_fields(req: std.http.Request) -> List[String] {
     let mut fields: List[String] = list.new()
     let mut i = 0u64
@@ -103,6 +111,8 @@ fn web(req: std.http.Request, scratch: Region, mut responder: std.http.Responder
 /// Every route the discovery front serves. The web laws take their page list from it.
 pub fn routes() -> std.router.Router[Front] {
     let mut table: std.router.Builder[Front] = std.router.builder()
+    result.unwrap(std.router.add(mut table, "GET", "/v1/discovery/ready", std.router.raw(
+        readiness)))
     result.unwrap(std.router.add(mut table, "POST", "/v1/discovery/{tool}", std.router.raw(query)))
     result.unwrap(std.router.add(mut table, "GET", "/", std.router.raw(web)))
     result.unwrap(std.router.add(mut table, "GET", "/search", std.router.raw(web)))

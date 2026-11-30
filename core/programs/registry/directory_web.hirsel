@@ -158,17 +158,25 @@ pub fn root(accept: List[String], mode: String) -> Option[Reply] {
     }
     let mut fields: List[(String, String)] = list.new()
     list.push(mut fields, ("vary", "Accept"))
+    list.push(mut fields, ("cache-control", "no-store"))
     Some(Reply(status: 200, content_type: "text/plain", body: root_text(mode), fields: take fields))
 }
 
-/// The static copy script. It is the same bytes for every release, so it may be cached.
-pub fn script_reply() -> Reply {
+/// The static copy script can change between deployments at the same URL.
+pub fn script_reply(authenticated: bool) -> Reply {
     let mut fields: List[(String, String)] = list.new()
     list.push(mut fields, ("content-security-policy", "default-src 'none'"))
     list.push(mut fields, ("x-content-type-options", "nosniff"))
-    list.push(mut fields, ("cache-control", "public, max-age=3600"))
-    Reply(status: 200, content_type: "text/javascript; charset=utf-8", body: string.from(
-        directory_html.COPY_SCRIPT), fields: take fields)
+    let mut cache = string.from("no-store")
+    let body = string.from(directory_html.COPY_SCRIPT)
+    if !authenticated {
+        cache = string.from("public, max-age=60, must-revalidate")
+        list.push(mut fields, ("etag", pending.quoted(pending.sha256_hex(string.into_bytes(clone(
+            body))))))
+    }
+    list.push(mut fields, ("cache-control", take cache))
+    Reply(status: 200, content_type: "text/javascript; charset=utf-8", body: take body,
+        fields: take fields)
 }
 
 /// Pages rendered from the live snapshot must not be cached.
@@ -178,9 +186,7 @@ pub fn html_reply(take page: directory_html.Html, vary: bool) -> Reply {
     list.push(mut fields, ("content-security-policy", directory_html.policy(page)))
     list.push(mut fields, ("x-content-type-options", "nosniff"))
     list.push(mut fields, ("referrer-policy", "strict-origin-when-cross-origin"))
-    if !directory_html.request_only(page) {
-        list.push(mut fields, ("cache-control", "no-store"))
-    }
+    list.push(mut fields, ("cache-control", "no-store"))
     if status == 503 {
         list.push(mut fields, ("retry-after", "5"))
     }

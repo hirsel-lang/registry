@@ -1115,20 +1115,26 @@ fn takedown_and_static_plane(tasks: Tasks, random: Random) -> Result[(), String]
     let warm = edge_get(events, mut reader, mut c, frame_url, 100)
     require(warm.cache_control == "public, max-age=0, must-revalidate, s-maxage=73" && warm.body ==
         before_td.body, "configured frame TTL and downstream revalidation")?
-    require(static.serve_get(mut reader, mut c, "/log/checkpoint", DEADLINE).content_type ==
-        static.CT_CHECKPOINT, "static checkpoint CT")?
+    let checkpoint_cache_reply = static.serve_get(mut reader, mut c, "/log/checkpoint", DEADLINE)
+    require(checkpoint_cache_reply.status == 200 && checkpoint_cache_reply.content_type ==
+        static.CT_CHECKPOINT && checkpoint_cache_reply.cache_control ==
+        "public, max-age=5, must-revalidate" && checkpoint_cache_reply.etag != None,
+        "mutable release checkpoint must revalidate")?
     let t_resp = static.serve_get(mut reader, mut c, "/log/tile/0/000.p/2", DEADLINE)
     require(t_resp.status == 200 && t_resp.content_type == static.CT_TILE && list.len(
-        t_resp.body) == 64, "static hash tile")?
-    require(static.serve_get(mut reader, mut c, "/log/tile/entries/000.p/2", DEADLINE).status ==
-        200, "static entry bundle")?
-    require(static.serve_get(mut reader, mut c, cat2("/e/", ev_digest), DEADLINE).status == 200,
-        "static evidence")?
+        t_resp.body) == 64 && t_resp.cache_control == "public, max-age=73, immutable",
+        "immutable hash tile")?
+    let entries = static.serve_get(mut reader, mut c, "/log/tile/entries/000.p/2", DEADLINE)
+    require(entries.status == 200 && entries.cache_control == "public, max-age=73, immutable",
+        "immutable entry bundle")?
+    let evidence = static.serve_get(mut reader, mut c, cat2("/e/", ev_digest), DEADLINE)
+    require(evidence.status == 200 && evidence.cache_control == "public, max-age=73, immutable",
+        "immutable evidence")?
     let priv_paths: Inline[String, 4] =[string.from("/s/acme.dev"), string.from(
         "/l/acme.dev/td@1/1.0.0"), string.from("/log/pending/0"), string.from("/status/pending/0")]
     for pp in priv_paths {
-        require(static.serve_get(mut reader, mut c, pp, DEADLINE).status == 403,
-            "deny private path")?
+        let denied = static.serve_get(mut reader, mut c, pp, DEADLINE)
+        require(denied.status == 403 && denied.cache_control == "no-store", "deny private path")?
     }
     let mut full_hashes: Bytes = list.with_capacity(8192)
     for i in 0u64 .. 8192 {
@@ -1138,7 +1144,8 @@ fn takedown_and_static_plane(tasks: Tasks, random: Random) -> Result[(), String]
     let _ = result.unwrap(take hp)
     let pf_h = static.serve_get(mut reader, mut c, "/log/tile/0/001.p/3", DEADLINE)
     require(pf_h.status == 200 && pf_h.content_type == static.CT_TILE && pf_h.body == list.slice(
-        full_hashes, 0, 96), "full hash tile supplies partial")?
+        full_hashes, 0, 96) && pf_h.cache_control == "public, max-age=73, immutable",
+        "full hash tile supplies immutable partial")?
     let mut full_bundle: Bytes = list.new()
     for i in 0u64 .. 256 {
         let mut s = string.from("entry-")
@@ -1151,7 +1158,8 @@ fn takedown_and_static_plane(tasks: Tasks, random: Random) -> Result[(), String]
     let _ = result.unwrap(take bp)
     let pf_b = static.serve_get(mut reader, mut c, "/log/tile/entries/001.p/3", DEADLINE)
     require(pf_b.status == 200 && pf_b.body == list.slice(full_bundle, 0, option.unwrap(
-        pending.entry_bundle_prefix_len(full_bundle, 3))), "full entry bundle supplies partial")?
+        pending.entry_bundle_prefix_len(full_bundle, 3))) && pf_b.cache_control ==
+        "public, max-age=73, immutable", "full entry bundle supplies immutable partial")?
     let st_cp = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut c, DEADLINE)))
     let td_req = signed_status(root_td, None, Takedown("dmca", "court order 42"), st_cp, 1730004010,
         random)
@@ -1159,8 +1167,9 @@ fn takedown_and_static_plane(tasks: Tasks, random: Random) -> Result[(), String]
         AfterTakedownStatusBeforeMarker), random)) == 8, "crash before takedown cleanup")?
     let during = static.serve_get(mut reader, mut c, frame_url, DEADLINE)
     let during_body = result.unwrap(string.from_utf8(clone(during.body)))
-    require(during.status == 410 && std.string.find(during_body, 0, "dmca") != None &&
-        std.string.find(during_body, 0, "court order 42") != None, "static 410 before cleanup")?
+    require(during.status == 410 && during.cache_control == "no-store" && std.string.find(
+        during_body, 0, "dmca") != None && std.string.find(during_body, 0, "court order 42") !=
+        None, "static 410 before cleanup")?
     let _ = result.unwrap(static.to_http_response(take during))
     let mut cleanup_seq = new_sequencer()
     cleanup_seq.purge = edge_target(pool)

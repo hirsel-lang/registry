@@ -61,8 +61,7 @@ fn query(req: std.http.Request, scratch: Region, mut responder: std.http.Respond
             std.http.header(mut reply, b"cache-control", b"no-store")?
             Ok(Reply(take reply))
         },
-        Error(QueryTooBroad) => Ok(Reply(json_reply(422, pending.quoted(mcp_hub.message(
-            QueryTooBroad)))?)),
+        Error(QueryTooBroad) => response(422, pending.quoted(mcp_hub.message(QueryTooBroad))),
         Error(Request(e)) => response(422, pending.quoted(e)),
         Error(Temporary(e)) => response(503, pending.quoted(e)),
         Error(Internal) => response(500, "[\"internal\"]"),
@@ -93,7 +92,11 @@ fn web(req: std.http.Request, scratch: Region, mut responder: std.http.Responder
     Result[std.http.Outcome, std.http.HandlerError] waits {
     let path = std.http.path(req)
     if path == string.as_bytes(directory_html.COPY_SCRIPT_PATH) {
-        return send(directory_web.script_reply(), None)
+        let authenticated = match std.http.field_at(req, b"authorization", 0) {
+            Some(_) => true,
+            None => false,
+        }
+        return send(directory_web.script_reply(authenticated), None)
     }
     let vary = path == b"/"
     if vary {

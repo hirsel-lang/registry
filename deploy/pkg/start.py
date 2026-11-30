@@ -104,7 +104,7 @@ def main():
     private_dir(Path("/run/registry-keys"), WRITER)
     signer("log", "REGISTRY_LOG_DER")
     signer("status", "REGISTRY_STATUS_DER")
-    compiler = [f"--hirsel-compiler-worker={HIRSEL}"]
+    compiler = []
     settings = Path("/etc/hirsel/registry/settings.hcfg")
     if settings.exists():
         compiler.append(f"--hirsel-compiler-settings={settings}")

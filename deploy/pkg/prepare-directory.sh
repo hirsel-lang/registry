@@ -22,7 +22,7 @@ config["projection_bytes"] = capacity
 config["writer_port"] = None
 Path(sys.argv[2]).write_text(json.dumps(config))
 PY
-set -- "--hirsel-compiler-worker=$image/toolchain/hirsel"
+set --
 if test -f "$image/config/settings.hcfg"; then
     cp "$image/config/settings.hcfg" "$stage/config/"
     set -- "$@" "--hirsel-compiler-settings=$stage/config/settings.hcfg"

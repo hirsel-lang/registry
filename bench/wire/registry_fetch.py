@@ -488,7 +488,7 @@ def run(args):
         stack.enter_context(server(('127.0.0.1', 8113), Metadata))
         stack.enter_context(server(('127.0.0.1', 8112), Bucket, tls, objects={}, lock=threading.Lock()))
         proxy = stack.enter_context(server(('127.0.0.1', 4443), Proxy, tls, rows=[], connections=0))
-        with subprocess.Popen([w / 'registry', f'--hirsel-compiler-worker={args.driver}'], cwd=w, env=dict(os.environ, SSL_CERT_FILE=str(w / 'ca.pem'))) as service:
+        with subprocess.Popen([args.driver, 'launcher', 'run', w / 'registry'], cwd=w, env=dict(os.environ, SSL_CERT_FILE=str(w / 'ca.pem'))) as service:
             try:
                 deadline = time.monotonic() + 45
                 while True:

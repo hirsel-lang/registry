@@ -1,6 +1,6 @@
 // Registry §1 "Claim profiles": which signed claims name the repository, workflow and
-// environment, and the audience mode (github: PerIntent, gitlab: Fixed).
-pub type ForgeKind: key + send = Github | Gitlab
+// environment, and the audience mode (github: PerIntent, gitlab and forgejo: Fixed).
+pub type ForgeKind: key + send = Github | Gitlab | Forgejo
 
 // Administrator configuration. `kind` selects the claim profile; `max_token_s` bounds
 // `exp - iat` of a fixed-audience token. No URL comes from a token.
@@ -195,8 +195,8 @@ fn before_last(s: String, mark: u8) -> Option[String] {
     Some(string.from(string.slice(s, 0, at)))
 }
 
-// Registry §1 claim profile `github`: `repository_id`, and `workflow_ref` without its
-// `<repository>/` prefix and the suffix from its last `@`.
+// Registry §1 claim profiles `github` and `forgejo`: `repository_id`, and `workflow_ref` without
+// its `<repository>/` prefix and the suffix from its last `@`.
 fn github_claims(c: WorkflowClaims, f: Forge) -> Result[Matched, Refusal] {
     let Some((owner, name)) = std.string.split_once(c.repository, "/") else {
         return Error(Unauthorized)
@@ -250,14 +250,14 @@ pub fn verify_workload(i: Intent, requested: Subject, token: String, p: Profile,
     let wire = intent_wire(i)?
     // Registry §1 audience modes: PerIntent names the intent digest; Fixed is exactly the
     // origin and authorizes only an action that commits to the release log.
-    let aud: String = match p.forge.kind {
-        Github => audience(i)?,
-        Gitlab => {
-            let Publish(_) = view i.action else {
-                return Error(Unauthorized)
-            }
-            clone(i.origin)
-        },
+    let fixed = p.forge.kind != Github
+    let aud: String = if fixed {
+        let Publish(_) = view i.action else {
+            return Error(Unauthorized)
+        }
+        clone(i.origin)
+    } else {
+        audience(i)?
     }
     let rules = std.jwt.Rules(allow: clone(p.forge.allow), now_secs: now, leeway_secs: 0, iss: Some(
         clone(issuer)), aud: Some(take aud), require_exp: true)
@@ -273,7 +273,7 @@ pub fn verify_workload(i: Intent, requested: Subject, token: String, p: Profile,
     if list.len(jwt.claims.aud) != 1 || iat > now {
         return Error(Unauthorized)
     }
-    if p.forge.kind == Gitlab && (exp < iat || exp - iat > p.forge.max_token_s) {
+    if fixed && (exp < iat || exp - iat > p.forge.max_token_s) {
         return Error(Unauthorized)
     }
     let Ok(c) = std.json.decode(jwt.claims.json, read_workflow) else {
@@ -283,12 +283,14 @@ pub fn verify_workload(i: Intent, requested: Subject, token: String, p: Profile,
         match p.forge.kind {
         Github => github_claims(c, p.forge)?,
         Gitlab => gitlab_claims(c, p.forge)?,
+        Forgejo => github_claims(c, p.forge)?,
     }
     if !positive(token_repo) || token_repo != repo_id || token_flow != workflow {
         return Error(Unauthorized)
     }
+    // The forgejo profile has no environment claim, so only a subject without one matches.
     if let Some(name) = environment {
-        if c.environment != Some(clone(name)) {
+        if p.forge.kind == Forgejo || c.environment != Some(clone(name)) {
             return Error(Unauthorized)
         }
     }

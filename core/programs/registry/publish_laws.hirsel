@@ -202,17 +202,41 @@ fn run_submit(c: Compiler, mut seq: commit.Sequencer, mut client: std.object.Cli
     })
 }
 
+// The status and code a refusal answers on the wire: `403 authority` for `["authority",msg]`.
+fn wire_code(e: submit.Error) -> String {
+    let (status, body) = submit.refusal(e)
+    let Ok(text) = string.from_utf8(take body) else {
+        return string.from("non-UTF-8 body")
+    }
+    let Ok(fields) = submit.parts(text) else {
+        return cat2("unparsed ", text)
+    }
+    let Ok(code) = submit.text(fields[0u64]) else {
+        return cat2("unparsed ", text)
+    }
+    "\(status) \(code)"
+}
+
 fn applied(take r: Result[commit.Receipt, submit.Error], action: String) -> Result[commit.Receipt,
     String] {
     match take r {
         Ok(receipt) => Ok(take receipt),
-        Error(e) => Error(cat3(action, " ", match e {
-            Invalid => "invalid",
-            TooLarge(_, _) => "size",
-            Forbidden => "forbidden",
-            Conflict => "conflict",
-            _ => "unavailable",
-        })),
+        Error(e) => Error(cat3(action, " ", wire_code(e))),
+    }
+}
+
+// Registry §3: a refusal of a 403, 409 or 422 class answers `[code,message]` with its code.
+fn refuses_with(take r: Result[commit.Receipt, submit.Error], status_code: String, why: String) ->
+    Result[(), String] {
+    match take r {
+        Ok(_) => Error(cat2(why, ": accepted")),
+        Error(e) => {
+            let got = wire_code(e)
+            if got != status_code {
+                return Error(cat3(why, ": ", got))
+            }
+            Ok(())
+        },
     }
 }
 
@@ -250,10 +274,8 @@ fn publish_lifecycle(c: Compiler, tasks: Tasks, random: Random) -> Result[(), St
     let _ = static.serve_get(mut seq, mut client, "/versions/begin-refusal", DEADLINE)
     let mut altered = string.new()
     std.string.push_replaced(mut altered, CHILD_META, "\"Clock\",\"Net\"", "\"Net\"")
-    if let Error(Forbidden) = run_submit(c, mut seq, mut client, cfg, packet(altered, blob(
-        CHILD_C)), mut lookup, bucket.clock, random, mut w) {} else {
-        return Error("altered declaration retained authority")
-    }
+    refuses_with(run_submit(c, mut seq, mut client, cfg, packet(altered, blob(CHILD_C)), mut lookup,
+        bucket.clock, random, mut w), "403 authority", "altered declaration retained authority")?
     // L64: a head whose minimum differs from its signed intent is refused before any write.
     let Error(Invalid) = run_submit(c, mut seq, mut client, cfg, packet(MISMATCH_META, blob(
         CHILD_C)), mut lookup, bucket.clock, random, mut w) else {
@@ -301,13 +323,15 @@ fn publish_lifecycle(c: Compiler, tasks: Tasks, random: Random) -> Result[(), St
     let child = applied(run_submit(c, mut seq, mut client, cfg, packet(CHILD_META, blob(CHILD_C)),
         mut lookup, bucket.clock, random, mut w), "Ed25519 floor consumer")?
     require(child.leaf_index == 2 && child.head_size == 3, "consumer receipt")?
-    if let Error(Conflict) = run_submit(c, mut seq, mut client, cfg, packet(CHANGED_GRANT_META,
-        blob(CHILD_C)), mut lookup, bucket.clock, random, mut w) {} else {
-        return Error("retry replaced a declared allowance")
-    }
+    refuses_with(run_submit(c, mut seq, mut client, cfg, packet(CHANGED_GRANT_META, blob(CHILD_C)),
+        mut lookup, bucket.clock, random, mut w), "409 label-conflict",
+        "retry replaced a declared allowance")?
     let moved = applied(run_submit(c, mut seq, mut client, cfg, packet(REBIND_META, list.new()),
         mut lookup, bucket.clock, random, mut w), "scope rebind")?
     require(moved.leaf_index == 3 && moved.root == None, "rebind receipt")?
+    refuses_with(run_submit(c, mut seq, mut client, cfg, packet(CHANGED_GRANT_META, blob(CHILD_C)),
+        mut lookup, bucket.clock, random, mut w), "409 stale-generation",
+        "a generation-1 intent after the rebind")?
     let _ = take seq
     let mut fresh = service_sequencer()
     result.unwrap(main.restart(mut fresh, mut client, random, DEADLINE, scoped fn() -> u64 {
@@ -336,6 +360,9 @@ fn publish_lifecycle(c: Compiler, tasks: Tasks, random: Random) -> Result[(), St
     let side = static.serve_get(mut fresh, mut client, cat2("/e/", fields.facts_digest), DEADLINE)
     require(side.status == 200 && pending.sha256_hex(side.body) == fields.facts_digest &&
         contains_raw(side.body, string.as_bytes(FIRST_ROOT)), "cold verified floor facts")?
+    refuses_with(run_submit(c, mut fresh, mut client, cfg, packet(REINSTATE_META, list.new()),
+        mut lookup, bucket.clock, random, mut w), "409 predecessor",
+        "a status naming a predecessor the chain does not have")?
     let ops: Inline[String, 5] =[RETIRE_META, REINSTATE_META, ADVISE_META, WITHDRAW_META,
         TAKEDOWN_META]
     let hashes: Inline[String, 5] =[RETIRE_HASH, REINSTATE_HASH, ADVISE_HASH, WITHDRAW_HASH,
@@ -439,6 +466,8 @@ fn test_origin(take job: Origin) waits {
             4 => Error(Limit(Wall)),
             5 => Error(Internal("fixture worker crashed")),
             6 => Error(Minimum("0.4.4", "0.4.3-pre")),
+            7 => Error(Rejected("fixture rejection")),
+            8 => Error(Unsupported("fixture feature")),
             _ => compiler.check_library(c, request),
         }
     }
@@ -462,6 +491,26 @@ fn exchange(cl: std.http_client.Client, method: String, path: String, take data:
         return Error("HTTP exchange failed")
     }
     Ok((std.http_client.status(response), take out))
+}
+
+// The code of a `[code,message]` body whose message is a JSON string.
+fn coded_body(take body: Bytes) -> Option[String] {
+    let Ok(text) = string.from_utf8(take body) else {
+        return None
+    }
+    let Ok(fields) = submit.parts(text) else {
+        return None
+    }
+    if list.len(fields) != 2 {
+        return None
+    }
+    let Ok(_) = submit.text(fields[1u64]) else {
+        return None
+    }
+    let Ok(code) = submit.text(fields[0u64]) else {
+        return None
+    }
+    Some(take code)
 }
 
 @test
@@ -493,6 +542,28 @@ fn http_first_key(c: Compiler, tasks: Tasks, random: Random) -> Result[(), Strin
             list.push(mut failed, cat3(expected.1, " got ", pending.decimal(int.widen(code))))
         }
     }
+    // Registry §3: a §2 `Rejected` or `Unsupported` check answers 422 `check-failed`, and an
+    // intent for another origin 403 `authority`.
+    let mut foreign = string.new()
+    std.string.push_replaced(mut foreign, FIRST_KEY_META, "https://pkg.example",
+        "https://pkg.elsewhere")
+    let coded: Inline[(u16, String, String), 4] =[
+        (422, "check-failed", clone(FIRST_KEY_META)),
+        (422, "check-failed", clone(FIRST_KEY_META)),
+        (403, "authority", take foreign),
+        (422, "invalid", "[]"),
+    ]
+    for expected in coded {
+        let data = if expected.2 == "[]" {
+            b"\x00\x00\x00\x02[]"
+        } else {
+            packet(expected.2, blob(FIRST_C))
+        }
+        let (code, body) = exchange(client, "POST", "/v1/submit", take data)?
+        if code != expected.0 || coded_body(take body) != Some(clone(expected.1)) {
+            list.push(mut failed, cat3(expected.1, " got ", pending.decimal(int.widen(code))))
+        }
+    }
     let (close, _) = exchange(client, "GET", "/versions/end-refusal", list.new())?
     let mut failures = string.new()
     std.string.join(mut failures, failed, "; ")
@@ -519,8 +590,6 @@ fn http_first_key(c: Compiler, tasks: Tasks, random: Random) -> Result[(), Strin
     require(bad == 413 && refused ==
         b"[\"too-large\",\"registry.submit.metadata_bytes\",\"1048576\"]",
         "oversized metadata length must name its limit")?
-    let (invalid, _) = exchange(client, "POST", "/v1/submit", b"\x00\x00\x00\x02[]")?
-    require(invalid == 422, "invalid metadata must return 422")?
     let (private_code, _) = exchange(client, "GET", "/log/pending/0", list.new())?
     require(private_code == 403, "private key was served")?
     task.cancel(mut serving)

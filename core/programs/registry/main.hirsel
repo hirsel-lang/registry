@@ -28,33 +28,8 @@ fn json(code: u16, take body: Bytes) -> static.StaticResponse {
 }
 
 fn refusal(e: submit.Error) -> static.StaticResponse {
-    match e {
-        Invalid => json(422, b"[\"invalid-input\"]"),
-        NoOwner => json(422, b"[\"invalid-input\"]"),
-        OwnerMustBeKey => json(422, b"[\"invalid-input\"]"),
-        Forbidden => json(403, b"[\"unauthorized\"]"),
-        Role => json(403, b"[\"unauthorized\"]"),
-        TokenReused => json(403, b"[\"unauthorized\"]"),
-        TooLarge(key, limit) => {
-            let mut detail = string.from("[\"too-large\",")
-            string.push(mut detail, pending.quoted(key))
-            string.push(mut detail, ",")
-            string.push(mut detail, pending.quoted(pending.decimal(limit)))
-            string.push(mut detail, "]")
-            json(413, string.into_bytes(take detail))
-        },
-        MinHirsel(required, running) => {
-            let mut detail = string.from("[\"min-hirsel\",")
-            string.push(mut detail, pending.quoted(required))
-            string.push(mut detail, ",")
-            string.push(mut detail, pending.quoted(running))
-            string.push(mut detail, "]")
-            json(422, string.into_bytes(take detail))
-        },
-        Conflict => json(409, b"[\"conflict\"]"),
-        Internal => json(500, b"[\"internal\"]"),
-        _ => json(503, b"[\"unavailable\"]"),
-    }
+    let (code, body) = submit.refusal(e)
+    json(code, take body)
 }
 
 fn dispatch(tx: Sender[Call], deadline: u64, take q: Query) -> static.StaticResponse waits {
@@ -341,6 +316,8 @@ fn settings(profile: policy.Bound, raw: String, release: Secret, status_key: Sec
             Github
         } else if kind_name == "gitlab" {
             Gitlab
+        } else if kind_name == "forgejo" {
+            Forgejo
         } else {
             return Error(Invalid)
         }

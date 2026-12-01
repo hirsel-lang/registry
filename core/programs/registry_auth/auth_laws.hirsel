@@ -160,6 +160,36 @@ fn gitlab_fixed_audience() -> Result[(), ()] {
     Ok(())
 }
 
+// Registry §1 claim profile `forgejo` (registry.md:181): `repository_id` and `workflow_ref` as
+// for github under the Fixed audience, and no environment claim, so only a subject whose
+// `environment` is null matches, even when the token carries an `environment` claim.
+@test
+fn forgejo_claim_profile() -> Result[(), ()] {
+    let p = fixture_profile(Forgejo, FORGEJO, JWKS)
+    let job = Workload(string.from(FORGEJO), string.from("321"), string.from(
+        ".forgejo/workflows/publish.yml"), None)
+    let intent = release(SCOPE, 1, ROOT_A, "fixture", None)
+    let v = result.unwrap(verify_workload(intent, job, FORGEJO_JOB, p, 100))
+    require(v.token_sha256 == Some(digest(FORGEJO_JOB)), "a repo-pinned subject matches")
+    require(denied(verify_workload(intent, job, FORGEJO_OTHER_REPO, p, 100)),
+        "a token from another repository_id")
+    let elsewhere = Workload(string.from(FORGEJO), string.from("322"), string.from(
+        ".forgejo/workflows/publish.yml"), None)
+    require(denied(verify_workload(intent, elsewhere, FORGEJO_JOB, p, 100)),
+        "a subject pinned to another repository_id")
+    let staged = Workload(string.from(FORGEJO), string.from("321"), string.from(
+        ".forgejo/workflows/publish.yml"), Some(string.from("release")))
+    require(denied(verify_workload(intent, staged, FORGEJO_IN_RELEASE, p, 100)),
+        "a subject that names an environment")
+    let _ = result.unwrap(verify_workload(intent, job, FORGEJO_IN_RELEASE, p, 100))
+    let retire = Intent(origin: string.from(ORIGIN), scope: string.from(SCOPE), generation: 1,
+        action: ChangeStatus(string.from(ROOT_A), None, Retire(string.from("security"), string.from(
+        "broken"))))
+    require(denied(verify_workload(retire, job, FORGEJO_JOB, p, 100)),
+        "a fixed-audience token never authorizes a status action")
+    Ok(())
+}
+
 fn key_authority() {
     let key = decode_fixture(PUBLIC_KEY)
     let mut set: List[Grant] = list.new()

@@ -1,11 +1,41 @@
 // The live proof is held only by the decoded submission. All durable rows are
 // assembled from the public evidence returned by registry_auth.authorize.
-// TooLarge names the setting or protocol limit a submission exceeded and its value.
-// MinHirsel names a head's minimum Hirsel and the registry compiler's version below it.
-// NoOwner, OwnerMustBeKey, Role and TokenReused are registry §1's `no-owner`,
-// `owner-must-be-key`, `role` and `token-reused` refusals.
-pub type Error = Invalid | NoOwner | OwnerMustBeKey | TooLarge(String, u64) | MinHirsel(String,
-    String) | Forbidden | Role | TokenReused | Conflict | Unavailable | Internal | Readmit
+// Each refusal the writer answers with `[code,message]` is one variant (registry §3): 403
+// Authority, Role, TokenReused and EnrollmentRefused; 409 LabelConflict, StaleGeneration and
+// Predecessor; 422 Invalid, NoOwner, OwnerMustBeKey and CheckFailed. TooLarge names the setting
+// or protocol limit a submission exceeded and its value. MinHirsel names a head's minimum
+// Hirsel and the registry compiler's version below it. Readmit never leaves `apply`.
+pub type Error = Authority | Role | TokenReused | EnrollmentRefused | LabelConflict
+    | StaleGeneration | Predecessor | Invalid | NoOwner | OwnerMustBeKey | CheckFailed | TooLarge(
+    String, u64) | MinHirsel(String, String) | Unavailable | Internal | Readmit
+
+fn coded(status: u16, code: String, message: String) -> (u16, Bytes) {
+    (status, string.into_bytes("[\(pending.quoted(code)),\(pending.quoted(message))]"))
+}
+
+/// Registry §3: the HTTP status and body a refused submission answers.
+pub fn refusal(e: Error) -> (u16, Bytes) {
+    match e {
+        Authority => coded(403, "authority", "no grant authorizes the signer, or its proof fails"),
+        Role => coded(403, "role", "the signer's grant does not include this action"),
+        TokenReused => coded(403, "token-reused", "the token already authorized another intent"),
+        EnrollmentRefused => coded(403, "enrollment-refused", "the enrollment proof was not found"),
+        LabelConflict => coded(409, "label-conflict",
+            "the label or its root is bound or taken down"),
+        StaleGeneration => coded(409, "stale-generation", "the scope is at another generation"),
+        Predecessor => coded(409, "predecessor", "the status chain moved past the predecessor"),
+        Invalid => coded(422, "invalid", "the submission is malformed or inconsistent"),
+        NoOwner => coded(422, "no-owner", "the grant set holds no owner"),
+        OwnerMustBeKey => coded(422, "owner-must-be-key", "the grant set holds no key owner"),
+        CheckFailed => coded(422, "check-failed", "the package check rejected the release"),
+        TooLarge(key, limit) => (413, string.into_bytes(
+            "[\"too-large\",\(pending.quoted(key)),\(pending.quoted(pending.decimal(limit)))]")),
+        MinHirsel(required, running) => (422, string.into_bytes(
+            "[\"min-hirsel\",\(pending.quoted(required)),\(pending.quoted(running))]")),
+        Internal => (500, string.into_bytes(string.from("[\"internal\"]"))),
+        _ => (503, string.into_bytes(string.from("[\"unavailable\"]"))),
+    }
+}
 
 pub type Submission: send {
     intent: registry_auth.Intent,
@@ -285,7 +315,7 @@ pub type Config: send {
     namespaces: List[String],
 }
 
-fn auth_error(e: registry_auth.Refusal) -> Error {
+pub fn auth_error(e: registry_auth.Refusal) -> Error {
     match e {
         InvalidIntent => Invalid,
         InvalidGrants => Invalid,
@@ -293,9 +323,11 @@ fn auth_error(e: registry_auth.Refusal) -> Error {
         OwnerMustBeKey => OwnerMustBeKey,
         Role => Role,
         TokenReused => TokenReused,
+        Unauthorized => Authority,
+        StaleGeneration => StaleGeneration,
+        EnrollmentRefused => EnrollmentRefused,
         RateLimited => Unavailable,
         Unavailable => Unavailable,
-        _ => Forbidden,
     }
 }
 
@@ -313,7 +345,7 @@ fn verify(s: Submission, cfg: Config, lookup: registry_auth.Lookup, now: u64, de
                 }
             }
             let Some(index) = selected else {
-                return Error(Forbidden)
+                return Error(Authority)
             }
             let profile = match registry_auth.fetch_profile(lookup, cfg.forges[index], deadline) {
                 Ok(p) => take p,
@@ -410,7 +442,7 @@ fn publish(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: st
     tlog.witness.Error] waits) -> Result[commit.Receipt, Error] waits {
     for frame in s.frames {
         if let Some(_) = commit.lookup_takedown(seq, frame.root) {
-            return Error(Conflict)
+            return Error(LabelConflict)
         }
     }
     let mut label = string.from("l/")
@@ -418,7 +450,7 @@ fn publish(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: st
     match checkpoint.fetch_object(mut client, label, 4096, 128, deadline) {
         Ok((_, root)) => {
             if root != pending.label_reservation(p.root, registry_auth.digest(a.intent)) {
-                return Error(Conflict)
+                return Error(LabelConflict)
             }
         },
         Error(NotFound) => (),
@@ -440,8 +472,8 @@ fn publish(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: st
             policy.check_output_bytes(seq.profile))),
         Error(Worker(Minimum(required, running))) => return Error(MinHirsel(take required,
             take running)),
-        Error(Worker(Rejected(_))) => return Error(Invalid),
-        Error(Worker(Unsupported(_))) => return Error(Invalid),
+        Error(Worker(Rejected(_))) => return Error(CheckFailed),
+        Error(Worker(Unsupported(_))) => return Error(CheckFailed),
         Error(Invalid) => return Error(Invalid),
         Error(Worker(Internal(_))) => return Error(Internal),
         Error(_) => return Error(Unavailable),
@@ -494,7 +526,7 @@ fn publish(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: st
         scope_bind_evidence: take scope_evidence, release_entry: log_entry(fields)?, frames: clone(
         s.frames), evidence: take evidence)
     if let Error(_) = authorize_now() {
-        return Error(Forbidden)
+        return Error(Authority)
     }
     outcome(commit.commit_publish_with_hook(mut seq, mut client, req, random, deadline, now_seconds,
         scoped fn(i: u64, path: String, body: String) -> Result[tlog.witness.HttpResponse,
@@ -510,22 +542,30 @@ fn no_hook(point: commit.StepPoint) -> Result[(), commit.Error] {
     Ok(())
 }
 
+// A scope bound by another enrollment is at another generation; a taken-down root keeps its
+// label from binding, and a status chain ended by a takedown has no successor.
+pub fn commit_error(e: commit.Error) -> Error {
+    match e {
+        NeedsReadmission => Readmit,
+        Unauthorized => Authority,
+        Role => Role,
+        TokenReused => TokenReused,
+        StaleGeneration => StaleGeneration,
+        EnrollmentConflict => StaleGeneration,
+        LabelConflict => LabelConflict,
+        TakenDown => LabelConflict,
+        PredecessorConflict => Predecessor,
+        TerminalStatus => Predecessor,
+        InvalidInput => Invalid,
+        UnknownRoot => Invalid,
+        _ => Unavailable,
+    }
+}
+
 fn outcome(take r: Result[commit.Receipt, commit.Error]) -> Result[commit.Receipt, Error] {
     match take r {
         Ok(rec) => Ok(take rec),
-        Error(NeedsReadmission) => Error(Readmit),
-        Error(Unauthorized) => Error(Forbidden),
-        Error(Role) => Error(Role),
-        Error(TokenReused) => Error(TokenReused),
-        Error(StaleGeneration) => Error(Forbidden),
-        Error(LabelConflict) => Error(Conflict),
-        Error(PredecessorConflict) => Error(Conflict),
-        Error(EnrollmentConflict) => Error(Conflict),
-        Error(TerminalStatus) => Error(Conflict),
-        Error(TakenDown) => Error(Conflict),
-        Error(InvalidInput) => Error(Invalid),
-        Error(UnknownRoot) => Error(Invalid),
-        Error(_) => Error(Unavailable),
+        Error(e) => Error(commit_error(e)),
     }
 }
 
@@ -591,7 +631,7 @@ fn change_status(mut seq: commit.Sequencer, mut client: std.object.Client, i: re
         let _ = public_sidecar(mut evidence, clone(data))
     }
     let Some(authority) = view a.status_authority else {
-        return Error(Forbidden)
+        return Error(Authority)
     }
     let req = commit.StatusRequest(scope: clone(i.scope), root: clone(root), previous_event: clone(
         prev), authority: clone(authority), intent_digest: take digest,
@@ -653,7 +693,7 @@ pub fn apply(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: 
     deadline: u64, post: scoped fn(checkpoint.LogKind, u64, String, String) -> Result[
     tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[commit.Receipt, Error] waits {
     if !admit.owns(cfg.namespaces, s.intent.scope) || seq.registry_origin != s.intent.origin {
-        return Error(Forbidden)
+        return Error(Authority)
     }
     let now_seconds: scoped fn() -> u64 = fn() -> u64 {
         host.wall_ms(clock) / 1000
@@ -704,7 +744,7 @@ pub fn apply(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: 
                 None => None,
             }
             if prev != last {
-                return Error(Conflict)
+                return Error(Predecessor)
             }
             head = Some(registry_auth.StatusHead(scope: clone(record.scope), identity: clone(
                 record.identity), root: clone(root), previous_event: take last))
@@ -716,10 +756,10 @@ pub fn apply(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: 
         }
         let checked = if legal {
             let Ed25519Key(key) = view s.subject else {
-                return Error(Forbidden)
+                return Error(Authority)
             }
             if key != seq.legal_key {
-                return Error(Forbidden)
+                return Error(Authority)
             }
             registry_auth.authorize_legal(s.intent.origin, s.intent, seq.legal_key, binary(
                 s.proof)?, option.unwrap(take head))

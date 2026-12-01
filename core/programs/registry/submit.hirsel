@@ -2,8 +2,10 @@
 // assembled from the public evidence returned by registry_auth.authorize.
 // TooLarge names the setting or protocol limit a submission exceeded and its value.
 // MinHirsel names a head's minimum Hirsel and the registry compiler's version below it.
-pub type Error = Invalid | TooLarge(String, u64) | MinHirsel(String, String) | Forbidden | Conflict
-    | Unavailable | Internal | Readmit
+// NoOwner, OwnerMustBeKey, Role and TokenReused are registry §1's `no-owner`,
+// `owner-must-be-key`, `role` and `token-reused` refusals.
+pub type Error = Invalid | NoOwner | OwnerMustBeKey | TooLarge(String, u64) | MinHirsel(String,
+    String) | Forbidden | Role | TokenReused | Conflict | Unavailable | Internal | Readmit
 
 pub type Submission: send {
     intent: registry_auth.Intent,
@@ -76,32 +78,17 @@ fn binary(s: String) -> Result[Bytes, Error] {
 }
 
 fn subject(raw: String) -> Result[registry_auth.Subject, Error] {
-    let row = parts(raw)?
-    if list.len(row) == 2 && row[0u64] == "\"ed25519\"" {
-        let key = binary(text(row[1u64])?)?
-        if list.len(key) != 32 {
-            return Error(Invalid)
-        }
-        return Ok(SigningKey(take key))
+    match registry_auth.parse_subject(raw) {
+        Ok(s) => Ok(take s),
+        Error(e) => Error(auth_error(e)),
     }
-    if list.len(row) == 4 && row[0u64] == "\"oidc\"" {
-        return Ok(Workload(text(row[1u64])?, text(row[2u64])?, text(row[3u64])?))
-    }
-    Error(Invalid)
 }
 
-fn subjects(raw: String) -> Result[List[registry_auth.Subject], Error] {
-    let mut set: List[registry_auth.Subject] = list.new()
-    for item in parts(raw)? {
-        list.push(mut set, subject(item)?)
+fn grants(raw: String) -> Result[List[registry_auth.Grant], Error] {
+    match registry_auth.parse_grant_set(raw) {
+        Ok(set) => Ok(take set),
+        Error(e) => Error(auth_error(e)),
     }
-    let Ok(wire) = registry_auth.subject_set(set) else {
-        return Error(Invalid)
-    }
-    if wire != raw {
-        return Error(Invalid)
-    }
-    Ok(take set)
 }
 
 pub fn parse_intent(raw: String) -> Result[registry_auth.Intent, Error] {
@@ -115,10 +102,10 @@ pub fn parse_intent(raw: String) -> Result[registry_auth.Intent, Error] {
         if list.len(body) != 8 || body[0] != "\"publish-v3\"" {
             return Error(Invalid)
         }
-        let enrollment: Option[List[registry_auth.Subject]] = if body[6] == "null" {
+        let enrollment: Option[List[registry_auth.Grant]] = if body[6] == "null" {
             None
         } else {
-            Some(subjects(body[6])?)
+            Some(grants(body[6])?)
         }
         let mut ceilings: registry_auth.Ceilings = list.new()
         for item in parts(body[7])? {
@@ -137,7 +124,7 @@ pub fn parse_intent(raw: String) -> Result[registry_auth.Intent, Error] {
             source_commit: optional(body[5])?, enrollment: take enrollment,
             ceilings: take ceilings))
     } else if tag == "scope-rebind" {
-        Rebind(subjects(row[6u64])?)
+        Rebind(grants(row[6u64])?)
     } else {
         if list.len(body) != 2 {
             return Error(Invalid)
@@ -164,8 +151,9 @@ pub fn parse_intent(raw: String) -> Result[registry_auth.Intent, Error] {
     }
     let i = registry_auth.Intent(origin: text(row[1u64])?, scope: text(row[3u64])?,
         generation: decimal(row[4u64])?, action: take action)
-    let Ok(wire) = registry_auth.intent_wire(i) else {
-        return Error(Invalid)
+    let wire = match registry_auth.intent_wire(i) {
+        Ok(w) => take w,
+        Error(e) => return Error(auth_error(e)),
     }
     if wire != raw {
         return Error(Invalid)
@@ -300,7 +288,11 @@ pub type Config: send {
 fn auth_error(e: registry_auth.Refusal) -> Error {
     match e {
         InvalidIntent => Invalid,
-        InvalidSubjects => Invalid,
+        InvalidGrants => Invalid,
+        NoOwner => NoOwner,
+        OwnerMustBeKey => OwnerMustBeKey,
+        Role => Role,
+        TokenReused => TokenReused,
         RateLimited => Unavailable,
         Unavailable => Unavailable,
         _ => Forbidden,
@@ -310,8 +302,7 @@ fn auth_error(e: registry_auth.Refusal) -> Error {
 fn verify(s: Submission, cfg: Config, lookup: registry_auth.Lookup, now: u64, deadline: u64) ->
     Result[registry_auth.Verified, Error] waits {
     let checked = match s.subject {
-        SigningKey(key) => registry_auth.verify_key(s.intent, key, binary(s.proof)?),
-        Workload(issuer, _, _) => {
+        Workload(issuer, _, _, _) => {
             let mut selected: Option[u64] = None
             for i in 0u64 .. list.len(cfg.forges) {
                 if cfg.forges[i].issuer == issuer {
@@ -330,6 +321,7 @@ fn verify(s: Submission, cfg: Config, lookup: registry_auth.Lookup, now: u64, de
             }
             registry_auth.verify_workload(s.intent, s.subject, s.proof, profile, now)
         },
+        _ => registry_auth.verify_key(s.intent, s.subject, binary(s.proof)?),
     }
     match take checked {
         Ok(v) => Ok(take v),
@@ -341,21 +333,21 @@ fn scope_state(seq: commit.Sequencer, mut client: std.object.Client, i: registry
     deadline: u64) -> Result[(registry_auth.ScopeState, Option[Bytes]), Error] waits {
     if let Some(r) = commit.scope_state(seq, i.scope) {
         return Ok((Committed(registry_auth.Authority(scope: clone(i.scope),
-            generation: r.generation, subjects: subjects(r.subjects_json)?)), None))
+            generation: r.generation, grants: clone(r.grants))), None))
     }
     let mut key = string.from("s/")
     string.push(mut key, i.scope)
     match checkpoint.fetch_object(mut client, key, 4096, pending.MAX_ENTRY_BYTES, deadline) {
         Error(NotFound) => Ok((Unclaimed, None)),
         Ok((_, data)) => {
-            let Ok(ScopeBind(scope, set, _, _, _, _)) = pending.decode_release_entry(data) else {
+            let Ok(ScopeBind(scope, _, set, _, _, _)) = pending.decode_release_entry(data) else {
                 return Error(Unavailable)
             }
             if scope != i.scope {
                 return Error(Unavailable)
             }
             Ok((Reserved(registry_auth.Authority(scope: clone(i.scope), generation: 0,
-                subjects: subjects(set)?)), Some(take data)))
+                grants: clone(set))), Some(take data)))
         },
         Error(_) => Error(Unavailable),
     }
@@ -385,6 +377,22 @@ fn auth_subject(a: registry_auth.Admission) -> Result[String, Error] {
         return Error(Unavailable)
     }
     Ok(clone(cols[0u64]))
+}
+
+fn token_unspent(seq: commit.Sequencer, a: registry_auth.Admission, digest: String) -> Result[(),
+    Error] {
+    let cols = parts(a.auth)?
+    if list.len(cols) != 4 {
+        return Error(Unavailable)
+    }
+    if let Some(token) = optional(cols[2u64])? {
+        if let Some(first) = commit.token_intent(seq, token) {
+            if first != digest {
+                return Error(TokenReused)
+            }
+        }
+    }
+    Ok(())
 }
 
 fn parent_check(parent: u64, captured: u64) -> Result[(), commit.Error] {
@@ -450,7 +458,7 @@ fn publish(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: st
         }
         let _ = public_sidecar(mut scope_evidence, string.into_bytes(clone(a.intent)))
         let enrol = public_sidecar(mut scope_evidence, string.into_bytes(clone(doc)))
-        let Ok(set) = registry_auth.subject_set(next.subjects) else {
+        let Ok(set) = registry_auth.grant_set(next.grants) else {
             return Error(Invalid)
         }
         let mut b: List[String] = list.new()
@@ -507,6 +515,8 @@ fn outcome(take r: Result[commit.Receipt, commit.Error]) -> Result[commit.Receip
         Ok(rec) => Ok(take rec),
         Error(NeedsReadmission) => Error(Readmit),
         Error(Unauthorized) => Error(Forbidden),
+        Error(Role) => Error(Role),
+        Error(TokenReused) => Error(TokenReused),
         Error(StaleGeneration) => Error(Forbidden),
         Error(LabelConflict) => Error(Conflict),
         Error(PredecessorConflict) => Error(Conflict),
@@ -527,7 +537,7 @@ fn rebind(mut seq: commit.Sequencer, mut client: std.object.Client, i: registry_
     let Some(next) = view a.next_authority else {
         return Error(Unavailable)
     }
-    let Ok(set) = registry_auth.subject_set(next.subjects) else {
+    let Ok(set) = registry_auth.grant_set(next.grants) else {
         return Error(Invalid)
     }
     let mut fields: List[String] = list.new()
@@ -597,12 +607,7 @@ fn change_status(mut seq: commit.Sequencer, mut client: std.object.Client, i: re
 
 fn repeat(seq: commit.Sequencer, i: registry_auth.Intent, signer: registry_auth.Subject,
     digest: String, release_wire: String, status_wire: String) -> Option[commit.Receipt] {
-    let mut singleton: List[registry_auth.Subject] = list.new()
-    list.push(mut singleton, clone(signer))
-    let Ok(set) = registry_auth.subject_set(singleton) else {
-        return None
-    }
-    let signer_json = string.slice(set, 1, string.byte_len(set) - 1)
+    let signer_json = registry_auth.subject_wire(signer)
     let (index, first_head, root, origin, wire, raw): (u64, u64, Option[String], String, String,
         Bytes) = match i.action {
         ChangeStatus(r, prev, _) => {
@@ -701,8 +706,8 @@ pub fn apply(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: 
             if prev != last {
                 return Error(Conflict)
             }
-            head = Some(registry_auth.StatusHead(scope: clone(record.scope), root: clone(root),
-                previous_event: take last))
+            head = Some(registry_auth.StatusHead(scope: clone(record.scope), identity: clone(
+                record.identity), root: clone(root), previous_event: take last))
             rel = Some(take record)
             legal = match op {
                 Takedown(_, _) => true,
@@ -710,7 +715,7 @@ pub fn apply(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: 
             }
         }
         let checked = if legal {
-            let SigningKey(key) = view s.subject else {
+            let Ed25519Key(key) = view s.subject else {
                 return Error(Forbidden)
             }
             if key != seq.legal_key {
@@ -725,6 +730,9 @@ pub fn apply(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: 
             Ok(value) => take value,
             Error(e) => return Error(auth_error(e)),
         }
+        // Registry §1: a token already spent on another intent refuses at admission, before
+        // any check or compile; the commit checks again at step 3.
+        token_unspent(seq, a, digest)?
         let result = match s.intent.action {
             Publish(p) => publish(worker, mut seq, mut client, cfg, s, p, a, saved, scoped fn() ->
                 Result[(), commit.Error] {

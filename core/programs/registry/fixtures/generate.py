@@ -4,11 +4,16 @@
 Writes core/programs/registry/publish_fixture.hirsel (publish_laws) and
 core/programs/registry_auth/auth_fixture.hirsel (auth_laws). Every value is built here,
 independently of the registry code under test: package content `C` (packages.md §1, encoding
-4), library roots, `hirsel-intent-v1` intents with `publish-v3` bodies, Ed25519 signatures,
-EdDSA JWTs and status leaf hashes.
+4), library roots, `hirsel-intent-v1` intents with `publish-v3` bodies, grant sets, Ed25519,
+SSHSIG and ML-DSA-65 signatures, EdDSA JWTs under the `github` and `gitlab` claim profiles and
+status leaf hashes.
 
 Signing keys are test keys only: each Ed25519 seed is SHA-256 of a fixed label below, so a
-rerun reproduces every byte. Run from the repository root:
+rerun reproduces every byte. The SSHSIG key is the OpenSSH oracle key `ed` of
+core/std/tests/sshsig.hirsel, and each blob built here is checked with `ssh-keygen -Y
+check-novalidate` when OpenSSH is installed. The ML-DSA-65 key is NIST ACVP keyGen tgId 2
+tcId 26, signed by mldsa65_sign.py, which first reproduces ACVP's own signatures. Run from the
+repository root:
 
     python3 core/programs/registry/fixtures/generate.py
 
@@ -19,10 +24,15 @@ import base64
 import hashlib
 import json
 import pathlib
+import shutil
 import struct
+import subprocess
+import tempfile
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+import mldsa65_sign
 
 HERE = pathlib.Path(__file__).resolve().parent
 PUBLISH_OUT = HERE.parent / "publish_fixture.hirsel"
@@ -31,9 +41,14 @@ AUTH_OUT = HERE.parent.parent / "registry_auth" / "auth_fixture.hirsel"
 MIN_HIRSEL = "0.4.4"
 
 
+# core/std/tests/sshsig.hirsel: the private seed of its OpenSSH key `ed`.
+OPENSSH_ED_SEED = bytes.fromhex("182e1f66579280b89da5ee31e24365921f882cade437fcca3151f4c002364b91")
+
+
 class Key:
-    def __init__(self, label):
-        seed = hashlib.sha256(f"hirsel registry law fixture key: {label}".encode()).digest()
+    def __init__(self, label, seed=None):
+        if seed is None:
+            seed = hashlib.sha256(f"hirsel registry law fixture key: {label}".encode()).digest()
         self._private = Ed25519PrivateKey.from_private_bytes(seed)
         self.public = self._private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
 
@@ -123,6 +138,47 @@ def ed25519_subject(key):
     return ["ed25519", key.b64()]
 
 
+def owner(subject):
+    return ["owner", subject]
+
+
+def publisher_grant(subject, packages=None, advise=False):
+    return ["publisher", subject, packages, ["advise", "publish"] if advise else ["publish"]]
+
+
+# Registry §1: a grant set is sorted by the canonical bytes of each grant's subject.
+def grant_set(*grants):
+    return sorted(grants, key=lambda grant: wire(grant[1]).encode())
+
+
+def ssh_string(data):
+    return struct.pack(">I", len(data)) + data
+
+
+# OpenSSH PROTOCOL.sshsig version 1: an `ssh-ed25519` signature of `message` under `namespace`
+# with hash sha512, as the binary blob.
+def sshsig(key, namespace, message):
+    public = ssh_string(b"ssh-ed25519") + ssh_string(key.public)
+    tail = ssh_string(namespace.encode()) + ssh_string(b"") + ssh_string(b"sha512")
+    signed = b"SSHSIG" + tail + ssh_string(hashlib.sha512(message).digest())
+    signature = ssh_string(b"ssh-ed25519") + ssh_string(key.sign(signed))
+    blob = b"SSHSIG" + struct.pack(">I", 1) + ssh_string(public) + tail + ssh_string(signature)
+    if shutil.which("ssh-keygen"):
+        armored = base64.encodebytes(blob).decode()
+        with tempfile.TemporaryDirectory() as scratch:
+            path = pathlib.Path(scratch) / "sig"
+            path.write_text(
+                f"-----BEGIN SSH SIGNATURE-----\n{armored}-----END SSH SIGNATURE-----\n"
+            )
+            subprocess.run(
+                ["ssh-keygen", "-Y", "check-novalidate", "-n", namespace, "-s", str(path)],
+                input=message,
+                check=True,
+                capture_output=True,
+            )
+    return blob
+
+
 def leaf_hash(entry):
     return sha256(b"\x00" + wire(entry).encode())
 
@@ -135,10 +191,12 @@ def hirsel_string(value):
 
 def render(header, constants):
     lines = [f"// {line}" if line else "//" for line in header]
-    for name, value in constants:
+    for index, (name, value) in enumerate(constants):
         literal = hirsel_string(value)
         single = f"const {name}: String = {literal}"
-        lines.append("")
+        # `hirsel fmt` keeps the first constant directly under the header comment.
+        if index:
+            lines.append("")
         if len(single) <= 100:
             lines.append(single)
         else:
@@ -155,13 +213,8 @@ def publish_fixture():
     rebound = Key("publish_laws rebound publisher")
     legal = Key("publish_laws legal")
     ci = Key("publish_laws OIDC issuer")
-    ci_subject = [
-        "oidc",
-        "https://issuer.example",
-        "repo/123",
-        "123/.github/workflows/p.yml@refs/heads/main",
-    ]
-    enrollment = [ed25519_subject(publisher), ci_subject]
+    ci_subject = ["oidc", "https://issuer.example", "123", ".github/workflows/p.yml", None]
+    enrollment = grant_set(owner(ed25519_subject(publisher)), publisher_grant(ci_subject))
 
     first_c = content(
         "acme.dev/leaf", 1, MIN_HIRSEL, [], [("leaf.hirsel", "leaf", "pub fn one() -> u64 { 1 }\n")]
@@ -210,7 +263,7 @@ def publish_fixture():
         return signed("publish", 1, child_root, body, publisher, [child_root], child_hint)[0]
 
     rebind_meta, _, _ = signed(
-        "scope-rebind", 1, None, [ed25519_subject(rebound)], publisher, [], []
+        "scope-rebind", 1, None, grant_set(owner(ed25519_subject(rebound))), publisher, [], []
     )
 
     advise_doc = (
@@ -289,107 +342,129 @@ def publish_fixture():
 def auth_fixture():
     origin = "https://pkg.hirsel.ai"
     issuer = "https://token.actions.example"
-    forge_two = "https://ci.other.example"
+    gitlab = "https://gitlab.example"
     scope = "github.com/acme"
     domain = "acme.dev"
     root_a = "3fa0b782d93c5e3eb44c73c26e2ba180862253051ca63e3f6c003f121e43dee9"
     root_b = "187d1e1208b41f7d6d91e120805544e5fe2fb6ceef85d14949f54e1b2b0b04be"
     ci = Key("auth_laws OIDC issuer")
-    other_ci = Key("auth_laws second OIDC issuer")
     publisher = Key("auth_laws publisher")
-    workflow = "123/.github/workflows/publish.yml@refs/heads/main"
-    ci_subject = ["oidc", issuer, "owner/42", workflow]
-    moved_subject = [
-        "oidc",
-        forge_two,
-        "repo/77",
-        "77/.github/workflows/publish.yml@refs/heads/main",
-    ]
+    ssh = Key("OpenSSH oracle key ed", OPENSSH_ED_SEED)
+    assert ssh.public.hex() == "ae6842f8287a96eb0ab0710b38f7dd3e3c96c36b7571bc2b59055dd965153c6f"
+    mldsa65_sign.self_check()
+    mldsa_seed, mldsa_public, _ = mldsa65_sign.acvp_key()
+    _, mldsa_secret = mldsa65_sign.key_gen(mldsa_seed)
+    workflow = ".github/workflows/publish.yml"
+    ci_subject = ["oidc", issuer, "123", workflow, None]
+    grants = grant_set(owner(ed25519_subject(publisher)), publisher_grant(ci_subject))
 
     def release(release_scope, generation, enrollment):
         body = publish_body(f"{release_scope}/pkg@1", "1.0.0", "fixture", enrollment, [])
         return intent(origin, "publish", release_scope, generation, root_a, body)
 
-    def token(key, aud, iss=issuer, owner="acme", owner_id="42", repo_id="123", flow="publish"):
+    def token(
+        key,
+        aud,
+        iss=issuer,
+        owner_login="acme",
+        repo_id="123",
+        flow="publish",
+        ref="refs/heads/main",
+        environment=None,
+    ):
+        claims = {
+            "iss": iss,
+            "aud": aud,
+            "exp": 200,
+            "iat": 90,
+            "nbf": 90,
+            "repository_owner": owner_login,
+            "repository_owner_id": "42",
+            "repository_id": repo_id,
+            "repository": f"{owner_login}/build",
+            "workflow_ref": f"{owner_login}/build/.github/workflows/{flow}.yml@{ref}",
+        }
+        if environment is not None:
+            claims["environment"] = environment
+        return jwt(key, claims)
+
+    # Registry §1 claim profile `gitlab`: the audience is exactly the origin.
+    def gitlab_token(source="push", project_path="acme/build", config_path="acme/build", exp=200):
         return jwt(
-            key,
+            ci,
             {
-                "iss": iss,
-                "aud": aud,
-                "exp": 200,
+                "iss": gitlab,
+                "aud": origin,
+                "exp": exp,
                 "iat": 90,
-                "nbf": 90,
-                "repository_owner": owner,
-                "repository_owner_id": owner_id,
-                "repository_id": repo_id,
-                "repository": f"{owner}/build",
-                "workflow_ref": f"{owner}/build/.github/workflows/{flow}.yml@refs/heads/main",
+                "project_id": "77",
+                "project_path": project_path,
+                "pipeline_source": source,
+                "ci_config_ref_uri": f"gitlab.example/{config_path}//.gitlab-ci.yml@refs/heads/main",
             },
         )
 
     def publish_aud(wire_intent):
         return f"{origin}/intent/publish/{root_a}/{sha256(wire_intent)}"
 
-    first_intent = release(scope, 0, [ci_subject])
+    first_intent = release(scope, 0, grants)
     renamed = publish_aud(release(scope, 1, None))
     first = token(ci, publish_aud(first_intent))
-    move_intent = intent(origin, "scope-rebind", scope, 1, None, [moved_subject])
-    domain_intent = release(domain, 0, [ed25519_subject(publisher)])
+    domain_grants = grant_set(owner(ed25519_subject(publisher)))
+    domain_intent = release(domain, 0, domain_grants)
+    later_intent = release(domain, 1, None)
     status_intent = intent(
         origin, "retire", domain, 1, root_a, [None, ["security", "broken"]]
     )
-    enrollment_document = ["hirsel-enroll-v1", origin, scope, [ci_subject]]
+    enrollment_document = ["hirsel-enroll-v1", origin, scope, grants]
 
     def jwks(key):
         return wire(
             {"keys": [{"kty": "OKP", "crv": "Ed25519", "kid": "ci", "x": key.jwk_x(), "alg": "EdDSA"}]}
         )
 
+    def b64(data):
+        return base64.b64encode(data).decode()
+
     return render(
         [
             "Generated by core/programs/registry/fixtures/generate.py; do not edit.",
-            "Registry §1 and §3 intents, EdDSA JWTs and Ed25519 signatures built from the spec with",
-            "test keys: distinct issuer and publisher keys.",
+            "Registry §1 and §3 intents and grant sets, EdDSA JWTs under the github and gitlab claim",
+            "profiles, and Ed25519, SSHSIG (OpenSSH oracle key) and ML-DSA-65 (ACVP keyGen tgId 2",
+            "tcId 26) signatures, built from the spec with test keys.",
         ],
         [
             ("ORIGIN", origin),
             ("ISSUER", issuer),
-            ("FORGE_TWO", forge_two),
+            ("GITLAB", gitlab),
             ("SCOPE", scope),
             ("DOMAIN", domain),
             ("ROOT_A", root_a),
             ("ROOT_B", root_b),
             ("JWKS", jwks(ci)),
-            ("OTHER_JWKS", jwks(other_ci)),
             ("PUBLIC_KEY", publisher.b64()),
             ("FIRST", first),
-            ("RENAME", token(ci, renamed, owner="renamed")),
-            ("BAD_ISSUER", token(ci, renamed, iss=forge_two)),
-            ("OTHER_OWNER", token(ci, renamed, owner_id="43")),
+            # The same job after its organization was renamed, run from a tag.
+            ("RENAME", token(ci, renamed, owner_login="renamed", ref="refs/tags/release-12")),
+            ("BAD_ISSUER", token(ci, renamed, iss=gitlab)),
             ("OTHER_REPO", token(ci, renamed, repo_id="124")),
             ("OTHER_FLOW", token(ci, renamed, flow="other")),
             ("EXTRA_AUD", token(ci, [renamed, "extra"])),
-            (
-                "MOVE",
-                token(
-                    ci,
-                    f"{origin}/intent/scope-rebind/-/{sha256(move_intent)}",
-                    owner="renamed",
-                ),
-            ),
-            (
-                "AFTER_MOVE",
-                token(
-                    other_ci,
-                    publish_aud(release(scope, 2, None)),
-                    iss=forge_two,
-                    owner="new",
-                    owner_id="7",
-                    repo_id="77",
-                ),
-            ),
-            ("DOMAIN_SIG", base64.b64encode(publisher.sign(domain_intent.encode())).decode()),
-            ("STATUS_SIG", base64.b64encode(publisher.sign(status_intent.encode())).decode()),
+            ("BARE_AUD", token(ci, origin)),
+            ("IN_RELEASE", token(ci, renamed, environment="release")),
+            ("IN_STAGING", token(ci, renamed, environment="staging")),
+            ("GITLAB_JOB", gitlab_token()),
+            ("GITLAB_MERGE_REQUEST", gitlab_token(source="merge_request_event")),
+            ("GITLAB_OTHER_PROJECT", gitlab_token(config_path="mallory/fork")),
+            ("GITLAB_LONG", gitlab_token(exp=90 + 3601)),
+            ("DOMAIN_SIG", b64(publisher.sign(domain_intent.encode()))),
+            ("STATUS_SIG", b64(publisher.sign(status_intent.encode()))),
+            ("SSH_KEY", ssh.b64()),
+            ("SSH_SIG", b64(sshsig(ssh, "hirsel-intent", later_intent.encode()))),
+            # The same key and intent under OpenSSH's file-signing namespace.
+            ("SSH_FILE_SIG", b64(sshsig(ssh, "file", later_intent.encode()))),
+            ("MLDSA_KEY", b64(mldsa_public)),
+            ("MLDSA_SIG", b64(mldsa65_sign.sign(mldsa_secret, later_intent.encode()))),
             (
                 "ORG_DOCUMENT",
                 wire(
@@ -401,10 +476,7 @@ def auth_fixture():
                     }
                 ),
             ),
-            (
-                "DOMAIN_DOCUMENT",
-                wire(["hirsel-enroll-v1", origin, domain, [ed25519_subject(publisher)]]),
-            ),
+            ("DOMAIN_DOCUMENT", wire(["hirsel-enroll-v1", origin, domain, domain_grants])),
             ("FIRST_INTENT", first_intent),
             ("FIRST_ROW", wire([ci_subject, sha256(first_intent), sha256(first), None])),
             (

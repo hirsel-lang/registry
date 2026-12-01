@@ -30,7 +30,11 @@ fn json(code: u16, take body: Bytes) -> static.StaticResponse {
 fn refusal(e: submit.Error) -> static.StaticResponse {
     match e {
         Invalid => json(422, b"[\"invalid-input\"]"),
+        NoOwner => json(422, b"[\"invalid-input\"]"),
+        OwnerMustBeKey => json(422, b"[\"invalid-input\"]"),
         Forbidden => json(403, b"[\"unauthorized\"]"),
+        Role => json(403, b"[\"unauthorized\"]"),
+        TokenReused => json(403, b"[\"unauthorized\"]"),
         TooLarge(key, limit) => {
             let mut detail = string.from("[\"too-large\",")
             string.push(mut detail, pending.quoted(key))
@@ -326,11 +330,30 @@ fn settings(profile: policy.Bound, raw: String, release: Secret, status_key: Sec
         b[1u64])?, bucket: submit.text(b[2u64])?, prefix: submit.text(b[3u64])?, style: Virtual)
     let mut forges: List[registry_auth.Forge] = list.new()
     for f in submit.parts(fs[7u64])? {
+        // A forge row: [kind, issuer, jwks_url, host, org_api, algorithm, max_token_s].
+        // An unset (null) max_token_s is 3600 seconds (registry §1, Fixed audience).
         let row = submit.parts(f)?
-        if list.len(row) != 5 {
+        if list.len(row) != 7 {
             return Error(Invalid)
         }
-        let algorithm = submit.text(row[4u64])?
+        let kind_name = submit.text(row[0u64])?
+        let kind: registry_auth.ForgeKind = if kind_name == "github" {
+            Github
+        } else if kind_name == "gitlab" {
+            Gitlab
+        } else {
+            return Error(Invalid)
+        }
+        let max_token_s = match submit.optional(row[6u64])? {
+            Some(text) => {
+                let Some(n) = tlog.note.parse_size(text) else {
+                    return Error(Invalid)
+                }
+                n
+            },
+            None => 3600u64,
+        }
+        let algorithm = submit.text(row[5u64])?
         let alg = if algorithm == "RS256" {
             std.jwt.allow(Rs256)
         } else if algorithm == "EdDSA" {
@@ -338,9 +361,9 @@ fn settings(profile: policy.Bound, raw: String, release: Secret, status_key: Sec
         } else {
             return Error(Invalid)
         }
-        list.push(mut forges, registry_auth.Forge(issuer: submit.text(row[0u64])?,
-            jwks_url: submit.text(row[1u64])?, allow: take alg, host: submit.text(row[2u64])?,
-            org_api: submit.text(row[3u64])?, org_credential: None))
+        list.push(mut forges, registry_auth.Forge(kind: kind, issuer: submit.text(row[1u64])?,
+            jwks_url: submit.text(row[2u64])?, allow: take alg, host: submit.text(row[3u64])?,
+            org_api: submit.text(row[4u64])?, org_credential: None, max_token_s: max_token_s))
     }
     let Ok(port) = (int.parse(submit.text(fs[8u64])?) : Result[u16, ParseError]) else {
         return Error(Invalid)

@@ -1,9 +1,10 @@
 // Registry §4 bucket sequencer: 6-step commit & recovery protocol, uncertain-PUT
 // readback, helper completion, quiet-log heartbeat, and takedown deletion markers.
 pub type Error: send = InvalidInput | LabelConflict | EnrollmentConflict | StaleGeneration
-    | Unauthorized | UnknownRoot | PredecessorConflict | TerminalStatus | TakenDown
-    | PurgeUnconfirmed | NeedsReadmission | IntegrityFailure | WitnessFork | WitnessFailed
-    | Uncertain | Interrupted | Storage(std.object.Error) | Checkpoint(checkpoint.CheckpointError)
+    | Unauthorized | Role | TokenReused | UnknownRoot | PredecessorConflict | TerminalStatus
+    | TakenDown | PurgeUnconfirmed | NeedsReadmission | IntegrityFailure | WitnessFork
+    | WitnessFailed | Uncertain | Interrupted | Storage(std.object.Error) | Checkpoint(
+    checkpoint.CheckpointError)
 
 pub type StepPoint: key + send = AfterAdmit | AfterScopeEvidence | AfterScopeReserve
     | AfterLabelReserve | AfterBlobPut | AfterPending | AfterTilePut | AfterWitnessReply(u64)
@@ -145,13 +146,36 @@ fn frame_bucket_key(root: String) -> String {
     take out
 }
 
-fn has_subject(subjects: List[String], signer: String) -> bool {
-    for s in subjects {
-        if s == signer {
-            return true
+// Registry §1 role table at the parent being extended: a member whose grant does not reach
+// the action is `role`; a subject outside the grant set is unauthorized.
+fn standing_check(grants: List[registry_auth.Grant], signer: String, need: registry_auth.Need) ->
+    Result[(), Error] {
+    match registry_auth.standing(grants, signer, need) {
+        Allowed => Ok(()),
+        Outside => Error(Role),
+        Stranger => Error(Unauthorized),
+    }
+}
+
+// Registry §1 fixed-audience tokens: a token digest already in a release-log `auth` for
+// another intent digest is `token-reused`. `seq.folded` is the log at the synced parent.
+fn token_free(seq: Sequencer, auth: pending.AuthFields) -> Result[(), Error] {
+    if let Some(token) = view auth.token_sha256 {
+        if let Some(first) = map.get(seq.folded.tokens, token) {
+            if first != auth.intent_digest {
+                return Error(TokenReused)
+            }
         }
     }
-    false
+    Ok(())
+}
+
+/// The intent digest a token digest first authorized in the synced release log.
+pub fn token_intent(seq: Sequencer, token_sha256: String) -> Option[String] {
+    match map.get(seq.folded.tokens, token_sha256) {
+        Some(first) => Some(string.from(first)),
+        None => None,
+    }
 }
 
 fn map_cp_err(take e: checkpoint.CheckpointError) -> Error {
@@ -581,6 +605,10 @@ pub fn commit_publish_with_hook(mut seq: Sequencer, mut client: std.object.Clien
     if registry_auth.scope_of_identity(req.identity) != Some(string.from(req.scope)) {
         return Error(InvalidInput)
     }
+    let Some(package) = registry_auth.package_of(req.identity) else {
+        return Error(InvalidInput)
+    }
+    let need: registry_auth.Need = PublishIn(take package)
     let mut has_head = false
     for f in req.frames {
         has_head = has_head || f.root == req.root
@@ -612,9 +640,7 @@ pub fn commit_publish_with_hook(mut seq: Sequencer, mut client: std.object.Clien
         if scope_rec.generation != req.generation {
             return Error(StaleGeneration)
         }
-        if !has_subject(scope_rec.subjects, req.signer) {
-            return Error(Unauthorized)
-        }
+        standing_check(scope_rec.grants, req.signer, need)?
     } else {
         if req.generation != 0 {
             return Error(StaleGeneration)
@@ -622,21 +648,22 @@ pub fn commit_publish_with_hook(mut seq: Sequencer, mut client: std.object.Clien
         let Some(sb) = view req.scope_bind_entry else {
             return Error(EnrollmentConflict)
         }
-        let Ok(ScopeBind(sb_scope, _, sb_subjects, _, _, _)) = pending.decode_release_entry(
-            sb) else {
+        let Ok(ScopeBind(sb_scope, _, sb_grants, _, _, _)) = pending.decode_release_entry(sb) else {
             return Error(InvalidInput)
         }
-        if sb_scope != req.scope || !has_subject(sb_subjects, req.signer) {
+        if sb_scope != req.scope {
             return Error(Unauthorized)
         }
+        standing_check(sb_grants, req.signer, need)?
     }
+    token_free(seq, rel_fields.auth)?
     on_step(AfterAdmit)?
     let mut saved_scope_bind: Option[Bytes] = None
     if req.generation == 0 {
         let Some(sb_bytes) = view req.scope_bind_entry else {
             return Error(EnrollmentConflict)
         }
-        let Ok(ScopeBind(_, req_subjects_json, _, _, _, _)) = pending.decode_release_entry(
+        let Ok(ScopeBind(_, req_grants_json, _, _, _, _)) = pending.decode_release_entry(
             sb_bytes) else {
             return Error(InvalidInput)
         }
@@ -649,16 +676,14 @@ pub fn commit_publish_with_hook(mut seq: Sequencer, mut client: std.object.Clien
                 saved_scope_bind = Some(clone(sb_bytes))
             },
             Ok(ExistedBytes(existing_sb)) => {
-                let Ok(ScopeBind(ex_scope, ex_subjects_json, ex_subjects, _, _, _)) =
+                let Ok(ScopeBind(ex_scope, ex_grants_json, ex_grants, _, _, _)) =
                     pending.decode_release_entry(existing_sb) else {
                     return Error(IntegrityFailure)
                 }
-                if ex_scope != req.scope || ex_subjects_json != req_subjects_json {
+                if ex_scope != req.scope || ex_grants_json != req_grants_json {
                     return Error(EnrollmentConflict)
                 }
-                if !has_subject(ex_subjects, req.signer) {
-                    return Error(Unauthorized)
-                }
+                standing_check(ex_grants, req.signer, need)?
                 saved_scope_bind = Some(take existing_sb)
             },
             Error(take e) => return Error(map_cp_err(take e)),
@@ -717,6 +742,9 @@ pub fn commit_publish_with_hook(mut seq: Sequencer, mut client: std.object.Clien
             return Ok(take receipt)
         }
         recheck(tlog.note.tree_size(parent.head))?
+        // Step 3: single use is decided against the exact parent this batch extends, so of
+        // two submissions racing with one token at one parent at most one commits.
+        token_free(seq, rel_fields.auth)?
         let mut my_batch: List[Bytes] = list.new()
         {
             if let Some(scope_rec) = map.get(seq.folded.scopes, req.scope) {
@@ -726,9 +754,7 @@ pub fn commit_publish_with_hook(mut seq: Sequencer, mut client: std.object.Clien
                 if scope_rec.generation != req.generation {
                     return Error(StaleGeneration)
                 }
-                if !has_subject(scope_rec.subjects, req.signer) {
-                    return Error(Unauthorized)
-                }
+                standing_check(scope_rec.grants, req.signer, need)?
                 list.push(mut my_batch, clone(req.release_entry))
             } else {
                 if req.generation != 0 {
@@ -771,10 +797,7 @@ fn rebind_authority(seq: Sequencer, req: RebindRequest) -> Result[(), Error] {
     if rec.generation != req.old_generation || rec.generation == 18446744073709551615u64 {
         return Error(StaleGeneration)
     }
-    if !has_subject(rec.subjects, req.signer) {
-        return Error(Unauthorized)
-    }
-    Ok(())
+    standing_check(rec.grants, req.signer, Rebinding)
 }
 
 /// Full commit for a scope-rebind entry on the release log (never mutates s/<scope>).
@@ -859,9 +882,16 @@ fn validate_status_transition(seq: Sequencer, entry: pending.StatusEntry, req: S
             if rec.generation != generation {
                 return Error(StaleGeneration)
             }
-            if !has_subject(rec.subjects, signer) {
-                return Error(Unauthorized)
+            let need: registry_auth.Need = match view entry {
+                Retire(_, _, _, _, _, _) => Retiring,
+                Reinstate(_, _, _, _, _) => Reinstating,
+                Advise(_, _, _, _, _, _) => match registry_auth.package_of(rel.identity) {
+                    Some(name) => AdviseIn(take name),
+                    None => return Error(Unauthorized),
+                },
+                Takedown(_, _, _, _, _, _) => return Error(Unauthorized),
             }
+            standing_check(rec.grants, signer, need)?
         },
     }
     let current_state: pending.LifecycleState = match map.get(seq.folded.statuses, req.root) {

@@ -1,5 +1,19 @@
 // Package registry §1. P is the verified Phase 0 library root supplied by admission.
-pub type Subject: shareable + send = Workload(String, String, String) | SigningKey(Bytes)
+// Registry §1 "Subjects": `Workload` is `["oidc",issuer,repo_id,workflow,environment]`.
+pub type Subject: shareable + send = MlDsaKey(Bytes) | Ed25519Key(Bytes) | SkEd25519Key(Bytes,
+    String) | Workload(String, String, String, Option[String])
+
+// Registry §1 "Grants and roles". A publisher holds its package NAMEs (None: every package of
+// the scope) and whether its actions hold `advise` beside `publish`.
+pub type Grant: shareable + send = Owner(Subject) | Publisher(Subject, Option[List[String]], bool)
+
+// What an intent asks of its signer's grant: a row of the §1 role table.
+pub type Need: shareable + send = PublishIn(String) | AdviseIn(String) | Rebinding | Retiring
+    | Reinstating
+
+// A signer's place in a grant set for one need: not a member, a member whose row does not
+// reach the need, or a member whose row does.
+pub type Standing: key = Stranger | Outside | Allowed
 
 pub type Ceilings = List[(String, List[String])]
 
@@ -10,14 +24,14 @@ pub type Publication: shareable + send {
     min_hirsel: String,
     description: String,
     source_commit: Option[String],
-    enrollment: Option[List[Subject]],
+    enrollment: Option[List[Grant]],
     ceilings: Ceilings
 }
 
 pub type Status: shareable + send = Retire(String, String) | Reinstate(String) | Advise(String,
     String) | Takedown(String, String)
 
-pub type Action: shareable + send = Publish(Publication) | Rebind(List[Subject]) | ChangeStatus(
+pub type Action: shareable + send = Publish(Publication) | Rebind(List[Grant]) | ChangeStatus(
     String, Option[String], Status)
 
 pub type Intent: shareable + send {
@@ -27,8 +41,8 @@ pub type Intent: shareable + send {
     action: Action
 }
 
-pub type Refusal: key = InvalidIntent | InvalidSubjects | Unauthorized | StaleGeneration
-    | EnrollmentRefused | RateLimited | Unavailable
+pub type Refusal: key = InvalidIntent | InvalidGrants | NoOwner | OwnerMustBeKey | Role
+    | TokenReused | Unauthorized | StaleGeneration | EnrollmentRefused | RateLimited | Unavailable
 
 pub fn decimal(n: u64) -> String {
     "\(n)"
@@ -175,34 +189,234 @@ fn pair(a: String, b: String) -> String {
     "[\(a),\(b)]"
 }
 
-fn subject_wire(s: Subject) -> String {
+fn base64_text(raw: Bytes) -> String {
+    let mut text = string.new()
+    std.base64.encode(mut text, raw)
+    take text
+}
+
+pub fn subject_wire(s: Subject) -> String {
     match s {
-        Workload(issuer, id, workflow) =>
-            "[\"oidc\",\(quoted(issuer)),\(quoted(id)),\(quoted(workflow))]",
-        SigningKey(key) => {
-            let mut text = string.new()
-            std.base64.encode(mut text, key)
-            pair("\"ed25519\"", quoted(text))
+        MlDsaKey(key) => pair("\"ml-dsa-65\"", quoted(base64_text(key))),
+        Ed25519Key(key) => pair("\"ed25519\"", quoted(base64_text(key))),
+        SkEd25519Key(key, application) =>
+            "[\"sk-ed25519\",\(quoted(base64_text(key))),\(quoted(application))]",
+        Workload(issuer, repo_id, workflow, environment) =>
+            "[\"oidc\",\(quoted(issuer)),\(quoted(repo_id)),\(quoted(workflow)),\(nullable(environment))]",
+    }
+}
+
+fn grant_subject(g: Grant) -> String {
+    match g {
+        Owner(s) => subject_wire(s),
+        Publisher(s, _, _) => subject_wire(s),
+    }
+}
+
+fn grant_wire(g: Grant) -> Result[String, Refusal] {
+    match g {
+        Owner(s) => {
+            if !valid_subject(s) {
+                return Error(InvalidGrants)
+            }
+            Ok(pair("\"owner\"", subject_wire(s)))
+        },
+        Publisher(s, packages, advise) => {
+            if !valid_subject(s) {
+                return Error(InvalidGrants)
+            }
+            let names = match packages {
+                None => string.from("null"),
+                Some(set) => {
+                    let mut quoted_names: List[String] = list.new()
+                    let mut last = string.new()
+                    for name in set {
+                        if !package_name(name) || last >= name {
+                            return Error(InvalidGrants)
+                        }
+                        last = clone(name)
+                        list.push(mut quoted_names, quoted(name))
+                    }
+                    if list.len(quoted_names) == 0 {
+                        return Error(InvalidGrants)
+                    }
+                    tuple(quoted_names)
+                },
+            }
+            let actions = if advise {
+                "[\"advise\",\"publish\"]"
+            } else {
+                "[\"publish\"]"
+            }
+            Ok("[\"publisher\",\(subject_wire(s)),\(names),\(actions)]")
         },
     }
 }
 
-pub fn subject_set(subjects: List[Subject]) -> Result[String, Refusal] {
-    if list.len(subjects) == 0 {
-        return Error(InvalidSubjects)
+/// Registry §1: the canonical bytes of a grant set. It is nonempty and sorted by each grant's
+/// subject bytes with no subject twice; it holds an owner (`no-owner`), and no `oidc` subject
+/// holds one (`owner-must-be-key`).
+pub fn grant_set(grants: List[Grant]) -> Result[String, Refusal] {
+    if list.len(grants) == 0 {
+        return Error(InvalidGrants)
     }
     let mut parts: List[String] = list.new()
-    for s in subjects {
-        if !valid_subject(s) {
-            return Error(InvalidSubjects)
+    let mut previous = string.new()
+    let mut owners = 0u64
+    let mut workload_owner = false
+    for g in grants {
+        let wire = grant_wire(g)?
+        let subject = grant_subject(g)
+        if list.len(parts) > 0 && previous >= subject {
+            return Error(InvalidGrants)
         }
-        let wire = subject_wire(s)
-        if list.len(parts) > 0 && parts[list.len(parts) - 1] >= wire {
-            return Error(InvalidSubjects)
+        previous = take subject
+        if let Owner(s) = g {
+            owners += 1
+            if let Workload(_, _, _, _) = s {
+                workload_owner = true
+            }
         }
         list.push(mut parts, take wire)
     }
+    if workload_owner {
+        return Error(OwnerMustBeKey)
+    }
+    if owners == 0 {
+        return Error(NoOwner)
+    }
     Ok(tuple(parts))
+}
+
+fn covers(packages: Option[List[String]], name: String) -> bool {
+    match packages {
+        None => true,
+        Some(set) => {
+            for p in set {
+                if p == name {
+                    return true
+                }
+            }
+            false
+        },
+    }
+}
+
+/// Registry §1 role table. Takedown is no row of it: only the legal key takes down.
+pub fn permits(g: Grant, need: Need) -> bool {
+    match g {
+        Owner(_) => true,
+        Publisher(_, packages, advise) => match need {
+            PublishIn(name) => covers(packages, name),
+            AdviseIn(name) => advise && covers(packages, name),
+            Rebinding => false,
+            Retiring => false,
+            Reinstating => false,
+        },
+    }
+}
+
+/// Where the subject with canonical bytes `signer` stands in `grants` for `need`.
+pub fn standing(grants: List[Grant], signer: String, need: Need) -> Standing {
+    for g in grants {
+        if grant_subject(g) == signer {
+            return if permits(g, need) {
+                Allowed
+            } else {
+                Outside
+            }
+        }
+    }
+    Stranger
+}
+
+fn grant_rows(raw: String) -> Result[List[String], Refusal] {
+    match array_items(raw) {
+        Ok(items) => Ok(take items),
+        Error(_) => Error(InvalidGrants),
+    }
+}
+
+fn grant_text(raw: String) -> Result[String, Refusal] {
+    match text_value(raw) {
+        Ok(s) => Ok(take s),
+        Error(_) => Error(InvalidGrants),
+    }
+}
+
+fn key_bytes(raw: String) -> Result[Bytes, Refusal] {
+    let s = grant_text(raw)?
+    let mut out: Bytes = list.new()
+    if !std.base64.decode(mut out, string.as_bytes(s)) {
+        return Error(InvalidGrants)
+    }
+    Ok(take out)
+}
+
+/// Reads one canonical subject wire value; any other spelling is refused.
+pub fn parse_subject(raw: String) -> Result[Subject, Refusal] {
+    let row = grant_rows(raw)?
+    let n = list.len(row)
+    let s: Subject = if n == 2 && row[0u64] == "\"ml-dsa-65\"" {
+        MlDsaKey(key_bytes(row[1u64])?)
+    } else if n == 2 && row[0u64] == "\"ed25519\"" {
+        Ed25519Key(key_bytes(row[1u64])?)
+    } else if n == 3 && row[0u64] == "\"sk-ed25519\"" {
+        SkEd25519Key(key_bytes(row[1u64])?, grant_text(row[2u64])?)
+    } else if n == 5 && row[0u64] == "\"oidc\"" {
+        let environment: Option[String] = if row[4u64] == "null" {
+            None
+        } else {
+            Some(grant_text(row[4u64])?)
+        }
+        Workload(grant_text(row[1u64])?, grant_text(row[2u64])?, grant_text(row[3u64])?,
+            take environment)
+    } else {
+        return Error(InvalidGrants)
+    }
+    if !valid_subject(s) || subject_wire(s) != raw {
+        return Error(InvalidGrants)
+    }
+    Ok(take s)
+}
+
+fn parse_grant(raw: String) -> Result[Grant, Refusal] {
+    let row = grant_rows(raw)?
+    if list.len(row) == 2 && row[0u64] == "\"owner\"" {
+        return Ok(Owner(parse_subject(row[1u64])?))
+    }
+    if list.len(row) != 4 || row[0u64] != "\"publisher\"" {
+        return Error(InvalidGrants)
+    }
+    let packages: Option[List[String]] = if row[2u64] == "null" {
+        None
+    } else {
+        let mut names: List[String] = list.new()
+        for item in grant_rows(row[2u64])? {
+            list.push(mut names, grant_text(item)?)
+        }
+        Some(take names)
+    }
+    let advise = if row[3u64] == "[\"publish\"]" {
+        false
+    } else if row[3u64] == "[\"advise\",\"publish\"]" {
+        true
+    } else {
+        return Error(InvalidGrants)
+    }
+    Ok(Publisher(parse_subject(row[1u64])?, take packages, advise))
+}
+
+/// Reads a grant set from its canonical bytes; `grant_set` of the result is `raw`.
+pub fn parse_grant_set(raw: String) -> Result[List[Grant], Refusal] {
+    let mut set: List[Grant] = list.new()
+    for item in grant_rows(raw)? {
+        list.push(mut set, parse_grant(item)?)
+    }
+    if grant_set(set)? != raw {
+        return Error(InvalidGrants)
+    }
+    Ok(take set)
 }
 
 fn status_tag(s: Status) -> String {
@@ -251,9 +465,13 @@ fn scoped_identity(scope: String, identity: String) -> bool {
     let Some(local) = std.string.strip_prefix(name, "\(scope)/") else {
         return false
     }
+    string.byte_len(name) <= 255 && package_name(local)
+}
+
+// A package NAME (packages §1): 1 to 64 bytes of `[a-z0-9_]` starting with a letter.
+fn package_name(local: String) -> bool {
     let b = string.as_bytes(local)
-    if string.byte_len(name) > 255 || list.len(b) == 0 || list.len(b) > 64 || b[0] < b'a' || b[0] >
-        b'z' {
+    if list.len(b) == 0 || list.len(b) > 64 || b[0] < b'a' || b[0] > b'z' {
         return false
     }
     for c in b {
@@ -262,6 +480,20 @@ fn scoped_identity(scope: String, identity: String) -> bool {
         }
     }
     true
+}
+
+/// The package NAME of a scoped identity `SCOPE/NAME@MAJOR`: the last component of its name.
+pub fn package_of(identity: String) -> Option[String] {
+    let Some(scope) = scope_of_identity(identity) else {
+        return None
+    }
+    let Some((name, _)) = std.string.split_once(identity, "@") else {
+        return None
+    }
+    let Some(local) = std.string.strip_prefix(name, "\(scope)/") else {
+        return None
+    }
+    Some(string.from(local))
 }
 
 pub fn scope_of_identity(identity: String) -> Option[String] {
@@ -372,7 +604,7 @@ fn action_fields(i: Intent) -> Result[(String, Option[String], String), Refusal]
                 }
             }
             let enrollment = match p.enrollment {
-                Some(set) => subject_set(set)?,
+                Some(set) => grant_set(set)?,
                 None => string.from("null"),
             }
             let mut body = string.from("[\"publish-v3\",")
@@ -386,7 +618,7 @@ fn action_fields(i: Intent) -> Result[(String, Option[String], String), Refusal]
             string.push(mut body, "]")
             Ok((string.from("publish"), Some(clone(p.root)), take body))
         },
-        Rebind(next) => Ok((string.from("scope-rebind"), None, subject_set(next)?)),
+        Rebind(next) => Ok((string.from("scope-rebind"), None, grant_set(next)?)),
         ChangeStatus(root, prev, status) => {
             if !lower_hex(root, 64) {
                 return Error(InvalidIntent)

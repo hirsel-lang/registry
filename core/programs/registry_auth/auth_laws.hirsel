@@ -1,32 +1,27 @@
-fn one(take s: Subject) -> List[Subject] {
-    let mut subjects: List[Subject] = list.new()
-    list.push(mut subjects, take s)
-    take subjects
-}
-
 fn ci_subject() -> Subject {
-    Workload(string.from(ISSUER), string.from("owner/42"), string.from(
-        "123/.github/workflows/publish.yml@refs/heads/main"))
+    Workload(string.from(ISSUER), string.from("123"), string.from(".github/workflows/publish.yml"),
+        None)
 }
 
-fn moved_subject() -> Subject {
-    Workload(string.from(FORGE_TWO), string.from("repo/77"), string.from(
-        "77/.github/workflows/publish.yml@refs/heads/main"))
-}
-
-fn fixture_profile(issuer: String, document: String) -> Profile {
-    let f = Forge(issuer: clone(issuer), jwks_url: "\(issuer)/keys", allow: std.jwt.allow(EdDsa),
-        host: "github.com", org_api: "https://api.github.com", org_credential: None)
+fn fixture_profile(kind: ForgeKind, issuer: String, document: String) -> Profile {
+    let f = Forge(kind: kind, issuer: clone(issuer), jwks_url: "\(issuer)/keys",
+        allow: std.jwt.allow(EdDsa), host: "github.com", org_api: "https://api.github.com",
+        org_credential: None, max_token_s: 3600)
     result.unwrap(load_keys(f, document))
 }
 
-fn release(scope: String, generation: u64, root: String, description: String, take set: Option[List[
-    Subject]]) -> Intent {
-    let p = Publication(root: clone(root), identity: "\(scope)/pkg@1", version: "1.0.0",
+fn named(scope: String, name: String, generation: u64, root: String, description: String,
+    take set: Option[List[Grant]]) -> Intent {
+    let p = Publication(root: clone(root), identity: "\(scope)/\(name)@1", version: "1.0.0",
         min_hirsel: "0.4.4", description: clone(description), source_commit: None,
         enrollment: take set, ceilings: list.new())
     Intent(origin: string.from(ORIGIN), scope: clone(scope), generation: generation,
         action: Publish(take p))
+}
+
+fn release(scope: String, generation: u64, root: String, description: String, take set: Option[List[
+    Grant]]) -> Intent {
+    named(scope, "pkg", generation, root, description, take set)
 }
 
 fn denied[T](take value: Result[T, Refusal]) -> bool {
@@ -48,8 +43,20 @@ fn decode_fixture(s: String) -> Bytes {
     raw
 }
 
+fn owner_key() -> Subject {
+    Ed25519Key(decode_fixture(PUBLIC_KEY))
+}
+
+// The org scope's initial grant set: the publisher key owns it and the CI job publishes.
+fn org_grants() -> List[Grant] {
+    let mut set: List[Grant] = list.new()
+    list.push(mut set, Owner(owner_key()))
+    list.push(mut set, Publisher(ci_subject(), None, false))
+    take set
+}
+
 fn bind_org(p: Profile) -> Authority {
-    let first = release(SCOPE, 0, ROOT_A, "fixture", Some(one(ci_subject())))
+    let first = release(SCOPE, 0, ROOT_A, "fixture", Some(org_grants()))
     let v = result.unwrap(verify_workload(first, ci_subject(), FIRST, p, 100))
     require(denied(confirm_document(first, v, "{}")), "a job cannot enroll its organization alone")
     let mut wrong_line = string.new()
@@ -73,15 +80,17 @@ fn bind_org(p: Profile) -> Authority {
     option.unwrap(clone(admit.next_authority))
 }
 
+// Registry §1 "Claim profiles", profile `github` (registry.md:169-191): the subject pins the
+// repository ID, the workflow path and optionally the environment, and never a ref or a login.
 fn oidc_authority() {
-    let p = fixture_profile(ISSUER, JWKS)
+    let p = fixture_profile(Github, ISSUER, JWKS)
     let current = bind_org(p)
     let intent = release(SCOPE, 1, ROOT_A, "fixture", None)
     let v = result.unwrap(verify_workload(intent, ci_subject(), RENAME, p, 100))
     let state = Committed(clone(current))
     let admitted = result.unwrap(authorize(ORIGIN, intent, state, v, None, None, 100))
     require(admitted.intent == result.unwrap(intent_wire(intent)),
-        "renamed org retains its original scope")
+        "a renamed organization's job, run from a tag, still matches its subject")
     let other = release(SCOPE, 1, ROOT_B, "fixture", None)
     require(denied(verify_workload(other, ci_subject(), RENAME, p, 100)),
         "a genuine A token refuses B")
@@ -97,39 +106,74 @@ fn oidc_authority() {
     require(denied(verify_workload(intent, ci_subject(), BAD_ISSUER, p, 100)), "pinned issuer")
     require(denied(verify_workload(intent, ci_subject(), OTHER_REPO, p, 100)),
         "signed repository id binds workflow")
-    require(denied(verify_workload(intent, ci_subject(), OTHER_FLOW, p, 100)), "exact workflow ref")
-    require(denied(verify_workload(intent, ci_subject(), OTHER_OWNER, p, 100)),
-        "a recycled login cannot replace numeric owner")
+    require(denied(verify_workload(intent, ci_subject(), OTHER_FLOW, p, 100)),
+        "exact workflow path")
     require(denied(verify_workload(intent, ci_subject(), EXTRA_AUD, p, 100)),
         "single intent audience")
+    require(denied(verify_workload(intent, ci_subject(), BARE_AUD, p, 100)),
+        "a PerIntent profile never accepts the bare origin as audience")
     require(denied(verify_workload(intent, ci_subject(), RENAME, p, 200)), "expiry boundary")
-    let mut move_intent: Intent = clone(intent)
-    move_intent.action = Rebind(one(moved_subject()))
-    let mover = result.unwrap(verify_workload(move_intent, ci_subject(), MOVE, p, 100))
-    let moved = result.unwrap(authorize(ORIGIN, move_intent, state, mover, None, None, 100))
-    let next: Authority = option.unwrap(clone(moved.next_authority))
-    require(next.scope == SCOPE && next.generation == 2 && list.len(next.subjects) == 1 && member(
-        next.subjects, moved_subject()), "rebind replaces only subjects and increments generation")
-    let new_state = Committed(take next)
-    require(denied(authorize(ORIGIN, move_intent, new_state, mover, None, None, 100)),
-        "replay of previous generation")
-    let after = release(SCOPE, 2, ROOT_A, "fixture", None)
-    let moved_profile = fixture_profile(FORGE_TWO, OTHER_JWKS)
-    let proof = result.unwrap(verify_workload(after, moved_subject(), AFTER_MOVE, moved_profile,
-        100))
-    let _ = result.unwrap(authorize(ORIGIN, after, new_state, proof, None, None, 100))
+    require(denied(verify_workload(intent, ci_subject(), RENAME, p, 89)),
+        "iat no later than admission")
+    let gated = Workload(string.from(ISSUER), string.from("123"), string.from(
+        ".github/workflows/publish.yml"), Some(string.from("release")))
+    let _ = result.unwrap(verify_workload(intent, gated, IN_RELEASE, p, 100))
+    require(denied(verify_workload(intent, gated, IN_STAGING, p, 100)),
+        "an environment subject refuses another environment")
+    require(denied(verify_workload(intent, gated, RENAME, p, 100)),
+        "an environment subject refuses a job outside any environment")
+    let _ = result.unwrap(verify_workload(intent, ci_subject(), IN_RELEASE, p, 100))
+}
+
+// Registry §1 audience mode Fixed and claim profile `gitlab` (registry.md:150-159, 180): the
+// audience is the origin, the lifetime is bounded, and only a release-log action is authorized.
+// That one token commits at most one intent is the registry package's
+// `fixed_audience_token_commits_one_intent`.
+@test
+fn gitlab_fixed_audience() -> Result[(), ()] {
+    let p = fixture_profile(Gitlab, GITLAB, JWKS)
+    let job = Workload(string.from(GITLAB), string.from("77"), string.from(".gitlab-ci.yml"), None)
+    let intent = release(SCOPE, 1, ROOT_A, "fixture", None)
+    let v = result.unwrap(verify_workload(intent, job, GITLAB_JOB, p, 100))
+    require(v.token_sha256 == Some(digest(GITLAB_JOB)),
+        "the auth row names the token, so the release log can refuse its second intent")
+    let retire = Intent(origin: string.from(ORIGIN), scope: string.from(SCOPE), generation: 1,
+        action: ChangeStatus(string.from(ROOT_A), None, Retire(string.from("security"), string.from(
+        "broken"))))
+    require(denied(verify_workload(retire, job, GITLAB_JOB, p, 100)),
+        "a fixed-audience token never authorizes a status action")
+    let mut next: List[Grant] = list.new()
+    list.push(mut next, Owner(owner_key()))
+    let rebind = Intent(origin: string.from(ORIGIN), scope: string.from(SCOPE), generation: 1,
+        action: Rebind(take next))
+    require(denied(verify_workload(rebind, job, GITLAB_JOB, p, 100)),
+        "a fixed-audience token never authorizes a rebind")
+    require(denied(verify_workload(intent, job, GITLAB_MERGE_REQUEST, p, 100)),
+        "a merge request pipeline names the source project")
+    require(denied(verify_workload(intent, job, GITLAB_OTHER_PROJECT, p, 100)),
+        "the pipeline configuration belongs to another project")
+    require(denied(verify_workload(intent, job, GITLAB_LONG, p, 100)),
+        "exp - iat exceeds max_token_s")
+    let elsewhere = Workload(string.from(GITLAB), string.from("78"), string.from(".gitlab-ci.yml"),
+        None)
+    require(denied(verify_workload(intent, elsewhere, GITLAB_JOB, p, 100)), "pinned project id")
+    Ok(())
 }
 
 fn key_authority() {
     let key = decode_fixture(PUBLIC_KEY)
-    let first = release(DOMAIN, 0, ROOT_A, "fixture", Some(one(SigningKey(clone(key)))))
-    let v = result.unwrap(verify_key(first, key, decode_fixture(DOMAIN_SIG)))
+    let mut set: List[Grant] = list.new()
+    list.push(mut set, Owner(owner_key()))
+    let first = release(DOMAIN, 0, ROOT_A, "fixture", Some(take set))
+    let v = result.unwrap(verify_key(first, owner_key(), decode_fixture(DOMAIN_SIG)))
     require(denied(authorize(ORIGIN, first, Unclaimed, v, None, None, 100)),
         "first-use signature still needs domain endorsement")
     require(denied(confirm_document(first, v, "\(DOMAIN_DOCUMENT)\n")),
         "well-known enrollment requires canonical bytes")
     let doc = result.unwrap(confirm_document(first, v, DOMAIN_DOCUMENT))
-    let prior = Authority(scope: string.from(DOMAIN), generation: 0, subjects: one(ci_subject()))
+    let mut reserved: List[Grant] = list.new()
+    list.push(mut reserved, Owner(filled_key(9)))
+    let prior = Authority(scope: string.from(DOMAIN), generation: 0, grants: take reserved)
     require(denied(authorize(ORIGIN, first, Reserved(take prior), v, None, None, 100)),
         "a new well-known key cannot replace a reservation")
     let accepted = result.unwrap(authorize(ORIGIN, first, Unclaimed, v, Some(take doc), None, 100))
@@ -139,9 +183,9 @@ fn key_authority() {
     let status = Intent(origin: string.from(ORIGIN), scope: string.from(DOMAIN), generation: 1,
         action: ChangeStatus(string.from(ROOT_A), None, Retire(string.from("security"), string.from(
         "broken"))))
-    let proof = result.unwrap(verify_key(status, key, decode_fixture(STATUS_SIG)))
-    let mut head = StatusHead(scope: string.from(DOMAIN), root: string.from(ROOT_A),
-        previous_event: None)
+    let proof = result.unwrap(verify_key(status, Ed25519Key(take key), decode_fixture(STATUS_SIG)))
+    let mut head = StatusHead(scope: string.from(DOMAIN), identity: "acme.dev/pkg@1",
+        root: string.from(ROOT_A), previous_event: None)
     let state = Committed(take current)
     let row = result.unwrap(authorize(ORIGIN, status, state, proof, None, Some(clone(head)), 100))
     require(std.string.ends_with(row.auth, ",null,\(quoted(STATUS_SIG))]"),
@@ -158,6 +202,193 @@ fn publisher_authority() -> Result[(), ()] {
     require(denied(intent_wire(empty_id)), "an advisory needs an OSV ID")
     oidc_authority()
     key_authority()
+    Ok(())
+}
+
+// Registry §1 "Subjects" (registry.md:40-56): an SSHSIG proof verifies only under the
+// namespace `hirsel-intent`, for the key the subject names, over the exact intent bytes; an
+// ML-DSA-65 proof is a 3309-byte signature by the subject's 1952-byte key over those bytes.
+// The SSH key is the OpenSSH oracle key of core/std/tests/sshsig.hirsel and the ML-DSA-65 key
+// is ACVP keyGen tgId 2 tcId 26; both signed an intent built by the fixture generator.
+@test
+fn key_proofs_bind_the_intent() -> Result[(), ()] {
+    let intent = release(DOMAIN, 1, ROOT_A, "fixture", None)
+    let tampered = release(DOMAIN, 1, ROOT_B, "fixture", None)
+    let ssh = Ed25519Key(decode_fixture(SSH_KEY))
+    let _ = result.unwrap(verify_key(intent, ssh, decode_fixture(SSH_SIG)))
+    require(denied(verify_key(tampered, ssh, decode_fixture(SSH_SIG))),
+        "an SSHSIG proof binds the intent bytes")
+    require(denied(verify_key(intent, ssh, decode_fixture(SSH_FILE_SIG))),
+        "a signature made under another SSHSIG namespace never verifies")
+    require(denied(verify_key(intent, owner_key(), decode_fixture(SSH_SIG))),
+        "the SSHSIG blob's own key must be the subject's")
+    let pq = MlDsaKey(decode_fixture(MLDSA_KEY))
+    let sig = decode_fixture(MLDSA_SIG)
+    let _ = result.unwrap(verify_key(intent, pq, sig))
+    require(denied(verify_key(tampered, pq, sig)), "an ML-DSA-65 proof binds the intent bytes")
+    let mut flipped: Bytes = clone(sig)
+    flipped[100u64] = flipped[100u64] ^ 1
+    require(denied(verify_key(intent, pq, flipped)), "an altered ML-DSA-65 signature")
+    require(denied(verify_key(intent, pq, list.slice(sig, 0, 3308))),
+        "an ML-DSA-65 signature that is not 3309 bytes")
+    Ok(())
+}
+
+fn filled_key(fill: u8) -> Subject {
+    let mut raw: Bytes = list.with_capacity(32)
+    for _ in 0u64 .. 32 {
+        list.push(mut raw, fill)
+    }
+    Ed25519Key(take raw)
+}
+
+fn only(name: String) -> Option[List[String]] {
+    let mut names: List[String] = list.new()
+    list.push(mut names, clone(name))
+    Some(take names)
+}
+
+// What the registry answers `signer` for `i` once the proof itself is good: a hand-made
+// verification of exactly that intent by that subject.
+fn answer(i: Intent, state: ScopeState, signer: Subject, head: Option[StatusHead]) -> Option[
+    Refusal] {
+    let v = Verified(intent_digest: digest(result.unwrap(intent_wire(i))), subject: clone(signer),
+        expires: None, token_sha256: None, signature: None, organization: None)
+    match authorize(ORIGIN, i, state, v, None, head, 100) {
+        Ok(_) => None,
+        Error(e) => Some(e),
+    }
+}
+
+fn status_of(change: Status) -> Intent {
+    Intent(origin: string.from(ORIGIN), scope: string.from(DOMAIN), generation: 1,
+        action: ChangeStatus(string.from(ROOT_A), None, clone(change)))
+}
+
+fn head_of(name: String) -> Option[StatusHead] {
+    Some(StatusHead(scope: string.from(DOMAIN), identity: "\(DOMAIN)/\(name)@1", root: string.from(
+        ROOT_A), previous_event: None))
+}
+
+// Registry §1 role table and rule 3 (registry.md:90-109): a publisher grant authorizes nothing
+// outside its row. Its signer refuses with `role` for a rebind, retire or reinstate, for a
+// publish outside its packages and for an advise its actions do not name; an owner may do
+// each; a takedown is no scope member's; a subject outside the set is unauthorized. Rule 4
+// (registry.md:110-112): at genesis the release still follows the publish row.
+@test
+fn publisher_grant_stays_in_its_row() -> Result[(), ()] {
+    let owner = filled_key(1)
+    let every = filled_key(2)
+    let base = filled_key(3)
+    let quiet = filled_key(4)
+    let mut grants: List[Grant] = list.new()
+    list.push(mut grants, Owner(clone(owner)))
+    list.push(mut grants, Publisher(clone(every), None, false))
+    list.push(mut grants, Publisher(clone(base), only("base"), true))
+    list.push(mut grants, Publisher(clone(quiet), only("base"), false))
+    let state = Committed(Authority(scope: string.from(DOMAIN), generation: 1, grants: clone(
+        grants)))
+    let mut next: List[Grant] = list.new()
+    list.push(mut next, Owner(clone(owner)))
+    let rebind = Intent(origin: string.from(ORIGIN), scope: string.from(DOMAIN), generation: 1,
+        action: Rebind(take next))
+    let retire = status_of(Retire(string.from("security"), string.from("broken")))
+    let reinstate = status_of(Reinstate(string.from("fixed")))
+    let advise = status_of(Advise(string.from("OSV-1"), string.from(ROOT_B)))
+    let takedown = status_of(Takedown(string.from("legal"), string.from("removed")))
+    let mut publishers: List[Subject] = list.new()
+    list.push(mut publishers, clone(every))
+    list.push(mut publishers, clone(base))
+    list.push(mut publishers, clone(quiet))
+    for p in publishers {
+        require(answer(rebind, state, p, None) == Some(Role), "a publisher never rebinds")
+        require(answer(retire, state, p, head_of("base")) == Some(Role),
+            "a publisher never retires")
+        require(answer(reinstate, state, p, head_of("base")) == Some(Role),
+            "a publisher never reinstates")
+    }
+    require(answer(rebind, state, owner, None) == None && answer(retire, state, owner, head_of(
+        "base")) == None && answer(reinstate, state, owner, head_of("base")) == None,
+        "an owner rebinds, retires and reinstates")
+    let in_base = named(DOMAIN, "base", 1, ROOT_A, "fixture", None)
+    let in_other = named(DOMAIN, "other", 1, ROOT_A, "fixture", None)
+    require(answer(in_other, state, base, None) == Some(Role),
+        "a publish outside the grant's packages")
+    require(answer(in_base, state, base, None) == None && answer(in_other, state, every, None) ==
+        None && answer(in_other, state, owner, None) == None,
+        "a publish inside the grant's packages, by a publisher of every package, and by an owner")
+    require(answer(advise, state, quiet, head_of("base")) == Some(Role) && answer(advise, state,
+        every, head_of("other")) == Some(Role), "an advise without the advise action")
+    require(answer(advise, state, base, head_of("other")) == Some(Role),
+        "an advise on a package outside the grant")
+    require(answer(advise, state, base, head_of("base")) == None && answer(advise, state, owner,
+        head_of("other")) == None, "an advise the grant names, and an owner's")
+    require(answer(takedown, state, owner, head_of("base")) == Some(Unauthorized),
+        "only the registry legal key takes down")
+    require(answer(in_base, state, filled_key(5), None) == Some(Unauthorized),
+        "a subject outside the grant set")
+    let enrolling = named(DOMAIN, "other", 0, ROOT_A, "fixture", Some(clone(grants)))
+    require(answer(enrolling, Unclaimed, base, None) == Some(Role),
+        "a genesis publish still follows the signer's publish row")
+    require(answer(enrolling, Unclaimed, filled_key(5), None) == Some(EnrollmentRefused),
+        "a genesis signer must be a member of the initial set")
+    Ok(())
+}
+
+fn rebind_refusal(take set: List[Grant]) -> Option[Refusal] {
+    let i = Intent(origin: string.from(ORIGIN), scope: string.from(DOMAIN), generation: 1,
+        action: Rebind(take set))
+    match intent_wire(i) {
+        Ok(_) => None,
+        Error(e) => Some(e),
+    }
+}
+
+fn wire_refusal(raw: String) -> Option[Refusal] {
+    match parse_grant_set(raw) {
+        Ok(_) => None,
+        Error(e) => Some(e),
+    }
+}
+
+const KEY_ONE: String = "[\"ed25519\",\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\"]"
+
+const KEY_THREE: String = "[\"ed25519\",\"AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=\"]"
+
+const CI_JOB: String =
+    "[\"oidc\",\"https://token.actions.example\",\"123\",\".github/workflows/publish.yml\",null]"
+
+// Registry §1 rules 1 and 2 (registry.md:99-104): every grant set the registry accepts holds
+// an owner grant and no `oidc` owner, whether it arrives as an intent or as wire bytes.
+@test
+fn grant_sets_keep_a_key_owner() -> Result[(), ()] {
+    let mut publishers: List[Grant] = list.new()
+    list.push(mut publishers, Publisher(filled_key(1), None, true))
+    list.push(mut publishers, Publisher(ci_subject(), None, false))
+    require(rebind_refusal(clone(publishers)) == Some(NoOwner), "a rebind to no owner")
+    let enrolling = named(DOMAIN, "pkg", 0, ROOT_A, "fixture", Some(take publishers))
+    require(intent_wire(enrolling) == Error(NoOwner), "an enrollment with no owner")
+    let mut workload: List[Grant] = list.new()
+    list.push(mut workload, Owner(filled_key(1)))
+    list.push(mut workload, Owner(ci_subject()))
+    require(rebind_refusal(take workload) == Some(OwnerMustBeKey), "a CI workload as owner")
+    require(wire_refusal("[[\"publisher\",\(KEY_ONE),null,[\"advise\",\"publish\"]]]") == Some(
+        NoOwner), "wire grant set with no owner")
+    require(wire_refusal("[[\"owner\",\(KEY_ONE)],[\"owner\",\(CI_JOB)]]") == Some(OwnerMustBeKey),
+        "wire grant set with a CI owner")
+    require(wire_refusal("[[\"owner\",\(KEY_THREE)],[\"owner\",\(KEY_ONE)]]") == Some(
+        InvalidGrants) && wire_refusal(
+        "[[\"owner\",\(KEY_ONE)],[\"publisher\",\(KEY_ONE),null,[\"publish\"]]]") == Some(
+        InvalidGrants) && wire_refusal("[]") == Some(InvalidGrants),
+        "a grant set is nonempty, sorted by subject, and names no subject twice")
+    let set = result.unwrap(parse_grant_set(
+        "[[\"owner\",\(KEY_ONE)],[\"publisher\",\(KEY_THREE),[\"base\"],[\"advise\",\"publish\"]],[\"publisher\",\(CI_JOB),null,[\"publish\"]]]"))
+    let third = subject_wire(filled_key(3))
+    require(third == KEY_THREE && standing(set, third, AdviseIn(string.from("base"))) == Allowed &&
+        standing(set, third, PublishIn(string.from("other"))) == Outside && standing(set, CI_JOB,
+        PublishIn(string.from("other"))) == Allowed && standing(set, CI_JOB, AdviseIn(string.from(
+        "other"))) == Outside && standing(set, KEY_ONE, Rebinding) == Allowed,
+        "a parsed grant carries its subject, packages and actions")
     Ok(())
 }
 

@@ -234,9 +234,9 @@ fn publish_lifecycle(c: Compiler, tasks: Tasks, random: Random) -> Result[(), St
     let (network, link, server) = document_network(tasks, bucket.clock)
     let mut lookup = result.unwrap(registry_auth.lookup(network, bucket.clock, tasks))
     let mut forges: List[registry_auth.Forge] = list.new()
-    list.push(mut forges, registry_auth.Forge(issuer: "https://issuer.example",
+    list.push(mut forges, registry_auth.Forge(kind: Github, issuer: "https://issuer.example",
         jwks_url: "https://issuer.example/jwks", allow: std.jwt.allow(EdDsa), host: "github.com",
-        org_api: "https://api.github.com", org_credential: None))
+        org_api: "https://api.github.com", org_credential: None, max_token_s: 3600))
     let cfg = submit.Config(forges: take forges, namespaces: namespaces())
     let mut seq = service_sequencer()
     let mut client = connect_client(bucket.endpoint, tasks, bucket.clock, 3369)
@@ -545,4 +545,105 @@ fn http_first_key(c: Compiler, tasks: Tasks, random: Random) -> Result[(), Strin
         }
     }
     require(open == 404 && close == 404 && boundaries == 2, "both refusal boundaries observed")
+}
+
+const CI_JOB: String = "[\"oidc\",\"https://gitlab.example\",\"77\",\".gitlab-ci.yml\",null]"
+
+// A release of `acme.dev/<name>@1` whose auth row names a workload token instead of a key
+// signature: `[subject,intent_digest,token_sha256,null]` (registry §3).
+fn token_publish(name: String, token_sha256: String) -> commit.PublishRequest {
+    let mut req = build_publish_req("acme.dev", cat3("acme.dev/", name, "@1"), "1.0.0", name, 1,
+        None, CI_JOB, false)
+    let signed = result.unwrap(string.from_utf8(clone(req.release_entry)))
+    let row = cat3(cat3("[", CI_JOB, ","), pending.quoted(req.intent_digest), cat3(",",
+        pending.quoted(token_sha256), ",null]"))
+    let mut entry = string.new()
+    std.string.push_replaced(mut entry, signed, make_auth_json(CI_JOB, req.intent_digest), row)
+    req.release_entry = string.into_bytes(take entry)
+    take req
+}
+
+// Registry §1 audience mode Fixed (registry.md:150-159): a fixed-audience token authorizes at
+// most one intent digest. The registry checks it at admission and again at step 3 of §4
+// against the exact parent it extends, so of two submissions racing with one token at one
+// parent at most one commits; the same token on the same digest is an authenticated retry.
+@test
+fn fixed_audience_token_commits_one_intent(tasks: Tasks, random: Random) -> Result[(),
+    String] waits {
+    // The racing writer admits its intent while the token is unspent, then its PUT
+    // log/pending/2 is held until the first writer's checkpoint lands on that parent.
+    let mut holds: List[std.sim.s3.Hold] = list.new()
+    list.push(mut holds, std.sim.s3.Hold(method: string.from("PUT"), key: string.from(
+        "log/pending/2"), from: 1, count: 1, until: Applied(string.from("PUT"), string.from(
+        "log/checkpoint"), 3), then: Apply))
+    let bucket = start_bucket(tasks, 3380, take holds)
+    let (w_tx, w_rx): (Sender[WitnessMsg], Receiver[WitnessMsg]) = channel.new(64)
+    let w_task = task.spawn(tasks, bytes 2097152, WitnessServerArg(rx: take w_rx,
+        pair: new_witness_pair(1730002000), random: provide.random(3381)), witness_server)
+    let mut c = connect_client(bucket.endpoint, tasks, bucket.clock, 3382)
+    let mut seq = new_sequencer()
+    do_init_rpc(mut seq, mut c, w_tx, 1730002000, random)
+    let grants = cat3(cat3("[[\"owner\",", SUB_A, "],[\"publisher\","), CI_JOB,
+        ",null,[\"publish\"]]]")
+    let _ = result.unwrap(do_pub_rpc(mut seq, mut c, w_tx, build_publish_req("acme.dev",
+        "acme.dev/init@1", "1.0.0", "init", 0, Some(take grants), SUB_A, false), 1730002000, None,
+        random))
+    let token = pending.sha256_hex(b"one fixed-audience ID token")
+    let first = token_publish("first", token)
+    let second = token_publish("second", token)
+    let racer = task.spawn(tasks, bytes 4194304, PublishTaskArg(endpoint: bucket.endpoint,
+        tasks: tasks, clock: bucket.clock, seed: 3390, req: clone(second), w_tx: channel.sender(
+        w_tx), now_s: 1730002000), run_publish_task)
+    result.unwrap(std.sim.s3.requested(bucket.endpoint, "PUT", "log/pending/2", 1))
+    let won = result.unwrap(do_pub_rpc(mut seq, mut c, w_tx, clone(first), 1730002000, None,
+        random))
+    let raced = result.unwrap(task.join(take racer))
+    let late = do_pub_rpc(mut seq, mut c, w_tx, take second, 1730002000, None, random)
+    let _ = result.unwrap(commit.sync_release(mut seq, mut c, DEADLINE))
+    let spent = commit.token_intent(seq, token)
+    let size = tlog.size(seq.logs.release.log)
+    let retry = do_pub_rpc(mut seq, mut c, w_tx, clone(first), 1730002000, None, random)
+    let _ = channel.send(w_tx, Stop)
+    let _ = result.unwrap(task.join(take w_task))
+    let _ = take c
+    let _ = finish_bucket(take bucket)
+    let Error(TokenReused) = raced else {
+        return Error("a second intent racing at one parent committed under the same token")
+    }
+    let Error(TokenReused) = late else {
+        return Error("a later intent was admitted under a spent token")
+    }
+    require(spent == Some(clone(first.intent_digest)) && size == won.head_size,
+        "the release log holds the token under its one intent")?
+    let Ok(again) = retry else {
+        return Error("the same token on the same intent digest is an authenticated retry")
+    }
+    require(again.leaf_index == won.leaf_index, "a retry answers with the committed release")
+}
+
+// Registry §1 rules 1 and 2 (registry.md:99-104) at the release log: a scope-bind or
+// scope-rebind entry whose grant set has no owner, or an `oidc` owner, is not an entry.
+@test
+fn log_grant_sets_keep_a_key_owner() -> Result[(), String] {
+    let digest = pending.sha256_hex(b"grant set")
+    let no_owner = cat3("[[\"publisher\",", SUB_A, ",null,[\"publish\"]]]")
+    let ci_owner = cat3(cat3("[[\"owner\",", SUB_A, "],[\"owner\","), CI_JOB, "]]")
+    let sets: Inline[String, 2] =[no_owner, ci_owner]
+    for i in 0u64 .. 2 {
+        let bind = make_scope_bind_entry("acme.dev", sets[i], digest, 1730000000, SUB_A, digest)
+        let rebind = make_rebind_entry("acme.dev", 1, sets[i], 1730000000, SUB_A, digest)
+        if let Ok(_) = pending.decode_release_entry(bind) {
+            return Error("a scope-bind without a key owner decoded")
+        }
+        if let Ok(_) = pending.decode_release_entry(rebind) {
+            return Error("a scope-rebind without a key owner decoded")
+        }
+    }
+    let good = make_scope_bind_entry("acme.dev", subjects_one(SUB_A), digest, 1730000000, SUB_A,
+        digest)
+    let Ok(ScopeBind(_, _, grants, _, _, _)) = pending.decode_release_entry(good) else {
+        return Error("an owner's scope-bind did not decode")
+    }
+    require(registry_auth.standing(grants, SUB_A, Rebinding) == Allowed,
+        "the decoded grant set holds its owner")
 }

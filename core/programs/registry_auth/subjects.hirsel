@@ -1,12 +1,18 @@
-// Administrator configuration. This profile uses GitHub Actions claim semantics,
-// including on a configured enterprise forge. No URL comes from a token.
+// Registry §1 "Claim profiles": which signed claims name the repository, workflow and
+// environment, and the audience mode (github: PerIntent, gitlab: Fixed).
+pub type ForgeKind: key + send = Github | Gitlab
+
+// Administrator configuration. `kind` selects the claim profile; `max_token_s` bounds
+// `exp - iat` of a fixed-audience token. No URL comes from a token.
 pub type Forge: send {
+    kind: ForgeKind,
     issuer: String,
     jwks_url: String,
     allow: std.jwt.Allow,
     host: String,
     org_api: String,
-    org_credential: Option[Secret]
+    org_credential: Option[Secret],
+    max_token_s: u64
 }
 
 pub opaque type Profile: send {
@@ -43,28 +49,18 @@ fn positive(s: String) -> bool {
     true
 }
 
-fn valid_selector(s: String) -> bool {
-    let Some((repo_id, selector)) = std.string.split_once(s, "/") else {
-        return false
-    }
-    let Some((path, branch)) = std.string.split_once(selector, "@refs/") else {
-        return false
-    }
-    positive(repo_id) && path != "" && branch != "" && !std.string.starts_with(path, "/")
-}
-
 fn valid_subject(s: Subject) -> bool {
     match s {
-        Workload(issuer, id, workflow) => {
-            let Some((kind, number)) = std.string.split_once(id, "/") else {
-                return false
+        MlDsaKey(key) => list.len(key) == 1952,
+        Ed25519Key(key) => list.len(key) == 32,
+        SkEd25519Key(key, application) => list.len(key) == 32 && application != "",
+        Workload(issuer, repo_id, workflow, environment) => {
+            let placed = match environment {
+                Some(name) => name != "",
+                None => true,
             }
-            https_url(issuer) && (kind == "owner" || kind == "repo") && positive(number) &&
-                valid_selector(workflow)
-        },
-        SigningKey(key) => match std.jwt.ed25519_key(clone(key)) {
-            Ok(_) => true,
-            Error(_) => false,
+            https_url(issuer) && positive(repo_id) && workflow != "" && !std.string.starts_with(
+                workflow, "/") && placed
         },
     }
 }
@@ -109,9 +105,10 @@ fn load_keys(f: Forge, document: String) -> Result[Profile, Refusal] {
     if std.jwt.public_len(keys) == 0 {
         return Error(Unauthorized)
     }
-    Ok(Profile(forge: Forge(issuer: clone(f.issuer), jwks_url: clone(f.jwks_url), allow: clone(
-        f.allow), host: clone(f.host), org_api: clone(f.org_api), org_credential: shared_credential(
-        f.org_credential)), keys: take keys))
+    Ok(Profile(forge: Forge(kind: f.kind, issuer: clone(f.issuer), jwks_url: clone(f.jwks_url),
+        allow: clone(f.allow), host: clone(f.host), org_api: clone(f.org_api),
+        org_credential: shared_credential(f.org_credential), max_token_s: f.max_token_s),
+        keys: take keys))
 }
 
 pub fn fetch_profile(client: Lookup, f: Forge, deadline_ns: u64) -> Result[Profile, Refusal] waits {
@@ -124,12 +121,19 @@ type WorkflowClaims {
     owner_id: String,
     repository: String,
     repo_id: String,
-    workflow: String
+    workflow: String,
+    project_id: String,
+    project_path: String,
+    pipeline_source: String,
+    config_ref: String,
+    environment: Option[String]
 }
 
 fn read_workflow(s: String, mut c: std.json.Cursor) -> Result[WorkflowClaims, std.json.Error] {
     let seed = WorkflowClaims(owner: string.new(), owner_id: string.new(), repository: string.new(),
-        repo_id: string.new(), workflow: string.new())
+        repo_id: string.new(), workflow: string.new(), project_id: string.new(),
+        project_path: string.new(), pipeline_source: string.new(), config_ref: string.new(),
+        environment: None)
     std.json.record_of(s, mut c, take seed, fn(k: String, text: String, mut v: std.json.Cursor,
         mut claims: WorkflowClaims) -> Result[(), std.json.Error] {
         if k == "repository_owner" {
@@ -147,6 +151,22 @@ fn read_workflow(s: String, mut c: std.json.Cursor) -> Result[WorkflowClaims, st
         } else if k == "workflow_ref" {
             claims.workflow = string.new()
             std.json.read_string(mut claims.workflow, text, mut v)?
+        } else if k == "project_id" {
+            claims.project_id = string.new()
+            std.json.read_string(mut claims.project_id, text, mut v)?
+        } else if k == "project_path" {
+            claims.project_path = string.new()
+            std.json.read_string(mut claims.project_path, text, mut v)?
+        } else if k == "pipeline_source" {
+            claims.pipeline_source = string.new()
+            std.json.read_string(mut claims.pipeline_source, text, mut v)?
+        } else if k == "ci_config_ref_uri" {
+            claims.config_ref = string.new()
+            std.json.read_string(mut claims.config_ref, text, mut v)?
+        } else if k == "environment" {
+            let mut name = string.new()
+            std.json.read_string(mut name, text, mut v)?
+            claims.environment = Some(take name)
         } else {
             std.json.skip_value(text, mut v)?
         }
@@ -154,57 +174,180 @@ fn read_workflow(s: String, mut c: std.json.Cursor) -> Result[WorkflowClaims, st
     })
 }
 
+// The repository ID and workflow a token's signed claims name under its profile.
+type Matched {
+    repo_id: String,
+    workflow: String,
+    organization: Option[Organization]
+}
+
+fn before_last(s: String, mark: u8) -> Option[String] {
+    let raw = string.as_bytes(s)
+    let mut cut: Option[u64] = None
+    for i in 0u64 .. list.len(raw) {
+        if raw[i] == mark {
+            cut = Some(i)
+        }
+    }
+    let Some(at) = cut else {
+        return None
+    }
+    Some(string.from(string.slice(s, 0, at)))
+}
+
+// Registry §1 claim profile `github`: `repository_id`, and `workflow_ref` without its
+// `<repository>/` prefix and the suffix from its last `@`.
+fn github_claims(c: WorkflowClaims, f: Forge) -> Result[Matched, Refusal] {
+    let Some((owner, name)) = std.string.split_once(c.repository, "/") else {
+        return Error(Unauthorized)
+    }
+    let Some(rest) = std.string.strip_prefix(c.workflow, "\(c.repository)/") else {
+        return Error(Unauthorized)
+    }
+    let Some(path) = before_last(rest, b'@') else {
+        return Error(Unauthorized)
+    }
+    if c.owner == "" || owner != c.owner || name == "" || std.string.contains(name, "/") ||
+        !positive(c.owner_id) {
+        return Error(Unauthorized)
+    }
+    let org = Organization(login: clone(c.owner), id: clone(c.owner_id), host: clone(f.host),
+        org_api: clone(f.org_api), org_credential: shared_credential(f.org_credential))
+    Ok(Matched(repo_id: clone(c.repo_id), workflow: take path, organization: Some(take org)))
+}
+
+// Registry §1 claim profile `gitlab`: `project_id`, never from a merge request pipeline, and
+// `ci_config_ref_uri` without its `<issuer host>/<project_path>//` prefix and the suffix from
+// its last `@`.
+fn gitlab_claims(c: WorkflowClaims, f: Forge) -> Result[Matched, Refusal] {
+    let Some(site) = std.string.strip_prefix(f.issuer, "https://") else {
+        return Error(Unauthorized)
+    }
+    let host: String = match std.string.split_once(site, "/") {
+        Some((name, _)) => string.from(name),
+        None => string.from(site),
+    }
+    if c.pipeline_source == "merge_request_event" || c.project_path == "" {
+        return Error(Unauthorized)
+    }
+    let Some(rest) = std.string.strip_prefix(c.config_ref, "\(host)/\(c.project_path)//") else {
+        return Error(Unauthorized)
+    }
+    let Some(path) = before_last(rest, b'@') else {
+        return Error(Unauthorized)
+    }
+    Ok(Matched(repo_id: clone(c.project_id), workflow: take path, organization: None))
+}
+
 pub fn verify_workload(i: Intent, requested: Subject, token: String, p: Profile, now: u64) ->
     Result[Verified, Refusal] {
-    let Workload(issuer, id, selector) = view requested else {
+    let Workload(issuer, repo_id, workflow, environment) = view requested else {
         return Error(Unauthorized)
     }
     if issuer != p.forge.issuer || !valid_subject(requested) {
         return Error(Unauthorized)
     }
+    let wire = intent_wire(i)?
+    // Registry §1 audience modes: PerIntent names the intent digest; Fixed is exactly the
+    // origin and authorizes only an action that commits to the release log.
+    let aud: String = match p.forge.kind {
+        Github => audience(i)?,
+        Gitlab => {
+            let Publish(_) = view i.action else {
+                return Error(Unauthorized)
+            }
+            clone(i.origin)
+        },
+    }
     let rules = std.jwt.Rules(allow: clone(p.forge.allow), now_secs: now, leeway_secs: 0, iss: Some(
-        clone(issuer)), aud: Some(audience(i)?), require_exp: true)
+        clone(issuer)), aud: Some(take aud), require_exp: true)
     let Ok(jwt) = std.jwt.verify_jwt_public(token, rules, p.keys) else {
         return Error(Unauthorized)
     }
-    if list.len(jwt.claims.aud) != 1 || jwt.claims.iat == None {
+    let Some(iat) = jwt.claims.iat else {
+        return Error(Unauthorized)
+    }
+    let Some(exp) = jwt.claims.exp else {
+        return Error(Unauthorized)
+    }
+    if list.len(jwt.claims.aud) != 1 || iat > now {
+        return Error(Unauthorized)
+    }
+    if p.forge.kind == Gitlab && (exp < iat || exp - iat > p.forge.max_token_s) {
         return Error(Unauthorized)
     }
     let Ok(c) = std.json.decode(jwt.claims.json, read_workflow) else {
         return Error(Unauthorized)
     }
-    let Some((owner, name)) = std.string.split_once(c.repository, "/") else {
+    let Matched(repo_id: token_repo, workflow: token_flow, organization: take organization) =
+        match p.forge.kind {
+        Github => github_claims(c, p.forge)?,
+        Gitlab => gitlab_claims(c, p.forge)?,
+    }
+    if !positive(token_repo) || token_repo != repo_id || token_flow != workflow {
         return Error(Unauthorized)
     }
-    let Some(path) = std.string.strip_prefix(c.workflow, "\(c.repository)/") else {
-        return Error(Unauthorized)
+    if let Some(name) = environment {
+        if c.environment != Some(clone(name)) {
+            return Error(Unauthorized)
+        }
     }
-    if c.owner == "" || owner != c.owner || name == "" || std.string.contains(name, "/") ||
-        !positive(c.owner_id) || !positive(c.repo_id) {
-        return Error(Unauthorized)
-    }
-    if "\(c.repo_id)/\(path)" != selector || (id != "owner/\(c.owner_id)" && id !=
-        "repo/\(c.repo_id)") {
-        return Error(Unauthorized)
-    }
-    let org = Organization(login: clone(c.owner), id: clone(c.owner_id), host: clone(p.forge.host),
-        org_api: clone(p.forge.org_api), org_credential: shared_credential(p.forge.org_credential))
-    Ok(Verified(intent_digest: digest(intent_wire(i)?), subject: clone(requested),
-        expires: jwt.claims.exp, token_sha256: Some(digest(token)), signature: None,
-        organization: Some(take org)))
+    Ok(Verified(intent_digest: digest(wire), subject: clone(requested), expires: Some(exp),
+        token_sha256: Some(digest(token)), signature: None, organization: take organization))
 }
 
-pub fn verify_key(i: Intent, key: Bytes, signature: Bytes) -> Result[Verified, Refusal] {
+/// The SSHSIG namespace of an intent signature (registry §1): a signature made under any
+/// other namespace never verifies.
+pub const INTENT_NAMESPACE: String = "hirsel-intent"
+
+// An SSHSIG proof: the binary blob, verified over the intent under INTENT_NAMESPACE, whose
+// signed key (and application, for a security key) is the subject's.
+fn sshsig_proves(subject: Subject, msg: Bytes, proof: Bytes) -> bool {
+    if list.len(proof) < 6 || list.slice(proof, 0, 6) != b"SSHSIG" {
+        return false
+    }
+    let Ok(sig) = std.sshsig.parse(proof) else {
+        return false
+    }
+    let Ok(v) = std.sshsig.verify(sig, INTENT_NAMESPACE, msg) else {
+        return false
+    }
+    match view v.key {
+        Ed25519(pk) => match subject {
+            Ed25519Key(key) => pk == key,
+            _ => false,
+        },
+        SkEd25519(key: pk, application: signed_application) => match subject {
+            SkEd25519Key(key, application) => pk == key && signed_application == application,
+            _ => false,
+        },
+        Unsupported(kind: _) => false,
+    }
+}
+
+/// Registry §1 key proofs: a 3309-byte ML-DSA-65 signature; for Ed25519 a raw signature when
+/// the proof is exactly 64 bytes and an SSHSIG blob otherwise; for a FIDO key an SSHSIG blob.
+pub fn verify_key(i: Intent, subject: Subject, proof: Bytes) -> Result[Verified, Refusal] {
     let wire = intent_wire(i)?
-    let subject = SigningKey(clone(key))
-    if !valid_subject(subject) || list.len(signature) != 64 || !ed25519.verify(key, string.as_bytes(
-        wire), signature) {
+    if !valid_subject(subject) {
         return Error(Unauthorized)
     }
-    let mut text = string.new()
-    std.base64.encode(mut text, signature)
-    Ok(Verified(intent_digest: digest(wire), subject: take subject, expires: None,
-        token_sha256: None, signature: Some(take text), organization: None))
+    let msg = string.as_bytes(wire)
+    let good = match subject {
+        MlDsaKey(key) => list.len(proof) == 3309 && mldsa65.verify(key, msg, proof),
+        Ed25519Key(key) => if list.len(proof) == 64 {
+            ed25519.verify(key, msg, proof)
+        } else {
+            sshsig_proves(subject, msg, proof)
+        },
+        SkEd25519Key(_, _) => list.len(proof) != 64 && sshsig_proves(subject, msg, proof),
+        Workload(_, _, _, _) => false,
+    }
+    if !good {
+        return Error(Unauthorized)
+    }
+    Ok(Verified(intent_digest: digest(wire), subject: clone(subject), expires: None,
+        token_sha256: None, signature: Some(base64_text(proof)), organization: None))
 }
 
 fn auth_row(v: Verified) -> String {

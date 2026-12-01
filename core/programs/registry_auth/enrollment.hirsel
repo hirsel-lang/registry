@@ -112,7 +112,7 @@ fn fetch_document(client: Lookup, url: String, credential: Option[Secret], deadl
 pub type Authority: shareable + send {
     scope: String,
     generation: u64,
-    subjects: List[Subject]
+    grants: List[Grant]
 }
 
 pub type ScopeState = Unclaimed | Reserved(Authority) | Committed(Authority)
@@ -150,7 +150,7 @@ pub type Admission {
     next_authority: Option[Authority]
 }
 
-fn initial(i: Intent) -> Result[List[Subject], Refusal] {
+fn initial(i: Intent) -> Result[List[Grant], Refusal] {
     if let Publish(p) = i.action {
         if let Some(set) = p.enrollment {
             if i.generation == 0 {
@@ -165,7 +165,7 @@ fn enrollment_value(i: Intent) -> Result[String, Refusal] {
     let mut out = string.from("[\"hirsel-enroll-v1\"")
     field(mut out, quoted(i.origin))
     field(mut out, quoted(i.scope))
-    field(mut out, subject_set(initial(i)?)?)
+    field(mut out, grant_set(initial(i)?)?)
     string.push(mut out, "]")
     Ok(take out)
 }
@@ -175,7 +175,7 @@ fn source(i: Intent, v: Verified) -> Result[(String, String), Refusal] {
         let Some(org) = view v.organization else {
             return Error(EnrollmentRefused)
         }
-        let Workload(issuer, _, _) = view v.subject else {
+        let Workload(issuer, _, _, _) = view v.subject else {
             return Error(EnrollmentRefused)
         }
         let mut login = string.new()
@@ -229,22 +229,49 @@ fn endorsement(description: String, hash: String) -> bool {
     false
 }
 
-fn member(set: List[Subject], s: Subject) -> bool {
-    let wire = subject_wire(s)
-    for candidate in set {
-        if subject_wire(candidate) == wire {
-            return true
-        }
+// The §1 role-table row an intent needs of its signer. An advise names the package of the
+// release at its status head. Takedown has no row: only the registry legal key takes down.
+fn needed(i: Intent, head: Option[StatusHead]) -> Result[Need, Refusal] {
+    match i.action {
+        Publish(p) => match package_of(p.identity) {
+            Some(name) => Ok(PublishIn(take name)),
+            None => Error(InvalidIntent),
+        },
+        Rebind(_) => Ok(Rebinding),
+        ChangeStatus(_, _, Retire(_, _)) => Ok(Retiring),
+        ChangeStatus(_, _, Reinstate(_)) => Ok(Reinstating),
+        ChangeStatus(_, _, Advise(_, _)) => {
+            let Some(h) = view head else {
+                return Error(Unauthorized)
+            }
+            match package_of(h.identity) {
+                Some(name) => Ok(AdviseIn(take name)),
+                None => Error(Unauthorized),
+            }
+        },
+        ChangeStatus(_, _, Takedown(_, _)) => Error(Unauthorized),
     }
-    false
+}
+
+// Registry §1 rule 4: a genesis signer need only be a member of the initial grant set, and
+// the release its publish carries still follows the `publish` row. This runs before the
+// enrollment channel is read.
+fn genesis(i: Intent, v: Verified) -> Result[List[Grant], Refusal] {
+    let set = initial(i)?
+    match standing(set, subject_wire(v.subject), needed(i, None)?) {
+        Allowed => Ok(take set),
+        Outside => Error(Role),
+        Stranger => Error(EnrollmentRefused),
+    }
 }
 
 fn confirm_document(i: Intent, v: Verified, document: String) -> Result[Enrollment, Refusal] {
     let (profile, url) = source(i, v)?
     let value = enrollment_value(i)?
-    if digest(intent_wire(i)?) != v.intent_digest || !member(initial(i)?, v.subject) {
+    if digest(intent_wire(i)?) != v.intent_digest {
         return Error(EnrollmentRefused)
     }
+    let _ = genesis(i, v)?
     if profile == "domain" {
         // Equality with the encoded, validated proposal checks every field and canonical byte.
         if document != value {
@@ -269,9 +296,10 @@ fn confirm_document(i: Intent, v: Verified, document: String) -> Result[Enrollme
 
 pub fn fetch_enrollment(mut client: Lookup, i: Intent, v: Verified, deadline_ns: u64) -> Result[
     Enrollment, Refusal] waits {
-    if digest(intent_wire(i)?) != v.intent_digest || !member(initial(i)?, v.subject) {
+    if digest(intent_wire(i)?) != v.intent_digest {
         return Error(EnrollmentRefused)
     }
+    let _ = genesis(i, v)?
     let (_, url) = source(i, v)?
     if let Some((_, tenant)) = std.string.split_once(i.scope, "/") {
         let Some(org) = view v.organization else {
@@ -289,19 +317,24 @@ pub fn fetch_enrollment(mut client: Lookup, i: Intent, v: Verified, deadline_ns:
     confirm_document(i, v, document)
 }
 
-fn check_authority(a: Authority, i: Intent, v: Verified) -> Result[(), Refusal] {
+// Registry §1 rule 3: a member whose grant does not reach the intent's row refuses with
+// `role`; a subject outside the grant set is unauthorized.
+fn check_authority(a: Authority, i: Intent, v: Verified, head: Option[StatusHead]) -> Result[(),
+    Refusal] {
     if a.scope != i.scope || a.generation != i.generation {
         return Error(StaleGeneration)
     }
-    if !member(a.subjects, v.subject) {
-        return Error(Unauthorized)
+    match standing(a.grants, subject_wire(v.subject), needed(i, head)?) {
+        Allowed => Ok(()),
+        Outside => Error(Role),
+        Stranger => Error(Unauthorized),
     }
-    Ok(())
 }
 
-// Committed release and latest status predecessor at the captured status parent.
+// Committed release, its identity, and latest status predecessor at the captured status parent.
 pub type StatusHead: shareable + send {
     scope: String,
+    identity: String,
     root: String,
     previous_event: Option[String]
 }
@@ -336,28 +369,26 @@ pub fn authorize(origin: String, i: Intent, state: ScopeState, v: Verified, enro
     let mut next: Option[Authority] = None
     match state {
         Unclaimed => {
-            let set = initial(i)?
+            let set = genesis(i, v)?
             let Some(doc) = view enrollment else {
                 return Error(EnrollmentRefused)
             }
-            if doc.intent_digest != v.intent_digest || doc.signer != subject_wire(v.subject) ||
-                !member(set, v.subject) {
+            if doc.intent_digest != v.intent_digest || doc.signer != subject_wire(v.subject) {
                 return Error(EnrollmentRefused)
             }
             evidence = Some(clone(doc.evidence))
-            next = Some(Authority(scope: clone(i.scope), generation: 1, subjects: take set))
+            next = Some(Authority(scope: clone(i.scope), generation: 1, grants: take set))
         },
         Reserved(a) => {
             let set = initial(i)?
-            check_authority(a, i, v)?
-            if subject_set(set)? != subject_set(a.subjects)? {
+            check_authority(a, i, v, None)?
+            if grant_set(set)? != grant_set(a.grants)? {
                 return Error(EnrollmentRefused)
             }
-            next = Some(Authority(scope: clone(a.scope), generation: 1, subjects: clone(
-                a.subjects)))
+            next = Some(Authority(scope: clone(a.scope), generation: 1, grants: clone(a.grants)))
         },
         Committed(a) => {
-            check_authority(a, i, v)?
+            check_authority(a, i, v, head)?
             if a.generation == 0 {
                 return Error(StaleGeneration)
             }
@@ -367,7 +398,7 @@ pub fn authorize(origin: String, i: Intent, state: ScopeState, v: Verified, enro
                         return Error(StaleGeneration)
                     }
                     next = Some(Authority(scope: clone(a.scope), generation: a.generation + 1,
-                        subjects: clone(set)))
+                        grants: clone(set)))
                 },
                 Publish(p) => {
                     if let Some(_) = p.enrollment {
@@ -390,14 +421,14 @@ pub fn authorize(origin: String, i: Intent, state: ScopeState, v: Verified, enro
 
 pub fn authorize_legal(origin: String, i: Intent, legal_key: Bytes, signature: Bytes,
     head: StatusHead) -> Result[Admission, Refusal] {
-    if i.origin != origin || i.generation != 0 {
+    if i.origin != origin || i.generation != 0 || list.len(signature) != 64 {
         return Error(Unauthorized)
     }
     let ChangeStatus(_, _, Takedown(_, _)) = view i.action else {
         return Error(Unauthorized)
     }
     check_head(i, Some(clone(head)))?
-    let v = verify_key(i, legal_key, signature)?
+    let v = verify_key(i, Ed25519Key(clone(legal_key)), signature)?
     Ok(Admission(status_authority: Some(StatusAuthority(principal: Legal(clone(legal_key)),
         intent_digest: clone(v.intent_digest), auth: auth_row(v))), intent: intent_wire(i)?,
         auth: auth_row(v), enrollment_evidence: None, next_authority: None))

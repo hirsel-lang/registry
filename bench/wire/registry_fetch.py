@@ -402,6 +402,7 @@ def qualify(args, proxy, scratch):
         (app / 'hirsel.hcfg').write_text('''pkg_v1.Package(
     name: "local/app",
     version: "1.0.0",
+    min_hirsel: "0.4.4",
     charge: ChargeV1,
     sources: [("main.hirsel", "main")],
     dependencies: [],

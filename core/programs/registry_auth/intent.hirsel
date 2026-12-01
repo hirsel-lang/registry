@@ -396,11 +396,13 @@ pub fn audience(i: Intent) -> Result[String, Refusal] {
 fn array_items(raw: String) -> Result[List[String], Refusal] {
     let Ok(items) = std.json.decode(raw, fn(s: String, mut c: std.json.Cursor) -> Result[List[
         String], std.json.Error] {
-        std.json.list_of(s, mut c, fn(t: String, mut cursor: std.json.Cursor) -> Result[String,
-            std.json.Error] {
+        let mut items: List[String] = list.new()
+        std.json.list_of(mut items, s, mut c, fn(t: String, mut cursor: std.json.Cursor) -> Result[
+            String, std.json.Error] {
             let element = std.json.read_raw(t, mut cursor)?
             Ok(string.from(element))
-        })
+        })?
+        Ok(take items)
     }) else {
         return Error(InvalidIntent)
     }
@@ -411,7 +413,12 @@ fn array_items(raw: String) -> Result[List[String], Refusal] {
 }
 
 fn text_value(raw: String) -> Result[String, Refusal] {
-    let Ok(s) = std.json.decode(raw, std.json.read_string) else {
+    let Ok(s) = std.json.decode(raw, fn(input: String, mut c: std.json.Cursor) -> Result[String,
+        std.json.Error] {
+        let mut decoded = string.new()
+        std.json.read_string(mut decoded, input, mut c)?
+        Ok(take decoded)
+    }) else {
         return Error(InvalidIntent)
     }
     if quoted(s) != raw {

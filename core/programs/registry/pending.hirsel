@@ -264,6 +264,7 @@ pub fn encode_proposal(origin: String, parent_size: u64, parent_hash: String, en
     }
     let mut out =
         "[\"hirsel-pending-v1\",\(quoted(origin)),\"\(parent_size)\",\(quoted(parent_hash)),["
+    let mut entry = string.new()
     for i in 0u64 .. list.len(entries) {
         if list.len(entries[i]) > MAX_ENTRY_BYTES {
             return Error(EntryTooLong)
@@ -271,7 +272,9 @@ pub fn encode_proposal(origin: String, parent_size: u64, parent_hash: String, en
         if i > 0 {
             string.push(mut out, ",")
         }
-        string.push(mut out, quoted(std.base64.encode_string(entries[i])))
+        string.truncate(mut entry, 0)
+        std.base64.encode(mut entry, entries[i])
+        string.push(mut out, quoted(entry))
     }
     string.push(mut out, "]]")
     Ok(string.into_bytes(take out))
@@ -335,7 +338,8 @@ fn decode_auth(raw: String) -> Result[AuthFields, PendingError] {
             }
         },
         (None, Some(sig)) => {
-            let Some(raw_sig) = std.base64.decode(string.as_bytes(sig)) else {
+            let mut raw_sig: Bytes = list.new()
+            if !std.base64.decode(mut raw_sig, string.as_bytes(sig)) {
                 return Error(InvalidBase64)
             }
             if list.len(raw_sig) != 64 {
@@ -404,7 +408,8 @@ pub fn decode_proposal(raw: Bytes) -> Result[Proposal, PendingError] {
     let mut entries: List[Bytes] = list.with_capacity(list.len(encoded_entries))
     for encoded in encoded_entries {
         let b64 = decode_json_string(encoded)?
-        let Some(entry) = std.base64.decode(string.as_bytes(b64)) else {
+        let mut entry: Bytes = list.new()
+        if !std.base64.decode(mut entry, string.as_bytes(b64)) {
             return Error(InvalidBase64)
         }
         if list.len(entry) > MAX_ENTRY_BYTES {

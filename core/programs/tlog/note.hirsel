@@ -62,7 +62,8 @@ pub fn verifier_key(vkey: String) -> Result[VerifierKey, NoteError] {
     if !valid_name(name) || list.len(string.as_bytes(id)) != 8 {
         return Error(InvalidKey)
     }
-    let Some(raw) = std.base64.decode(string.as_bytes(encoded)) else {
+    let mut raw: Bytes = list.new()
+    if !std.base64.decode(mut raw, string.as_bytes(encoded)) {
         return Error(InvalidKey)
     }
     if list.len(raw) != 33 || (raw[0] != LOG_ED25519 && raw[0] != WITNESS_ED25519) {
@@ -127,7 +128,9 @@ pub fn checkpoint_text(origin: String, size: u64, root: tlog.Hash) -> Result[Str
         return Error(Malformed)
     }
     let mut out = string.from(origin)
-    string.push(mut out, "\n\(size)\n\(std.base64.encode_string(tlog.hash_bytes(root)))\n")
+    string.push(mut out, "\n\(size)\n")
+    std.base64.encode(mut out, tlog.hash_bytes(root))
+    string.push(mut out, "\n")
     Ok(take out)
 }
 
@@ -135,7 +138,7 @@ fn push_signature(mut out: String, signature: Signature) {
     string.push(mut out, "— ")
     string.push(mut out, signature.name)
     string.push(mut out, " ")
-    string.push(mut out, std.base64.encode_string(signature.body))
+    std.base64.encode(mut out, signature.body)
     string.push(mut out, "\n")
 }
 
@@ -205,7 +208,8 @@ fn parse_signatures(wire: String) -> Result[List[Signature], NoteError] {
         let Some((name, encoded)) = std.string.split_once(line, " ") else {
             return Error(Malformed)
         }
-        let Some(body) = std.base64.decode(string.as_bytes(encoded)) else {
+        let mut body: Bytes = list.new()
+        if !std.base64.decode(mut body, string.as_bytes(encoded)) {
             return Error(Malformed)
         }
         if !valid_name(name) || list.len(body) < 4 {
@@ -234,7 +238,8 @@ fn parse_checkpoint(head: String, origin: String) -> Result[(u64, tlog.Hash), No
     let Some(n) = parse_size(size) else {
         return Error(Malformed)
     }
-    let Some(raw) = std.base64.decode(string.as_bytes(encoded)) else {
+    let mut raw: Bytes = list.new()
+    if !std.base64.decode(mut raw, string.as_bytes(encoded)) {
         return Error(Malformed)
     }
     if list.len(raw) != 32 || !valid_name(name) || list.len(string.as_bytes(name)) > 255 {

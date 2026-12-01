@@ -208,7 +208,7 @@ fn applied(take r: Result[commit.Receipt, submit.Error], action: String) -> Resu
         Ok(receipt) => Ok(take receipt),
         Error(e) => Error(cat3(action, " ", match e {
             Invalid => "invalid",
-            Size => "size",
+            TooLarge(_, _) => "size",
             Forbidden => "forbidden",
             Conflict => "conflict",
             _ => "unavailable",
@@ -537,9 +537,9 @@ fn http_first_key(c: Compiler, tasks: Tasks, random: Random) -> Result[(), Strin
         std.http_client.limits(1048576)))
     let client = std.http_client.handle(pool)
     let cases: Inline[(u16, String), 5] =[
-        (413, "[\"limit.cpu\"]"),
-        (413, "[\"limit.memory\"]"),
-        (413, "[\"limit.output\"]"),
+        (413, "[\"too-large\",\"host.registry.check.cpu_seconds\",\"20\"]"),
+        (413, "[\"too-large\",\"host.registry.check.memory_bytes\",\"536870912\"]"),
+        (413, "[\"too-large\",\"host.registry.check.output_bytes\",\"67108864\"]"),
         (503, "[\"unavailable\"]"),
         (500, "[\"internal\"]"),
     ]
@@ -570,8 +570,9 @@ fn http_first_key(c: Compiler, tasks: Tasks, random: Random) -> Result[(), Strin
         "HTTP key enrollment and publish receipt")?
     let (get, data) = exchange(client, "GET", cat3("/c/", FIRST_ROOT, ".zst"), list.new())?
     require(get == 200 && data == frame, "HTTP static package bytes")?
-    let (bad, _) = exchange(client, "POST", "/v1/submit", b"\x00\x10\x00\x01")?
-    require(bad == 413, "oversized metadata length must return 413")?
+    let (bad, refused) = exchange(client, "POST", "/v1/submit", b"\x00\x10\x00\x01")?
+    require(bad == 413 && refused == b"[\"too-large\",\"registry.submit.metadata_bytes\",\"1048576\"]",
+        "oversized metadata length must name its limit")?
     let (invalid, _) = exchange(client, "POST", "/v1/submit", b"\x00\x00\x00\x02[]")?
     require(invalid == 422, "invalid metadata must return 422")?
     let (private_code, _) = exchange(client, "GET", "/log/pending/0", list.new())?

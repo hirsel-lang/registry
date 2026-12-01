@@ -6,19 +6,28 @@ pub type Child: send {
     index: u64
 }
 
-pub type Error = Invalid | TooLarge | NotReady | Worker(compiler.Refusal)
+pub type Error = Invalid | TooLarge(String, u64) | NotReady | Worker(compiler.Refusal)
 
 fn expand(profile: policy.Bound, frame: commit.FrameInput, mut total: u64, mut compressed: u64) ->
     Result[Bytes, Error] {
     if list.len(frame.compressed) > policy.upload_total_bytes(profile) - compressed {
-        return Error(TooLarge)
+        return Error(TooLarge("host.registry.upload.total_bytes", policy.upload_total_bytes(
+            profile)))
+    }
+    if list.len(frame.compressed) > policy.upload_frame_bytes(profile) {
+        return Error(TooLarge("host.registry.upload.frame_bytes", policy.upload_frame_bytes(
+            profile)))
     }
     compressed += list.len(frame.compressed)
+    let room = policy.check_total_bytes(profile) - total
     let content = match pending.verified_content(profile, frame.compressed, frame.root,
-        policy.upload_frame_bytes(profile), order.min(policy.check_raw_bytes(profile),
-        policy.check_total_bytes(profile) - total)) {
+        policy.upload_frame_bytes(profile), order.min(policy.check_raw_bytes(profile), room)) {
         Ok(take data) => take data,
-        Error(FrameTooLarge) => return Error(TooLarge),
+        Error(FrameTooLarge) => return Error(if policy.check_raw_bytes(profile) <= room {
+            TooLarge("host.registry.check.raw_bytes", policy.check_raw_bytes(profile))
+        } else {
+            TooLarge("host.registry.check.total_bytes", policy.check_total_bytes(profile))
+        }),
         Error(_) => return Error(Invalid),
     }
     total += list.len(content)
@@ -79,7 +88,7 @@ pub fn check(worker: CheckLibrary, mut seq: commit.Sequencer, mut client: std.ob
     }
     if list.len(frames) > policy.check_packages(seq.profile) || list.len(hints) >=
         policy.check_packages(seq.profile) {
-        return Error(TooLarge)
+        return Error(TooLarge("host.registry.check.packages", policy.check_packages(seq.profile)))
     }
     let Ok(Some(current)) = commit.sync_release(mut seq, mut client, deadline) else {
         return Error(NotReady)
@@ -111,7 +120,8 @@ pub fn check(worker: CheckLibrary, mut seq: commit.Sequencer, mut client: std.ob
             hint)?)
         if !map.contains(supplied, hint.root) {
             if list.len(closure) >= policy.check_packages(seq.profile) - 1 {
-                return Error(TooLarge)
+                return Error(TooLarge("host.registry.check.packages", policy.check_packages(
+                    seq.profile)))
             }
             let mut path = string.from("/c/")
             string.push(mut path, hint.root)

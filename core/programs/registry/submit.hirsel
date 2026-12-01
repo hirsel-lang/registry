@@ -1,7 +1,7 @@
 // The live proof is held only by the decoded submission. All durable rows are
 // assembled from the public evidence returned by registry_auth.authorize.
-pub type Error = Invalid | Size | ByteLimit(String, u64) | CpuLimit | MemoryLimit | OutputLimit
-    | Forbidden | Conflict | Unavailable | Internal | Readmit
+// TooLarge names the setting or protocol limit a submission exceeded and its value.
+pub type Error = Invalid | TooLarge(String, u64) | Forbidden | Conflict | Unavailable | Internal | Readmit
 
 pub type Submission: send {
     intent: registry_auth.Intent,
@@ -160,7 +160,7 @@ pub fn parse_intent(raw: String) -> Result[registry_auth.Intent, Error] {
     Ok(take i)
 }
 
-fn chunk(body: Bytes, mut at: u64, limit: u64) -> Result[Bytes, Error] {
+fn chunk(body: Bytes, mut at: u64, cap: Cap) -> Result[Bytes, Error] {
     if list.len(body) - at < 4 {
         return Error(Invalid)
     }
@@ -169,8 +169,8 @@ fn chunk(body: Bytes, mut at: u64, limit: u64) -> Result[Bytes, Error] {
         n = n * 256 + int.widen(body[i])
     }
     at += 4
-    if n > limit {
-        return Error(Size)
+    if n > cap.max {
+        return Error(TooLarge(clone(cap.key), cap.limit))
     }
     if n > list.len(body) - at {
         return Error(Invalid)
@@ -195,7 +195,7 @@ pub fn metadata(profile: policy.Bound, take data: Bytes) -> Result[(Submission, 
     let locators = parts(row[4u64])?
     if list.len(roots) > policy.check_packages(profile) || list.len(locators) >=
         policy.check_packages(profile) {
-        return Error(Size)
+        return Error(TooLarge("host.registry.check.packages", policy.check_packages(profile)))
     }
     if let Publish(p) = view i.action {
         if list.len(roots) == 0 || text(roots[0u64])? != p.root {
@@ -228,35 +228,50 @@ pub fn metadata(profile: policy.Bound, take data: Bytes) -> Result[(Submission, 
         frames: list.new(), children: take children, osv: None), take names))
 }
 
-pub fn read_submission(profile: policy.Bound, read_chunk: scoped fn(u64) -> Result[Bytes,
+/// One length-prefixed read: `max` bytes are admitted, and a longer chunk is refused as `key`
+/// at `limit`. A frame's `max` is the smaller of its own cap and the remaining total.
+pub type Cap {
+    key: String,
+    limit: u64,
+    max: u64
+}
+
+pub const METADATA_BYTES: u64 = 1048576
+
+pub const OSV_BYTES: u64 = 1048576
+
+pub fn read_submission(profile: policy.Bound, read_chunk: scoped fn(Cap) -> Result[Bytes,
     Error] waits) -> Result[Submission, Error] waits {
-    let (base, roots) = metadata(profile, read_chunk(1048576)?)?
+    let (base, roots) = metadata(profile, read_chunk(Cap(key: string.from(
+        "registry.submit.metadata_bytes"), limit: METADATA_BYTES, max: METADATA_BYTES))?)?
     let mut s = take base
     let mut total = 0u64
     for root in roots {
         let frame_max = policy.upload_frame_bytes(profile)
         let total_max = policy.upload_total_bytes(profile)
         let remaining = total_max - total
-        let frame = match read_chunk(order.min(frame_max, remaining)) {
-            Ok(take data) => take data,
-            Error(Size) if remaining < frame_max => return Error(ByteLimit(
-                "host.registry.upload.total_bytes", total_max)),
-            Error(Size) => return Error(ByteLimit("host.registry.upload.frame_bytes", frame_max)),
-            Error(e) => return Error(e),
+        let cap = if remaining < frame_max {
+            Cap(key: string.from("host.registry.upload.total_bytes"), limit: total_max,
+                max: remaining)
+        } else {
+            Cap(key: string.from("host.registry.upload.frame_bytes"), limit: frame_max,
+                max: frame_max)
         }
+        let frame = read_chunk(take cap)?
         total += list.len(frame)
         list.push(mut s.frames, commit.FrameInput(root: clone(root), compressed: take frame))
     }
     if let ChangeStatus(_, _, Advise(_, _)) = s.intent.action {
-        s.osv = Some(read_chunk(1048576)?)
+        s.osv = Some(read_chunk(Cap(key: string.from("registry.submit.osv_bytes"), limit: OSV_BYTES,
+            max: OSV_BYTES))?)
     }
     Ok(take s)
 }
 
 pub fn decode(profile: policy.Bound, body: Bytes) -> Result[Submission, Error] waits {
     let mut at = 0u64
-    let s = read_submission(profile, scoped fn(max: u64) -> Result[Bytes, Error] {
-        chunk(body, mut at, max)
+    let s = read_submission(profile, scoped fn(cap: Cap) -> Result[Bytes, Error] {
+        chunk(body, mut at, cap)
     })?
     if at != list.len(body) {
         return Error(Invalid)
@@ -346,7 +361,7 @@ fn encode_row(fields: List[String]) -> Bytes {
 fn log_entry(fields: List[String]) -> Result[Bytes, Error] {
     let data = encode_row(fields)
     if list.len(data) > pending.MAX_ENTRY_BYTES {
-        return Error(Size)
+        return Error(TooLarge("registry.log.entry_bytes", pending.MAX_ENTRY_BYTES))
     }
     Ok(take data)
 }
@@ -391,11 +406,17 @@ fn publish(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: st
     let checked = match admit.check(worker, mut seq, mut client, p, s.frames, s.children,
         cfg.namespaces, now_seconds(), deadline) {
         Ok(value) => take value,
-        Error(TooLarge) => return Error(Size),
-        Error(Worker(Limit(Input))) => return Error(Size),
-        Error(Worker(Limit(Cpu))) => return Error(CpuLimit),
-        Error(Worker(Limit(Memory))) => return Error(MemoryLimit),
-        Error(Worker(Limit(Output))) => return Error(OutputLimit),
+        Error(TooLarge(key, limit)) => return Error(TooLarge(key, limit)),
+        // The writer admits raw, total and package counts before the worker; its remaining
+        // input cap is the verified history.
+        Error(Worker(Limit(Input))) => return Error(TooLarge("host.registry.check.history_bytes",
+            policy.check_history_bytes(seq.profile))),
+        Error(Worker(Limit(Cpu))) => return Error(TooLarge("host.registry.check.cpu_seconds",
+            policy.check_cpu_seconds(seq.profile))),
+        Error(Worker(Limit(Memory))) => return Error(TooLarge("host.registry.check.memory_bytes",
+            policy.check_memory_bytes(seq.profile))),
+        Error(Worker(Limit(Output))) => return Error(TooLarge("host.registry.check.output_bytes",
+            policy.check_output_bytes(seq.profile))),
         Error(Worker(Rejected(_))) => return Error(Invalid),
         Error(Worker(Unsupported(_))) => return Error(Invalid),
         Error(Invalid) => return Error(Invalid),

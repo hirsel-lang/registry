@@ -31,7 +31,7 @@ fn refusal(e: submit.Error) -> static.StaticResponse {
     match e {
         Invalid => json(422, b"[\"invalid-input\"]"),
         Forbidden => json(403, b"[\"unauthorized\"]"),
-        ByteLimit(key, limit) => {
+        TooLarge(key, limit) => {
             let mut detail = string.from("[\"too-large\",")
             string.push(mut detail, pending.quoted(key))
             string.push(mut detail, ",")
@@ -39,10 +39,6 @@ fn refusal(e: submit.Error) -> static.StaticResponse {
             string.push(mut detail, "]")
             json(413, string.into_bytes(take detail))
         },
-        Size => json(413, b"[\"too-large\"]"),
-        CpuLimit => json(413, b"[\"limit.cpu\"]"),
-        MemoryLimit => json(413, b"[\"limit.memory\"]"),
-        OutputLimit => json(413, b"[\"limit.output\"]"),
         Conflict => json(409, b"[\"conflict\"]"),
         Internal => json(500, b"[\"internal\"]"),
         _ => json(503, b"[\"unavailable\"]"),
@@ -110,20 +106,20 @@ fn streamed(profile: policy.Bound, take rx: Receiver[Bytes]) -> Result[submit.Su
     submit.Error] waits {
     let mut buf = Buffer(data: list.new(), at: 0)
     let mut remaining = policy.max_body(profile)
-    let s = submit.read_submission(profile, scoped fn(max: u64) -> Result[Bytes,
+    let s = submit.read_submission(profile, scoped fn(cap: submit.Cap) -> Result[Bytes,
         submit.Error] waits {
         if remaining < 4 {
-            return Error(ByteLimit("host.registry.max_body", policy.max_body(profile)))
+            return Error(TooLarge("host.registry.max_body", policy.max_body(profile)))
         }
         remaining -= 4
         let prefix = exact(rx, mut buf, 4)?
         let count: u32 = list.word_be(prefix, 0)
         let n: u64 = int.widen(count)
         if n > remaining {
-            return Error(ByteLimit("host.registry.max_body", policy.max_body(profile)))
+            return Error(TooLarge("host.registry.max_body", policy.max_body(profile)))
         }
-        if n > max {
-            return Error(Size)
+        if n > cap.max {
+            return Error(TooLarge(clone(cap.key), cap.limit))
         }
         remaining -= n
         exact(rx, mut buf, n)

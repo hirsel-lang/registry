@@ -80,12 +80,13 @@ def prepare(args):
         k = Ed25519PrivateKey.generate()
         (w / (name + '.der')).write_bytes(k.private_bytes(
             ser.Encoding.DER, ser.PrivateFormat.PKCS8, ser.NoEncryption()))
+    (w / 'publisher.pem').write_bytes(key(w, 'publisher').private_bytes(
+        ser.Encoding.PEM, ser.PrivateFormat.PKCS8, ser.NoEncryption()))
     release, status = [verifier(f'registry.test:4443/{log}', key(w, name))
                        for log, name in [('log', 'release'), ('status', 'status')]]
     legal = b64(public(key(w, 'legal')))
-    subjects = [['ed25519', b64(public(key(w, 'publisher')))]]
-    (w / 'enroll').write_bytes(compact(subjects))
-    (w / 'document').write_bytes(compact(['hirsel-enroll-v1', ORIGIN, PUBLISHER, subjects]))
+    grants = [['owner', ['ed25519', b64(public(key(w, 'publisher')))]]]
+    (w / 'document').write_bytes(compact(['hirsel-enroll-v1', ORIGIN, PUBLISHER, grants]))
     (w / 'registry.json').write_bytes(compact([ORIGIN, legal, release, status, 'preview', [],
         ['https://s3.test:8112', 'us-east-1', 'bucket', ''], [], '8111', [PUBLISHER + '/*']]))
     (w / 'config/hirsel').mkdir(parents=True)
@@ -389,8 +390,8 @@ def qualify(args, proxy, scratch):
     w = args.work
     producer, store = scratch / 'producer', scratch / 'publish-store'
     shutil.copytree(w / 'producer', producer, ignore=shutil.ignore_patterns('.hirsel-core', 'hirsel.lock'))
-    publish = ['registry', 'publish', '--signing-key', w / 'publisher.der']
-    output = cli(args, producer, store, *publish, '--workspace', '--enroll', w / 'enroll')
+    # The scope enrolls in the publish batch once `hirsel publish` (C2) carries enrollment.
+    output = cli(args, producer, store, 'registry', 'publish', '--key', w / 'publisher.pem', '--workspace')
     receipts = dict(re.findall(r'^fixture\.test/(\w+)@1 1\.0\.0 sha256:([0-9a-f]{64}) ', output, re.M))
     check(len(receipts) == 30, output)
     print('30 verified workspace receipts', flush=True)

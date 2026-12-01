@@ -691,6 +691,8 @@ pub type Fold: send {
     labels: Map[String, ReleaseRecord],
     roots: Map[String, ReleaseRecord],
     release_intents: Map[String, (u64, u64, Option[String])],
+    // Each bound scope's scope-bind leaf and the size of the first head that holds it.
+    binds: Map[String, (u64, u64)],
     statuses: Map[String, RootStatus],
     status_intents: Map[String, (u64, u64, String)],
     // Registry §1 fixed-audience tokens: each token digest in a release-log `auth`, and the
@@ -700,7 +702,7 @@ pub type Fold: send {
 
 pub fn empty_fold() -> Fold {
     Fold(scopes: map.new(), labels: map.new(), roots: map.new(), release_intents: map.new(),
-        statuses: map.new(), status_intents: map.new(), tokens: map.new())
+        binds: map.new(), statuses: map.new(), status_intents: map.new(), tokens: map.new())
 }
 
 fn note_token(mut delta: Fold, auth: AuthFields) {
@@ -729,6 +731,7 @@ pub fn fold_release(mut delta: Fold, scopes: Map[String, ScopeRecord], labels: M
             if scope_generation(delta, scopes, scope) != 0 {
                 return Error(Malformed)
             }
+            map.insert(mut delta.binds, string.from(scope), (index, head_size))
             map.insert(mut delta.scopes, string.from(scope), ScopeRecord(generation: 1,
                 grants_json: take grants_json, grants: take grants))
             note_token(mut delta, auth)
@@ -833,8 +836,11 @@ pub fn fold_status(mut delta: Fold, statuses: Map[String, RootStatus], index: u6
 
 pub fn apply_fold(mut folded: Fold, take delta: Fold) {
     let Fold(scopes: take scopes, labels: take labels, roots: take roots,
-        release_intents: take releases, statuses: take statuses, status_intents: take events,
-        tokens: take tokens) = take delta
+        release_intents: take releases, binds: take binds, statuses: take statuses,
+        status_intents: take events, tokens: take tokens) = take delta
+    for take (k, v) in take binds {
+        map.insert(mut folded.binds, take k, take v)
+    }
     for take (k, v) in take scopes {
         map.insert(mut folded.scopes, take k, take v)
     }

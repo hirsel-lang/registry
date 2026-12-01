@@ -153,6 +153,8 @@ pub fn parse_intent(raw: String) -> Result[registry_auth.Intent, Error] {
             version: text(body[2])?, min_hirsel: text(body[3])?, description: text(body[4])?,
             source_commit: optional(body[5])?, enrollment: take enrollment,
             ceilings: take ceilings))
+    } else if tag == "enroll" {
+        Enroll(grants(row[6u64])?)
     } else if tag == "scope-rebind" {
         Rebind(grants(row[6u64])?)
     } else {
@@ -411,13 +413,17 @@ fn auth_subject(a: registry_auth.Admission) -> Result[String, Error] {
     Ok(clone(cols[0u64]))
 }
 
-fn token_unspent(seq: commit.Sequencer, a: registry_auth.Admission, digest: String) -> Result[(),
-    Error] {
+fn auth_token(a: registry_auth.Admission) -> Result[Option[String], Error] {
     let cols = parts(a.auth)?
     if list.len(cols) != 4 {
         return Error(Unavailable)
     }
-    if let Some(token) = optional(cols[2u64])? {
+    optional(cols[2u64])
+}
+
+fn token_unspent(seq: commit.Sequencer, a: registry_auth.Admission, digest: String) -> Result[(),
+    Error] {
+    if let Some(token) = auth_token(a)? {
         if let Some(first) = commit.token_intent(seq, token) {
             if first != digest {
                 return Error(TokenReused)
@@ -425,6 +431,54 @@ fn token_unspent(seq: commit.Sequencer, a: registry_auth.Admission, digest: Stri
         }
     }
     Ok(())
+}
+
+// The scope-bind a genesis intent commits (registry.md:134): the one it proposes, with its
+// evidence pushed to `evidence`, when it found the scope unclaimed, else the reservation it
+// read. An `enroll` and a `publish` carrying enrollment build the same entry here.
+fn scope_bind(mut evidence: List[commit.EvidenceInput], scope: String, a: registry_auth.Admission,
+    saved: Option[Bytes], when: String) -> Result[Option[Bytes], Error] {
+    let Some(doc) = view a.enrollment_evidence else {
+        return Ok(clone(saved))
+    }
+    let Some(next) = view a.next_authority else {
+        return Error(Unavailable)
+    }
+    let _ = public_sidecar(mut evidence, string.into_bytes(clone(a.intent)))
+    let enrol = public_sidecar(mut evidence, string.into_bytes(clone(doc)))
+    let Ok(set) = registry_auth.grant_set(next.grants) else {
+        return Error(Invalid)
+    }
+    let mut b: List[String] = list.new()
+    list.push(mut b, pending.quoted("scope-bind"))
+    list.push(mut b, pending.quoted(scope))
+    list.push(mut b, take set)
+    list.push(mut b, pending.quoted(enrol))
+    list.push(mut b, clone(when))
+    list.push(mut b, clone(a.auth))
+    Ok(Some(log_entry(b)?))
+}
+
+fn enroll(mut seq: commit.Sequencer, mut client: std.object.Client, i: registry_auth.Intent,
+    a: registry_auth.Admission, saved: Option[Bytes], captured: u64, random: Random, deadline: u64,
+    now_seconds: scoped fn() -> u64, post: scoped fn(checkpoint.LogKind, u64, String, String) ->
+    Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[commit.Receipt,
+    Error] waits {
+    let mut evidence: List[commit.EvidenceInput] = list.new()
+    let Some(bind) = scope_bind(mut evidence, i.scope, a, saved, pending.quoted(pending.decimal(
+        now_seconds())))? else {
+        return Error(EnrollmentRefused)
+    }
+    let req = commit.EnrollRequest(scope: clone(i.scope), signer: auth_subject(a)?,
+        intent_digest: registry_auth.digest(a.intent), token_sha256: auth_token(a)?,
+        scope_bind_entry: take bind, scope_bind_evidence: take evidence)
+    outcome(commit.commit_enroll_with_hook(mut seq, mut client, req, random, deadline, now_seconds,
+        scoped fn(index: u64, path: String, body: String) -> Result[tlog.witness.HttpResponse,
+        tlog.witness.Error] waits {
+        post(Release, index, path, body)
+    }, scoped fn(n: u64) -> Result[(), commit.Error] {
+        parent_check(n, captured)
+    }, no_hook))
 }
 
 fn parent_check(parent: u64, captured: u64) -> Result[(), commit.Error] {
@@ -484,26 +538,7 @@ fn publish(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: st
         checked.facts_bytes)))
     let when = pending.quoted(pending.decimal(now_seconds()))
     let mut scope_evidence: List[commit.EvidenceInput] = list.new()
-    let bind: Option[Bytes] = if let Some(doc) = view a.enrollment_evidence {
-        let Some(next) = view a.next_authority else {
-            return Error(Unavailable)
-        }
-        let _ = public_sidecar(mut scope_evidence, string.into_bytes(clone(a.intent)))
-        let enrol = public_sidecar(mut scope_evidence, string.into_bytes(clone(doc)))
-        let Ok(set) = registry_auth.grant_set(next.grants) else {
-            return Error(Invalid)
-        }
-        let mut b: List[String] = list.new()
-        list.push(mut b, pending.quoted("scope-bind"))
-        list.push(mut b, pending.quoted(s.intent.scope))
-        list.push(mut b, take set)
-        list.push(mut b, pending.quoted(enrol))
-        list.push(mut b, clone(when))
-        list.push(mut b, clone(a.auth))
-        Some(log_entry(b)?)
-    } else {
-        clone(saved)
-    }
+    let bind = scope_bind(mut scope_evidence, s.intent.scope, a, saved, when)?
     let mut fields: List[String] = list.new()
     list.push(mut fields, pending.quoted("release"))
     list.push(mut fields, pending.quoted(p.identity))
@@ -665,6 +700,13 @@ fn repeat(seq: commit.Sequencer, i: registry_auth.Intent, signer: registry_auth.
             let Some((idx, size, r)) = map.get(seq.folded.release_intents, digest) else {
                 return None
             }
+            // A publish's digest also sits on the scope-bind it proposed. When another writer
+            // committed that bind alone, the release is not in the log and has no receipt.
+            if let Publish(_) = i.action {
+                if r == None {
+                    return None
+                }
+            }
             let Some(entry) = tlog.entry_at(seq.logs.release.log, idx) else {
                 return None
             }
@@ -782,6 +824,8 @@ pub fn apply(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: 
                     Error(_) => Error(Unauthorized),
                 }
             }, captured, random, deadline, now_seconds, post),
+            Enroll(_) => enroll(mut seq, mut client, s.intent, a, saved, captured, random, deadline,
+                now_seconds, post),
             Rebind(_) => rebind(mut seq, mut client, s.intent, a, captured, random, deadline,
                 now_seconds, post),
             ChangeStatus(_, _, _) => change_status(mut seq, mut client, s.intent, s.osv, a, sp,

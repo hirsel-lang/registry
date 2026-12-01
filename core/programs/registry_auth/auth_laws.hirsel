@@ -148,6 +148,10 @@ fn gitlab_fixed_audience() -> Result[(), ()] {
         action: Rebind(take next))
     require(denied(verify_workload(rebind, job, GITLAB_JOB, p, 100)),
         "a fixed-audience token never authorizes a rebind")
+    let enroll = Intent(origin: string.from(ORIGIN), scope: string.from(SCOPE), generation: 0,
+        action: Enroll(org_grants()))
+    require(!denied(verify_workload(enroll, job, GITLAB_JOB, p, 100)),
+        "registry.md:153: a fixed-audience token authorizes an enroll, the other release-log action")
     require(denied(verify_workload(intent, job, GITLAB_MERGE_REQUEST, p, 100)),
         "a merge request pipeline names the source project")
     require(denied(verify_workload(intent, job, GITLAB_OTHER_PROJECT, p, 100)),
@@ -388,6 +392,60 @@ const KEY_THREE: String = "[\"ed25519\",\"AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAw
 const CI_JOB: String =
     "[\"oidc\",\"https://token.actions.example\",\"123\",\".github/workflows/publish.yml\",null]"
 
+fn enroll_of(scope: String, take set: List[Grant]) -> Intent {
+    Intent(origin: string.from(ORIGIN), scope: clone(scope), generation: 0, action: Enroll(
+        take set))
+}
+
+fn proven(i: Intent, signer: Subject) -> Verified {
+    Verified(intent_digest: digest(result.unwrap(intent_wire(i))), subject: clone(signer),
+        expires: None, token_sha256: None, signature: None, organization: None)
+}
+
+// Registry §1 "Intents" (registry.md:125, :134) and the genesis rule (:207): an `enroll` is at
+// generation "0" with a null root and the initial grant set as its body, any member of that
+// set signs it, and it passes the proof check a publish carrying the same enrollment passes.
+@test
+fn enroll_binds_a_scope_alone() -> Result[(), ()] {
+    let p = fixture_profile(Github, ISSUER, JWKS)
+    let enroll = enroll_of(SCOPE, org_grants())
+    require(intent_wire(enroll) == Ok(string.from(ENROLL_INTENT)),
+        "an enroll's wire: generation 0, null root, the grant set as body")
+    let mut late: Intent = clone(enroll)
+    late.generation = 1
+    require(intent_wire(late) == Error(InvalidIntent), "an enroll above generation zero")
+    // The CI publisher of the set enrolls with a PerIntent token naming "-" for the null root.
+    let v = result.unwrap(verify_workload(enroll, ci_subject(), ENROLL_TOKEN, p, 100))
+    require(denied(verify_workload(enroll, ci_subject(), FIRST, p, 100)),
+        "a token for the publish carrying this enrollment does not sign the enroll")
+    require(denied(confirm_document(enroll, v, "{}")), "an enroll without its proof line")
+    let doc = result.unwrap(confirm_document(enroll, v, ORG_DOCUMENT))
+    let admit = result.unwrap(authorize(ORIGIN, enroll, Unclaimed, v, Some(take doc), None, 100))
+    require(admit.enrollment_evidence == Some(string.from(FIRST_EVIDENCE)),
+        "an enroll archives the evidence of a publish carrying the same enrollment")
+    let enrolled: Authority = option.unwrap(clone(admit.next_authority))
+    require(enrolled.generation == 1 && grant_set(enrolled.grants) == grant_set(org_grants()),
+        "the bind commits the enrolled set at generation one")
+    require(denied(genesis(enroll, proven(enroll, filled_key(9)))) && !denied(genesis(enroll,
+        proven(enroll, owner_key()))), "only a member of the initial set signs an enroll")
+    // Registry §1 "Reservation" (registry.md:296-297): a reserved scope takes only its set.
+    let held = Authority(scope: string.from(SCOPE), generation: 0, grants: org_grants())
+    require(answer(enroll, Reserved(clone(held)), owner_key(), None) == None,
+        "a member finishes the reservation of its own set")
+    let mut alone: List[Grant] = list.new()
+    list.push(mut alone, Owner(owner_key()))
+    let narrower = enroll_of(SCOPE, take alone)
+    require(answer(narrower, Reserved(take held), owner_key(), None) != None,
+        "an enroll of another grant set against a reservation")
+    require(answer(enroll, Committed(clone(enrolled)), owner_key(), None) != None,
+        "an enroll of a bound scope")
+    // The publisher grant releases into the bound scope, and never into an unbound one.
+    let next = release(SCOPE, 1, ROOT_A, "fixture", None)
+    require(answer(next, Committed(take enrolled), ci_subject(), None) == None && answer(next,
+        Unclaimed, ci_subject(), None) != None, "a publisher grant needs the bind first")
+    Ok(())
+}
+
 // Registry §1 rules 1 and 2 (registry.md:99-104): every grant set the registry accepts holds
 // an owner grant and no `oidc` owner, whether it arrives as an intent or as wire bytes.
 @test
@@ -401,7 +459,12 @@ fn grant_sets_keep_a_key_owner() -> Result[(), ()] {
     let mut workload: List[Grant] = list.new()
     list.push(mut workload, Owner(filled_key(1)))
     list.push(mut workload, Owner(ci_subject()))
-    require(rebind_refusal(take workload) == Some(OwnerMustBeKey), "a CI workload as owner")
+    require(rebind_refusal(clone(workload)) == Some(OwnerMustBeKey), "a CI workload as owner")
+    let mut publisher: List[Grant] = list.new()
+    list.push(mut publisher, Publisher(filled_key(1), None, true))
+    require(intent_wire(enroll_of(DOMAIN, take publisher)) == Error(NoOwner) && intent_wire(
+        enroll_of(DOMAIN, take workload)) == Error(OwnerMustBeKey),
+        "an enroll keeps the grant rules of a rebind")
     require(wire_refusal("[[\"publisher\",\(KEY_ONE),null,[\"advise\",\"publish\"]]]") == Some(
         NoOwner), "wire grant set with no owner")
     require(wire_refusal("[[\"owner\",\(KEY_ONE)],[\"owner\",\(CI_JOB)]]") == Some(OwnerMustBeKey),

@@ -45,6 +45,17 @@ pub type RebindRequest: send {
     evidence: List[EvidenceInput],
 }
 
+/// A standalone `enroll` (registry.md:125, :134). `scope_bind_entry` is the bind this intent
+/// proposes, or the reservation it read at `s/<scope>`; `token_sha256` is the requester's own.
+pub type EnrollRequest: send {
+    scope: String,
+    signer: String,
+    intent_digest: String,
+    token_sha256: Option[String],
+    scope_bind_entry: Bytes,
+    scope_bind_evidence: List[EvidenceInput],
+}
+
 pub type StatusRequest: send {
     scope: String,
     root: String,
@@ -159,10 +170,11 @@ fn standing_check(grants: List[registry_auth.Grant], signer: String, need: regis
 
 // Registry §1 fixed-audience tokens: a token digest already in a release-log `auth` for
 // another intent digest is `token-reused`. `seq.folded` is the log at the synced parent.
-fn token_free(seq: Sequencer, auth: pending.AuthFields) -> Result[(), Error] {
-    if let Some(token) = view auth.token_sha256 {
+fn token_free(seq: Sequencer, token_sha256: Option[String], intent_digest: String) -> Result[(),
+    Error] {
+    if let Some(token) = view token_sha256 {
         if let Some(first) = map.get(seq.folded.tokens, token) {
-            if first != auth.intent_digest {
+            if first != intent_digest {
                 return Error(TokenReused)
             }
         }
@@ -586,6 +598,106 @@ fn check_status_included(seq: Sequencer, intent_digest: String, prev: Option[Str
     None
 }
 
+// A genesis intent's proposed scope-bind names its scope and seats its signer for `need`.
+fn bind_admits(scope: String, signer: String, need: registry_auth.Need, bind: Bytes) -> Result[(),
+    Error] {
+    let Ok(ScopeBind(sb_scope, _, sb_grants, _, _, _)) = pending.decode_release_entry(bind) else {
+        return Error(InvalidInput)
+    }
+    if sb_scope != scope {
+        return Error(Unauthorized)
+    }
+    standing_check(sb_grants, signer, need)
+}
+
+// Step 2 of a genesis commit (registry.md:686): store the bind's evidence and reserve
+// `s/<scope>`. Returns the bind that reservation fixed, the only one this scope can commit; a
+// reservation holding a different grant set refuses.
+fn reserve_scope(mut client: std.object.Client, scope: String, signer: String,
+    need: registry_auth.Need, bind: Bytes, evidence: List[EvidenceInput], deadline_ns: u64,
+    on_step: scoped fn(StepPoint) -> Result[(), Error]) -> Result[Bytes, Error] waits {
+    let Ok(ScopeBind(_, req_grants_json, _, _, _, _)) = pending.decode_release_entry(bind) else {
+        return Error(InvalidInput)
+    }
+    store_evidence_list(mut client, evidence, deadline_ns)?
+    on_step(AfterScopeEvidence)?
+    let saved = match checkpoint.put_no_clobber_readback(mut client, prefix_key("s/", scope), bind,
+        pending.MAX_ENTRY_BYTES, deadline_ns) {
+        Ok(CreatedNew) => clone(bind),
+        Ok(ExistedBytes(existing_sb)) => {
+            let Ok(ScopeBind(ex_scope, ex_grants_json, ex_grants, _, _, _)) =
+                pending.decode_release_entry(existing_sb) else {
+                return Error(IntegrityFailure)
+            }
+            if ex_scope != scope || ex_grants_json != req_grants_json {
+                return Error(EnrollmentConflict)
+            }
+            standing_check(ex_grants, signer, need)?
+            take existing_sb
+        },
+        Error(take e) => return Error(map_cp_err(take e)),
+    }
+    on_step(AfterScopeReserve)?
+    Ok(take saved)
+}
+
+// The receipt of a scope's committed bind: an `enroll` names no root.
+fn check_bind_included(seq: Sequencer, scope: String, checkpoint_wire: String) -> Option[Receipt] {
+    if let Some((leaf_index, head_size)) = map.get(seq.folded.binds, scope) {
+        return Some(Receipt(origin: string.from(seq.logs.release.cfg.origin),
+            leaf_index: leaf_index, head_size: head_size, root: None, checkpoint_wire: string.from(
+            checkpoint_wire)))
+    }
+    None
+}
+
+/// Commit of a standalone `enroll` (registry.md:134, :703): the saved scope-bind alone, through
+/// the reservation and helped-commit steps a publish carrying enrollment takes. An enroll that
+/// finds the scope reserved for its own grant set commits that reservation.
+pub fn commit_enroll_with_hook(mut seq: Sequencer, mut client: std.object.Client,
+    req: EnrollRequest, random: Random, deadline_ns: u64, now_seconds: scoped fn() -> u64,
+    post_witness: scoped fn(u64, String, String) -> Result[tlog.witness.HttpResponse,
+    tlog.witness.Error] waits, recheck: scoped fn(u64) -> Result[(), Error], on_step: scoped fn(
+    StepPoint) -> Result[(), Error]) -> Result[Receipt, Error] waits {
+    validate_evidence(req.scope_bind_evidence)?
+    let Some(initial_parent) = sync_release(mut seq, mut client, deadline_ns)? else {
+        return Error(IntegrityFailure)
+    }
+    if let Some(take receipt) = check_intent_included(seq, req.intent_digest, initial_parent.wire) {
+        return Ok(take receipt)
+    }
+    if map.contains(seq.folded.scopes, req.scope) {
+        return Error(EnrollmentConflict)
+    }
+    bind_admits(req.scope, req.signer, Enrolling, req.scope_bind_entry)?
+    token_free(seq, req.token_sha256, req.intent_digest)?
+    on_step(AfterAdmit)?
+    let saved = reserve_scope(mut client, req.scope, req.signer, Enrolling, req.scope_bind_entry,
+        req.scope_bind_evidence, deadline_ns, on_step)?
+    let mut rounds: u64 = 0
+    while rounds < 128 {
+        rounds += 1
+        let Some(parent) = sync_release(mut seq, mut client, deadline_ns)? else {
+            return Error(IntegrityFailure)
+        }
+        // The reservation is the only bind this scope commits, whoever finishes it.
+        if let Some(take receipt) = check_bind_included(seq, req.scope, parent.wire) {
+            return Ok(take receipt)
+        }
+        recheck(tlog.note.tree_size(parent.head))?
+        token_free(seq, req.token_sha256, req.intent_digest)?
+        let mut my_batch: List[Bytes] = list.with_capacity(1)
+        list.push(mut my_batch, clone(saved))
+        if let CommittedBatch(cp) = propose_and_finish(mut seq, mut client, Release, take parent,
+            take my_batch, random, deadline_ns, now_seconds, post_witness, on_step)? {
+            if let Some(take receipt) = check_bind_included(seq, req.scope, cp.wire) {
+                return Ok(take receipt)
+            }
+        }
+    }
+    Error(Uncertain)
+}
+
 /// Full 6-step publication commit with optional G14 step interruption hook and parent-advance recheck.
 pub fn commit_publish_with_hook(mut seq: Sequencer, mut client: std.object.Client,
     req: PublishRequest, random: Random, deadline_ns: u64, now_seconds: scoped fn() -> u64,
@@ -648,47 +760,17 @@ pub fn commit_publish_with_hook(mut seq: Sequencer, mut client: std.object.Clien
         let Some(sb) = view req.scope_bind_entry else {
             return Error(EnrollmentConflict)
         }
-        let Ok(ScopeBind(sb_scope, _, sb_grants, _, _, _)) = pending.decode_release_entry(sb) else {
-            return Error(InvalidInput)
-        }
-        if sb_scope != req.scope {
-            return Error(Unauthorized)
-        }
-        standing_check(sb_grants, req.signer, need)?
+        bind_admits(req.scope, req.signer, need, sb)?
     }
-    token_free(seq, rel_fields.auth)?
+    token_free(seq, rel_fields.auth.token_sha256, rel_fields.auth.intent_digest)?
     on_step(AfterAdmit)?
     let mut saved_scope_bind: Option[Bytes] = None
     if req.generation == 0 {
         let Some(sb_bytes) = view req.scope_bind_entry else {
             return Error(EnrollmentConflict)
         }
-        let Ok(ScopeBind(_, req_grants_json, _, _, _, _)) = pending.decode_release_entry(
-            sb_bytes) else {
-            return Error(InvalidInput)
-        }
-        store_evidence_list(mut client, req.scope_bind_evidence, deadline_ns)?
-        on_step(AfterScopeEvidence)?
-        let skey = prefix_key("s/", req.scope)
-        match checkpoint.put_no_clobber_readback(mut client, skey, sb_bytes,
-            pending.MAX_ENTRY_BYTES, deadline_ns) {
-            Ok(CreatedNew) => {
-                saved_scope_bind = Some(clone(sb_bytes))
-            },
-            Ok(ExistedBytes(existing_sb)) => {
-                let Ok(ScopeBind(ex_scope, ex_grants_json, ex_grants, _, _, _)) =
-                    pending.decode_release_entry(existing_sb) else {
-                    return Error(IntegrityFailure)
-                }
-                if ex_scope != req.scope || ex_grants_json != req_grants_json {
-                    return Error(EnrollmentConflict)
-                }
-                standing_check(ex_grants, req.signer, need)?
-                saved_scope_bind = Some(take existing_sb)
-            },
-            Error(take e) => return Error(map_cp_err(take e)),
-        }
-        on_step(AfterScopeReserve)?
+        saved_scope_bind = Some(reserve_scope(mut client, req.scope, req.signer, need, sb_bytes,
+            req.scope_bind_evidence, deadline_ns, on_step)?)
     }
     let lkey = prefix_key("l/", pending.label_key_str(req.identity, req.version))
     let p_bytes = pending.label_reservation(req.root, req.intent_digest)
@@ -744,7 +826,7 @@ pub fn commit_publish_with_hook(mut seq: Sequencer, mut client: std.object.Clien
         recheck(tlog.note.tree_size(parent.head))?
         // Step 3: single use is decided against the exact parent this batch extends, so of
         // two submissions racing with one token at one parent at most one commits.
-        token_free(seq, rel_fields.auth)?
+        token_free(seq, rel_fields.auth.token_sha256, rel_fields.auth.intent_digest)?
         let mut my_batch: List[Bytes] = list.new()
         {
             if let Some(scope_rec) = map.get(seq.folded.scopes, req.scope) {

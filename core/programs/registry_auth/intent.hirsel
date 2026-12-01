@@ -8,8 +8,8 @@ pub type Subject: shareable + send = MlDsaKey(Bytes) | Ed25519Key(Bytes) | SkEd2
 pub type Grant: shareable + send = Owner(Subject) | Publisher(Subject, Option[List[String]], bool)
 
 // What an intent asks of its signer's grant: a row of the §1 role table.
-pub type Need: shareable + send = PublishIn(String) | AdviseIn(String) | Rebinding | Retiring
-    | Reinstating
+pub type Need: shareable + send = PublishIn(String) | AdviseIn(String) | Enrolling | Rebinding
+    | Retiring | Reinstating
 
 // A signer's place in a grant set for one need: not a member, a member whose row does not
 // reach the need, or a member whose row does.
@@ -31,8 +31,9 @@ pub type Publication: shareable + send {
 pub type Status: shareable + send = Retire(String, String) | Reinstate(String) | Advise(String,
     String) | Takedown(String, String)
 
-pub type Action: shareable + send = Publish(Publication) | Rebind(List[Grant]) | ChangeStatus(
-    String, Option[String], Status)
+// `Enroll` holds the initial grant set of a standalone enrollment.
+pub type Action: shareable + send = Publish(Publication) | Enroll(List[Grant]) | Rebind(List[Grant])
+    | ChangeStatus(String, Option[String], Status)
 
 pub type Intent: shareable + send {
     origin: String,
@@ -309,6 +310,7 @@ pub fn permits(g: Grant, need: Need) -> bool {
         Publisher(_, packages, advise) => match need {
             PublishIn(name) => covers(packages, name),
             AdviseIn(name) => advise && covers(packages, name),
+            Enrolling => true,
             Rebinding => false,
             Retiring => false,
             Reinstating => false,
@@ -617,6 +619,12 @@ fn action_fields(i: Intent) -> Result[(String, Option[String], String), Refusal]
             field(mut body, ceiling_wire(p.ceilings)?)
             string.push(mut body, "]")
             Ok((string.from("publish"), Some(clone(p.root)), take body))
+        },
+        Enroll(set) => {
+            if i.generation != 0 {
+                return Error(InvalidIntent)
+            }
+            Ok((string.from("enroll"), None, grant_set(set)?))
         },
         Rebind(next) => Ok((string.from("scope-rebind"), None, grant_set(next)?)),
         ChangeStatus(root, prev, status) => {

@@ -431,6 +431,99 @@ fn publish_lifecycle(c: Compiler, tasks: Tasks, random: Random) -> Result[(), St
         fresh.logs.release.log) == 4, "history or marker missing")
 }
 
+// Registry §1 "Intents" (registry.md:125, :134): an `enroll` at generation "0" with a null root
+// commits the scope-bind entry alone, signed by a member of the initial grant set (:92, :207).
+// A publisher grant of that set then publishes at generation 1 without ever owning the scope.
+const ENROLLED_CI: String =
+    "[\"oidc\",\"https://issuer.example\",\"123\",\".github/workflows/p.yml\",null]"
+
+@test
+fn enroll_then_ci_publish(c: Compiler, tasks: Tasks, random: Random) -> Result[(), String] waits {
+    let bucket = start_bucket(tasks, 3384, list.new())
+    let (network, link, server) = document_network(tasks, bucket.clock)
+    let mut lookup = result.unwrap(registry_auth.lookup(network, bucket.clock, tasks))
+    let mut forges: List[registry_auth.Forge] = list.new()
+    list.push(mut forges, registry_auth.Forge(kind: Github, issuer: "https://issuer.example",
+        jwks_url: "https://issuer.example/jwks", allow: std.jwt.allow(EdDsa), host: "github.com",
+        org_api: "https://api.github.com", org_credential: None, max_token_s: 3600))
+    let cfg = submit.Config(forges: take forges, namespaces: namespaces())
+    let mut seq = service_sequencer()
+    let mut client = connect_client(bucket.endpoint, tasks, bucket.clock, 3385)
+    let mut w = new_witness_pair(1369353600)
+    do_init_pair(mut seq, mut client, mut w, random)
+    let _ = static.serve_get(mut seq, mut client, "/versions/begin-refusal", DEADLINE)
+    // The CI job's publish names no enrollment and the scope is unbound: nothing authorizes it.
+    let Error(EnrollmentRefused) = run_submit(c, mut seq, mut client, cfg, packet(CI_PUBLISH_META,
+        blob(FIRST_C)), mut lookup, bucket.clock, random, mut w) else {
+        return Error("a publisher released into an unbound scope")
+    }
+    // Registry §1 grant rules 1 and 2 (registry.md:101, :103) hold for an `enroll`.
+    let Error(NoOwner) = run_submit(c, mut seq, mut client, cfg, packet(ENROLL_NO_OWNER_META,
+        list.new()), mut lookup, bucket.clock, random, mut w) else {
+        return Error("an enroll without an owner was not refused no-owner")
+    }
+    let Error(OwnerMustBeKey) = run_submit(c, mut seq, mut client, cfg, packet(ENROLL_CI_OWNER_META,
+        list.new()), mut lookup, bucket.clock, random, mut w) else {
+        return Error("an enroll with an oidc owner was not refused owner-must-be-key")
+    }
+    let _ = static.serve_get(mut seq, mut client, "/versions/end-refusal", DEADLINE)
+    let enrolled = applied(run_submit(c, mut seq, mut client, cfg, packet(ENROLL_META, list.new()),
+        mut lookup, bucket.clock, random, mut w), "enroll")?
+    require(enrolled.leaf_index == 0 && enrolled.head_size == 1 && enrolled.root == None,
+        "an enroll commits one entry and names no root")?
+    {
+        let raw = option.unwrap(tlog.entry_at(seq.logs.release.log, 0))
+        let Ok(ScopeBind(scope, _, _, _, _, _)) = pending.decode_release_entry(raw) else {
+            return Error("the enroll's entry is not a scope-bind")
+        }
+        require(scope == "acme.dev", "the bind names the enrolled scope")?
+    }
+    let again = applied(run_submit(c, mut seq, mut client, cfg, packet(ENROLL_META, list.new()),
+        mut lookup, bucket.clock, random, mut w), "enroll retry")?
+    require(submit.locator(enrolled) == submit.locator(again),
+        "an enroll retry changed its receipt")?
+    // A second enrollment of a bound scope, by another key for its own set, commits nothing.
+    let Error(StaleGeneration) = run_submit(c, mut seq, mut client, cfg, packet(ENROLL_OTHER_META,
+        list.new()), mut lookup, bucket.clock, random, mut w) else {
+        return Error("a bound scope was enrolled again")
+    }
+    require(tlog.size(seq.logs.release.log) == 1, "a refused enroll reached the log")?
+    // The set's CI publisher, never an owner, commits a release at the generation the bind made.
+    let ci_release = job_publish(ENROLLED_CI, "leaf", pending.sha256_hex(b"the job's ID token"))
+    let Ok(released) = commit.commit_publish(mut seq, mut client, ci_release, random, DEADLINE,
+        scoped fn() -> u64 {
+        1369353600
+    }, scoped fn(i: u64, path: String, body: String) -> Result[tlog.witness.HttpResponse,
+        tlog.witness.Error] {
+        post_pair(mut w, Release, i, path, body, random)
+    }) else {
+        return Error("the enrolled publisher grant did not release")
+    }
+    require(released.leaf_index == 1 && released.head_size == 2,
+        "the publisher's release follows the bind")?
+    let _ = take client
+    let _ = take lookup
+    let mut docs = take server
+    task.cancel(mut docs)
+    let _ = task.join(take docs)
+    let _ = take network
+    let _ = task.join(take link)
+    let report = finish_bucket(take bucket)
+    let mut refusal_window = false
+    for req in report.requests {
+        if req.key == "versions/begin-refusal" {
+            refusal_window = true
+        }
+        if req.key == "versions/end-refusal" {
+            refusal_window = false
+        }
+        if refusal_window && req.method == "PUT" {
+            return Error("a refused enrollment or publish wrote to the bucket")
+        }
+    }
+    Ok(())
+}
+
 type Origin: send {
     site: Listener,
     endpoint: std.sim.s3.Endpoint,
@@ -621,13 +714,17 @@ const CI_JOB: String = "[\"oidc\",\"https://gitlab.example\",\"77\",\".gitlab-ci
 // A release of `acme.dev/<name>@1` whose auth row names a workload token instead of a key
 // signature: `[subject,intent_digest,token_sha256,null]` (registry §3).
 fn token_publish(name: String, token_sha256: String) -> commit.PublishRequest {
+    job_publish(CI_JOB, name, token_sha256)
+}
+
+fn job_publish(job: String, name: String, token_sha256: String) -> commit.PublishRequest {
     let mut req = build_publish_req("acme.dev", cat3("acme.dev/", name, "@1"), "1.0.0", name, 1,
-        None, CI_JOB, false)
+        None, job, false)
     let signed = result.unwrap(string.from_utf8(clone(req.release_entry)))
-    let row = cat3(cat3("[", CI_JOB, ","), pending.quoted(req.intent_digest), cat3(",",
-        pending.quoted(token_sha256), ",null]"))
+    let row = cat3(cat3("[", job, ","), pending.quoted(req.intent_digest), cat3(",", pending.quoted(
+        token_sha256), ",null]"))
     let mut entry = string.new()
-    std.string.push_replaced(mut entry, signed, make_auth_json(CI_JOB, req.intent_digest), row)
+    std.string.push_replaced(mut entry, signed, make_auth_json(job, req.intent_digest), row)
     req.release_entry = string.into_bytes(take entry)
     take req
 }
@@ -688,6 +785,86 @@ fn fixed_audience_token_commits_one_intent(tasks: Tasks, random: Random) -> Resu
         return Error("the same token on the same intent digest is an authenticated retry")
     }
     require(again.leaf_index == won.leaf_index, "a retry answers with the committed release")
+}
+
+fn enroll_request(set: String, signer: String) -> commit.EnrollRequest {
+    let proof = string.into_bytes(cat2("standalone enrollment evidence for ", set))
+    let evidence_digest = pending.sha256_hex(proof)
+    let digest = pending.sha256_hex(string.into_bytes(cat2("standalone enroll of ", set)))
+    let mut evidence: List[commit.EvidenceInput] = list.new()
+    list.push(mut evidence, commit.EvidenceInput(digest: clone(evidence_digest), data: take proof))
+    commit.EnrollRequest(scope: string.from("acme.dev"), signer: clone(signer),
+        intent_digest: clone(digest), token_sha256: None, scope_bind_entry: make_scope_bind_entry(
+        "acme.dev", set, evidence_digest, 1730002000, signer, digest),
+        scope_bind_evidence: take evidence)
+}
+
+fn do_enroll_rpc(mut seq: commit.Sequencer, mut c: std.object.Client, w_tx: Sender[WitnessMsg],
+    req: commit.EnrollRequest, random: Random) -> Result[commit.Receipt, commit.Error] waits {
+    commit.commit_enroll_with_hook(mut seq, mut c, req, random, DEADLINE, scoped fn() -> u64 {
+        1730002000
+    }, scoped fn(i: u64, p: String, b: String) -> Result[tlog.witness.HttpResponse,
+        tlog.witness.Error] waits {
+        rpc_witness(w_tx, Release, i, p, b)
+    }, scoped fn(_n: u64) -> Result[(), commit.Error] {
+        Ok(())
+    }, scoped fn(_pt: commit.StepPoint) -> Result[(), commit.Error] {
+        Ok(())
+    })
+}
+
+// Registry §4 steps 2 and 3 (registry.md:686, :703): the reservation at `s/<scope>` fixes the
+// one bind a scope commits. An `enroll` and a publish carrying enrollment racing at one parent
+// commit exactly one scope-bind, and an `enroll` of a bound scope commits nothing.
+@test
+fn enroll_races_first_publish(tasks: Tasks, random: Random) -> Result[(), String] waits {
+    // The first publish reserves the scope, then its PUT log/pending/0 is held until the
+    // enroll's checkpoint lands on that parent.
+    let mut holds: List[std.sim.s3.Hold] = list.new()
+    list.push(mut holds, std.sim.s3.Hold(method: string.from("PUT"), key: string.from(
+        "log/pending/0"), from: 1, count: 1, until: Applied(string.from("PUT"), string.from(
+        "log/checkpoint"), 2), then: Apply))
+    let bucket = start_bucket(tasks, 3386, take holds)
+    let (w_tx, w_rx): (Sender[WitnessMsg], Receiver[WitnessMsg]) = channel.new(64)
+    let w_task = task.spawn(tasks, bytes 2097152, WitnessServerArg(rx: take w_rx,
+        pair: new_witness_pair(1730002000), random: provide.random(3387)), witness_server)
+    let mut c = connect_client(bucket.endpoint, tasks, bucket.clock, 3388)
+    let mut seq = new_sequencer()
+    do_init_rpc(mut seq, mut c, w_tx, 1730002000, random)
+    let set = subjects_one(SUB_A)
+    let first = build_publish_req("acme.dev", "acme.dev/first@1", "1.0.0", "first", 0, Some(clone(
+        set)), SUB_A, false)
+    let racer = task.spawn(tasks, bytes 4194304, PublishTaskArg(endpoint: bucket.endpoint,
+        tasks: tasks, clock: bucket.clock, seed: 3389, req: clone(first), w_tx: channel.sender(
+        w_tx), now_s: 1730002000), run_publish_task)
+    result.unwrap(std.sim.s3.requested(bucket.endpoint, "PUT", "log/pending/0", 1))
+    let enrolled = do_enroll_rpc(mut seq, mut c, w_tx, enroll_request(set, SUB_A), random)
+    let raced = result.unwrap(task.join(take racer))
+    let other = do_enroll_rpc(mut seq, mut c, w_tx, enroll_request(subjects_one(SUB_B), SUB_B),
+        random)
+    let _ = result.unwrap(commit.sync_release(mut seq, mut c, DEADLINE))
+    let size = tlog.size(seq.logs.release.log)
+    let one_bind = {
+        let entry: Bytes = clone(option.unwrap(tlog.entry_at(seq.logs.release.log, 0)))
+        size == 1 && Some(take entry) == first.scope_bind_entry
+    }
+    let _ = channel.send(w_tx, Stop)
+    let _ = result.unwrap(task.join(take w_task))
+    let _ = take c
+    let _ = finish_bucket(take bucket)
+    let Ok(receipt) = enrolled else {
+        return Error("an enroll did not commit the scope's reserved bind")
+    }
+    require(receipt.leaf_index == 0 && receipt.head_size == 1 && receipt.root == None,
+        "an enroll's receipt names the bind and no root")?
+    let Error(NeedsReadmission) = raced else {
+        return Error("a first publish committed beside the enroll that bound its scope")
+    }
+    require(one_bind, "the log holds exactly the one reserved scope-bind")?
+    let Error(EnrollmentConflict) = other else {
+        return Error("a bound scope was enrolled again")
+    }
+    Ok(())
 }
 
 // Registry §1 rules 1 and 2 (registry.md:99-104) at the release log: a scope-bind or

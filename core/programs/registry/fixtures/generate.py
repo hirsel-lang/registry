@@ -266,6 +266,29 @@ def publish_fixture():
         "scope-rebind", 1, None, grant_set(owner(ed25519_subject(rebound))), publisher, [], []
     )
 
+    # Registry §1 "Intents": a standalone `enroll` at generation "0" with a null root, signed by
+    # the owner's key, and the CI publisher's first release at the generation that bind commits.
+    def enroll(grants, key=publisher):
+        return signed("enroll", 0, None, grants, key, [], [])[0]
+
+    ci_body = publish_body("acme.dev/leaf@1", "1.0.0", "leaf", None, [])
+    ci_intent = intent(origin, "publish", scope, 1, first_root, ci_body)
+    ci_token = jwt(
+        ci,
+        {
+            "aud": f"{origin}/intent/publish/{first_root}/{sha256(ci_intent)}",
+            "exp": 1369357200,
+            "iat": 1369353500,
+            "iss": "https://issuer.example",
+            "repository": "acme/build",
+            "repository_id": "123",
+            "repository_owner": "acme",
+            "repository_owner_id": "42",
+            "workflow_ref": "acme/build/.github/workflows/p.yml@refs/heads/main",
+        },
+    )
+    ci_publish_meta = wire([json.loads(ci_intent), ci_subject, ci_token, [first_root], []])
+
     advise_doc = (
         '{"affected":[{"package":{"ecosystem":"Hirsel","name":"acme.dev/leaf"},'
         '"versions":["1.0.0"]}],"aliases":["CVE-fixture"],"id":"OSV-1",'
@@ -328,6 +351,15 @@ def publish_fixture():
             ("CHILD_ROOT", child_root),
             ("LEGAL_PK", legal.public.hex()),
             ("REBIND_META", rebind_meta),
+            ("ENROLL_META", enroll(enrollment)),
+            # A second enrollment of the same scope, by another key for its own grant set.
+            ("ENROLL_OTHER_META", enroll(grant_set(owner(ed25519_subject(rebound))), rebound)),
+            ("ENROLL_NO_OWNER_META", enroll([publisher_grant(ed25519_subject(publisher))])),
+            (
+                "ENROLL_CI_OWNER_META",
+                enroll(grant_set(owner(ed25519_subject(publisher)), owner(ci_subject))),
+            ),
+            ("CI_PUBLISH_META", ci_publish_meta),
             ("ADVISE_DOC", advise_doc),
             ("WITHDRAW_DOC", withdraw_doc),
         ]
@@ -435,6 +467,10 @@ def auth_fixture():
         origin, "retire", domain, 1, root_a, [None, ["security", "broken"]]
     )
     enrollment_document = ["hirsel-enroll-v1", origin, scope, grants]
+    # Registry §1 "Intents": the standalone `enroll` of the same scope and grant set, and the
+    # CI job's PerIntent token for it, whose audience names "-" for the null root.
+    enroll_intent = intent(origin, "enroll", scope, 0, None, grants)
+    enroll_token = token(ci, f"{origin}/intent/enroll/-/{sha256(enroll_intent)}")
 
     def jwks(key):
         return wire(
@@ -501,6 +537,8 @@ def auth_fixture():
             ("DOMAIN_DOCUMENT", wire(["hirsel-enroll-v1", origin, domain, domain_grants])),
             ("FIRST_INTENT", first_intent),
             ("FIRST_ROW", wire([ci_subject, sha256(first_intent), sha256(first), None])),
+            ("ENROLL_INTENT", enroll_intent),
+            ("ENROLL_TOKEN", enroll_token),
             (
                 "FIRST_EVIDENCE",
                 wire([issuer, "https://api.github.com/orgs/acme", enrollment_document]),

@@ -150,12 +150,18 @@ pub type Admission {
     next_authority: Option[Authority]
 }
 
+// The initial grant set a genesis intent proposes: an `enroll`, or a `publish` carrying
+// enrollment, at generation zero.
 fn initial(i: Intent) -> Result[List[Grant], Refusal] {
-    if let Publish(p) = i.action {
-        if let Some(set) = p.enrollment {
-            if i.generation == 0 {
-                return Ok(clone(set))
-            }
+    if i.generation == 0 {
+        match i.action {
+            Enroll(set) => return Ok(clone(set)),
+            Publish(p) => {
+                if let Some(set) = p.enrollment {
+                    return Ok(clone(set))
+                }
+            },
+            _ => (),
         }
     }
     Error(EnrollmentRefused)
@@ -237,6 +243,7 @@ fn needed(i: Intent, head: Option[StatusHead]) -> Result[Need, Refusal] {
             Some(name) => Ok(PublishIn(take name)),
             None => Error(InvalidIntent),
         },
+        Enroll(_) => Ok(Enrolling),
         Rebind(_) => Ok(Rebinding),
         ChangeStatus(_, _, Retire(_, _)) => Ok(Retiring),
         ChangeStatus(_, _, Reinstate(_)) => Ok(Reinstating),
@@ -405,6 +412,7 @@ pub fn authorize(origin: String, i: Intent, state: ScopeState, v: Verified, enro
                         return Error(EnrollmentRefused)
                     }
                 },
+                Enroll(_) => return Error(EnrollmentRefused),
                 ChangeStatus(_, _, Takedown(_, _)) => return Error(Unauthorized),
                 ChangeStatus(_, _, _) => (),
             }

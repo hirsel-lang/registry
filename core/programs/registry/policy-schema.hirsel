@@ -42,11 +42,66 @@ pub type Purge: shareable + cross + send {
     credential: String,
 }
 
+@validate(check_upload)
 pub type Upload: cross {
     /// Positive bytes. Compressed bytes per frame, at most total_bytes and the u32 frame length. Defaults to DEFAULT_UPLOAD_FRAME_BYTES.
     frame_bytes: Option[u64],
     /// Positive bytes. Aggregate compressed bytes for a submission. Defaults to DEFAULT_UPLOAD_TOTAL_BYTES.
     total_bytes: Option[u64],
+}
+
+/// The document rule: each supplied value on its own, and the pair when the
+/// file supplies both. A default or `--set` value joins only the effective
+/// pair, which `policy.resolve` checks with the same helpers.
+fn check_upload(u: Upload, mut c: std.data.Check[Upload]) -> () {
+    if let Some(frame) = u.frame_bytes {
+        if let Some(message) = upload_frame_fault(frame) {
+            std.data.issue(mut c, "registry.upload.frame_bytes", message, std.data.path(u,
+                "frame_bytes"), None)
+        }
+    }
+    if let Some(total) = u.total_bytes {
+        if let Some(message) = upload_total_fault(total) {
+            std.data.issue(mut c, "registry.upload.total_bytes", message, std.data.path(u,
+                "total_bytes"), None)
+        }
+    }
+    if let Some(frame) = u.frame_bytes {
+        if let Some(total) = u.total_bytes {
+            if let Some(message) = upload_order_fault(frame, total) {
+                std.data.issue(mut c, "registry.upload.order", message, std.data.path(u,
+                    "frame_bytes"), Some(std.data.path(u, "total_bytes")))
+            }
+        }
+    }
+}
+
+/// Why `frame` cannot be the upload frame size: zero, or past the frame's
+/// u32 length prefix.
+pub fn upload_frame_fault(frame: u64) -> Option[String] {
+    if frame == 0 {
+        return Some("host.registry.upload.frame_bytes must be positive")
+    }
+    if frame > 4294967295 {
+        return Some("host.registry.upload.frame_bytes exceeds its u32 length prefix")
+    }
+    None
+}
+
+/// Why `total` cannot be the upload total: zero.
+pub fn upload_total_fault(total: u64) -> Option[String] {
+    if total == 0 {
+        return Some("host.registry.upload.total_bytes must be positive")
+    }
+    None
+}
+
+/// Why a frame of `frame` bytes cannot fit a submission of `total` bytes.
+pub fn upload_order_fault(frame: u64, total: u64) -> Option[String] {
+    if frame > total {
+        return Some("host.registry.upload.frame_bytes exceeds host.registry.upload.total_bytes")
+    }
+    None
 }
 
 pub type Check: cross {

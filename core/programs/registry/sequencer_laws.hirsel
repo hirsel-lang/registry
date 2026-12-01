@@ -285,11 +285,6 @@ fn frame_reservation() -> Result[(), String] {
         return Error("accepted raw_bytes above total_bytes")
     }
     input = policy.empty()
-    input.upload = Some(policy.Upload(frame_bytes: Some(9), total_bytes: Some(8)))
-    if let Error(_) = policy.resolve(input) {} else {
-        return Error("accepted oversize upload frame")
-    }
-    input = policy.empty()
     input.http_slots = Some(1)
     let single = policy.resolve(input)?
     policy.fund_http(single, policy.DEFAULT_MAX_BODY + 65536)?
@@ -324,21 +319,6 @@ fn frame_reservation() -> Result[(), String] {
             "missing mcp_source_bytes refusal")?
     } else {
         return Error("accepted zero mcp_source_bytes")
-    }
-    input = policy.empty()
-    input.upload = Some(policy.Upload(frame_bytes: Some(0), total_bytes: Some(2)))
-    if let Ok(_) = policy.resolve(input) {
-        return Error("accepted upload limits 0/2")
-    }
-    input = policy.empty()
-    input.upload = Some(policy.Upload(frame_bytes: Some(1), total_bytes: Some(0)))
-    if let Ok(_) = policy.resolve(input) {
-        return Error("accepted upload limits 1/0")
-    }
-    input = policy.empty()
-    input.upload = Some(policy.Upload(frame_bytes: Some(4294967296), total_bytes: Some(4294967296)))
-    if let Ok(_) = policy.resolve(input) {
-        return Error("accepted upload limits 4294967296/4294967296")
     }
     input = policy.empty()
     let mut check = policy.Check(cpu_seconds: None, memory_bytes: None, wall_ms: None,
@@ -412,4 +392,87 @@ fn grouped_index_limit() -> Result[(), String] {
         return Error("index beyond u64 limit")
     }
     Ok(())
+}
+
+/// The upload settings as `policy.read_with_purge` binds them, short of the
+/// compiler designation: the file through its document rules, then each
+/// `--set`, then the effective values.
+fn upload_profile(file: String, set: Option[String]) -> Result[policy.Bound, String] {
+    let s = policy.decode(string.as_bytes(file))?
+    let policy.Settings(host: policy.Host(registry: take found, compiler: _)) = take s
+    let mut r = match take found {
+        Some(take registry) => take registry,
+        None => policy.empty(),
+    }
+    if let Some(value) = set {
+        policy.assign(mut r, value)?
+    }
+    policy.resolve(r)
+}
+
+fn upload_file(fields: String) -> String {
+    let mut text = string.from(
+        "registry.Settings(host: Host(registry: Some(Registry(upload: Some(Upload(")
+    string.push(mut text, fields)
+    string.push(mut text, "))))))")
+    take text
+}
+
+fn refuses(result: Result[policy.Bound, String], expected: String) -> Result[(), String] {
+    match result {
+        Ok(_) => Error(diagnostic_for("accepted; expected ", expected)),
+        Error(reason) => require(std.string.find(reason, 0, expected) != None, diagnostic_for(
+            reason, expected)),
+    }
+}
+
+fn diagnostic_for(found: String, expected: String) -> String {
+    let mut text = string.from(found)
+    string.push(mut text, " / expected: ")
+    string.push(mut text, expected)
+    take text
+}
+
+/// The upload pair binds in two phases (SET-3). The document rule refuses
+/// what the file alone gets wrong: an explicit zero, a frame past its u32
+/// prefix, and a file pair out of order. The pair with a default or a `--set`
+/// value is the effective check. Oracle: the schema's own terms ("positive",
+/// "at most total_bytes and the u32 frame length") and DEFAULT_UPLOAD_TOTAL_BYTES
+/// = 94371840. Bugs: a rule that compares a file frame with the default total
+/// and so refuses a file whose `--set` raises it, an effective check lost with
+/// the document's, an explicit zero read as absent, or a `--set` zero admitted.
+@test
+fn upload_pair_binds_file_values_then_effective_values() -> Result[(), String] {
+    let order = "host.registry.upload.frame_bytes exceeds host.registry.upload.total_bytes"
+    let frame_zero = "host.registry.upload.frame_bytes must be positive"
+    let total_zero = "host.registry.upload.total_bytes must be positive"
+    // The file pair alone.
+    refuses(upload_profile(upload_file("frame_bytes: Some(9), total_bytes: Some(8)"), None), order)?
+    refuses(upload_profile(upload_file("frame_bytes: Some(0), total_bytes: Some(2)"), None),
+        frame_zero)?
+    refuses(upload_profile(upload_file("frame_bytes: Some(1), total_bytes: Some(0)"), None),
+        total_zero)?
+    refuses(upload_profile(upload_file(
+        "frame_bytes: Some(4294967296), total_bytes: Some(4294967296)"), None),
+        "host.registry.upload.frame_bytes exceeds its u32 length prefix")?
+    // An explicit zero is refused; the omitted field takes its positive default.
+    refuses(upload_profile(upload_file("frame_bytes: Some(0)"), None), frame_zero)?
+    let defaulted = upload_profile(upload_file("frame_bytes: Some(9)"), None)?
+    require(policy.upload_total_bytes(defaulted) == 94371840, "omitted total_bytes is the default")?
+    // A file frame above the default total: the document holds no pair, so the
+    // effective pair decides, and a `--set` total can admit it.
+    let frame = "frame_bytes: Some(100000000)"
+    refuses(upload_profile(upload_file(frame), None), order)?
+    let raised = upload_profile(upload_file(frame), Some(
+        "host.registry.upload.total_bytes=100000000"))?
+    require(policy.upload_frame_bytes(raised) == 100000000, "the file frame binds")?
+    refuses(upload_profile(upload_file(frame), Some("host.registry.upload.total_bytes=99999999")),
+        order)?
+    // `--set` values meet the same effective checks.
+    refuses(upload_profile("registry.Settings(host: Host())", Some(
+        "host.registry.upload.frame_bytes=0")), frame_zero)?
+    refuses(upload_profile("registry.Settings(host: Host())", Some(
+        "host.registry.upload.total_bytes=8")), order)?
+    refuses(upload_profile(upload_file("frame_bytes: Some(9)"), Some(
+        "host.registry.upload.frame_bytes=9")), "assigned twice")
 }

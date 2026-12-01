@@ -183,11 +183,14 @@ pub fn resolve(s: Registry) -> Result[Bound, String] {
     if p.max_body == 0 {
         return Error("host.registry.max_body must be positive")
     }
-    if p.upload_frame_bytes == 0 {
-        return Error("host.registry.upload.frame_bytes must be positive")
+    if let Some(message) = upload_frame_fault(p.upload_frame_bytes) {
+        return Error(message)
     }
-    if p.upload_total_bytes == 0 {
-        return Error("host.registry.upload.total_bytes must be positive")
+    if let Some(message) = upload_total_fault(p.upload_total_bytes) {
+        return Error(message)
+    }
+    if let Some(message) = upload_order_fault(p.upload_frame_bytes, p.upload_total_bytes) {
+        return Error(message)
     }
     if p.check_raw_bytes == 0 {
         return Error("host.registry.check.raw_bytes must be positive")
@@ -198,17 +201,11 @@ pub fn resolve(s: Registry) -> Result[Bound, String] {
     if p.check_packages == 0 {
         return Error("host.registry.check.packages must be positive")
     }
-    if p.upload_frame_bytes > p.upload_total_bytes {
-        return Error("host.registry.upload.frame_bytes exceeds host.registry.upload.total_bytes")
-    }
     if p.check_raw_bytes > p.check_total_bytes {
         return Error("host.registry.check.raw_bytes exceeds host.registry.check.total_bytes")
     }
     if p.check_raw_bytes > 67108864 {
         return Error("host.registry.check.raw_bytes exceeds the C format limit")
-    }
-    if p.upload_frame_bytes > 4294967295 {
-        return Error("host.registry.upload.frame_bytes exceeds its u32 length prefix")
     }
     if p.check_packages > 4294967295 {
         return Error("host.registry.check.packages exceeds its u32 count")
@@ -343,11 +340,12 @@ pub fn read_with_purge(config: Dir, c: Compiler, values: List[String]) -> Result
     Ok((profile, clone(r.purge)))
 }
 
-fn decode(input: Bytes) -> Result[Settings, String] {
+/// The settings file, checked by its document rules.
+pub fn decode(input: Bytes) -> Result[Settings, String] {
     let witness: std.data.Witness[Settings] = std.data.witness("registry")
     let limits = std.data.Limits(input_bytes: 65536, depth: 32, nodes: 4096, collection: 256,
-        decoded_bytes: 65536, comparison_bytes: 65536, diagnostics: 4, validation_steps: 0,
-        validation_bytes: 0)
+        decoded_bytes: 65536, comparison_bytes: 65536, diagnostics: 4, validation_steps: 65536,
+        validation_bytes: 4096)
     match std.data.decode(witness, input, limits) {
         Ok(s) => Ok(take s),
         Error(detail) => {

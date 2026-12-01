@@ -2,7 +2,7 @@
 // its two witness peers to materialize the exact bucket objects read by refresh.
 const OLD_SOURCE: String = "/// quartz quartz quartz\npub fn one() -> u64 { 1 }\n"
 
-// A C v3 file entry. All path and module fields here fit a single ULEB byte.
+// A C v4 file entry. All path and module fields here fit a single ULEB byte.
 fn fixture_member(mut content: Bytes, path: String, module_name: String, source: String) {
     list.push(mut content, int.narrow(string.byte_len(path)))
     list.append(mut content, string.as_bytes(path))
@@ -19,14 +19,16 @@ fn fixture_member(mut content: Bytes, path: String, module_name: String, source:
 }
 
 fn fixture_content() -> Bytes {
-    let mut content: Bytes = clone(b"\x03\x0eacme.dev/codec\x01\x00\x00\x00\x09charge-v1\x00\x01")
+    let mut content: Bytes = clone(
+        b"\x04\x00\x04\x04\x0eacme.dev/codec\x01\x00\x00\x00\x09charge-v1\x00\x01")
     fixture_member(mut content, "leaf.hirsel", "leaf", OLD_SOURCE)
     list.push(mut content, 0)
     take content
 }
 
 fn newer_content() -> Bytes {
-    let mut content: Bytes = clone(b"\x03\x0eacme.dev/codec\x01\x01\x00\x00\x09charge-v1\x00\x03")
+    let mut content: Bytes = clone(
+        b"\x04\x00\x04\x04\x0eacme.dev/codec\x01\x01\x00\x00\x09charge-v1\x00\x03")
     fixture_member(mut content, "helpers.hirsel", "leaf",
         "// store.look <fixture> HTTPServer\r\nfn read_source() -> String { \"<&>\" }\r\n// store look . store look . store look .\n// store look . store look .\n")
     let mut source = string.from("/// numeric conversion\npub fn one() -> u64 { 1 }\n")
@@ -46,7 +48,7 @@ fn newer_content() -> Bytes {
 
 fn reader_content(target: String) -> Bytes {
     let mut content: Bytes = clone(
-        b"\x03\x0facme.dev/reader\x01\x00\x00\x00\x09charge-v1\x03\x05codec\x0eacme.dev/codec\x01\x02")
+        b"\x04\x00\x04\x04\x0facme.dev/reader\x01\x00\x00\x00\x09charge-v1\x03\x05codec\x0eacme.dev/codec\x01\x02")
     list.append(mut content, hex_bytes(string.as_bytes(target)))
     list.append(mut content, b"\x00\x00\x05other\x0eacme.dev/codec\x01\x02")
     list.append(mut content, hex_bytes(string.as_bytes(target)))
@@ -59,7 +61,7 @@ fn reader_content(target: String) -> Bytes {
 
 fn legacy_content(target: String) -> Bytes {
     let mut content: Bytes = clone(
-        b"\x03\x0facme.dev/legacy\x01\x00\x00\x00\x09charge-v1\x01\x05codec\x0eacme.dev/codec\x01\x01")
+        b"\x04\x00\x04\x04\x0facme.dev/legacy\x01\x00\x00\x00\x09charge-v1\x01\x05codec\x0eacme.dev/codec\x01\x01")
     list.append(mut content, hex_bytes(string.as_bytes(target)))
     list.push(mut content, 1)
     fixture_member(mut content, "legacy.hirsel", "legacy",
@@ -70,7 +72,7 @@ fn legacy_content(target: String) -> Bytes {
 
 fn reader_prerelease() -> Bytes {
     let mut content: Bytes = clone(
-        b"\x03\x0facme.dev/reader\x01\x09\x00\x04rc.1\x09charge-v1\x00\x01")
+        b"\x04\x00\x04\x04\x0facme.dev/reader\x01\x09\x00\x04rc.1\x09charge-v1\x00\x01")
     fixture_member(mut content, "leaf.hirsel", "leaf", "pub fn candidate() -> u64 { 9 }\n")
     list.push(mut content, 0)
     take content
@@ -632,9 +634,8 @@ fn fixture_config(config: Dir, writer: u16) -> Result[(), String] waits {
     std.base64.encode(mut legal_key, hex_bytes(string.as_bytes(LEGAL_PK)))
     let cfg = discovery.Settings(projection_bytes: 536870912, origin: "https://pkg.example",
         release_key: string.from(RELEASE_VKEY), status_key: string.from(STATUS_VKEY),
-        legal_key: take legal_key, mode: "preview",
-        witness_keys: list.new(), allowed_origins: list.new(), mcp_port: 0, writer_port: Some(
-        writer), json_port: 0)
+        legal_key: take legal_key, mode: "preview", witness_keys: list.new(),
+        allowed_origins: list.new(), mcp_port: 0, writer_port: Some(writer), json_port: 0)
     std.file.write(config, "discovery.json", string.as_bytes(mcp.rpc.typed_json(
         cfg))) ?=> |_| "fixture config write"
     Ok(())

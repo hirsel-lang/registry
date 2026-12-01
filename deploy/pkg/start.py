@@ -19,6 +19,10 @@ BASE_ENV = {"PATH": os.defpath, "LANG": "C.UTF-8"}
 CONFIG = Path("/etc/hirsel/registry/discovery.json")
 PROJECTION = Path("/data/projection")
 IMAGE = Path("/var/lib/registry/search.ext4")
+# The writer's host-checked package images (host.registry.check.images). The root
+# filesystem resets at boot, so the cache lives one Machine lifetime; the toolchain's
+# own images ship in /opt/hirsel/core-packages/images and are warm from the first publish.
+CHECK_IMAGES = Path("/var/cache/registry-check-images")
 SNAPSHOT_ENV = ("SNAPSHOT_ACCESS_KEY_ID", "SNAPSHOT_SECRET_ACCESS_KEY")
 # The writer replays its signed logs from the bucket before it listens.
 WRITER_START_SECONDS = 120
@@ -168,6 +172,7 @@ def release():
 def main():
     prepare_controllers()
     private_dir(Path("/run/registry-keys"), WRITER)
+    private_dir(CHECK_IMAGES, WRITER)
     signer("log", "REGISTRY_LOG_DER")
     signer("status", "REGISTRY_STATUS_DER")
     compiler = compiler_settings()

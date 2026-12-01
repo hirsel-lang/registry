@@ -59,3 +59,12 @@ loop-device support. If the reservation or mount fails, the writer and nginx con
 serving and the discovery routes return 503. The image is created with its inode tables
 and journal initialized, because lazy initialization would punch holes in the reservation
 through the loop device.
+
+The writer's compiler worker keeps the packages it has checked as package images under
+`/var/cache/registry-check-images` (`host.registry.check.images`), bounded by
+`host.registry.check.image_bytes` (1 GiB). `start.py` creates the directory `0700` for the
+writer UID on the root filesystem, and the compiler supervisor stages and promotes images inside
+it, so every rename stays on one filesystem. Fly bluegreen
+deploys take no volumes and the root filesystem resets at boot, so the cache lasts one Machine
+lifetime: a dependency is checked once per boot. `runner`, `store` and the other toolchain
+libraries need no warm-up, because their images ship in `/opt/hirsel/core-packages/images`.

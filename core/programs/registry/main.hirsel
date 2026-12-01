@@ -385,7 +385,8 @@ fn witness(cl: std.http_client.Client, base: String, p: String, b: String, deadl
 fn configuration(argv: Args, err: Stderr, c: Compiler, config: Dir, release_signer: Secret,
     status_signer: Secret) -> Result[Settings, Exit] waits {
     let invalid = Exit(status: 2)
-    let Ok(raw) = std.file.read_string_bounded(config, "registry.json", 1048576) else {
+    let mut raw = string.new()
+    let Ok(()) = std.file.read_string_bounded(config, mut raw, "registry.json", 1048576) else {
         return Error(invalid)
     }
     let values = policy.arguments(argv, 0) ?=> |reason| policy.report(err, reason)
@@ -397,7 +398,8 @@ fn configuration(argv: Args, err: Stderr, c: Compiler, config: Dir, release_sign
     }
     let mut configured = take cfg
     if let Some(p) = purge {
-        let token = std.file.read_bounded(config, p.credential, 65536) ?=> |_| policy.report(err,
+        let mut token: Bytes = list.new()
+        std.file.read_bounded(config, mut token, p.credential, 65536) ?=> |_| policy.report(err,
             "cannot read host.registry.purge credential")
         configured.purge = Some(PurgeSecret(endpoint: clone(p.endpoint), token: take token))
     }
@@ -411,8 +413,10 @@ pub fn main(argv: Args, err: Stderr, c: Compiler, n: Net, clock: Clock, random: 
     let invalid = Exit(status: 2)
     let limits = std.data.Limits(input_bytes: 4096, depth: 8, nodes: 16, collection: 4,
         decoded_bytes: 4096, comparison_bytes: 4096, diagnostics: 4, validation_steps: 0, validation_bytes: 0)
-    let refresh = match std.file.read_bounded(config, "credentials.hcfg", limits.input_bytes) {
-        Ok(input) => std.cred.read_refresh_settings(input, limits) ?=> |_| invalid,
+    let mut input: Bytes = list.new()
+    let refresh = match std.file.read_bounded(config, mut input, "credentials.hcfg",
+        limits.input_bytes) {
+        Ok(()) => std.cred.read_refresh_settings(input, limits) ?=> |_| invalid,
         Error(ReadError(Io(NotFound))) => std.cred.RefreshSettings(refresh_lead_s: None,
             retry_initial_ms: None),
         Error(_) => return Error(invalid),

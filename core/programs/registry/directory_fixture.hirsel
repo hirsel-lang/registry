@@ -461,7 +461,8 @@ fn typed_fixture(mut db: store.Db, tables: directory.Tables, roots: SampleRoots,
     let inventory = compiler.index_release(worker, data, bounds) ?=> |_| "inventory refused"
     let corrupt_raw: Bytes = clone(b"invalid C")
     let corrupt_root = pending.library_root(clone(corrupt_raw))
-    let corrupt_frame = std.zstd.encode(take corrupt_raw, 1)
+    let mut corrupt_frame: Bytes = list.new()
+    std.zstd.encode(mut corrupt_frame, corrupt_raw, 1)
     match directory_project.load(worker, policy.defaults(), corrupt_root, take corrupt_frame) {
         Ok(Refused(reason)) if reason == "invalid archive" => {},
         _ => return Error("corrupt worker frame was not a deterministic invalid-archive exclusion"),
@@ -597,8 +598,10 @@ type CheckpointServer: send {
 
 fn checkpoint_reply(_req: std.http.Request, _r: Region, mut _res: std.http.Responder,
     config: Dir) -> Result[std.http.Outcome, std.http.HandlerError] waits {
-    let mut response = match std.file.read_bounded(config, "checkpoint", tlog.note.MAX_NOTE_BYTES) {
-        Ok(data) => std.http.response(200, take data, false)?,
+    let mut data: Bytes = list.new()
+    let mut response = match std.file.read_bounded(config, mut data, "checkpoint",
+        tlog.note.MAX_NOTE_BYTES) {
+        Ok(()) => std.http.response(200, take data, false)?,
         Error(_) => std.http.response(503, list.new(), false)?,
     }
     std.http.header(mut response, b"Cache-Control", b"no-store")?

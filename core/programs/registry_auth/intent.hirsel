@@ -7,6 +7,7 @@ pub type Publication: shareable + send {
     root: String,
     identity: String,
     version: String,
+    min_hirsel: String,
     description: String,
     source_commit: Option[String],
     enrollment: Option[List[Subject]],
@@ -74,6 +75,38 @@ pub fn lower_hex(s: String, n: u64) -> bool {
         }
     }
     true
+}
+
+/// MIN-1: a minimum Hirsel is exactly `MAJOR.MINOR.PATCH`, each a decimal without a leading zero
+/// and at most 4294967295.
+pub fn hirsel_core(s: String) -> bool {
+    let mut parts = 0u64
+    let mut digits = 0u64
+    let mut value = 0u64
+    let mut zero = false
+    for b in string.as_bytes(s) {
+        if b == b'.' {
+            if digits == 0 || parts == 2 {
+                return false
+            }
+            parts += 1
+            digits = 0
+            value = 0
+        } else if int.is_ascii_digit(b) {
+            if digits == 1 && zero {
+                return false
+            }
+            zero = digits == 0 && b == b'0'
+            digits += 1
+            value = value * 10 + int.widen(b - b'0')
+            if digits > 10 || value > 4294967295 {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    parts == 2 && digits > 0
 }
 
 fn dns_label(s: String, limit: u64) -> bool {
@@ -329,7 +362,8 @@ fn ceiling_wire(ceilings: Ceilings) -> Result[String, Refusal] {
 fn action_fields(i: Intent) -> Result[(String, Option[String], String), Refusal] {
     match i.action {
         Publish(p) => {
-            if !package_label(i.scope, p.identity, p.version) || !lower_hex(p.root, 64) {
+            if !package_label(i.scope, p.identity, p.version) || !hirsel_core(p.min_hirsel) ||
+                !lower_hex(p.root, 64) {
                 return Error(InvalidIntent)
             }
             if let Some(commit) = p.source_commit {
@@ -341,9 +375,10 @@ fn action_fields(i: Intent) -> Result[(String, Option[String], String), Refusal]
                 Some(set) => subject_set(set)?,
                 None => string.from("null"),
             }
-            let mut body = string.from("[\"publish-v2\",")
+            let mut body = string.from("[\"publish-v3\",")
             string.push(mut body, quoted(p.identity))
             field(mut body, quoted(p.version))
+            field(mut body, quoted(p.min_hirsel))
             field(mut body, quoted(p.description))
             field(mut body, nullable(p.source_commit))
             field(mut body, enrollment)

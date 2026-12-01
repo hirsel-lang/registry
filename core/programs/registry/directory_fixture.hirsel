@@ -85,12 +85,13 @@ fn fixture_extract(data: Bytes, path: String, limit: u64) -> Result[String, mcp_
     Ok(string.from(OLD_SOURCE))
 }
 
-fn fixture_intent(id: String, version: String, root: String, first: bool, ceilings: String) ->
-    Bytes {
+fn fixture_intent(id: String, version: String, min_hirsel: String, root: String, first: bool,
+    ceilings: String) -> Bytes {
     let mut fields: List[String] = list.new()
-    list.push(mut fields, "\"publish-v2\"")
+    list.push(mut fields, "\"publish-v3\"")
     list.push(mut fields, pending.quoted(id))
     list.push(mut fields, pending.quoted(version))
+    list.push(mut fields, pending.quoted(min_hirsel))
     list.push(mut fields, "\"fixture\"")
     list.push(mut fields, "null")
     list.push(mut fields, if first {
@@ -128,6 +129,7 @@ fn discovery_publish(c: Compiler, content: Bytes, target: Option[String], first:
         Error(Rejected(msg)) => return Error(take msg),
         Error(Unavailable(msg)) => return Error(take msg),
         Error(Unsupported(msg)) => return Error(take msg),
+        Error(Minimum(required, _)) => return Error("fixture requires Hirsel \(required)"),
         Error(Internal(msg)) => return Error(take msg),
         Error(Busy) => return Error("fixture compiler busy"),
         Error(Limit(_)) => return Error("fixture compiler resource limit"),
@@ -153,7 +155,7 @@ fn discovery_publish(c: Compiler, content: Bytes, target: Option[String], first:
     } else {
         "[]"
     }
-    let wire = fixture_intent(id, version, req.root, first, ceilings)
+    let wire = fixture_intent(id, version, checked.header.min_hirsel, req.root, first, ceilings)
     req.intent_digest = pending.sha256_hex(wire)
     req.evidence[1] = commit.EvidenceInput(digest: clone(req.intent_digest), data: take wire)
     req.release_entry = make_release_entry(id, version, req.root, 1, digest, 1730000000, SUB_A,
@@ -553,7 +555,7 @@ fn latency_archive(identity: String, minor: u64, topic: String, exports: u64, pu
         fail("fixture identity")
     }
     let mut archive: Bytes = list.new()
-    list.push(mut archive, 3)
+    list.append(mut archive, b"\x04\x00\x04\x04")
     list.push(mut archive, int.narrow(string.byte_len(name)))
     list.append(mut archive, string.as_bytes(name))
     list.push(mut archive, 1)

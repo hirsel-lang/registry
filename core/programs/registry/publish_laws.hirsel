@@ -18,7 +18,7 @@ fn cold_version_hints(tasks: Tasks, random: Random) -> Result[(), String] waits 
     let _ = take c
     let _ = finish_bucket(take bucket)
     require(reply.status == 200 && reply.body ==
-        b"[[\"1.0.0\",\"1\",\"2\"],[\"1.0.1\",\"2\",\"3\"]]",
+        b"[[\"1.0.0\",\"0.4.4\",\"1\",\"2\"],[\"1.0.1\",\"0.4.4\",\"2\",\"3\"]]",
         "cold /versions must preserve first covering heads 2 and 3")
 }
 
@@ -49,8 +49,8 @@ fn library_admission(c: Compiler, tasks: Tasks, random: Random) -> Result[(), St
     do_init_pair(mut seq, mut client, mut w, random)
     let _ = static.serve_get(mut seq, mut client, "/versions/before-admission", DEADLINE)
     let p = registry_auth.Publication(root: string.from(LEAF_ROOT),
-        identity: "github.com/example/leaf@1", version: "1.0.0", description: "leaf",
-        source_commit: None, enrollment: None, ceilings: list.new())
+        identity: "github.com/example/leaf@1", version: "1.0.0", min_hirsel: "0.4.4",
+        description: "leaf", source_commit: None, enrollment: None, ceilings: list.new())
     let mut frames: List[commit.FrameInput] = list.new()
     list.push(mut frames, commit.FrameInput(root: string.from(LEAF_ROOT),
         compressed: make_zstd_raw_alt(leaf_content())))
@@ -66,7 +66,7 @@ fn library_admission(c: Compiler, tasks: Tasks, random: Random) -> Result[(), St
         Error(_) => return Error("valid C refused"),
     }
     let expected =
-        b"{\"authority\":{\"carried\":{},\"reached\":{\"leaf/one\":{\"contained\":[],\"kinds\":[],\"operations\":[],\"provided\":[],\"unresolved\":null}},\"verdict\":\"pure\"},\"bindings\":[],\"header\":{\"charge\":\"charge-v1\",\"identity\":\"github.com/example/leaf@1\",\"version\":\"1.0.0\"},\"interface\":{\"modules\":[{\"extends_core\":false,\"items\":[{\"definition\":\"github.com/example/leaf@1/leaf/one\",\"kind\":\"function\",\"name\":\"one\",\"signature\":\"pub fn one() -> u64\"}],\"path\":[\"leaf\"]}],\"package\":{\"name\":\"github.com/example/leaf\",\"version\":\"1\"},\"version\":1},\"root\":\"45f236a408728d0ebb3947c5516adcc19e447bbd4df0ec34ae28286eabca4d33\"}"
+        b"{\"authority\":{\"carried\":{},\"reached\":{\"leaf/one\":{\"contained\":[],\"kinds\":[],\"operations\":[],\"provided\":[],\"unresolved\":null}},\"verdict\":\"pure\"},\"bindings\":[],\"header\":{\"charge\":\"charge-v1\",\"identity\":\"github.com/example/leaf@1\",\"min_hirsel\":\"0.4.4\",\"version\":\"1.0.0\"},\"interface\":{\"modules\":[{\"extends_core\":false,\"items\":[{\"definition\":\"github.com/example/leaf@1/leaf/one\",\"kind\":\"function\",\"name\":\"one\",\"signature\":\"pub fn one() -> u64\"}],\"path\":[\"leaf\"]}],\"package\":{\"name\":\"github.com/example/leaf\",\"version\":\"1\"},\"version\":1},\"root\":\"45f236a408728d0ebb3947c5516adcc19e447bbd4df0ec34ae28286eabca4d33\"}"
     require(checked.facts_bytes == expected && checked.facts_digest == pending.sha256_hex(
         expected) && pending.lower_hex(checked.compiler_id, 64),
         "complete canonical compiler facts and build identity")?
@@ -228,74 +228,6 @@ fn contains_raw(data: Bytes, needle: Bytes) -> bool {
     false
 }
 
-// Independently encoded C v3, intents, Ed25519 signatures and expected status leaves.
-const SERVICE_JWKS: String =
-    "{\"keys\":[{\"alg\":\"EdDSA\",\"crv\":\"Ed25519\",\"kid\":\"ci\",\"kty\":\"OKP\",\"x\":\"1j9jpaIUkSiV4rMbNnkOd9RrW9z7KiwD9r-0g-2kwY8\"}]}"
-
-const SERVICE_ENROLLMENT: String =
-    "[\"hirsel-enroll-v1\",\"https://pkg.example\",\"acme.dev\",[[\"ed25519\",\"PM+X3A4Uyoz4f/AKWRmthuXmU7+7k+Me2BZUCNHPNR8=\"],[\"oidc\",\"https://issuer.example\",\"repo/123\",\"123/.github/workflows/p.yml@refs/heads/main\"]]]"
-
-const SERVICE_TOKEN: String =
-    "eyJhbGciOiJFZERTQSIsImtpZCI6ImNpIn0.eyJhdWQiOiJodHRwczovL3BrZy5leGFtcGxlL2ludGVudC9wdWJsaXNoLzExYzQ4MmQ5ZjM2NTBmYTY1OWM3MjFmNzU3OWM3OGM0MTNjM2I5ZGU5NDE3NmE0ODRjNDBhNDU2ZGUwYTRjNTIvMzQxMDRkOWI5OTYxOGM2ZTEyZWIwM2ViZDk4MzdlMDJkMmQ2ODYyZmMxZjM5NjcxMmI0MDliYTcyMTdjNzEwMiIsImV4cCI6MTM2OTM1NzIwMCwiaWF0IjoxMzY5MzUzNTAwLCJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlIiwicmVwb3NpdG9yeSI6ImFjbWUvYnVpbGQiLCJyZXBvc2l0b3J5X2lkIjoiMTIzIiwicmVwb3NpdG9yeV9vd25lciI6ImFjbWUiLCJyZXBvc2l0b3J5X293bmVyX2lkIjoiNDIiLCJ3b3JrZmxvd19yZWYiOiJhY21lL2J1aWxkLy5naXRodWIvd29ya2Zsb3dzL3AueW1sQHJlZnMvaGVhZHMvbWFpbiJ9.ogGXgiqJ48cHJeKojshFYt0KxJ8m1ztXFNKlS-7o21ZTaMN3TtmYqTjjPL80BJy1p911jHNh0emHQ1ysrVMuAQ"
-
-const FIRST_META: String =
-    "[[\"hirsel-intent-v1\",\"https://pkg.example\",\"publish\",\"acme.dev\",\"0\",\"11c482d9f3650fa659c721f7579c78c413c3b9de94176a484c40a456de0a4c52\",[\"publish-v2\",\"acme.dev/leaf@1\",\"1.0.0\",\"leaf\",null,[[\"ed25519\",\"PM+X3A4Uyoz4f/AKWRmthuXmU7+7k+Me2BZUCNHPNR8=\"],[\"oidc\",\"https://issuer.example\",\"repo/123\",\"123/.github/workflows/p.yml@refs/heads/main\"]],[]]],[\"oidc\",\"https://issuer.example\",\"repo/123\",\"123/.github/workflows/p.yml@refs/heads/main\"],\"eyJhbGciOiJFZERTQSIsImtpZCI6ImNpIn0.eyJhdWQiOiJodHRwczovL3BrZy5leGFtcGxlL2ludGVudC9wdWJsaXNoLzExYzQ4MmQ5ZjM2NTBmYTY1OWM3MjFmNzU3OWM3OGM0MTNjM2I5ZGU5NDE3NmE0ODRjNDBhNDU2ZGUwYTRjNTIvMzQxMDRkOWI5OTYxOGM2ZTEyZWIwM2ViZDk4MzdlMDJkMmQ2ODYyZmMxZjM5NjcxMmI0MDliYTcyMTdjNzEwMiIsImV4cCI6MTM2OTM1NzIwMCwiaWF0IjoxMzY5MzUzNTAwLCJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlIiwicmVwb3NpdG9yeSI6ImFjbWUvYnVpbGQiLCJyZXBvc2l0b3J5X2lkIjoiMTIzIiwicmVwb3NpdG9yeV9vd25lciI6ImFjbWUiLCJyZXBvc2l0b3J5X293bmVyX2lkIjoiNDIiLCJ3b3JrZmxvd19yZWYiOiJhY21lL2J1aWxkLy5naXRodWIvd29ya2Zsb3dzL3AueW1sQHJlZnMvaGVhZHMvbWFpbiJ9.ogGXgiqJ48cHJeKojshFYt0KxJ8m1ztXFNKlS-7o21ZTaMN3TtmYqTjjPL80BJy1p911jHNh0emHQ1ysrVMuAQ\",[\"11c482d9f3650fa659c721f7579c78c413c3b9de94176a484c40a456de0a4c52\"],[]]"
-
-const CHILD_META: String =
-    "[[\"hirsel-intent-v1\",\"https://pkg.example\",\"publish\",\"acme.dev\",\"1\",\"9da6d22bee3c4999d2db8b5e92b793162649940b15e1fe84eb2a0d48bbc60664\",[\"publish-v2\",\"acme.dev/consumer@1\",\"1.0.0\",\"consumer\",null,null,[[\"dep\",[\"Clock\",\"Net\"]]]]],[\"ed25519\",\"PM+X3A4Uyoz4f/AKWRmthuXmU7+7k+Me2BZUCNHPNR8=\"],\"lpyTonTX+X7v3PxLGgOSOCPCC9+kOzFSNC0QSOZVwW+HdS+acvCS6fiUIYsDuC79kg0E1d3xbajslRFeJp9hAA==\",[\"9da6d22bee3c4999d2db8b5e92b793162649940b15e1fe84eb2a0d48bbc60664\"],[[\"acme.dev/leaf@1\",\"1.0.0\",\"11c482d9f3650fa659c721f7579c78c413c3b9de94176a484c40a456de0a4c52\",\"1\"]]]"
-
-const FIRST_C: String =
-    "030d61636d652e6465762f6c65616601000000096368617267652d763100010b6c6561662e68697273656c01046c6561661a70756220666e206f6e652829202d3e20753634207b2031207d0a00"
-
-const WRONG_ALIAS_META: String =
-    "[[\"hirsel-intent-v1\",\"https://pkg.example\",\"publish\",\"acme.dev\",\"1\",\"9da6d22bee3c4999d2db8b5e92b793162649940b15e1fe84eb2a0d48bbc60664\",[\"publish-v2\",\"acme.dev/consumer@1\",\"1.0.0\",\"consumer\",null,null,[[\"other\",[]]]]],[\"ed25519\",\"PM+X3A4Uyoz4f/AKWRmthuXmU7+7k+Me2BZUCNHPNR8=\"],\"TjB9FITEucxiGi1LB8vOvJBvqfLFzjwjRcnaK1f0DoO8QAziMqEWvZA0EiXObR2tpO7vyMmYjjilx0ZnLkkiDA==\",[\"9da6d22bee3c4999d2db8b5e92b793162649940b15e1fe84eb2a0d48bbc60664\"],[[\"acme.dev/leaf@1\",\"1.0.0\",\"11c482d9f3650fa659c721f7579c78c413c3b9de94176a484c40a456de0a4c52\",\"1\"]]]"
-
-const CHANGED_GRANT_META: String =
-    "[[\"hirsel-intent-v1\",\"https://pkg.example\",\"publish\",\"acme.dev\",\"1\",\"9da6d22bee3c4999d2db8b5e92b793162649940b15e1fe84eb2a0d48bbc60664\",[\"publish-v2\",\"acme.dev/consumer@1\",\"1.0.0\",\"consumer\",null,null,[[\"dep\",[]]]]],[\"ed25519\",\"PM+X3A4Uyoz4f/AKWRmthuXmU7+7k+Me2BZUCNHPNR8=\"],\"LKpMFh4G7GvOdSt5bp5o+Hr5fsIK8CF1ee5XqSZAfvFP65PoY3X++AcUA79KjnndsiN9KZgE+dYv5ifrl8eJCQ==\",[\"9da6d22bee3c4999d2db8b5e92b793162649940b15e1fe84eb2a0d48bbc60664\"],[[\"acme.dev/leaf@1\",\"1.0.0\",\"11c482d9f3650fa659c721f7579c78c413c3b9de94176a484c40a456de0a4c52\",\"1\"]]]"
-
-const CHILD_C: String =
-    "031161636d652e6465762f636f6e73756d657201000000096368617267652d763101036465700d61636d652e6465762f6c656166010211c482d9f3650fa659c721f7579c78c413c3b9de94176a484c40a456de0a4c520000010f636f6e73756d65722e68697273656c0108636f6e73756d65722470756220666e2076616c75652829202d3e20753634207b206465702e6f6e652829207d0a00"
-
-const CHILD_ROOT: String = "9da6d22bee3c4999d2db8b5e92b793162649940b15e1fe84eb2a0d48bbc60664"
-
-const FIRST_ROOT: String = "11c482d9f3650fa659c721f7579c78c413c3b9de94176a484c40a456de0a4c52"
-
-const LEGAL_PK: String = "2543b92ff1095511476adc8369db6ddc933665a11978dda1404ee1066ca9559d"
-
-const REBIND_META: String =
-    "[[\"hirsel-intent-v1\",\"https://pkg.example\",\"scope-rebind\",\"acme.dev\",\"1\",null,[[\"ed25519\",\"Kay64UG8yvCyLhqU000LxzYeUm0L/hLIl5S8kyKWbdc=\"]]],[\"ed25519\",\"PM+X3A4Uyoz4f/AKWRmthuXmU7+7k+Me2BZUCNHPNR8=\"],\"hk4daKA1umLpMDVyzp7oUCm78GA9I8sUvidqibKvaCmWwWmm+knCeKK0IcpvFsn/1MDK5dRBp0uir4oFYxOJCQ==\",[],[]]"
-
-const RETIRE_META: String =
-    "[[\"hirsel-intent-v1\",\"https://pkg.example\",\"retire\",\"acme.dev\",\"2\",\"11c482d9f3650fa659c721f7579c78c413c3b9de94176a484c40a456de0a4c52\",[null,[\"deprecated\",\"retired\"]]],[\"ed25519\",\"Kay64UG8yvCyLhqU000LxzYeUm0L/hLIl5S8kyKWbdc=\"],\"uf6mCH7zKkTmRLnNzRrBRkkStSKRSV57XDKXAuQ95DFi05jfOQi6RKZ6BHEDXcJ+KcnwqgiylY10WL9+0LG2Bg==\",[],[]]"
-
-const RETIRE_HASH: String = "52df4672ebf4bf38f61abece6c3a31df5fb9506006852022819bc5dceff293f0"
-
-const REINSTATE_META: String =
-    "[[\"hirsel-intent-v1\",\"https://pkg.example\",\"reinstate\",\"acme.dev\",\"2\",\"11c482d9f3650fa659c721f7579c78c413c3b9de94176a484c40a456de0a4c52\",[\"52df4672ebf4bf38f61abece6c3a31df5fb9506006852022819bc5dceff293f0\",[\"active\"]]],[\"ed25519\",\"Kay64UG8yvCyLhqU000LxzYeUm0L/hLIl5S8kyKWbdc=\"],\"8GmECqtrxCn+GSUStMj96UXl2tpTq/RagQrrY3la9m3VdyHRKK6KCyaD2Q3S3gmOneN7M/ewfGaZA/brUXARBw==\",[],[]]"
-
-const REINSTATE_HASH: String = "507a14399822e3aa1f95258e527dd9d738299a587f4d1ffcb8e777ab4f44a0ce"
-
-const ADVISE_DOC: String =
-    "{\"affected\":[{\"package\":{\"ecosystem\":\"Hirsel\",\"name\":\"acme.dev/leaf\"},\"versions\":[\"1.0.0\"]}],\"aliases\":[\"CVE-fixture\"],\"id\":\"OSV-1\",\"modified\":\"2013-05-24T00:00:00Z\"}"
-
-const ADVISE_META: String =
-    "[[\"hirsel-intent-v1\",\"https://pkg.example\",\"advise\",\"acme.dev\",\"2\",\"11c482d9f3650fa659c721f7579c78c413c3b9de94176a484c40a456de0a4c52\",[\"507a14399822e3aa1f95258e527dd9d738299a587f4d1ffcb8e777ab4f44a0ce\",[\"OSV-1\",\"cd4d825d32291bef06676d096bf32b9999cdded50c961cc3812b2d64479ab5bc\"]]],[\"ed25519\",\"Kay64UG8yvCyLhqU000LxzYeUm0L/hLIl5S8kyKWbdc=\"],\"HMdnm9RxRVrIwPgV3/ylV4Mme+Pl4NZVio0WSa4PKQmkOujtrWMlfzsVTCxVdpQcvLzqQMtMVG65Pd4RREksBg==\",[],[]]"
-
-const ADVISE_HASH: String = "3911df8f0ec728095591c2d6a693c15f26316f2a088c3c040acbb8833673bd6f"
-
-const WITHDRAW_DOC: String =
-    "{\"affected\":[{\"package\":{\"ecosystem\":\"Hirsel\",\"name\":\"acme.dev/leaf\"},\"versions\":[\"1.0.0\"]}],\"aliases\":[\"CVE-fixture\"],\"id\":\"OSV-1\",\"modified\":\"2013-05-24T00:00:00Z\",\"withdrawn\":\"2013-05-24T00:00:00Z\"}"
-
-const WITHDRAW_META: String =
-    "[[\"hirsel-intent-v1\",\"https://pkg.example\",\"advise\",\"acme.dev\",\"2\",\"11c482d9f3650fa659c721f7579c78c413c3b9de94176a484c40a456de0a4c52\",[\"3911df8f0ec728095591c2d6a693c15f26316f2a088c3c040acbb8833673bd6f\",[\"OSV-1\",\"46d86a7e37c266b37fe9ba5ae4c1b17da8bbdac65a38184327aec8d693a94027\"]]],[\"ed25519\",\"Kay64UG8yvCyLhqU000LxzYeUm0L/hLIl5S8kyKWbdc=\"],\"IT5lliagEsNvBXbELfxdOZmwJulOufcOlwf3GA8VLItKiE2YrGjr0o9buF9QCVQq+Fj7j+goH/doyMrDT02rCg==\",[],[]]"
-
-const WITHDRAW_HASH: String = "b79a9a31f9e934fc85ddb86c64566b364b5820a2a5e3c46a8e81d0bb76d69169"
-
-const TAKEDOWN_META: String =
-    "[[\"hirsel-intent-v1\",\"https://pkg.example\",\"takedown\",\"acme.dev\",\"0\",\"11c482d9f3650fa659c721f7579c78c413c3b9de94176a484c40a456de0a4c52\",[\"b79a9a31f9e934fc85ddb86c64566b364b5820a2a5e3c46a8e81d0bb76d69169\",[\"legal\",\"removed\"]]],[\"ed25519\",\"JUO5L/EJVRFHatyDadtt3JM2ZaEZeN2hQE7hBmypVZ0=\"],\"E1ybtg6XMANluEbIcDZHu2IbtunX4Jt+V4XvH5Z7+HaX310MT2bv0FD1rq6kU/Sl2xCdxfofzxbqEIb9CSG6Ag==\",[],[]]"
-
-const TAKEDOWN_HASH: String = "6e212c0fee7ad22229f4b2cdb517223eccaad116ff8989e86e396b0c881e1f7a"
-
 @test
 fn publish_lifecycle(c: Compiler, tasks: Tasks, random: Random) -> Result[(), String] waits {
     let bucket = start_bucket(tasks, 3368, list.new())
@@ -321,6 +253,11 @@ fn publish_lifecycle(c: Compiler, tasks: Tasks, random: Random) -> Result[(), St
     if let Error(Forbidden) = run_submit(c, mut seq, mut client, cfg, packet(altered, blob(
         CHILD_C)), mut lookup, bucket.clock, random, mut w) {} else {
         return Error("altered declaration retained authority")
+    }
+    // L64: a head whose minimum differs from its signed intent is refused before any write.
+    let Error(Invalid) = run_submit(c, mut seq, mut client, cfg, packet(MISMATCH_META, blob(
+        CHILD_C)), mut lookup, bucket.clock, random, mut w) else {
+        return Error("head minimum differing from the intent admitted")
     }
     if let Error(Invalid) = run_submit(c, mut seq, mut client, cfg, packet(WRONG_ALIAS_META, blob(
         CHILD_C)), mut lookup, bucket.clock, random, mut w) {} else {
@@ -387,7 +324,7 @@ fn publish_lifecycle(c: Compiler, tasks: Tasks, random: Random) -> Result[(), St
     require(replayed.status == 200 && replayed.body == blob(CHILD_C)[0u64],
         "cold replayed consumer bytes")?
     let hints = static.serve_get(mut fresh, mut client, "/versions/acme.dev/consumer", DEADLINE)
-    require(hints.status == 200 && hints.body == b"[[\"1.0.0\",\"2\",\"3\"]]",
+    require(hints.status == 200 && hints.body == b"[[\"1.0.0\",\"0.4.4\",\"2\",\"3\"]]",
         "cold consumer locator")?
     let fields = {
         let raw = option.unwrap(tlog.entry_at(fresh.logs.release.log, 2))
@@ -467,9 +404,6 @@ fn publish_lifecycle(c: Compiler, tasks: Tasks, random: Random) -> Result[(), St
         fresh.logs.release.log) == 4, "history or marker missing")
 }
 
-const FIRST_KEY_META: String =
-    "[[\"hirsel-intent-v1\",\"https://pkg.example\",\"publish\",\"acme.dev\",\"0\",\"11c482d9f3650fa659c721f7579c78c413c3b9de94176a484c40a456de0a4c52\",[\"publish-v2\",\"acme.dev/leaf@1\",\"1.0.0\",\"leaf\",null,[[\"ed25519\",\"PM+X3A4Uyoz4f/AKWRmthuXmU7+7k+Me2BZUCNHPNR8=\"],[\"oidc\",\"https://issuer.example\",\"repo/123\",\"123/.github/workflows/p.yml@refs/heads/main\"]],[]]],[\"ed25519\",\"PM+X3A4Uyoz4f/AKWRmthuXmU7+7k+Me2BZUCNHPNR8=\"],\"KjqyYxjtkfj43HNJGszslszQtSPtf49DR1qnkWNs6NlWRshmuUFxCOJY2LmqQMU8PbRCZqZ2nYVrPOy5b+SZBw==\",[\"11c482d9f3650fa659c721f7579c78c413c3b9de94176a484c40a456de0a4c52\"],[]]"
-
 type Origin: send {
     site: Listener,
     endpoint: std.sim.s3.Endpoint,
@@ -504,6 +438,7 @@ fn test_origin(take job: Origin) waits {
             3 => Error(Limit(Output)),
             4 => Error(Limit(Wall)),
             5 => Error(Internal("fixture worker crashed")),
+            6 => Error(Minimum("0.4.4", "0.4.3-pre")),
             _ => compiler.check_library(c, request),
         }
     }
@@ -540,12 +475,15 @@ fn http_first_key(c: Compiler, tasks: Tasks, random: Random) -> Result[(), Strin
     let pool = result.unwrap(std.http_client.pool(network, bucket.clock, tasks, System,
         std.http_client.limits(1048576)))
     let client = std.http_client.handle(pool)
-    let cases: Inline[(u16, String), 5] =[
+    let (open, _) = exchange(client, "GET", "/versions/begin-refusal", list.new())?
+    let cases: Inline[(u16, String), 6] =[
         (413, "[\"too-large\",\"host.registry.check.cpu_seconds\",\"20\"]"),
         (413, "[\"too-large\",\"host.registry.check.memory_bytes\",\"536870912\"]"),
         (413, "[\"too-large\",\"host.registry.check.output_bytes\",\"67108864\"]"),
         (503, "[\"unavailable\"]"),
         (500, "[\"internal\"]"),
+        // L64: a head the registry's compiler does not satisfy (registry §5).
+        (422, "[\"min-hirsel\",\"0.4.4\",\"0.4.3-pre\"]"),
     ]
     let mut failed: List[String] = list.new()
     for expected in cases {
@@ -555,6 +493,7 @@ fn http_first_key(c: Compiler, tasks: Tasks, random: Random) -> Result[(), Strin
             list.push(mut failed, cat3(expected.1, " got ", pending.decimal(int.widen(code))))
         }
     }
+    let (close, _) = exchange(client, "GET", "/versions/end-refusal", list.new())?
     let mut failures = string.new()
     std.string.join(mut failures, failed, "; ")
     require(list.len(failed) == 0, failures)?
@@ -593,6 +532,17 @@ fn http_first_key(c: Compiler, tasks: Tasks, random: Random) -> Result[(), Strin
     let _ = task.join(take documents)
     let _ = take network
     let _ = task.join(take link)
-    let _ = finish_bucket(take bucket)
-    Ok(())
+    let report = finish_bucket(take bucket)
+    let mut window = false
+    let mut boundaries = 0u64
+    for req in report.requests {
+        if req.key == "versions/begin-refusal" || req.key == "versions/end-refusal" {
+            window = req.key == "versions/begin-refusal"
+            boundaries += 1
+        }
+        if window && req.method == "PUT" {
+            return Error("a refused submission wrote to the bucket")
+        }
+    }
+    require(open == 404 && close == 404 && boundaries == 2, "both refusal boundaries observed")
 }

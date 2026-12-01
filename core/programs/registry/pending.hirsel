@@ -23,6 +23,7 @@ pub type AuthFields: send {
 pub type ReleaseFields: send {
     identity: String,
     version: String,
+    min_hirsel: String,
     root: String,
     description: String,
     source_commit: Option[String],
@@ -477,26 +478,30 @@ pub fn decode_release_entry(raw: Bytes) -> Result[ReleaseEntry, PendingError] {
             take auth))
     }
     if tag == "release" {
-        if list.len(items) != 11 {
+        if list.len(items) != 12 {
             return Error(Malformed)
         }
         let identity = decode_json_string(items[1])?
         let version = decode_json_string(items[2])?
-        let root = decode_json_string(items[3])?
-        let description = decode_json_string(items[4])?
-        let source_commit = decode_json_opt_string(items[5])?
-        let time = decode_json_u64_string(items[6])?
-        let generation = decode_json_u64_string(items[7])?
-        let compiler_id = decode_json_string(items[8])?
-        let facts_digest = decode_json_string(items[9])?
-        let auth = decode_auth(items[10])?
+        let min_hirsel = decode_json_string(items[3])?
+        let root = decode_json_string(items[4])?
+        let description = decode_json_string(items[5])?
+        let source_commit = decode_json_opt_string(items[6])?
+        let time = decode_json_u64_string(items[7])?
+        let generation = decode_json_u64_string(items[8])?
+        let compiler_id = decode_json_string(items[9])?
+        let facts_digest = decode_json_string(items[10])?
+        let auth = decode_auth(items[11])?
+        if !registry_auth.hirsel_core(min_hirsel) {
+            return Error(Malformed)
+        }
         if !lower_hex(root, 64) || !lower_hex(compiler_id, 64) || !lower_hex(facts_digest, 64) {
             return Error(InvalidHash)
         }
         return Ok(Release(ReleaseFields(identity: take identity, version: take version,
-            root: take root, description: take description, source_commit: take source_commit,
-            time: time, generation: generation, compiler_id: take compiler_id,
-            facts_digest: take facts_digest, auth: take auth)))
+            min_hirsel: take min_hirsel, root: take root, description: take description,
+            source_commit: take source_commit, time: time, generation: generation,
+            compiler_id: take compiler_id, facts_digest: take facts_digest, auth: take auth)))
     }
     Error(Malformed)
 }

@@ -1,8 +1,9 @@
 // The live proof is held only by the decoded submission. All durable rows are
 // assembled from the public evidence returned by registry_auth.authorize.
 // TooLarge names the setting or protocol limit a submission exceeded and its value.
-pub type Error = Invalid | TooLarge(String, u64) | Forbidden | Conflict | Unavailable | Internal
-    | Readmit
+// MinHirsel names a head's minimum Hirsel and the registry compiler's version below it.
+pub type Error = Invalid | TooLarge(String, u64) | MinHirsel(String, String) | Forbidden | Conflict
+    | Unavailable | Internal | Readmit
 
 pub type Submission: send {
     intent: registry_auth.Intent,
@@ -111,16 +112,16 @@ pub fn parse_intent(raw: String) -> Result[registry_auth.Intent, Error] {
     let tag = text(row[2u64])?
     let body = parts(row[6u64])?
     let action: registry_auth.Action = if tag == "publish" {
-        if list.len(body) != 7 || body[0] != "\"publish-v2\"" {
+        if list.len(body) != 8 || body[0] != "\"publish-v3\"" {
             return Error(Invalid)
         }
-        let enrollment: Option[List[registry_auth.Subject]] = if body[5] == "null" {
+        let enrollment: Option[List[registry_auth.Subject]] = if body[6] == "null" {
             None
         } else {
-            Some(subjects(body[5])?)
+            Some(subjects(body[6])?)
         }
         let mut ceilings: registry_auth.Ceilings = list.new()
-        for item in parts(body[6])? {
+        for item in parts(body[7])? {
             let pair = parts(item)?
             if list.len(pair) != 2 {
                 return Error(Invalid)
@@ -132,8 +133,9 @@ pub fn parse_intent(raw: String) -> Result[registry_auth.Intent, Error] {
             list.push(mut ceilings, (text(pair[0])?, take kinds))
         }
         Publish(registry_auth.Publication(root: text(row[5])?, identity: text(body[1])?,
-            version: text(body[2])?, description: text(body[3])?, source_commit: optional(body[4])?,
-            enrollment: take enrollment, ceilings: take ceilings))
+            version: text(body[2])?, min_hirsel: text(body[3])?, description: text(body[4])?,
+            source_commit: optional(body[5])?, enrollment: take enrollment,
+            ceilings: take ceilings))
     } else if tag == "scope-rebind" {
         Rebind(subjects(row[6u64])?)
     } else {
@@ -428,6 +430,8 @@ fn publish(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: st
             policy.check_memory_bytes(seq.profile))),
         Error(Worker(Limit(Output))) => return Error(TooLarge("host.registry.check.output_bytes",
             policy.check_output_bytes(seq.profile))),
+        Error(Worker(Minimum(required, running))) => return Error(MinHirsel(take required,
+            take running)),
         Error(Worker(Rejected(_))) => return Error(Invalid),
         Error(Worker(Unsupported(_))) => return Error(Invalid),
         Error(Invalid) => return Error(Invalid),
@@ -464,6 +468,7 @@ fn publish(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: st
     list.push(mut fields, pending.quoted("release"))
     list.push(mut fields, pending.quoted(p.identity))
     list.push(mut fields, pending.quoted(p.version))
+    list.push(mut fields, pending.quoted(p.min_hirsel))
     list.push(mut fields, pending.quoted(p.root))
     list.push(mut fields, pending.quoted(p.description))
     list.push(mut fields, match p.source_commit {

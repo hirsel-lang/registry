@@ -40,16 +40,6 @@ fn live_clock(take input: std.sim.world.World) waits {
     std.sim.world.run(mut world)
 }
 
-fn s3_signing_key() -> Secret {
-    let raw: Inline[u8, 32] =[219, 184, 147, 172, 192, 16, 150, 73, 24, 241, 253, 67, 58, 221, 135,
-        199, 14, 139, 13, 182, 190, 48, 193, 251, 234, 254, 250, 94, 198, 186, 131, 120]
-    let mut owned: Bytes = list.with_capacity(32)
-    for i in 0u64 .. 32 {
-        list.push(mut owned, raw[i])
-    }
-    result.unwrap(secret.seal(take owned, "mac"))
-}
-
 fn ed25519_secret(pkcs8_hex: String) -> Secret {
     let mut raw: Bytes = list.new()
     assert(std.hex.decode(mut raw, string.as_bytes(pkcs8_hex)))
@@ -329,25 +319,16 @@ fn start_bucket(tasks: Tasks, seed: u64, take holds: List[std.sim.s3.Hold]) -> S
 
 fn start_bucket_sized(tasks: Tasks, seed: u64, take holds: List[std.sim.s3.Hold], max_body: u64,
     service_bytes: u64) -> SimBucket {
-    let address = std.net.localhost(8080)
-    let mut net_model = std.sim.net.new(std.sim.net.defaults())
-    let mut ips: List[Ip] = list.with_capacity(1)
-    list.push(mut ips, address.ip)
-    std.sim.net.resolve_as(mut net_model, string.from("bucket.s3.test"), take ips)
-    let verify = result.unwrap(secret.narrow(s3_signing_key(), "verify"))
-    let mut faults: List[std.sim.s3.Fault] = list.new()
-    list.push(mut faults, Clean)
-    let plan = std.sim.world.plan_from(std.sim.world.Script(tail_seed: seed, streams: list.new()),
+    let mut spec = std.sim.bucket.spec(seed)
+    list.push(mut spec.faults, Clean)
+    spec.holds = take holds
+    spec.plan = std.sim.world.plan_from(std.sim.world.Script(tail_seed: seed, streams: list.new()),
         0)
-    let cfg = std.sim.s3.Config(address: address, cut: None, network: take net_model,
-        after_resolve: None, credential: string.from(
-        "AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request"), signing_key: take verify,
-        faults: take faults, holds: take holds, exists_status: 412, fragment_bytes: 4096,
-        max_body: max_body)
+    spec.max_body = max_body
+    spec.server_bytes = service_bytes
     let (world, clock) = std.sim.world.new(seed, 0, 1369353600000)
     let driver = task.spawn(tasks, bytes 65536, take world, live_clock)
-    let (endpoint, server) = std.sim.s3.start_service(tasks, take cfg, take plan, clock, 262144,
-        service_bytes)
+    let (endpoint, server) = std.sim.bucket.serve(tasks, clock, take spec)
     SimBucket(endpoint: endpoint, clock: clock, server: take server, driver: take driver)
 }
 

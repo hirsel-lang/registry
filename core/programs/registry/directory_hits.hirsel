@@ -174,10 +174,14 @@ fn eligible(row: directory_index.Symbol, q: directory_query.SymbolArgs, root: Op
 }
 
 fn rank_band(row: directory_index.Symbol, folded: String) -> u8 {
-    if std.string.case_fold(row.hit.name) == folded {
+    let mut key = string.new()
+    std.string.push_case_fold(mut key, row.hit.name)
+    if key == folded {
         return 0
     }
-    if std.string.case_fold(row.hit.definition) == folded {
+    std.string.clear(mut key)
+    std.string.push_case_fold(mut key, row.hit.definition)
+    if key == folded {
         return 1
     }
     2
@@ -225,7 +229,8 @@ fn equality_band(tx: store.Tx, ix: store.Index[(String, String), directory_index
 }
 
 pub fn grams(text: String, inventory: bool, remaining: u64) -> Result[(String, u64), String] {
-    let folded = std.string.case_fold(text)
+    let mut folded = string.new()
+    std.string.push_case_fold(mut folded, text)
     let mut offsets: List[u64] = list.new()
     list.push(mut offsets, 0u64)
     let mut at = 0u64
@@ -270,7 +275,8 @@ pub fn symbol_search_in(tx: store.Tx, tables: directory.Tables, q: directory_que
         }
     }
     let words = directory_code.query(q.query)?
-    let folded = std.string.case_fold(std.string.trim_ascii(q.query))
+    let mut folded = string.new()
+    std.string.push_case_fold(mut folded, std.string.trim_ascii(q.query))
     let info = coverage(tx, tables, Symbols)?
     let mut hits: List[directory_index.SymbolHit] = list.new()
     if folded != "" {
@@ -319,10 +325,12 @@ pub fn symbol_search_in(tx: store.Tx, tables: directory.Tables, q: directory_que
             let Some(row) = store.fetch(tx, tables.index.symbols, key)? else {
                 return Error(NotFound)
             }
-            if eligible(row, q, root) && rank_band(row, folded) == 2 && !lexical_match(row,
-                words) && std.string.find(std.string.case_fold(row.hit.signature), 0, folded) !=
-                None {
-                return Ok(Individual)
+            if eligible(row, q, root) && rank_band(row, folded) == 2 && !lexical_match(row, words) {
+                let mut signature = string.new()
+                std.string.push_case_fold(mut signature, row.hit.signature)
+                if std.string.find(signature, 0, folded) != None {
+                    return Ok(Individual)
+                }
             }
             Ok(Excluded)
         }) ?=> |_| "signature search unavailable"

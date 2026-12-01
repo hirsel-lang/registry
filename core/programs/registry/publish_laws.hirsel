@@ -313,9 +313,11 @@ fn publish_lifecycle(c: Compiler, tasks: Tasks, random: Random) -> Result[(), St
     let first = applied(run_submit(c, mut seq, mut client, cfg, packet(FIRST_META, blob(FIRST_C)),
         mut lookup, bucket.clock, random, mut w), "first OIDC publication")?
     require(first.leaf_index == 1 && first.head_size == 2, "initial batch locator")?
-    let unlogged = std.string.replace(CHILD_META, "\"1\"]]]", "\"9\"]]]")
+    let mut unlogged = string.new()
+    std.string.push_replaced(mut unlogged, CHILD_META, "\"1\"]]]", "\"9\"]]]")
     let _ = static.serve_get(mut seq, mut client, "/versions/begin-refusal", DEADLINE)
-    let altered = std.string.replace(CHILD_META, "\"Clock\",\"Net\"", "\"Net\"")
+    let mut altered = string.new()
+    std.string.push_replaced(mut altered, CHILD_META, "\"Clock\",\"Net\"", "\"Net\"")
     if let Error(Forbidden) = run_submit(c, mut seq, mut client, cfg, packet(altered, blob(
         CHILD_C)), mut lookup, bucket.clock, random, mut w) {} else {
         return Error("altered declaration retained authority")
@@ -350,8 +352,10 @@ fn publish_lifecycle(c: Compiler, tasks: Tasks, random: Random) -> Result[(), St
         return Error("malformed frame")
     }
     let mut wrong_route: List[String] = clone(metadata_fields)
-    wrong_route[4u64] = std.string.replace(metadata_fields[4u64], "acme.dev/leaf@1",
+    let mut route = string.new()
+    std.string.push_replaced(mut route, metadata_fields[4u64], "acme.dev/leaf@1",
         "other.dev/leaf@1")
+    wrong_route[4u64] = take route
     let Error(Invalid) = run_submit(c, mut seq, mut client, cfg, packet(admit.array(wrong_route),
         blob(CHILD_C)), mut lookup, bucket.clock, random, mut w) else {
         return Error("unconfigured remote floor")
@@ -551,7 +555,9 @@ fn http_first_key(c: Compiler, tasks: Tasks, random: Random) -> Result[(), Strin
             list.push(mut failed, cat3(expected.1, " got ", pending.decimal(int.widen(code))))
         }
     }
-    require(list.len(failed) == 0, std.string.join(failed, "; "))?
+    let mut failures = string.new()
+    std.string.join(mut failures, failed, "; ")
+    require(list.len(failed) == 0, failures)?
     // Empty raw blocks keep the content and signature fixed while making the
     // HTTP request exceed the inline-body threshold.
     let raw = blob(FIRST_C)
@@ -571,7 +577,8 @@ fn http_first_key(c: Compiler, tasks: Tasks, random: Random) -> Result[(), Strin
     let (get, data) = exchange(client, "GET", cat3("/c/", FIRST_ROOT, ".zst"), list.new())?
     require(get == 200 && data == frame, "HTTP static package bytes")?
     let (bad, refused) = exchange(client, "POST", "/v1/submit", b"\x00\x10\x00\x01")?
-    require(bad == 413 && refused == b"[\"too-large\",\"registry.submit.metadata_bytes\",\"1048576\"]",
+    require(bad == 413 && refused ==
+        b"[\"too-large\",\"registry.submit.metadata_bytes\",\"1048576\"]",
         "oversized metadata length must name its limit")?
     let (invalid, _) = exchange(client, "POST", "/v1/submit", b"\x00\x00\x00\x02[]")?
     require(invalid == 422, "invalid metadata must return 422")?

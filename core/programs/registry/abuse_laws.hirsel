@@ -259,6 +259,486 @@ fn g14_forge_429(c: Compiler, tasks: Tasks, random: Random) -> Result[(), String
     require(typed, "a 429 at the signing keys must name the rate-limited refusal")
 }
 
+@test
+fn g14_enrollment_miss_value(c: Compiler, tasks: Tasks, random: Random) -> Result[(),
+    String] waits {
+    let origin = start_abuse_origin(c, tasks, random, start_bucket(tasks, 30163, list.new()), None,
+        list.new(), list.new())
+    let client = std.http_client.handle(origin.pool)
+    let draft = signed_enroll_packet("acme.dev", subjects_one(SUB_A), random)
+    for pass in 0u64 .. 2 {
+        let (status, body) = exchange(client, "POST", "/v1/submit", clone(draft))?
+        require(status == 403 && coded_body(take body) == Some("enrollment-refused"),
+            "an enrollment draft lacks a published proof for its grant set")?
+        if pass == 0 {
+            for path in ["GET /dns-query?dns=", "GET /dns-query?dns=",
+                "GET /.well-known/hirsel-enroll "] {
+                let Ok(head) = channel.try_receive(origin.requests) else {
+                    return Error("the initial proof lookup skipped a source")
+                }
+                require(std.string.starts_with(head, path), "the enrollment proof search order")?
+            }
+        }
+        if let Ok(_) = channel.try_receive(origin.requests) {
+            return Error("the same enrollment draft bypassed the negative cache")
+        }
+    }
+    let (status, receipt) = exchange(client, "POST", "/v1/submit", packet(ENROLL_META, list.new()))?
+    require(status == 200 && receipt == b"[\"pkg.example/log\",\"0\",\"1\",null]",
+        "the published grant set enrolls after a miss for a different draft")?
+    let _ = take client
+    let report = finish_abuse_origin(take origin)
+    require(map.contains(report.objects, "log/pending/0") && !map.contains(report.objects,
+        "log/pending/1"), "only the proven enrollment commits")
+}
+
+fn control_rebind(scope: String, generation: u64, grants: String, random: Random) -> Bytes {
+    let set = result.unwrap(registry_auth.parse_grant_set(grants))
+    signed_control_packet(registry_auth.Intent(origin: "https://pkg.example", scope: clone(scope),
+        generation: generation, action: Rebind(take set)), random)
+}
+
+fn control_status(scope: String, generation: u64, root: String, take prev: Option[String],
+    take action: registry_auth.Status, random: Random) -> Bytes {
+    signed_control_packet(registry_auth.Intent(origin: "https://pkg.example", scope: clone(scope),
+        generation: generation, action: ChangeStatus(clone(root), take prev, take action)), random)
+}
+
+@test
+fn g14_control_quotas(tasks: Tasks, random: Random) -> Result[(), String] waits {
+    let bucket = start_bucket(tasks, 30164, list.new())
+    let mut store = connect_client(bucket.endpoint, tasks, bucket.clock, 30164)
+    let mut seq = new_sequencer()
+    let mut input = policy.empty()
+    input.upload = Some(policy.Upload(frame_bytes: Some(262144), total_bytes: Some(2097152)))
+    input.max_body = Some(3145728)
+    input.attempts_per_subject = Some(3)
+    input.quota = Some(policy.Quota(releases: Some(1), bytes_day: None, bytes_total: None,
+        frame: None, scopes_subject: None, scopes_self_certified: None, scopes_external: None))
+    let profile = result.unwrap(policy.resolve(input))
+    seq.profile = profile
+    let mut w = new_witness_pair(1369353600)
+    do_init_pair(mut seq, mut store, mut w, random)
+    let original = subjects_one(SUB_A)
+    let updated = subjects_two(SUB_A, SUB_B)
+    let mut a = build_publish_req("acme.dev", "acme.dev/seed@1", "1.0.0", "seed a", 0,
+        Some(clone(original)), SUB_A, false)
+    let mut b = build_publish_req("example.net", "example.net/seed@1", "1.0.0", "seed b", 0,
+        Some(clone(original)), SUB_A, false)
+    date_seed(mut a, host.wall_ms(bucket.clock) / 1000)
+    date_seed(mut b, host.wall_ms(bucket.clock) / 1000)
+    let _ = result.unwrap(do_pub(mut seq, mut store, mut w, clone(a), None, random))
+    let _ = result.unwrap(do_pub(mut seq, mut store, mut w, clone(b), None, random))
+    let (network, link, docs) = document_network(tasks, bucket.clock)
+    let (site, _) = result.unwrap(host.listen(network, std.net.localhost(3370), 8))
+    // The writer reads the seeded releases from their committed checkpoints.
+    seq = new_sequencer()
+    seq.profile = profile
+    let serving = task.spawn(tasks, bytes 100663296, WithdrawalOrigin(site: take site,
+        endpoint: clone(bucket.endpoint), network, clock: bucket.clock, random, tasks,
+        seq: take seq, witnesses: take w), withdrawal_origin)
+    let pool = result.unwrap(
+        std.http_client.pool(network, bucket.clock, tasks, System, std.http_client.limits(1048576)))
+    let client = std.http_client.handle(pool)
+    let (unchanged_code, unchanged_refusal) = exchange(client, "POST", "/v1/submit",
+        control_rebind("acme.dev", 1, original, random))?
+    require(unchanged_code == 422 && coded_body(take unchanged_refusal) == Some("invalid"),
+        "an unchanged grant set cannot consume the current generation or its attempt")?
+    let rebind = control_rebind("acme.dev", 1, updated, random)
+    let (changed_code, receipt) = exchange(client, "POST", "/v1/submit", clone(rebind))?
+    require(changed_code == 200 && receipt == b"[\"pkg.example/log\",\"4\",\"5\",null]",
+        "a changed grant set commits once at the original generation")?
+    let (rebind_scope_code, rebind_scope_refusal) = exchange(client, "POST", "/v1/submit",
+        control_rebind("acme.dev", 2, original, random))?
+    require(rebind_scope_code == 429 && rebind_scope_refusal ==
+        b"[\"quota\",\"control-scope\",\"1\"]", "the rebind exhausted the committed scope quota")?
+    let (rebind_subject_code, rebind_subject_refusal) = exchange(client, "POST", "/v1/submit",
+        control_rebind("example.net", 1, updated, random))?
+    require(rebind_subject_code == 429 && rebind_subject_refusal ==
+        b"[\"quota\",\"control-subject\",\"1\"]", "the rebind charged the signer across scopes")?
+    let retire = control_status("acme.dev", 2, a.root, None, Retire("deprecated", "retired"),
+        random)
+    let (retired_code, _) = exchange(client, "POST", "/v1/submit", clone(retire))?
+    require(retired_code == 200, "status changes have their own committed budget")?
+    let (status_tile_code, status) = exchange(client, "GET", "/status/tile/entries/000.p/1",
+        list.new())?
+    require(status_tile_code == 200, "the retirement committed")?
+    let status_rows = result.unwrap(pending.decode_entry_bundle(status, 1))
+    let previous = pending.hash_to_hex(tlog.leaf_hash(status_rows[0u64]))
+    let (status_scope_code, status_scope_refusal) = exchange(client, "POST", "/v1/submit",
+        control_status("acme.dev", 2, a.root, Some(take previous), Reinstate("available"), random))?
+    require(status_scope_code == 429 && status_scope_refusal ==
+        b"[\"quota\",\"control-scope\",\"1\"]",
+        "the retirement exhausted the committed status budget for its scope")?
+    let (status_subject_code, status_subject_refusal) = exchange(client, "POST", "/v1/submit",
+        control_status("example.net", 1, b.root, None, Retire("deprecated", "retired"), random))?
+    require(status_subject_code == 429 && status_subject_refusal ==
+        b"[\"quota\",\"control-subject\",\"1\"]",
+        "the retirement charged the signer across scopes")?
+    let (repeated_code, _) = exchange(client, "POST", "/v1/submit", take retire)?
+    require(repeated_code == 200, "an authenticated retry returns the committed retirement")?
+    let (attempt_code, attempt_refusal) = exchange(client, "POST", "/v1/submit", take rebind)?
+    require(attempt_code == 429 && attempt_refusal == b"[\"quota\",\"attempts-subject\",\"3\"]",
+        "rebind and status requests share the verified signer's attempt budget")?
+    let _ = std.task.cancel_join(take serving)
+    let _ = take client
+    let _ = take pool
+    let _ = std.task.cancel_join(take docs)
+    let _ = take network
+    let _ = std.task.cancel_join(take link)
+    let _ = take store
+    let report = finish_bucket(take bucket)
+    require(!map.contains(report.objects, "log/pending/5") && !map.contains(report.objects,
+        "status/pending/1"), "the refusals left the logs unchanged")
+}
+
+@test
+fn g14_uncommitted_frame_is_private(tasks: Tasks, random: Random) -> Result[(), String] waits {
+    let bucket = start_bucket(tasks, 30165, list.new())
+    let mut store = connect_client(bucket.endpoint, tasks, bucket.clock, 30165)
+    let mut seq = new_sequencer()
+    let mut budget = policy.empty()
+    budget.upload = Some(policy.Upload(frame_bytes: Some(262144), total_bytes: Some(2097152)))
+    budget.max_body = Some(3145728)
+    seq.profile = result.unwrap(policy.resolve(budget))
+    let mut w = new_witness_pair(1369353600)
+    do_init_pair(mut seq, mut store, mut w, random)
+    let draft = build_publish_req("acme.dev", "acme.dev/draft@1", "1.0.0", "staged frame", 0,
+        Some(subjects_one(SUB_A)), SUB_A, false)
+    let stopped = do_pub(mut seq, mut store, mut w, clone(draft), Some(AfterBlobPut), random)
+    require(err_tag(stopped) == 8, "stop the publisher after storing its frame")?
+    let (network, link, docs) = document_network(tasks, bucket.clock)
+    let (site, _) = result.unwrap(host.listen(network, std.net.localhost(3370), 8))
+    let serving = task.spawn(tasks, bytes 100663296, WithdrawalOrigin(site: take site,
+        endpoint: clone(bucket.endpoint), network, clock: bucket.clock, random, tasks,
+        seq: take seq, witnesses: take w), withdrawal_origin)
+    let pool = result.unwrap(
+        std.http_client.pool(network, bucket.clock, tasks, System, std.http_client.limits(1048576)))
+    let client = std.http_client.handle(pool)
+    let key = "c/\(draft.root).zst"
+    let (response, body) = exchange_head(client, "GET", "/\(key)", list.new())?
+    require(std.http_client.status(response) == 404 && list.len(body) == 0 && response_field(
+        response, b"cloudflare-cdn-cache-control") == None,
+        "an uncommitted frame has no public body or edge cache policy")?
+    let _ = std.task.cancel_join(take serving)
+    let _ = take client
+    let _ = take pool
+    let _ = std.task.cancel_join(take docs)
+    let _ = take network
+    let _ = std.task.cancel_join(take link)
+    let _ = take store
+    let report = finish_bucket(take bucket)
+    require(map.contains(report.objects, key) && !map.contains(report.objects, "log/pending/0"),
+        "the stored bytes exist only in the interrupted publisher's staging state")
+}
+
+type RawPostWriter: send {
+    writer: WriteHalf,
+    req: Bytes,
+    clock: Clock,
+    deadline: u64,
+}
+
+fn drive_raw_post_writer(take job: RawPostWriter) waits {
+    let RawPostWriter(writer: take tx, req: take req, clock, deadline) = take job
+    let mut writer = take tx
+    let mut sent = 0u64
+    while sent < list.len(req) {
+        match host.send_pair(mut writer, list.slice(req, sent, list.len(req)), b"",
+            At(clock, deadline)) {
+            Ok(n) => {
+                sent += n
+            },
+            Error(_) => break,
+        }
+    }
+}
+
+fn raw_post_status(tasks: Tasks, network: Net, clock: Clock, content_length: u64, partial: Bytes,
+    deadline: u64) -> Result[(u16, String), String] waits {
+    let sock = host.connect(network, std.net.localhost(3370), At(clock,
+        deadline)) ?=> |_| "cannot connect raw submit socket"
+    let (rx, tx) = net.split(take sock)
+    let mut reader = take rx
+    let mut head = string.from(
+        "POST /v1/submit HTTP/1.1\r\nHost: 127.0.0.1:3370\r\nContent-Length: ")
+    string.push_u64(mut head, content_length)
+    string.push(mut head, "\r\n\r\n")
+    let mut req = string.into_bytes(take head)
+    list.append(mut req, partial)
+    let sender = task.spawn(tasks, bytes 262144,
+        RawPostWriter(writer: take tx, req: take req, clock, deadline), drive_raw_post_writer)
+    let mut reply: Bytes = list.with_capacity(4096)
+    let mut read_err: Option[String] = None
+    loop {
+        match host.recv_bounded(mut reader, mut reply, 4096 - list.len(reply), At(clock,
+            deadline)) {
+            Ok(0u64) => break,
+            Ok(_) => {},
+            Error(TimedOut) => {
+                read_err = Some("raw submit read timed out (len \(list.len(reply)))")
+                break
+            },
+            Error(Reset) => {
+                read_err = Some("raw submit read reset (len \(list.len(reply)))")
+                break
+            },
+            Error(_) => {
+                read_err = Some("raw submit read failed (len \(list.len(reply)))")
+                break
+            },
+        }
+        if let Ok(text) = string.from_utf8(clone(reply)) {
+            if std.string.find(text, 0, "\r\n\r\n") != None && string.byte_len(text) >= 12 {
+                break
+            }
+        }
+    }
+    let _ = std.task.cancel_join(take sender)
+    if let Some(err) = take read_err {
+        return Error(take err)
+    }
+    let Ok(text) = string.from_utf8(take reply) else {
+        return Error("non-utf8 raw submit reply")
+    }
+    if string.byte_len(text) < 12 {
+        return Error("short raw submit reply")
+    }
+    let Some(code) = tlog.note.parse_size(string.from(string.slice(text, 9, 12))) else {
+        return Error("malformed raw submit status")
+    }
+    Ok((int.narrow(code), take text))
+}
+
+@test
+fn g14_refusal_drain_bounded(tasks: Tasks, random: Random) -> Result[(), String] waits {
+    let bucket = start_bucket(tasks, 30166, list.new())
+    let mut store = connect_client(bucket.endpoint, tasks, bucket.clock, 30166)
+    let mut seq = new_sequencer()
+    let mut budget = policy.empty()
+    budget.upload = Some(policy.Upload(frame_bytes: Some(262144), total_bytes: Some(2097152)))
+    budget.max_body = Some(3145728)
+    seq.profile = result.unwrap(policy.resolve(budget))
+    let mut w = new_witness_pair(1369353600)
+    do_init_pair(mut seq, mut store, mut w, random)
+    let (network, link, docs) = document_network(tasks, bucket.clock)
+    let (site, _) = result.unwrap(host.listen(network, std.net.localhost(3370), 8))
+    let serving = task.spawn(tasks, bytes 100663296, WithdrawalOrigin(site: take site,
+        endpoint: clone(bucket.endpoint), network, clock: bucket.clock, random, tasks,
+        seq: take seq, witnesses: take w), withdrawal_origin)
+    // Declare a 256 KiB upload (> 64 KiB cap) and send only 8 invalid bytes; the server must
+    // reply 422 with Connection: close immediately instead of stalling to drain 256 KiB.
+    let short_deadline = std.clock.deadline_after_ms(host.mono_ns(bucket.clock), 1000)
+    let (code, raw_reply) = raw_post_status(tasks, network, bucket.clock, 262144,
+        b"\x00\x00\x00\x04bad!", short_deadline)?
+    require(code == 422, "invalid large upload refuses with 422 without draining past 64 KiB")?
+    require(std.string.find(raw_reply, 0, "Connection: close\r\n") != None || std.string.find(
+        raw_reply, 0, "connection: close\r\n") != None,
+        "oversized refusal closes the connection instead of draining the remaining body")?
+    // A small refused upload (<= 64 KiB) drains cleanly and preserves keep-alive reuse.
+    let pool = result.unwrap(
+        std.http_client.pool(network, bucket.clock, tasks, System, std.http_client.limits(1048576)))
+    let client = std.http_client.handle(pool)
+    let mut small_bad: Bytes = clone(b"\x00\x00\x00\x04bad!")
+    let _ = list.fill_within(mut small_bad, 4096, 65u8)
+    let (small_code, small_body) = exchange(client, "POST", "/v1/submit", take small_bad)?
+    require(small_code == 422 && coded_body(take small_body) == Some("invalid"),
+        "small invalid upload drains its trailing bytes and returns 422")?
+    let (after_code, _) = exchange(client, "GET", "/log/checkpoint", list.new())?
+    require(after_code == 200, "keep-alive stays usable after a small drained refusal")?
+    let _ = std.task.cancel_join(take serving)
+    let _ = take client
+    let _ = take pool
+    let _ = std.task.cancel_join(take docs)
+    let _ = take network
+    let _ = std.task.cancel_join(take link)
+    let _ = take store
+    let _ = finish_bucket(take bucket)
+    Ok(())
+}
+
+@test
+fn g14_exact_dep_frame_takedown(tasks: Tasks, random: Random) -> Result[(), String] waits {
+    let bucket = start_bucket(tasks, 30167, list.new())
+    let mut store = connect_client(bucket.endpoint, tasks, bucket.clock, 30167)
+    let mut seq = new_sequencer()
+    let mut budget = policy.empty()
+    budget.upload = Some(policy.Upload(frame_bytes: Some(262144), total_bytes: Some(2097152)))
+    budget.max_body = Some(3145728)
+    seq.profile = result.unwrap(policy.resolve(budget))
+    let mut w = new_witness_pair(1369353600)
+    do_init_pair(mut seq, mut store, mut w, random)
+    let seed = build_publish_req("acme.dev", "acme.dev/seed@1", "1.0.0", "seed", 0,
+        Some(subjects_one(SUB_A)), SUB_A, false)
+    let _ = result.unwrap(do_pub(mut seq, mut store, mut w, clone(seed), None, random))
+    let (events, inbox): (Sender[EdgeEvent], Receiver[EdgeEvent]) = channel.new(8)
+    let child_path = "/c/\(seed.root).zst"
+    let cache = task.spawn(tasks, bytes 1048576, EdgeCache(events: take inbox,
+        url: "https://pkg.example\(child_path)"), edge_cache)
+    let (network, link, take edge) = edge_network(tasks, bucket.clock, events)
+    let mut limits = std.http_client.limits(1048576)
+    limits.redirects = Return
+    let pool = result.unwrap(std.http_client.pool(network, bucket.clock, tasks, System, limits))
+    let client = std.http_client.handle(pool)
+    let (site, _) = result.unwrap(host.listen(network, std.net.localhost(3370), 8))
+    seq.purge = edge_target(pool)
+    let serving = task.spawn(tasks, bytes 100663296, WithdrawalOrigin(site: take site,
+        endpoint: clone(bucket.endpoint), network, clock: bucket.clock, random, tasks,
+        seq: take seq, witnesses: take w), withdrawal_origin)
+    // Uploading a publish carrying an unlogged Exact dependency frame in frames[1..] must refuse
+    // with 422 Invalid and never persist or serve c/<unlogged_child>.zst.
+    let intent =
+        "[\"hirsel-intent-v1\",\"https://pkg.example\",\"publish\",\"acme.dev\",\"1\",\"\(FIRST_ROOT)\",[\"publish-v3\",\"acme.dev/app@1\",\"1.0.0\",\"0.4.4\",\"unlogged dep\",null,null,[]]]"
+    let key = ed25519_secret(RELEASE_PKCS8)
+    let mut sig_raw: Bytes = list.with_capacity(64)
+    result.unwrap(secret.sign(key, Ed25519, random, string.as_bytes(intent), mut sig_raw))
+    let mut sig = string.new()
+    std.base64.encode(mut sig, sig_raw)
+    let meta =
+        "[\(intent),\(SUB_A),\(pending.quoted(sig)),[\"\(FIRST_ROOT)\",\"\(CHILD_ROOT)\"],[]]"
+    let mut frames: List[Bytes] = list.new()
+    let head_blob = blob(FIRST_C)
+    let child_blob = blob(CHILD_C)
+    list.push(mut frames, clone(head_blob[0u64]))
+    list.push(mut frames, clone(child_blob[0u64]))
+    let (bad_code, bad_body) = exchange(client, "POST", "/v1/submit", packet(meta, take frames))?
+    require(bad_code == 422 && coded_body(take bad_body) == Some("invalid"),
+        "uploading an unlogged exact dependency frame must refuse with 422")?
+    let (unlogged_get, _) = exchange(client, "GET", "/c/\(CHILD_ROOT).zst", list.new())?
+    require(unlogged_get == 404, "an unlogged child frame root is never served")?
+    // A committed release root (eligible as an Exact dep) IS indexed, cached, and purged on
+    // legal Takedown.
+    let (head, frame_bytes) = exchange_head(client, "GET", child_path, list.new())?
+    require(std.http_client.status(head) == 200 && frame_bytes == seed.frames[0].compressed,
+        "committed release frame is served before takedown")?
+    let Some(take edge_hdr) = response_field(head, b"cloudflare-cdn-cache-control") else {
+        return Error("missing CDN cache header on committed frame")
+    }
+    let edge_key = "https://pkg.example\(child_path)"
+    result.unwrap(channel.send(events, Fill(clone(edge_key), 100, static.StaticResponse(status: 200,
+        content_type: string.from(static.CT_FRAME),
+        cache_control: string.from("public, max-age=0, must-revalidate"),
+        edge_cache_control: Some(result.unwrap(string.from_utf8(take edge_hdr))), etag: None,
+        body: clone(frame_bytes)))))
+    result.unwrap(channel.send(events, Recover))
+    let td_req = takedown_packet(seed.root, random)
+    // EdgeCache refuses the first purge attempt once, then confirms on retry.
+    let (td_first, _) = exchange(client, "POST", "/v1/submit", clone(td_req))?
+    require(td_first == 503, "first takedown waits for confirmed CDN purge")?
+    let (td_code, _) = exchange(client, "POST", "/v1/submit", take td_req)?
+    require(td_code == 200, "legal takedown succeeds and confirms CDN purge")?
+    if let Some(_) = cached_frame(events, edge_key, 101) {
+        return Error("takedown purged the frame from edge cache")
+    }
+    let (gone_code, gone_body) = exchange(client, "GET", child_path, list.new())?
+    require(gone_code == 410 && gone_body == b"[\"takedown\",\"legal\",\"removed\"]",
+        "origin serves 410 after takedown")?
+    let _ = std.task.cancel_join(take serving)
+    let _ = take client
+    let _ = take pool
+    let _ = std.task.cancel_join(take edge)
+    let _ = take network
+    let _ = std.task.cancel_join(take link)
+    let _ = take events
+    let _ = task.join(take cache)
+    let _ = take store
+    let report = finish_bucket(take bucket)
+    require(!map.contains(report.objects, "c/\(CHILD_ROOT).zst"),
+        "unlogged child frame was never written to storage")?
+    let Some(marker) = map.get(report.objects, "c/\(seed.root).zst") else {
+        return Error("taken-down root missing deletion marker")
+    }
+    require(list.len(marker.data) == 0, "taken-down root was replaced with empty deletion marker")
+}
+
+@test
+fn g14_recovered_bind_token_single_use(c: Compiler, tasks: Tasks, random: Random) -> Result[(),
+    String] waits {
+    let token_hash = registry_auth.digest(FIXED_SERVICE_TOKEN)
+    let bind_intent_1 =
+        "[\"hirsel-intent-v1\",\"https://pkg.example\",\"enroll\",\"example.net\",\"0\",null,[[\"owner\",\(SUB_A)]]]"
+    let bind_digest_1 = registry_auth.digest(bind_intent_1)
+    let bind_auth_1 =
+        "[\(FIXED_CI_JOB),\(pending.quoted(bind_digest_1)),\(pending.quoted(token_hash)),null]"
+    let saved_bind_1 = string.into_bytes(
+        "[\"scope-bind\",\"example.net\",[[\"owner\",\(SUB_A)]],\"\(FIXED_ROOT_1)\",\"1730000000\",\(bind_auth_1)]")
+    // Part 1: Replay must reject two distinct intents sharing one fixed-audience token_sha256,
+    // both across committed state and within a single candidate batch.
+    let rel_intent = fixed_intent("example.net", FIXED_ROOT_1)
+    let rel_digest = registry_auth.digest(rel_intent)
+    let rel_auth =
+        "[\(FIXED_CI_JOB),\(pending.quoted(rel_digest)),\(pending.quoted(token_hash)),null]"
+    let rel_entry = string.into_bytes(
+        "[\"release\",\"example.net/leaf@1\",\"1.0.0\",\"0.4.4\",\"\(FIXED_ROOT_1)\",\"fixture\",null,\"1730000000\",\"1\",\"0000000000000000000000000000000000000000000000000000000000000001\",\"\(FIXED_ROOT_1)\",\"10\",\(rel_auth)]")
+    let mut batch_delta = pending.empty_fold()
+    let empty = pending.empty_fold()
+    result.unwrap(pending.fold_release(mut batch_delta, empty, 0, 2, clone(saved_bind_1)))
+    require(
+        pending.fold_release(mut batch_delta, empty, 1, 2, clone(rel_entry)) == Error(TokenReused),
+        "same-batch bind and release cannot reuse one token across two intents")?
+    let mut committed = pending.empty_fold()
+    let mut first_delta = pending.empty_fold()
+    result.unwrap(pending.fold_release(mut first_delta, committed, 0, 1, clone(saved_bind_1)))
+    pending.apply_fold(mut committed, take first_delta)
+    let mut second_delta = pending.empty_fold()
+    require(pending.fold_release(mut second_delta, committed, 1, 2, take rel_entry) == Error(
+        TokenReused), "replay rejects a later intent reusing a committed token_sha256")?
+    // Part 2: Spend FIXED_SERVICE_TOKEN on ci0.test over HTTP, then seed an orphaned
+    // log/pending/3 proposal carrying saved_bind_1 (reusing the same token on a distinct intent).
+    // Both HTTP admission and commit.recover_pending must reject the reused token without
+    // advancing the log.
+    let bucket = start_bucket(tasks, 30168, list.new())
+    let mut grants: List[(String, String)] = list.new()
+    list.push(mut grants, (string.from("ci0.test"),
+        "[[\"owner\",\(SUB_A)],[\"publisher\",\(FIXED_CI_JOB),null,[\"publish\"]]]"))
+    list.push(mut grants, (string.from("ci1.test"),
+        "[[\"owner\",\(SUB_A)],[\"publisher\",\(FIXED_CI_JOB),null,[\"publish\"]]]"))
+    let origin = start_abuse_origin(c, tasks, random, take bucket, None, gitlab_fixture_forge(),
+        take grants)
+    let client = std.http_client.handle(origin.pool)
+    let (won_code, _) = exchange(client, "POST", "/v1/submit",
+        fixed_packet("ci0.test", FIXED_ROOT_0))?
+    require(won_code == 200, "first use of fixed-audience token commits on ci0.test")?
+    let (reused_code, reused_body) = exchange(client, "POST", "/v1/submit",
+        fixed_packet("ci1.test", FIXED_ROOT_1))?
+    require(reused_code == 403 && coded_body(take reused_body) == Some("token-reused"),
+        "a second intent reusing the committed token must refuse with token-reused")?
+    let mut store = connect_client(origin.bucket.endpoint, tasks, origin.bucket.clock, 30169)
+    let mut seq = service_sequencer()
+    let Some(parent) = result.unwrap(commit.sync_release(mut seq, mut store, DEADLINE)) else {
+        return Error("release checkpoint missing after commit")
+    }
+    let parent_size = tlog.note.tree_size(parent.head)
+    let parent_hash = pending.hash_to_hex(tlog.note.tree_root(parent.head))
+    let mut bad_batch: List[Bytes] = list.new()
+    list.push(mut bad_batch, take saved_bind_1)
+    let bad_prop = result.unwrap(pending.encode_proposal(string.from(seq.logs.release.cfg.origin),
+        parent_size, parent_hash, take bad_batch))
+    result.unwrap(checkpoint.put_no_clobber_readback(mut store,
+        checkpoint.pending_key(Release, parent_size), take bad_prop, 1048576, DEADLINE))
+    let mut w = new_witness_pair(1369353600)
+    let recovered = commit.recover_pending(mut seq, mut store, Release, random, DEADLINE,
+        scoped fn() -> u64 {
+        1730000001u64
+    }, scoped fn(i: u64, p: String, b: String, by: u64) -> Result[tlog.witness.HttpResponse,
+        tlog.witness.Error] {
+        post_pair(mut w, Release, i, p, b, random)
+    })
+    let Error(IntegrityFailure) = recovered else {
+        return Error(
+            "recover_pending must reject an orphaned scope-bind proposal reusing a committed token")
+    }
+    let Some(after) = result.unwrap(commit.sync_release(mut seq, mut store, DEADLINE)) else {
+        return Error("release checkpoint missing after rejected recovery")
+    }
+    require(tlog.note.tree_size(after.head) == parent_size,
+        "rejected token-reusing proposal must not advance the checkpoint")?
+    let _ = take store
+    let _ = take client
+    let _ = finish_abuse_origin(take origin)
+    Ok(())
+}
+
 type Contender: send {
     start: Receiver[()],
     request: PostJob

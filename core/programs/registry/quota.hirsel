@@ -70,8 +70,8 @@ fn advance_window(mut w: Window, now: u64) {
             if previous.count == used.count {
                 let _ = map.remove(mut w.totals, key.1)
             } else {
-                let remaining = Totals(count: previous.count - used.count, amount: sub_bytes(
-                    previous.amount, used.amount))
+                let remaining = Totals(count: previous.count - used.count,
+                    amount: sub_bytes(previous.amount, used.amount))
                 map.insert(mut w.totals, clone(key.1), remaining)
             }
             w.buckets = std.omap.remove(mut w.ids, w.buckets, key)
@@ -119,11 +119,23 @@ pub opaque type State: send {
     releases: Window,
     subjects: Window,
     genesis: Window,
+    rebinds: Controls,
+    statuses: Controls,
     lifetime: Map[String, BytesUsed]
 }
 
+type Controls: send {
+    scope: Window,
+    subject: Window,
+}
+
+fn controls() -> Controls {
+    Controls(scope: window(DAY), subject: window(DAY))
+}
+
 pub fn empty() -> State {
-    State(releases: window(DAY), subjects: window(DAY), genesis: window(HOUR), lifetime: map.new())
+    State(releases: window(DAY), subjects: window(DAY), genesis: window(HOUR), rebinds: controls(),
+        statuses: controls(), lifetime: map.new())
 }
 
 fn add_lifetime(mut state: State, scope: String, amount: BytesUsed) {
@@ -151,12 +163,63 @@ pub fn note_genesis(mut state: State, scope: String, signer: String, time: u64) 
     add_bucket(mut state.genesis, time, genesis_channel(scope), event)
 }
 
+pub type Budget: key + send =
+    Releases
+    | BytesDay
+    | BytesTotal
+    | Frame
+    | ScopesSubject
+    | ScopesSelfCertified
+    | ScopesExternal
+    | AttemptsSubject
+    | AttemptsChannel
+    | ControlScope
+    | ControlSubject
+
+pub fn budget_name(b: Budget) -> String noalloc {
+    match b {
+        Releases => "releases",
+        BytesDay => "bytes-day",
+        BytesTotal => "bytes-total",
+        Frame => "frame",
+        ScopesSubject => "scopes-subject",
+        ScopesSelfCertified => "scopes-self-certified",
+        ScopesExternal => "scopes-external",
+        AttemptsSubject => "attempts-subject",
+        AttemptsChannel => "attempts-channel",
+        ControlScope => "control-scope",
+        ControlSubject => "control-subject",
+    }
+}
+
+pub type Control: send = Rebind | Status
+
+fn note_control_event(mut w: Controls, scope: String, signer: String, time: u64) {
+    let event = Totals(count: 1, amount: (0u64, 0u64))
+    add_bucket(mut w.scope, time, scope, event)
+    add_bucket(mut w.subject, time, signer, event)
+}
+
+pub fn note_control(mut state: State, kind: Control, scope: String, signer: String, time: u64) {
+    match kind {
+        Rebind => note_control_event(mut state.rebinds, scope, signer, time),
+        Status => note_control_event(mut state.statuses, scope, signer, time),
+    }
+}
+
+fn merge_controls(mut w: Controls, incoming: Controls) {
+    merge_window(mut w.scope, incoming.scope)
+    merge_window(mut w.subject, incoming.subject)
+}
+
 pub fn merge(mut state: State, take incoming: State) {
     let State(releases: take releases, subjects: take subjects, genesis: take genesis,
-        lifetime: take amounts) = take incoming
+        rebinds: take rebinds, statuses: take statuses, lifetime: take amounts) = take incoming
     merge_window(mut state.releases, releases)
     merge_window(mut state.subjects, subjects)
     merge_window(mut state.genesis, genesis)
+    merge_controls(mut state.rebinds, rebinds)
+    merge_controls(mut state.statuses, statuses)
     for take (scope, amount) in take amounts {
         add_lifetime(mut state, scope, amount)
     }
@@ -179,12 +242,29 @@ pub fn genesis_usage(mut state: State, scope: String, signer: String, now: u64) 
     }
     advance_window(mut state.genesis, now)
     advance_window(mut state.subjects, now)
-    Some((totals(state.genesis, genesis_channel(scope)).count, totals(state.subjects,
-        signer).count))
+    Some(
+        (totals(state.genesis, genesis_channel(scope)).count, totals(state.subjects, signer).count))
 }
 
 pub fn lifetime(state: State, scope: String) -> BytesUsed {
     map.get_or(state.lifetime, scope, (0u64, 0u64))
+}
+
+fn control_totals(mut w: Controls, scope: String, signer: String, now: u64) -> Option[(u64, u64)] {
+    if now < w.scope.latest || now < w.subject.latest {
+        return None
+    }
+    advance_window(mut w.scope, now)
+    advance_window(mut w.subject, now)
+    Some((totals(w.scope, scope).count, totals(w.subject, signer).count))
+}
+
+pub fn control_usage(mut state: State, kind: Control, scope: String, signer: String, now: u64) ->
+    Option[(u64, u64)] {
+    match kind {
+        Rebind => control_totals(mut state.rebinds, scope, signer, now),
+        Status => control_totals(mut state.statuses, scope, signer, now),
+    }
 }
 
 pub fn bucket_counts(state: State) -> (u64, u64, u64) {

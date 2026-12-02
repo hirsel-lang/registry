@@ -741,7 +741,12 @@ fn test_origin(take job: Origin) waits {
                 load_grants(scope)
             }
             let identity = "\(scope)/seed@1"
-            let mut seed = build_publish_req(scope, identity, "1.0.0", "seed", 0,
+            let payload = if scope == "acme.dev" {
+                string.from("seed")
+            } else {
+                clone(identity)
+            }
+            let mut seed = build_publish_req(scope, identity, "1.0.0", take payload, 0,
                 Some(clone(grants)), SUB_A, false)
             date_seed(mut seed, host.wall_ms(clock) / 1000)
             let _ = result.unwrap(do_pub(mut seq, mut client, mut w, take seed, None, random))
@@ -1733,13 +1738,11 @@ fn http_fair_compile(c: Compiler, tasks: Tasks, random: Random) -> Result[(), St
         signed_control_packet(retire, random))?
     require(withdraw == 200, "withdrawal committed while the check waited")?
     let other = queued_packet(SELF_SCOPE_AB, "next", CHILD_ROOT, CHILD_C, random)
-    let mut full: Bytes = list.with_capacity(3145728)
-    list.append(mut full, other)
-    // Set the body length without spending simulated network time on the unused tail.
-    let _ = list.fill_within(mut full, 3145728 - list.len(full), 0)
+    // Declare a 3 MiB Content-Length without sending the unused tail; the server refuses without
+    // draining past its 64 KiB refusal cap.
     let pressure_deadline = std.clock.deadline_after_ms(host.mono_ns(bucket.clock), 2000)
-    let pressure = run_post(PostJob(client: std.http_client.handle(pool), url: clone(url),
-        body: take full, deadline: pressure_deadline))?
+    let (pressure, _) = raw_post_status(tasks, network, bucket.clock, 3145728, take other,
+        pressure_deadline)?
     require(pressure == 503, "another authorized scope exceeds the self channel's byte budget")?
     result.unwrap(channel.send(release, ()))
     let independent = result.unwrap(task.join(take first))?
@@ -1763,9 +1766,24 @@ fn http_fair_compile(c: Compiler, tasks: Tasks, random: Random) -> Result[(), St
         generation: 1, action: Rebind(take next_grants))
     let (new_grant, _) = exchange(client, "POST", "/v1/submit",
         signed_control_packet(rebind, random))?
-    require(new_grant == 200, "the running publish's grant was replaced")?
+    require(new_grant == 503, "the running publish holds the rebind's scope position")?
+    let seed_a = build_publish_req(SELF_SCOPE_A, "\(SELF_SCOPE_A)/seed@1", "1.0.0",
+        "\(SELF_SCOPE_A)/seed@1", 0, Some(subjects_one(SUB_A)), SUB_A, false)
+    let (blocked_status, _) = exchange(client, "POST", "/v1/submit",
+        control_status(SELF_SCOPE_A, 1, seed_a.root, None, Retire("deprecated", "retired"),
+        random))?
+    require(blocked_status == 503, "the running publish holds the status change's scope position")?
+    let (other_grant, _) = exchange(client, "POST", "/v1/submit",
+        control_rebind(SELF_SCOPE_AB, 1, subjects_one(SUB_A), random))?
+    require(other_grant == 200, "another scope can rebind while the first scope compiles")?
     result.unwrap(channel.send(release, ()))
-    let stale = result.unwrap(task.join(take stale_job))?
+    let completed = result.unwrap(task.join(take stale_job))?
+    require(completed == 200, "the unblocked publish commits once its compile finishes")?
+    let (rebound, _) = exchange(client, "POST", "/v1/submit", signed_control_packet(rebind,
+        random))?
+    require(rebound == 200, "rebind succeeds once the scope position is free")?
+    let stale_after = queued_packet(SELF_SCOPE_A, "afterrebind", CHILD_ROOT, CHILD_C, random)
+    let (stale, _) = exchange(client, "POST", "/v1/submit", take stale_after)?
     require(stale == 409, "the prior generation cannot publish under a new label")?
     if let Ok(_) = channel.try_receive(reached) {
         return Error("a repeat or conflicting label reached the compiler")
@@ -1844,10 +1862,8 @@ fn quota_history() -> Result[pending.Fold, String] {
         "[[\"owner\",\(SUB_A)]]"), SUB_A, false)
     let mut folded = pending.empty_fold()
     let mut delta = pending.empty_fold()
-    let labels: Map[String, pending.ReleaseRecord] = map.new()
-    let scopes: Map[String, pending.ScopeRecord] = map.new()
-    pending.fold_release(mut delta, scopes, labels, 0, 1,
-        option.unwrap(clone(seed.scope_bind_entry))) ?=> |_| "cannot fold quota enrollment"
+    pending.fold_release(mut delta, folded, 0, 1, option.unwrap(clone(
+        seed.scope_bind_entry))) ?=> |_| "cannot fold quota enrollment"
     let start = 1730000000u64
     for i in 0u64 .. 103 {
         let version = "1.0.\(i)"
@@ -1860,7 +1876,7 @@ fn quota_history() -> Result[pending.Fold, String] {
         }
         let entry = make_release_entry("acme.dev/quota@1", version, seed.root, 1, seed.root, 11,
             time, SUB_A, pending.sha256_hex(string.as_bytes(version)))
-        pending.fold_release(mut delta, folded.scopes, folded.labels, i + 1, i + 2,
+        pending.fold_release(mut delta, folded, i + 1, i + 2,
             entry) ?=> |_| "cannot fold quota release"
         if i % 8 == 7 {
             pending.apply_fold(mut folded, replace(mut delta, pending.empty_fold()))
@@ -1894,23 +1910,6 @@ fn quota_replay_expires_history() -> Result[(), String] {
         "expired genesis rows remained charged to their subject or the registry")?
     require(quota.lifetime(folded.quota, "acme.dev") == (0u64, 1133u64),
         "expiring buckets changed lifetime bytes")
-}
-
-fn signed_control_packet(i: registry_auth.Intent, random: Random) -> Bytes {
-    let wire = result.unwrap(registry_auth.intent_wire(i))
-    let key = ed25519_secret(RELEASE_PKCS8)
-    let mut sig: Bytes = list.with_capacity(64)
-    result.unwrap(secret.sign(key, Ed25519, random, string.as_bytes(wire), mut sig))
-    let mut encoded = string.new()
-    std.base64.encode(mut encoded, sig)
-    packet("[\(wire),\(SUB_A),\(pending.quoted(encoded)),[],[]]", list.new())
-}
-
-fn signed_enroll_packet(scope: String, grants: String, random: Random) -> Bytes {
-    let set = result.unwrap(registry_auth.parse_grant_set(grants))
-    let i = registry_auth.Intent(origin: "https://pkg.example", scope: clone(scope), generation: 0,
-        action: Enroll(take set))
-    signed_control_packet(i, random)
 }
 
 @test

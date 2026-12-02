@@ -614,15 +614,16 @@ fn genesis_fetch_policy() -> Result[(), ()] {
         fail("org credential must use protected HTTP serialization")
     }
     let mut rows: List[Miss] = list.new()
-    remember_miss(mut rows, "acme.dev", 100)
-    require(missed(rows, "acme.dev", 101) && !missed(rows, "acme.dev/team", 101),
-        "a miss answers its own scope only")
-    require(missed(rows, "acme.dev", 99 + 600000000000) && !missed(rows, "acme.dev", 100 +
-        600000000000), "a miss expires after 10 minutes")
+    remember_miss(mut rows, "acme.dev", "val-a", 100)
+    require(missed(rows, "acme.dev", "val-a", 101) && !missed(rows, "acme.dev", "val-b", 101) &&
+        !missed(rows, "acme.dev/team", "val-a", 101),
+        "a miss answers its own scope and enrollment value only")
+    require(missed(rows, "acme.dev", "val-a", 99 + 600000000000) && !missed(rows, "acme.dev",
+        "val-a", 100 + 600000000000), "a miss expires after 10 minutes")
     for i in 0u64 .. MISS_CACHE_SIZE {
-        remember_miss(mut rows, decimal(i), 102)
+        remember_miss(mut rows, decimal(i), "val-a", 102)
     }
-    require(list.len(rows) == MISS_CACHE_SIZE && !missed(rows, "acme.dev", 103),
+    require(list.len(rows) == MISS_CACHE_SIZE && !missed(rows, "acme.dev", "val-a", 103),
         "the oldest miss is evicted")
     require(rate_limited(429, false, false) && rate_limited(403, true, false) && rate_limited(403,
         false, true) && !rate_limited(403, false, false),
@@ -724,6 +725,16 @@ fn genesis_reply(pages: List[Page], txt: List[TxtRow], head: String, clock: Cloc
     if hostname == "api.github.com" && target == "/orgs/rate-limited" {
         return clone(
             b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 6\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+    }
+    if let Some(stem) = std.string.strip_suffix(hostname, ".limit.example") {
+        if let Some(num) = std.string.strip_prefix(stem, "h") {
+            let secs = match int.parse_uint(num, 10) {
+                Ok(n) => 10 + n,
+                Error(_) => 10,
+            }
+            return string.into_bytes(
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: \(secs)\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+        }
     }
     let (kind, body): (String, Bytes) = if let Some(q) = std.string.strip_prefix(target,
         "/dns-query?dns=") {
@@ -1120,5 +1131,38 @@ fn genesis_refuses_nonpublic_targets(tasks: Tasks) -> Result[(), ()] waits {
     let _ = task.join(take net_task)
     let _ = take clock
     let _ = task.join(take driver)
+    Ok(())
+}
+
+// Registry §1 backoff cache cap: >256 distinct 429 peers stay bounded at RETRY_CACHE_SIZE (256)
+// and evict the earliest-expiring entry when inserting into a full cache.
+@test
+fn genesis_retry_cache_bounded(tasks: Tasks) -> Result[(), ()] waits {
+    let mut hosts: List[String] = list.with_capacity(260)
+    for i in 0u64 .. 260 {
+        list.push(mut hosts, "h\(i).limit.example")
+    }
+    let fixture = genesis_fixture(tasks, list.new(), list.new(), hosts)
+    let mut c = result.unwrap(
+        lookup(fixture.root, fixture.clock, tasks, resolver_urls(), list.new()))
+    for i in 0u64 .. 260 {
+        let scope = "h\(i).limit.example"
+        match enroll_scope(mut c, scope) {
+            Error(RateLimited) => (),
+            _ => fail("429 peer must return RateLimited"),
+        }
+        require(map.len(c.lane.retry_at) <= RETRY_CACHE_SIZE,
+            "retry_at cache must never exceed RETRY_CACHE_SIZE")
+    }
+    require(map.len(c.lane.retry_at) == RETRY_CACHE_SIZE,
+        "retry_at cache fills to RETRY_CACHE_SIZE")
+    for i in 0u64 .. 4 {
+        require(!map.contains(c.lane.retry_at, "h\(i).limit.example"),
+            "earliest-expiring peers must be evicted first")
+    }
+    require(map.contains(c.lane.retry_at, "h4.limit.example") && map.contains(c.lane.retry_at,
+        "h259.limit.example"), "later-expiring peers remain cached")
+    let _ = take c
+    close_genesis_fixture(take fixture)
     Ok(())
 }

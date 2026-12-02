@@ -47,10 +47,13 @@ const MISS_NS: u64 = 600000000000
 
 const MISS_CACHE_SIZE: u64 = 64
 
+const RETRY_CACHE_SIZE: u64 = 256
+
 const FORGE_DECLARATION: String = "hirsel-forge="
 
 type Miss: send {
     scope: String,
+    value_digest: String,
     at: u64,
 }
 
@@ -82,8 +85,8 @@ pub fn lookup(n: Net, clock: Clock, tasks: Tasks, resolvers: List[String], forge
         list.push(mut rows, shared_forge(f))
     }
     let http = std.http_client.handle(pool)
-    Ok(Lookup(pool: take pool, lane: LookupLane(http: take http, clock: clock, resolvers: clone(
-        resolvers), forges: take rows, misses: list.new(), retry_at: map.new())))
+    Ok(Lookup(pool: take pool, lane: LookupLane(http: take http, clock: clock,
+        resolvers: clone(resolvers), forges: take rows, misses: list.new(), retry_at: map.new())))
 }
 
 // The JWKS client the registry's keyring fetches through: the same narrowed public pool.
@@ -340,8 +343,8 @@ fn until(client: LookupLane, deadline_ns: u64) -> Result[u64, Refusal] {
 }
 
 fn archive(client: LookupLane, mut fetches: List[Fetched], url: String, body: Bytes) {
-    list.push(mut fetches, Fetched(url: clone(url), time: host.wall_ms(client.clock) / 1000,
-        body: clone(body)))
+    list.push(mut fetches,
+        Fetched(url: clone(url), time: host.wall_ms(client.clock) / 1000, body: clone(body)))
 }
 
 // One genesis GET (registry.md:276-279): a 200 body of at most `cap` bytes, archived; a 404 is
@@ -358,8 +361,8 @@ fn genesis_get(mut client: LookupLane, url: String, credential: Option[Secret], 
         }
     }
     let by = until(client, deadline_ns)?
-    let req = std.http_client.Fetch(method: "GET", url: clone(url), headers: request_headers(
-        credential), body: list.new())
+    let req = std.http_client.Fetch(method: "GET", url: clone(url),
+        headers: request_headers(credential), body: list.new())
     let Ok(take incoming_response) = std.http_client.fetch(client.http, req, by) else {
         return Error(Unavailable)
     }
@@ -374,14 +377,20 @@ fn genesis_get(mut client: LookupLane, url: String, credential: Option[Secret], 
         if refusal == RateLimited {
             let delay = retry_delay(head, host.wall_ms(client.clock))
             let retry_end = std.clock.deadline_after_ms(host.mono_ns(client.clock), delay)
-            let mut expired: List[String] = list.new()
-            for (name, end) in client.retry_at {
-                if end <= now {
-                    list.push(mut expired, clone(name))
+            if map.len(client.retry_at) == RETRY_CACHE_SIZE && !map.contains(client.retry_at,
+                peer) {
+                let mut earliest: Option[(String, u64)] = None
+                for (name, end) in client.retry_at {
+                    if let Some((_, at)) = view earliest {
+                        if end >= at {
+                            continue
+                        }
+                    }
+                    earliest = Some((clone(name), end))
                 }
-            }
-            for name in expired {
-                let _ = map.remove(mut client.retry_at, name)
+                if let Some((name, _)) = take earliest {
+                    let _ = map.remove(mut client.retry_at, name)
+                }
             }
             map.insert(mut client.retry_at, take peer, retry_end)
         }
@@ -451,8 +460,8 @@ fn doh_strings(client: LookupLane, resolver: String, name: std.dns.Name, mut fet
     }
     let by = until(client, deadline_ns)?
     let mut headers = request_headers(None)
-    list.push(mut headers, std.http_client.Header(name: "Accept", value: Public(
-        b"application/dns-message")))
+    list.push(mut headers,
+        std.http_client.Header(name: "Accept", value: Public(b"application/dns-message")))
     let req = std.http_client.Fetch(method: "GET", url: clone(url), headers: take headers,
         body: list.new())
     let Ok(take incoming_response) = std.http_client.fetch(client.http, req, by) else {
@@ -791,18 +800,19 @@ fn evidence_wire(p: Proof, value: String, fetches: List[Fetched]) -> String {
     "[\(quoted(p.channel)),\(nullable(p.list)),\(account),\(value),\(tuple(rows))]"
 }
 
-fn missed(rows: List[Miss], scope: String, now: u64) -> bool {
+fn missed(rows: List[Miss], scope: String, value_digest: String, now: u64) -> bool {
     for row in rows {
-        if row.scope == scope && now >= row.at && now - row.at < MISS_NS {
+        if row.scope == scope && row.value_digest == value_digest && now >= row.at && now - row.at <
+            MISS_NS {
             return true
         }
     }
     false
 }
 
-fn remember_miss(mut rows: List[Miss], scope: String, now: u64) {
+fn remember_miss(mut rows: List[Miss], scope: String, value_digest: String, now: u64) {
     for i in 0u64 .. list.len(rows) {
-        if rows[i].scope == scope {
+        if rows[i].scope == scope && rows[i].value_digest == value_digest {
             let _ = list.remove(mut rows, i)
             break
         }
@@ -810,12 +820,11 @@ fn remember_miss(mut rows: List[Miss], scope: String, now: u64) {
     if list.len(rows) == MISS_CACHE_SIZE {
         let _ = list.remove(mut rows, 0)
     }
-    list.push(mut rows, Miss(scope: clone(scope), at: now))
+    list.push(mut rows, Miss(scope: clone(scope), value_digest: clone(value_digest), at: now))
 }
 
 // Registry §1 genesis lookups (registry.md:339): after the intent's proof and the initial
-// set's membership rule, read the scope's channel once. A scope whose channel found no proof
-// answers from the negative cache for 10 minutes.
+// set's membership rule, read the scope's channel. Cache a miss for this proof value for 10 minutes.
 pub fn fetch_enrollment(mut client: Lookup, i: Intent, v: Verified, deadline_ns: u64) -> Result[
     Enrollment, Refusal] waits {
     prove_enrollment(mut client.lane, i, v, deadline_ns)
@@ -831,14 +840,15 @@ pub fn prove_enrollment(mut client: LookupLane, i: Intent, v: Verified, deadline
     }
     let _ = genesis(i, v)?
     let now = host.mono_ns(client.clock)
-    if missed(client.misses, i.scope, now) {
+    let value = enrollment_value(i)?
+    let value_digest = digest(value)
+    if missed(client.misses, i.scope, value_digest, now) {
         return Error(EnrollmentRefused)
     }
-    let value = enrollment_value(i)?
     let line = proof_line(value)
     let mut fetches: List[Fetched] = list.new()
     let Some(p) = prove(mut client, i, v, line, mut fetches, deadline_ns)? else {
-        remember_miss(mut client.misses, i.scope, host.mono_ns(client.clock))
+        remember_miss(mut client.misses, i.scope, value_digest, host.mono_ns(client.clock))
         return Error(EnrollmentRefused)
     }
     Ok(Enrollment(intent_digest: clone(v.intent_digest), signer: subject_wire(v.subject),

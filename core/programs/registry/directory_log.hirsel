@@ -47,13 +47,15 @@ fn append_suffix(mut log: tlog.Log, folded: pending.Fold, kind: checkpoint.LogKi
         for i in tlog.size(log) - first .. width {
             let n = first + i
             let raw = view entries[i]
-            let result = match kind {
-                Release => pending.fold_release(mut delta, folded.scopes, folded.labels, n, n + 1,
-                    raw),
-                Status => pending.fold_status(mut delta, folded.statuses, n, n + 1, raw),
-            }
-            if let Error(_) = result {
-                return Error("invalid committed event")
+            match kind {
+                Release => {
+                    pending.fold_release(mut delta, folded, n, n + 1,
+                        raw) ?=> |_| "invalid committed event"
+                },
+                Status => {
+                    let _ = pending.fold_status(mut delta, folded.statuses, n, n + 1,
+                        raw) ?=> |_| "invalid committed event"
+                },
             }
             if let Error(_) = tlog.append(mut log, clone(raw)) {
                 return Error("release log capacity exceeded")

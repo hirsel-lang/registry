@@ -115,8 +115,9 @@ fn proof_plan(front: Front, s: submit.Submission, roots: List[String],
     verified: registry_auth.Verified, deadline: u64) -> Result[submit.Plan, submit.Error] waits {
     let (to, from): (Sender[Result[submit.Plan, submit.Error]], Receiver[Result[submit.Plan,
         submit.Error]]) = channel.new(1)
-    if let Error(_) = channel.try_send(front.tx, Call(query: Inspect(clone(s), clone(roots), clone(
-        verified), take to), deadline: deadline)) {
+    if let Error(_) = channel.try_send(front.tx,
+        Call(query: Inspect(clone(s), clone(roots), clone(verified), take to),
+        deadline: deadline)) {
         return Error(Unavailable)
     }
     match channel.receive_until(from, At(front.clock, deadline)) {
@@ -153,8 +154,8 @@ fn acquire(front: Front, scope: String, reserve: u64, deadline: u64) -> Result[P
     submit.Error] waits {
     let (to, from): (Sender[Result[Permit, submit.Error]], Receiver[Result[Permit, submit.Error]]) =
         channel.new(1)
-    if let Error(_) = channel.try_send(front.tx, Call(query: Claim(clone(scope), reserve, take to),
-        deadline: deadline)) {
+    if let Error(_) = channel.try_send(front.tx,
+        Call(query: Claim(clone(scope), reserve, take to), deadline: deadline)) {
         return Error(Unavailable)
     }
     match channel.receive_until(from, At(front.clock, deadline)) {
@@ -197,10 +198,17 @@ fn submit_from_http(req: std.http.Request, mut body: std.http.Responder, front: 
     submit.check_namespace(front.origin, front.namespaces, s)?
     submit.check_denials(front.deny, s)?
     let verified = proof_for(front, s, deadline)?
+    let inspected = if submit.legal_action(s.intent) {
+        None
+    } else {
+        Some(proof_plan(front, s, roots, verified, deadline)?)
+    }
     let (reply, result_rx): (Sender[static.StaticResponse], Receiver[static.StaticResponse]) =
         channel.new(1)
     if publish_or_enroll(s.intent.action) {
-        let plan = proof_plan(front, s, roots, verified, deadline)?
+        let Some(plan) = take inspected else {
+            return Error(Invalid)
+        }
         let enrollment = enrollment_for(front, plan, s, verified, deadline)?
         submit.authorize_plan(plan, s, verified, enrollment, host.wall_ms(front.clock) / 1000)?
         let permit = acquire(front, s.intent.scope, reserved, deadline)?
@@ -233,6 +241,11 @@ fn submit_from_http(req: std.http.Request, mut body: std.http.Responder, front: 
         }
         let _ = take chunks
     } else {
+        let (prepared, permit) = match take inspected {
+            Some(plan) => (Some(submit.Prepared(plan: take plan, enrollment: None, checked: None)),
+                Some(acquire(front, s.intent.scope, reserved, deadline)?)),
+            None => (None, None),
+        }
         let decoded = submit.read_frames(front.profile, take s, roots, scoped fn(cap: submit.Cap) ->
             Result[Bytes, submit.Error] waits {
             body_part(cap, mut remaining, scoped fn(n: u64) -> Result[Bytes, submit.Error] waits {
@@ -243,8 +256,8 @@ fn submit_from_http(req: std.http.Request, mut body: std.http.Responder, front: 
         let Ok(0u64) = std.http.read(mut body, mut end) else {
             return Error(Invalid)
         }
-        let job = CommitJob(submission: take decoded, verified: take verified, prepared: None,
-            permit: None, reply: take reply)
+        let job = CommitJob(submission: take decoded, verified: take verified,
+            prepared: take prepared, permit: take permit, reply: take reply)
         match channel.try_send(front.tx, Call(query: Commit(take job), deadline: deadline)) {
             Ok(()) => (),
             Error(Full(_)) => return Error(Busy),
@@ -257,27 +270,50 @@ fn submit_from_http(req: std.http.Request, mut body: std.http.Responder, front: 
     }
 }
 
-fn upload(req: std.http.Request, r: Region, mut body: std.http.Responder, front: Front) -> Result[
-    std.http.Outcome, std.http.HandlerError] waits {
-    let response = match submit_from_http(req, mut body, front) {
-        Ok(take response) => take response,
-        Error(e) => refusal(e),
-    }
-    // Drain in a fixed-size buffer so clients that send before reading also see refusals.
-    let mut scratch: Bytes = list.with_capacity(65536)
-    while let Ok(n) = std.http.read(mut body, mut scratch) {
-        if n == 0 {
-            break
+const REFUSAL_DRAIN_MAX: u64 = 65536
+
+fn drain_refusal(mut body: std.http.Responder) -> bool waits {
+    let mut drained: u64 = 0
+    let mut scratch: Bytes = list.with_capacity(8192)
+    while drained < REFUSAL_DRAIN_MAX {
+        let cap = order.min(8192, REFUSAL_DRAIN_MAX - drained)
+        if list.capacity(scratch) != cap {
+            scratch = list.with_capacity(cap)
         }
-        list.clear(mut scratch)
+        match std.http.read(mut body, mut scratch) {
+            Ok(0u64) => return true,
+            Ok(n) => {
+                drained += n
+                list.clear(mut scratch)
+            },
+            Error(_) => return false,
+        }
     }
-    upload_reply(take response)
+    false
 }
 
-fn upload_reply(take response: static.StaticResponse) -> Result[std.http.Outcome,
+fn upload(req: std.http.Request, r: Region, mut body: std.http.Responder, front: Front) -> Result[
+    std.http.Outcome, std.http.HandlerError] waits {
+    let budget = body_budget(req, front.profile)
+    match submit_from_http(req, mut body, front) {
+        Ok(take response) => upload_reply(take response, false),
+        Error(e) => {
+            // Drain small unread bodies before replying so clients read refusals; cap at 64 KiB
+            // and skip draining altogether when Content-Length exceeds the cap.
+            let close = if budget > REFUSAL_DRAIN_MAX {
+                true
+            } else {
+                !drain_refusal(mut body)
+            }
+            upload_reply(refusal(e), close)
+        },
+    }
+}
+
+fn upload_reply(take response: static.StaticResponse, close: bool) -> Result[std.http.Outcome,
     std.http.HandlerError] {
     let unavailable = response.status == 503
-    let mut reply = static.to_http_response(take response)?
+    let mut reply = static.to_http_response_close(take response, close)?
     if unavailable {
         std.http.header(mut reply, b"retry-after", b"1")?
     }
@@ -367,10 +403,10 @@ fn charge_attempt(mut attempts: List[Attempt], s: submit.Submission, now: u64, l
         }
     }
     if spent >= limit {
-        return Error(Quota("attempts-subject", limit))
+        return Error(Quota(AttemptsSubject, limit))
     }
     if list.len(attempts) >= ATTEMPTS_PER_CLASS {
-        return Error(Quota("attempts-channel", ATTEMPTS_PER_CLASS))
+        return Error(Quota(AttemptsChannel, ATTEMPTS_PER_CLASS))
     }
     list.push(mut attempts, Attempt(signer: take signer, time: now))
     Ok(())
@@ -389,8 +425,8 @@ fn inspect(mut seq: commit.Sequencer, mut client: s3.Client, cfg: submit.Config,
     } else {
         2u64
     }
-    charge_attempt(mut attempts[index], s, host.mono_ns(clock), policy.attempts_per_subject(
-        seq.profile))?
+    charge_attempt(mut attempts[index], s, host.mono_ns(clock),
+        policy.attempts_per_subject(seq.profile))?
     Ok(take plan)
 }
 
@@ -417,8 +453,8 @@ fn check_proofs(take worker: ProofWorker) waits {
             deadline {
             Error(Unavailable)
         } else {
-            submit.proof_result(registry_auth.prove_enrollment(mut lane, intent, verified,
-                deadline))
+            submit.proof_result(
+                registry_auth.prove_enrollment(mut lane, intent, verified, deadline))
         }
         let _ = channel.try_send(reply, take result)
     }
@@ -510,8 +546,8 @@ fn check_uploads[C: send](take worker: CheckWorker[C]) waits {
                 }
             }
         }
-        let commit = CommitJob(submission: take s, verified: take verified, prepared: Some(
-            take prepared), permit: Some(take permit), reply: channel.sender(reply))
+        let commit = CommitJob(submission: take s, verified: take verified,
+            prepared: Some(take prepared), permit: Some(take permit), reply: channel.sender(reply))
         if let Error(_) = channel.try_send(tx, Call(query: Commit(take commit),
             deadline: deadline)) {
             let _ = channel.try_send(reply, refusal(Unavailable))

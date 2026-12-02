@@ -231,8 +231,9 @@ fn takedown_response(reason: String, message: String) -> StaticResponse {
     string.push(mut out, ",")
     string.push(mut out, pending.quoted(message))
     string.push(mut out, "]")
-    StaticResponse(status: 410, content_type: string.from(CT_JSON), cache_control: string.from(
-        CC_NO_STORE), edge_cache_control: None, etag: None, body: string.into_bytes(take out))
+    StaticResponse(status: 410, content_type: string.from(CT_JSON),
+        cache_control: string.from(CC_NO_STORE), edge_cache_control: None, etag: None,
+        body: string.into_bytes(take out))
 }
 
 fn empty_status(status: u16) -> StaticResponse noalloc {
@@ -402,7 +403,7 @@ fn single_strong_etag(headers: List[String]) -> Option[s3.ETag] noalloc {
     if parse_tag_end(raw, lo) != Some(hi) {
         return None
     }
-    let mut octets: Inline[u8, 64] =[0u8; 64]
+    let mut octets: Inline[u8, 64] = [0u8; 64]
     for i in 0u64 .. len {
         octets[i] = raw[lo + i]
     }
@@ -435,8 +436,8 @@ fn fetch_maybe_conditional(mut client: s3.Client, key: String, initial_cap: u64,
         return match checkpoint.fetch_object_if_changed(mut client, key, unchanged, initial_cap,
             max_cap, deadline_ns) {
             Ok(None) => StaticResponse(status: 304, content_type: string.from(ct),
-                cache_control: string.from(cc), edge_cache_control: None, etag: etag_option(
-                unchanged), body: list.new()),
+                cache_control: string.from(cc), edge_cache_control: None,
+                etag: etag_option(unchanged), body: list.new()),
             Ok(Some((meta, take body))) => apply_conditional(if_none_match, StaticResponse(
                 status: 200, content_type: string.from(ct), cache_control: string.from(cc),
                 edge_cache_control: None, etag: etag_option(meta.etag), body: take body)),
@@ -480,23 +481,24 @@ pub fn serve_get_conditional(mut seq: commit.Sequencer, mut client: s3.Client, p
         Checkpoint(kind) => {
             let key = checkpoint.checkpoint_key(kind)
             if kind == Status {
-                return match checkpoint.fetch_object(mut client, key, 4096, order.min(
-                    tlog.note.MAX_NOTE_BYTES, response_bytes), deadline_ns) {
-                    Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(
-                        CT_CHECKPOINT), cache_control: string.from(CC_NO_STORE),
-                        edge_cache_control: None, etag: etag_option(meta.etag), body: take body),
+                return match checkpoint.fetch_object(mut client, key, 4096,
+                    order.min(tlog.note.MAX_NOTE_BYTES, response_bytes), deadline_ns) {
+                    Ok((meta, take body)) => StaticResponse(status: 200,
+                        content_type: string.from(CT_CHECKPOINT),
+                        cache_control: string.from(CC_NO_STORE), edge_cache_control: None,
+                        etag: etag_option(meta.etag), body: take body),
                     Error(e) => storage_error_status(e),
                 }
             }
-            fetch_maybe_conditional(mut client, key, 4096, order.min(tlog.note.MAX_NOTE_BYTES,
-                response_bytes), deadline_ns, CT_CHECKPOINT, mutable_cache_control(seq.profile),
-                if_none_match)
+            fetch_maybe_conditional(mut client, key, 4096,
+                order.min(tlog.note.MAX_NOTE_BYTES, response_bytes), deadline_ns, CT_CHECKPOINT,
+                mutable_cache_control(seq.profile), if_none_match)
         },
         HistoricalHead(kind, size) => {
             let key = checkpoint.head_key(kind, size)
-            fetch_maybe_conditional(mut client, key, 4096, order.min(tlog.note.MAX_NOTE_BYTES,
-                response_bytes), deadline_ns, CT_CHECKPOINT, mutable_cache_control(seq.profile),
-                if_none_match)
+            fetch_maybe_conditional(mut client, key, 4096,
+                order.min(tlog.note.MAX_NOTE_BYTES, response_bytes), deadline_ns, CT_CHECKPOINT,
+                mutable_cache_control(seq.profile), if_none_match)
         },
         HashTile(kind, level, index, width) => {
             let rel = option.unwrap(tlog.tiles.path(Hashes(level), index, width))
@@ -505,9 +507,9 @@ pub fn serve_get_conditional(mut seq: commit.Sequencer, mut client: s3.Client, p
             let direct = if let Some(unchanged) = single_strong_etag(if_none_match) {
                 match checkpoint.fetch_object_if_changed(mut client, key, unchanged, 8192,
                     order.min(8192, response_bytes), deadline_ns) {
-                    Ok(None) => return StaticResponse(status: 304, content_type: string.from(
-                        CT_TILE), cache_control: cc, edge_cache_control: None, etag: etag_option(
-                        unchanged), body: list.new()),
+                    Ok(None) => return StaticResponse(status: 304,
+                        content_type: string.from(CT_TILE), cache_control: cc,
+                        edge_cache_control: None, etag: etag_option(unchanged), body: list.new()),
                     Ok(Some((meta, take body))) => Ok((meta, take body)),
                     Error(e) => Error(e),
                 }
@@ -522,8 +524,8 @@ pub fn serve_get_conditional(mut seq: commit.Sequencer, mut client: s3.Client, p
                 Error(NotFound) if width < 256 => {
                     let full_rel = option.unwrap(tlog.tiles.path(Hashes(level), index, 256))
                     let full_key = checkpoint.tile_key(kind, full_rel)
-                    match checkpoint.fetch_object(mut client, full_key, 8192, order.min(8192,
-                        response_bytes), deadline_ns) {
+                    match checkpoint.fetch_object(mut client, full_key, 8192,
+                        order.min(8192, response_bytes), deadline_ns) {
                         Ok((_, full_body)) => {
                             let need = width * 32
                             if list.len(full_body) < need {
@@ -549,9 +551,9 @@ pub fn serve_get_conditional(mut seq: commit.Sequencer, mut client: s3.Client, p
             let direct = if let Some(unchanged) = single_strong_etag(if_none_match) {
                 match checkpoint.fetch_object_if_changed(mut client, key, unchanged, 65536,
                     order.min(16777728, response_bytes), deadline_ns) {
-                    Ok(None) => return StaticResponse(status: 304, content_type: string.from(
-                        CT_TILE), cache_control: cc, edge_cache_control: None, etag: etag_option(
-                        unchanged), body: list.new()),
+                    Ok(None) => return StaticResponse(status: 304,
+                        content_type: string.from(CT_TILE), cache_control: cc,
+                        edge_cache_control: None, etag: etag_option(unchanged), body: list.new()),
                     Ok(Some((meta, take body))) => Ok((meta, take body)),
                     Error(e) => Error(e),
                 }
@@ -566,8 +568,8 @@ pub fn serve_get_conditional(mut seq: commit.Sequencer, mut client: s3.Client, p
                 Error(NotFound) if width < 256 => {
                     let full_rel = option.unwrap(tlog.tiles.path(Entries, index, 256))
                     let full_key = checkpoint.tile_key(kind, full_rel)
-                    match checkpoint.fetch_object(mut client, full_key, 65536, order.min(16777728,
-                        response_bytes), deadline_ns) {
+                    match checkpoint.fetch_object(mut client, full_key, 65536,
+                        order.min(16777728, response_bytes), deadline_ns) {
                         Ok((_, full_body)) => {
                             let Some(prefix_len) = pending.entry_bundle_prefix_len(full_body,
                                 width) else {
@@ -593,11 +595,19 @@ pub fn serve_get_conditional(mut seq: commit.Sequencer, mut client: s3.Client, p
             if let Some((reason, message)) = commit.lookup_takedown(seq, root) {
                 return takedown_response(reason, message)
             }
+            if !map.contains(seq.folded.roots, root) {
+                if let Error(_) = commit.sync_release(mut seq, mut client, deadline_ns) {
+                    return empty_status(503)
+                }
+                if !map.contains(seq.folded.roots, root) {
+                    return empty_status(404)
+                }
+            }
             let mut key = string.from("c/")
             string.push(mut key, root)
             string.push(mut key, ".zst")
-            match checkpoint.fetch_object(mut client, key, 65536, policy.upload_frame_bytes(
-                seq.profile), deadline_ns) {
+            match checkpoint.fetch_object(mut client, key, 65536,
+                policy.upload_frame_bytes(seq.profile), deadline_ns) {
                 Ok((meta, take body)) => {
                     if list.len(body) == 0 {
                         if let Ok(_) = commit.sync_status(mut seq, mut client, deadline_ns) {
@@ -605,8 +615,8 @@ pub fn serve_get_conditional(mut seq: commit.Sequencer, mut client: s3.Client, p
                                 return takedown_response(reason, message)
                             }
                         }
-                        return takedown_response(string.from("removed"), string.from(
-                            "content removed"))
+                        return takedown_response(string.from("removed"),
+                            string.from("content removed"))
                     }
                     let edge = if let Some(_) = view seq.purge {
                         Some(string.from("public, max-age=31536000, must-revalidate"))
@@ -614,9 +624,10 @@ pub fn serve_get_conditional(mut seq: commit.Sequencer, mut client: s3.Client, p
                         None
                     }
                     apply_conditional(if_none_match, StaticResponse(status: 200,
-                        content_type: string.from(CT_FRAME), cache_control: string.from(
-                        "public, max-age=0, must-revalidate"), edge_cache_control: take edge,
-                        etag: etag_option(meta.etag), body: take body))
+                        content_type: string.from(CT_FRAME),
+                        cache_control: string.from("public, max-age=0, must-revalidate"),
+                        edge_cache_control: take edge, etag: etag_option(meta.etag),
+                        body: take body))
                 },
                 Error(e) => storage_error_status(e),
             }
@@ -650,27 +661,33 @@ pub fn serve_denials(seq: commit.Sequencer, rules: submit.Deny, scope: String,
         return empty_status(502)
     }
     let etag = bytes_etag(body)
-    StaticResponse(status: 200, content_type: string.from(CT_JSON), cache_control: string.from(
-        CC_NO_STORE), edge_cache_control: None, etag: Some(take etag), body: take body)
+    StaticResponse(status: 200, content_type: string.from(CT_JSON),
+        cache_control: string.from(CC_NO_STORE), edge_cache_control: None, etag: Some(take etag),
+        body: take body)
 }
 
 /// Converts a StaticResponse into a std.http.Response for Slice G's HTTP server.
 pub fn to_http_response(take resp: StaticResponse) -> Result[std.http.Response,
     std.http.ResponseError] {
+    to_http_response_close(take resp, false)
+}
+
+pub fn to_http_response_close(take resp: StaticResponse, close: bool) -> Result[std.http.Response,
+    std.http.ResponseError] {
     let StaticResponse(status, content_type: take ct, cache_control: take cc,
         edge_cache_control: take edge, etag: take et, body: take body) = take resp
-    let mut reply = std.http.response(status, take body, false)?
-    std.http.header(mut reply, string.into_bytes(string.from("content-type")), string.into_bytes(
-        take ct))?
-    std.http.header(mut reply, string.into_bytes(string.from("cache-control")), string.into_bytes(
-        take cc))?
+    let mut reply = std.http.response(status, take body, close)?
+    std.http.header(mut reply, string.into_bytes(string.from("content-type")),
+        string.into_bytes(take ct))?
+    std.http.header(mut reply, string.into_bytes(string.from("cache-control")),
+        string.into_bytes(take cc))?
     if let Some(take control) = take edge {
         std.http.header(mut reply, b"cloudflare-cdn-cache-control", string.into_bytes(
             take control))?
     }
     if let Some(take tag) = take et {
-        std.http.header(mut reply, string.into_bytes(string.from("etag")), string.into_bytes(
-            take tag))?
+        std.http.header(mut reply, string.into_bytes(string.from("etag")),
+            string.into_bytes(take tag))?
     }
     Ok(take reply)
 }

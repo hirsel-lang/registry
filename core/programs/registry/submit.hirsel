@@ -22,7 +22,7 @@ pub type Error: send =
     | OwnerMustBeKey
     | CheckFailed
     | TooLarge(String, u64)
-    | Quota(String, u64)
+    | Quota(quota.Budget, u64)
     | MinHirsel(String, String)
     | Unavailable
     | Internal
@@ -52,7 +52,7 @@ pub fn refusal(e: Error) -> (u16, Bytes) {
         OwnerMustBeKey => coded(422, "owner-must-be-key", "the grant set holds no key owner"),
         CheckFailed => coded(422, "check-failed", "the package check rejected the release"),
         Quota(budget, limit) => (429, string.into_bytes(
-            "[\"quota\",\(pending.quoted(budget)),\(pending.quoted(pending.decimal(limit)))]")),
+            "[\"quota\",\(pending.quoted(quota.budget_name(budget))),\(pending.quoted(pending.decimal(limit)))]")),
         TooLarge(key, limit) => (413, string.into_bytes(
             "[\"too-large\",\(pending.quoted(key)),\(pending.quoted(pending.decimal(limit)))]")),
         MinHirsel(required, running) => (422, string.into_bytes(
@@ -528,16 +528,15 @@ pub fn check_namespace(origin: String, namespaces: List[String], s: Submission) 
     Ok(())
 }
 
-fn denies_writes(s: Submission) -> bool {
-    match s.intent.action {
-        Publish(_) => true,
-        Enroll(_) => true,
+pub fn legal_action(i: registry_auth.Intent) -> bool {
+    match i.action {
+        ChangeStatus(_, _, Takedown(_, _)) => true,
         _ => false,
     }
 }
 
 pub fn check_denials(deny: Latest[DenySnapshot], s: Submission) -> Result[(), Error] {
-    if denies_writes(s) {
+    if !legal_action(s.intent) {
         let snapshot = latest.read(deny)
         if let Some(reason) = map.get(snapshot.rules.scopes, s.intent.scope) {
             return Error(Denied(clone(reason)))
@@ -857,9 +856,10 @@ fn outcome(take r: Result[commit.Receipt, commit.Error]) -> Result[commit.Receip
 }
 
 fn rebind(mut seq: commit.Sequencer, mut client: s3.Client, i: registry_auth.Intent,
-    a: registry_auth.Admission, random: Random, deadline: u64, now_seconds: scoped fn() -> u64,
-    post: scoped fn(checkpoint.LogKind, u64, String, String, u64) -> Result[
-    tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[commit.Receipt, Error] waits {
+    a: registry_auth.Admission, recheck: commit.ReleaseRecheck, random: Random, deadline: u64,
+    now_seconds: scoped fn() -> u64, post: scoped fn(checkpoint.LogKind, u64, String, String,
+    u64) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[commit.Receipt,
+    Error] waits {
     let Some(next) = view a.next_authority else {
         return Error(Unavailable)
     }
@@ -882,16 +882,15 @@ fn rebind(mut seq: commit.Sequencer, mut client: s3.Client, i: registry_auth.Int
         scoped fn(index: u64, path: String, body: String, by: u64) -> Result[
         tlog.witness.HttpResponse, tlog.witness.Error] waits {
         post(Release, index, path, body, by)
-    }, scoped fn() -> Result[(), commit.Error] {
-        Ok(())
-    }, no_hook))
+    }, recheck, no_hook))
 }
 
 fn change_status(mut seq: commit.Sequencer, mut client: s3.Client, i: registry_auth.Intent,
     osv: Option[Bytes], a: registry_auth.Admission, parent: checkpoint.CurrentCheckpoint,
-    release: pending.ReleaseRecord, random: Random, deadline: u64, now_seconds: scoped fn() -> u64,
-    post: scoped fn(checkpoint.LogKind, u64, String, String, u64) -> Result[
-    tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[commit.Receipt, Error] waits {
+    release: pending.ReleaseRecord, recheck: commit.ReleaseRecheck, random: Random, deadline: u64,
+    now_seconds: scoped fn() -> u64, post: scoped fn(checkpoint.LogKind, u64, String, String,
+    u64) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[commit.Receipt,
+    Error] waits {
     let ChangeStatus(root, prev, op) = view i.action else {
         return Error(Invalid)
     }
@@ -928,7 +927,7 @@ fn change_status(mut seq: commit.Sequencer, mut client: s3.Client, i: registry_a
         scoped fn(index: u64, path: String, data: String, by: u64) -> Result[
         tlog.witness.HttpResponse, tlog.witness.Error] waits {
         post(Status, index, path, data, by)
-    }, no_hook))
+    }, recheck, no_hook))
 }
 
 fn repeat(seq: commit.Sequencer, i: registry_auth.Intent, signer: registry_auth.Subject,
@@ -989,13 +988,13 @@ fn check_genesis_quota(mut state: quota.State, scope: String, signer: String, q:
     }
     if registry_auth.self_certifying_scope(scope) {
         if channel_count >= q.scopes_self_certified {
-            return Error(Quota("scopes-self-certified", q.scopes_self_certified))
+            return Error(Quota(ScopesSelfCertified, q.scopes_self_certified))
         }
     } else if channel_count >= q.scopes_external {
-        return Error(Quota("scopes-external", q.scopes_external))
+        return Error(Quota(ScopesExternal, q.scopes_external))
     }
     if signer_count >= q.scopes_subject {
-        return Error(Quota("scopes-subject", q.scopes_subject))
+        return Error(Quota(ScopesSubject, q.scopes_subject))
     }
     Ok(())
 }
@@ -1013,11 +1012,11 @@ fn release_room(mut usage: quota.State, scope: String, q: policy.QuotaLimits, no
         return Error(Unavailable)
     }
     if quota.exceeds(used.amount, q.bytes_day) {
-        return Error(Quota("bytes-day", q.bytes_day))
+        return Error(Quota(BytesDay, q.bytes_day))
     }
     let lifetime = quota.lifetime(usage, scope)
     if quota.exceeds(lifetime, q.bytes_total) {
-        return Error(Quota("bytes-total", q.bytes_total))
+        return Error(Quota(BytesTotal, q.bytes_total))
     }
     Ok(ReleaseRoom(releases: int.saturating_sub(q.releases, used.count), day: q.bytes_day -
         used.amount.1, total: q.bytes_total - lifetime.1, quota: q))
@@ -1025,13 +1024,13 @@ fn release_room(mut usage: quota.State, scope: String, q: policy.QuotaLimits, no
 
 fn check_room(room: ReleaseRoom, compressed_bytes: u64) -> Result[(), Error] {
     if room.releases == 0 {
-        return Error(Quota("releases", room.quota.releases))
+        return Error(Quota(Releases, room.quota.releases))
     }
     if compressed_bytes > room.day {
-        return Error(Quota("bytes-day", room.quota.bytes_day))
+        return Error(Quota(BytesDay, room.quota.bytes_day))
     }
     if compressed_bytes > room.total {
-        return Error(Quota("bytes-total", room.quota.bytes_total))
+        return Error(Quota(BytesTotal, room.quota.bytes_total))
     }
     Ok(())
 }
@@ -1041,15 +1040,30 @@ pub fn check_upload_quota(p: Plan, s: Submission) -> Result[(), Error] {
         check_room(room, commit.compressed_bytes(s.frames))?
         for frame in s.frames {
             if list.len(frame.compressed) > room.quota.frame {
-                return Error(Quota("frame", room.quota.frame))
+                return Error(Quota(Frame, room.quota.frame))
             }
         }
     }
     Ok(())
 }
 
-fn check_quotas(mut usage: quota.State, s: Submission, q: policy.QuotaLimits, now: u64) -> Result[
-    Option[ReleaseRoom], Error] {
+fn check_control_quota(mut usage: quota.State, s: Submission, kind: quota.Control, scope_limit: u64,
+    subject_limit: u64, now: u64) -> Result[(), Error] {
+    let Some((scope_count, subject_count)) = quota.control_usage(mut usage, kind, s.intent.scope,
+        registry_auth.subject_wire(s.subject), now) else {
+        return Error(Unavailable)
+    }
+    if scope_count >= scope_limit {
+        return Error(Quota(ControlScope, scope_limit))
+    }
+    if subject_count >= subject_limit {
+        return Error(Quota(ControlSubject, subject_limit))
+    }
+    Ok(())
+}
+
+fn check_quotas(mut usage: quota.State, s: Submission, q: policy.QuotaLimits, subject_limit: u64,
+    now: u64) -> Result[Option[ReleaseRoom], Error] {
     let scope = view s.intent.scope
     let room = match s.intent.action {
         Publish(_) => {
@@ -1058,7 +1072,15 @@ fn check_quotas(mut usage: quota.State, s: Submission, q: policy.QuotaLimits, no
             Some(take room)
         },
         Enroll(_) => None,
-        _ => return Ok(None),
+        Rebind(_) => {
+            check_control_quota(mut usage, s, Rebind, q.releases, subject_limit, now)?
+            return Ok(None)
+        },
+        ChangeStatus(_, _, Takedown(_, _)) => return Ok(None),
+        ChangeStatus(_, _, _) => {
+            check_control_quota(mut usage, s, Status, q.releases, subject_limit, now)?
+            return Ok(None)
+        },
     }
     if s.intent.generation == 0 {
         check_genesis_quota(mut usage, scope, registry_auth.subject_wire(s.subject), q, now)?
@@ -1096,15 +1118,34 @@ pub fn authorize_plan(staged: Plan, s: Submission, v: registry_auth.Verified, do
     Ok(())
 }
 
+fn status_target(seq: commit.Sequencer, i: registry_auth.Intent) -> Result[(Option[
+    registry_auth.StatusHead], Option[pending.ReleaseRecord]), Error] {
+    let ChangeStatus(root, prev, _) = view i.action else {
+        return Ok((None, None))
+    }
+    let Some(record) = commit.release_for_root(seq, root) else {
+        return Error(Invalid)
+    }
+    let last: Option[String] = match commit.root_status(seq, root) {
+        Some(st) => Some(clone(st.last_leaf_hash)),
+        None => None,
+    }
+    if prev != last {
+        return Error(Predecessor)
+    }
+    Ok((Some(registry_auth.StatusHead(scope: clone(record.scope), identity: clone(record.identity),
+        root: clone(root), previous_event: take last)), Some(take record)))
+}
+
 pub fn plan(mut seq: commit.Sequencer, mut client: s3.Client, cfg: Config, s: Submission,
     roots: List[String], v: registry_auth.Verified, now: u64, deadline: u64) -> Result[Plan,
     Error] waits {
     check_namespace(seq.registry_origin, cfg.namespaces, s)?
     check_denials(cfg.deny, s)?
-    let Ok(Some(release)) = commit.sync_release(mut seq, mut client, deadline) else {
+    let Ok(Some(status)) = commit.sync_status(mut seq, mut client, deadline) else {
         return Error(Unavailable)
     }
-    let Ok(Some(status)) = commit.sync_status(mut seq, mut client, deadline) else {
+    let Ok(Some(release)) = commit.sync_release(mut seq, mut client, deadline) else {
         return Error(Unavailable)
     }
     let wire = registry_auth.intent_wire(s.intent) ?=> |e| auth_error(take e)
@@ -1119,14 +1160,21 @@ pub fn plan(mut seq: commit.Sequencer, mut client: s3.Client, cfg: Config, s: Su
         if commit.lookup_takedown(seq, root) != None {
             return Error(LabelConflict)
         }
+        if let Publish(p) = view s.intent.action {
+            if root != p.root && !map.contains(seq.folded.roots, root) {
+                return Error(Invalid)
+            }
+        }
     }
+    let (head, _) = status_target(seq, s.intent)?
     if let Unclaimed = state {
         registry_auth.check_genesis(s.intent, v, now) ?=> |e| auth_error(take e)
     } else {
-        let _ = registry_auth.authorize(s.intent.origin, s.intent, state, v, None, None,
+        let _ = registry_auth.authorize(s.intent.origin, s.intent, state, v, None, head,
             now) ?=> |e| auth_error(take e)
     }
-    let room = check_quotas(mut seq.folded.quota, s, q, now)?
+    let subject_limit = policy.quota_for(seq.profile, false).releases
+    let room = check_quotas(mut seq.folded.quota, s, q, subject_limit, now)?
     if let Publish(p) = view s.intent.action {
         check_label(seq, p)?
         if !checkpoint.cosignatures_fresh(seq.logs.release.cfg, release.head, now) {
@@ -1218,39 +1266,19 @@ fn apply_verified(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut cli
         token_unspent(seq, registry_auth.fixed_audience_digest(v), digest)?
         let state = scope_state(seq, s.intent)
         let q = scope_quota(seq.profile, cfg.quota_overrides, s.intent.scope)
+        let subject_limit = policy.quota_for(seq.profile, false).releases
         let mut doc: Option[registry_auth.Enrollment] = None
         if let Unclaimed = state {
             registry_auth.check_genesis(s.intent, v, now_seconds()) ?=> |e| auth_error(take e)
-            let _ = check_quotas(mut seq.folded.quota, s, q, now_seconds())?
+            let _ = check_quotas(mut seq.folded.quota, s, q, subject_limit, now_seconds())?
             doc = if let Some(work) = view prepared {
                 clone(work.enrollment)
             } else {
                 Some(lookup(s.intent, v)?)
             }
         }
-        let mut head: Option[registry_auth.StatusHead] = None
-        let mut rel: Option[pending.ReleaseRecord] = None
-        let mut legal = false
-        if let ChangeStatus(root, prev, op) = view s.intent.action {
-            let Some(record) = commit.release_for_root(seq, root) else {
-                return Error(Invalid)
-            }
-            let last: Option[String] = match commit.root_status(seq, root) {
-                Some(st) => Some(clone(st.last_leaf_hash)),
-                None => None,
-            }
-            if prev != last {
-                return Error(Predecessor)
-            }
-            head = Some(registry_auth.StatusHead(scope: clone(record.scope),
-                identity: clone(record.identity), root: clone(root), previous_event: take last))
-            rel = Some(take record)
-            legal = match op {
-                Takedown(_, _) => true,
-                _ => false,
-            }
-        }
-        let checked = if legal {
+        let (head, rel) = status_target(seq, s.intent)?
+        let checked = if legal_action(s.intent) {
             let Ed25519Key(key) = view s.subject else {
                 return Error(Authority)
             }
@@ -1270,21 +1298,24 @@ fn apply_verified(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut cli
         // any check or compile; the commit checks again at step 3.
         token_unspent(seq, auth_token(a)?, digest)?
         if let Unclaimed = state {} else {
-            let _ = check_quotas(mut seq.folded.quota, s, q, now_seconds())?
+            let _ = check_quotas(mut seq.folded.quota, s, q, subject_limit, now_seconds())?
         }
         for frame in s.frames {
             if list.len(frame.compressed) > q.frame {
-                return Error(Quota("frame", q.frame))
+                return Error(Quota(Frame, q.frame))
             }
         }
         let recheck: commit.ReleaseRecheck = scoped fn(mut store: s3.Client,
             mut usage: quota.State) -> Result[(), commit.Error] waits {
+            if legal_action(s.intent) {
+                return Ok(())
+            }
             recheck_denials(mut store, cfg.deny, s, deadline)?
             let now = now_seconds()
             if !registry_auth.proof_current(v, now) {
                 return Error(Unauthorized)
             }
-            match check_quotas(mut usage, s, q, now) {
+            match check_quotas(mut usage, s, q, subject_limit, now) {
                 Ok(_) => Ok(()),
                 Error(Quota(take budget, limit)) => Error(Quota(take budget, limit)),
                 Error(_) => Error(IntegrityFailure),
@@ -1292,6 +1323,11 @@ fn apply_verified(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut cli
         }
         let result = match s.intent.action {
             Publish(p) => {
+                for frame in s.frames {
+                    if frame.root != p.root && !map.contains(seq.folded.roots, frame.root) {
+                        return Error(Invalid)
+                    }
+                }
                 for hint in s.children {
                     if commit.lookup_takedown(seq, hint.root) != None {
                         return Error(LabelConflict)
@@ -1312,10 +1348,10 @@ fn apply_verified(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut cli
             },
             Enroll(_) => enroll(mut seq, mut client, s, a, recheck, random, deadline, now_seconds,
                 post),
-            Rebind(_) => rebind(mut seq, mut client, s.intent, a, random, deadline, now_seconds,
-                post),
+            Rebind(_) => rebind(mut seq, mut client, s.intent, a, recheck, random, deadline,
+                now_seconds, post),
             ChangeStatus(_, _, _) => change_status(mut seq, mut client, s.intent, s.osv, a, sp,
-                option.unwrap(take rel), random, deadline, now_seconds, post),
+                option.unwrap(take rel), recheck, random, deadline, now_seconds, post),
         }
         match take result {
             Ok(receipt) => {

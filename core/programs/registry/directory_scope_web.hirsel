@@ -1,0 +1,490 @@
+// The Directory's scope pages (registry.md "Directory scope pages"): `/s/SCOPE`, its Atom feed,
+// the `/enroll` guide and `/policy`. Each renders the value its JSON twin returns.
+/// One step of a guide: a heading, its prose and the commands it runs.
+pub type Step: codec + send {
+    heading: String,
+    text: String,
+    commands: List[String]
+}
+
+/// The `/enroll` and `/policy` pages and the `guide` tool's answer.
+pub type Guide: codec + send {
+    topic: String,
+    title: String,
+    lead: String,
+    steps: List[Step]
+}
+
+pub type GuideArgs: codec + send {
+    topic: String
+}
+
+// COMMANDS holds one shell command per line.
+fn step(heading: String, text: String, commands: String) -> Step {
+    let mut lines: List[String] = list.new()
+    let mut at = 0u64
+    while let Some((line, next)) = std.string.next_split(commands, at, "\n") {
+        if string.byte_len(line) > 0 {
+            list.push(mut lines, string.from(line))
+        }
+        at = next
+    }
+    Step(heading: clone(heading), text: clone(text), commands: take lines)
+}
+
+// DESIGN §6.2: the sessions that take a scope from nothing to a published release.
+fn enroll_guide() -> Guide {
+    let mut steps: List[Step] = list.new()
+    list.push(mut steps, step("A personal forge account with an SSH key",
+        "On GitHub, GitLab, Codeberg or Sourcehut, the first publish enrolls the scope. The registry finds your SSH key in the account's signing key list, or else its login key list, and the receipt then warns login-key-proof. The CLI makes two ML-DSA-65 owner keys, one of them a recovery key to move offline, and adds your SSH key as a publisher.",
+        "hirsel new github.com/you/json && cd json\nhirsel publish"))
+    list.push(mut steps, step("Publishing from CI",
+        "An owner adds a publisher grant for one workflow, pinned to the repository ID and the deployment environment. The workflow needs no secrets: it signs with the CI's OIDC token.",
+        "hirsel registry ci init --labels json"))
+    list.push(mut steps, step("A forge organization",
+        "An organization owner adds the enrollment line the CLI prints to the organization's description. The CLI waits for it, or exits 7 (pending-proof) with the line and the command that sets it.",
+        "hirsel registry enroll github.com/acme --wait 30m"))
+    list.push(mut steps, step("Your own domain",
+        "Add the line as a DNS TXT record at _hirsel.DOMAIN, read through two DNS-over-HTTPS resolvers, or serve it at https://DOMAIN/.well-known/hirsel-enroll.",
+        "hirsel registry enroll acme.dev --wait 15m"))
+    list.push(mut steps, step("No forge and no domain",
+        "A self-certified scope is named by its owner key, so it needs no outside proof.",
+        "hirsel registry enroll --self-certified --json"))
+    list.push(mut steps, step("Adding a package",
+        "hirsel add shows the scope's proof channel, its authority card and its age, and writes a reach only when --allow names every kind it holds.",
+        "hirsel add github.com/you/json"))
+    Guide(topic: "enroll", title: "Enroll a scope",
+        lead: "How a scope proves who owns it and publishes its first release. Add --json to any command for a receipt an agent can read.",
+        steps: take steps)
+}
+
+// DESIGN §7.5: abuse, takedown and appeal.
+fn policy_guide() -> Guide {
+    let mut steps: List[Step] = list.new()
+    list.push(mut steps, step("What the registry checks",
+        "The registry admits a release when its signer holds a grant for it and Hirsel's checker computes its authority card. Flags such as a new kind, a young scope reaching Exec, Foreign or Cred, or a name that looks like a busier scope's are shown on the package and scope pages. They never refuse a release; your build's authority list is the gate.",
+        ""))
+    list.push(mut steps, step("Abuse",
+        "The operator can refuse new writes from a scope or a subject with a deny row. A deny changes no history, leaves every existing release verifiable, and is shown on the scope's page with its reason.",
+        ""))
+    list.push(mut steps, step("Takedown",
+        "Content the operator must remove is taken down by a logged entry signed with the registry's legal key, which stays offline. A taken-down release answers 410 and its page names the reason. A takedown is final: the release stays in the log but its bytes are not served again.",
+        ""))
+    list.push(mut steps, step("Appeal",
+        "A scope owner who disputes a deny row or a takedown writes to the registry operator, naming the scope and the log index. A lifted deny row lets the scope write again at once. A taken-down release is never restored; its owner publishes a new version instead.",
+        ""))
+    Guide(topic: "policy", title: "Registry policy",
+        lead: "How abuse is handled on this registry, what a takedown does, and how to appeal.",
+        steps: take steps)
+}
+
+pub fn guide(topic: String) -> Option[Guide] {
+    if topic == "enroll" {
+        Some(enroll_guide())
+    } else if topic == "policy" {
+        Some(policy_guide())
+    } else {
+        None
+    }
+}
+
+pub fn guide_json(topic: String) -> Result[String, String] {
+    match guide(topic) {
+        Some(g) => Ok(mcp.rpc.typed_json(g)),
+        None => Error("unknown guide topic"),
+    }
+}
+
+fn hero(mut d: directory_html.Doc, eyebrow: String, title: String, lead: String) {
+    directory_html.mark(mut d, "  <div class=\"hero-doc\">\n    <p class=\"eyebrow\">")
+    directory_html.put(mut d, eyebrow)
+    directory_html.mark(mut d, "</p>\n    <h1>")
+    directory_html.put(mut d, title)
+    directory_html.mark(mut d, "</h1>\n    <p class=\"lead\">")
+    directory_html.put(mut d, lead)
+    directory_html.mark(mut d, "</p>\n  </div>\n")
+}
+
+pub fn guide_page(site: directory_web.Site, g: Guide) -> directory_html.Html {
+    let mut path = string.from("/")
+    string.push(mut path, g.topic)
+    let mut d = directory_html.open(200, g.title, g.lead, site.origin, path)
+    hero(mut d, "Registry", g.title, g.lead)
+    directory_html.mark(mut d, "  <section class=\"block\">\n    <h2>")
+    directory_html.mark(mut d, if g.topic == "enroll" {
+        "Sessions"
+    } else {
+        "Process"
+    })
+    directory_html.mark(mut d, "</h2>\n    <ol class=\"steps\">\n")
+    for s in g.steps {
+        directory_html.mark(mut d, "      <li>\n        <h3>")
+        directory_html.put(mut d, s.heading)
+        directory_html.mark(mut d, "</h3>\n        <p>")
+        directory_html.put(mut d, s.text)
+        directory_html.mark(mut d, "</p>\n")
+        if list.len(s.commands) > 0 {
+            directory_html.mark(mut d, "        <div class=\"code-block\"><pre><code>")
+            for i in 0u64 .. list.len(s.commands) {
+                if i > 0 {
+                    directory_html.mark(mut d, "\n")
+                }
+                directory_html.mark(mut d, "$ ")
+                directory_html.put(mut d, s.commands[i])
+            }
+            directory_html.mark(mut d, "</code></pre></div>\n")
+        }
+        directory_html.mark(mut d, "      </li>\n")
+    }
+    directory_html.mark(mut d, "    </ol>\n  </section>\n")
+    directory_html.close(take d, site.mode)
+}
+
+fn channel_name(channel: String) -> String {
+    if channel == "dns" {
+        "DNS TXT record"
+    } else if channel == "https" {
+        "HTTPS well-known file"
+    } else if channel == "forge-keys" {
+        "forge SSH key list"
+    } else if channel == "forge-bio" {
+        "forge profile bio"
+    } else if channel == "forge-org" {
+        "forge organization description"
+    } else {
+        "self-certified owner key"
+    }
+}
+
+fn account_text(a: directory_scope.Account) -> String {
+    let mut text = string.from(a.kind)
+    string.push(mut text, " #")
+    string.push(mut text, a.id)
+    string.push(mut text, " at ")
+    string.push(mut text, a.api_base)
+    take text
+}
+
+/// The proof line shown beside a scope name: channel and, for a forge, the account ID.
+pub fn proof_line(p: directory_scope.Proof) -> String {
+    let mut text = string.from(channel_name(p.channel))
+    if let Some(a) = view p.account {
+        string.push(mut text, " · ")
+        string.push(mut text, account_text(a))
+    }
+    take text
+}
+
+fn scope_url(scope: String) -> String {
+    let mut url = string.from("/s/")
+    string.push(mut url, scope)
+    take url
+}
+
+fn flag_note(mut d: directory_html.Doc, f: directory_scope.Flag) {
+    directory_html.mark(mut d, "    <p class=\"note alert flag\" data-flag=\"")
+    directory_html.put(mut d, f.flag)
+    directory_html.mark(mut d, "\"><strong>")
+    if f.flag == "new-kind" {
+        directory_html.mark(mut d, "New reach</strong> This release reaches ")
+        directory_html.put_joined(mut d, f.kinds, ", ")
+        if let Some(prev) = view f.against {
+            directory_html.mark(mut d, ", which ")
+            directory_html.put(mut d, prev)
+            directory_html.mark(mut d, " did not.")
+        }
+    } else if f.flag == "young-scope" {
+        directory_html.mark(mut d, "Young scope</strong> This release reaches ")
+        directory_html.put_joined(mut d, f.kinds, ", ")
+        directory_html.mark(mut d, " and its scope enrolled less than 30 days before it.")
+    } else {
+        directory_html.mark(mut d, "Look-alike name</strong> This scope's name looks like ")
+        if let Some(other) = view f.against {
+            directory_html.mark(mut d, "<a")
+            directory_html.href(mut d, scope_url(other))
+            directory_html.mark(mut d, ">")
+            directory_html.put(mut d, other)
+            directory_html.mark(mut d, "</a>")
+        }
+        directory_html.mark(mut d, ", which has more than ten times its dependents.")
+    }
+    directory_html.mark(mut d, "</p>\n")
+}
+
+/// The authority card's scope line and anomaly flags (DESIGN §7.6); display only.
+pub fn card_notes(mut d: directory_html.Doc, tx: store.Tx, tables: directory.Tables,
+    doc: directory_facts.Document) -> Result[(), ()] {
+    let Ok(row) = store.fetch(tx, tables.scopes, doc.scope) else {
+        return Error(())
+    }
+    if let Some(s) = view row {
+        directory_html.mark(mut d, "    <p class=\"scope-line\">Scope <a")
+        directory_html.href(mut d, scope_url(s.name))
+        directory_html.mark(mut d, ">")
+        directory_html.put(mut d, s.name)
+        directory_html.mark(mut d, "</a> · ")
+        directory_html.put(mut d, proof_line(s.proof))
+        if directory_scope.pq_owner(s) {
+            directory_html.mark(mut d, " · <span class=\"badge\">Post-quantum owners</span>")
+        }
+        directory_html.mark(mut d, "</p>\n")
+    }
+    for f in directory_scope.flags(tx, tables, doc)? {
+        flag_note(mut d, f)
+    }
+    Ok(())
+}
+
+fn kind_label(h: directory_scope.Holder) -> String {
+    if h.kind == "ml-dsa-65" {
+        "ML-DSA-65"
+    } else if h.kind == "ed25519" {
+        "Ed25519"
+    } else if h.kind == "sk-ed25519" {
+        "Ed25519 security key"
+    } else {
+        "CI workload (OIDC)"
+    }
+}
+
+fn holder_row(mut d: directory_html.Doc, h: directory_scope.Holder) {
+    directory_html.mark(mut d, "        <tr><td>")
+    directory_html.put(mut d, h.role)
+    directory_html.mark(mut d, "</td><td>")
+    directory_html.put(mut d, kind_label(h))
+    directory_html.mark(mut d, "</td><td><code class=\"hash\">")
+    directory_html.put(mut d, h.fingerprint)
+    directory_html.mark(mut d, "</code>")
+    if let (Some(issuer), Some(repo), Some(workflow)) = (view h.issuer, view h.repo_id,
+        view h.workflow) {
+        directory_html.mark(mut d, "<br><span class=\"st\">")
+        directory_html.put(mut d, issuer)
+        directory_html.mark(mut d, " · repository #")
+        directory_html.put(mut d, repo)
+        directory_html.mark(mut d, " · ")
+        directory_html.put(mut d, workflow)
+        if let Some(env) = view h.environment {
+            directory_html.mark(mut d, " · environment ")
+            directory_html.put(mut d, env)
+        }
+        directory_html.mark(mut d, "</span>")
+    }
+    directory_html.mark(mut d, "</td><td>")
+    if h.role == "owner" {
+        directory_html.mark(mut d, "every package; rebind, retire, reinstate")
+    } else {
+        match view h.packages {
+            Some(names) => directory_html.put_joined(mut d, names, ", "),
+            None => directory_html.mark(mut d, "every package"),
+        }
+        directory_html.mark(mut d, "; ")
+        directory_html.put_joined(mut d, h.actions, ", ")
+    }
+    directory_html.mark(mut d, "</td></tr>\n")
+}
+
+pub fn scope_page(tx: store.Tx, tables: directory.Tables, site: directory_web.Site,
+    scope: String) -> Result[directory_html.Html, ()] {
+    let Some(v) = directory_scope.scope_view(tx, tables, scope)? else {
+        let mut lead = string.from("No scope named ")
+        string.push(mut lead, scope)
+        string.push(mut lead, " has enrolled.")
+        let mut d = directory_html.open(404, "Not found", lead, site.origin, scope_url(scope))
+        hero(mut d, "Scope", "Not found", lead)
+        directory_html.mark(mut d,
+            "  <p class=\"hint\"><a href=\"/enroll\">How a scope enrolls</a></p>\n")
+        return Ok(directory_html.close(take d, site.mode))
+    }
+    let s = view v.scope
+    let mut lead = string.from("Enrolled through the ")
+    string.push(mut lead, channel_name(s.proof.channel))
+    string.push(mut lead, ". Grant set generation ")
+    string.push(mut lead, pending.decimal(s.generation))
+    string.push(mut lead, ".")
+    let mut d = directory_html.open(200, s.name, lead, site.origin, scope_url(s.name))
+    hero(mut d, "Scope", s.name, lead)
+    if v.pq_owner {
+        directory_html.mark(mut d,
+            "  <p class=\"note\"><span class=\"badge\">Post-quantum owners</span> Every owner key is ML-DSA-65, so control of this scope does not rest on a classical key.</p>\n")
+    }
+    if v.login_key {
+        directory_html.mark(mut d,
+            "  <p class=\"note alert\"><strong>Login key proof</strong> The enrolling key was found only in the account's login key list, not its signing key list. Anyone who can sign in over SSH as this account could have enrolled the scope.</p>\n")
+    }
+    directory_html.mark(mut d,
+        "  <section class=\"block\" id=\"proof\">\n    <h2>Proof</h2>\n    <dl class=\"details\">\n      <dt>Channel</dt><dd>")
+    directory_html.put(mut d, channel_name(s.proof.channel))
+    directory_html.mark(mut d, "</dd>\n")
+    if let Some(l) = view s.proof.list {
+        directory_html.mark(mut d, "      <dt>Key list</dt><dd>")
+        directory_html.put(mut d, l)
+        directory_html.mark(mut d, "</dd>\n")
+    }
+    if let Some(a) = view s.proof.account {
+        directory_html.mark(mut d, "      <dt>Account</dt><dd>")
+        directory_html.put(mut d, account_text(a))
+        directory_html.mark(mut d, "</dd>\n")
+    }
+    directory_html.mark(mut d, "      <dt>Enrolled</dt><dd>")
+    directory_html.date(mut d, s.enrolled)
+    directory_html.mark(mut d, " · log index ")
+    directory_html.num(mut d, s.enrolled_leaf)
+    directory_html.mark(mut d,
+        "</dd>\n    </dl>\n  </section>\n  <section class=\"block\" id=\"roles\">\n    <h2>Roles</h2>\n    <table class=\"versions\">\n      <thead><tr><th>Role</th><th>Key</th><th>Fingerprint</th><th>May</th></tr></thead>\n      <tbody>\n")
+    for h in s.grants {
+        holder_row(mut d, h)
+    }
+    directory_html.mark(mut d,
+        "      </tbody>\n    </table>\n  </section>\n  <section class=\"block\" id=\"releases\">\n    <h2>Releases</h2>\n    <p><a")
+    let mut feed_url = scope_url(s.name)
+    string.push(mut feed_url, "/feed.atom")
+    directory_html.href(mut d, feed_url)
+    directory_html.mark(mut d, ">Atom feed of this scope's releases</a></p>\n")
+    if list.len(v.releases) == 0 {
+        directory_html.mark(mut d, "    <p class=\"empty\">No releases yet.</p>\n")
+    } else {
+        directory_html.mark(mut d,
+            "    <table class=\"versions\">\n      <thead><tr><th>Release</th><th>Published</th><th class=\"num\">Log index</th><th>Status</th><th>Flags</th></tr></thead>\n      <tbody>\n")
+        let mut i = list.len(v.releases)
+        while i > 0 {
+            i -= 1
+            let r = view v.releases[i]
+            directory_html.mark(mut d, "        <tr><td><a")
+            directory_html.href(mut d, directory_graph.package_url(r.identity, Some(clone(
+                r.version))))
+            directory_html.mark(mut d, ">")
+            directory_html.put(mut d, r.identity)
+            directory_html.mark(mut d, " ")
+            directory_html.put(mut d, r.version)
+            directory_html.mark(mut d, "</a></td><td>")
+            directory_html.date(mut d, r.published)
+            directory_html.mark(mut d, "</td><td class=\"num\">")
+            directory_html.num(mut d, r.leaf_index)
+            directory_html.mark(mut d, "</td><td class=\"st\">")
+            directory_html.put(mut d, r.status)
+            directory_html.mark(mut d, "</td><td class=\"st\">")
+            for j in 0u64 .. list.len(r.flags) {
+                if j > 0 {
+                    directory_html.mark(mut d, ", ")
+                }
+                directory_html.put(mut d, r.flags[j].flag)
+            }
+            directory_html.mark(mut d, "</td></tr>\n")
+        }
+        directory_html.mark(mut d, "      </tbody>\n    </table>\n")
+    }
+    directory_html.mark(mut d, "  </section>\n")
+    Ok(directory_html.close(take d, site.mode))
+}
+
+fn rfc3339(mut out: String, secs: u64) {
+    if secs <= 253402300799 {
+        if let Some(t) = std.time.from_unix(int.narrow(secs), 0) {
+            let _ = std.time.push_rfc3339(mut out, t, 0, 0)
+        }
+    }
+}
+
+fn element(mut out: String, name: String, value: String) {
+    string.push(mut out, "<")
+    string.push(mut out, name)
+    string.push(mut out, ">")
+    directory_html.text(mut out, value)
+    string.push(mut out, "</")
+    string.push(mut out, name)
+    string.push(mut out, ">")
+}
+
+/// The scope's Atom feed (RFC 4287): one entry per release, in log order.
+pub fn feed(v: directory_scope.View, origin: String) -> String {
+    let s = view v.scope
+    let mut page = string.from(origin)
+    string.push(mut page, scope_url(s.name))
+    let mut out = string.from(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<feed xmlns=\"http://www.w3.org/2005/Atom\">\n")
+    element(mut out, "id", page)
+    let mut title = string.from(s.name)
+    string.push(mut title, " releases")
+    element(mut out, "title", title)
+    let mut updated = string.new()
+    let n = list.len(v.releases)
+    rfc3339(mut updated, if n > 0 {
+        v.releases[n - 1].published
+    } else {
+        s.enrolled
+    })
+    element(mut out, "updated", updated)
+    string.push(mut out, "\n<link rel=\"alternate\" href=\"")
+    directory_html.text(mut out, page)
+    string.push(mut out, "\"/>\n<link rel=\"self\" href=\"")
+    directory_html.text(mut out, page)
+    string.push(mut out, "/feed.atom\"/>\n<author><name>")
+    directory_html.text(mut out, s.name)
+    string.push(mut out, "</name></author>\n")
+    for r in v.releases {
+        let mut url = string.from(origin)
+        string.push(mut url, directory_graph.package_url(r.identity, Some(clone(r.version))))
+        string.push(mut out, "<entry>")
+        element(mut out, "id", url)
+        let mut name = string.from(r.identity)
+        string.push(mut name, " ")
+        string.push(mut name, r.version)
+        element(mut out, "title", name)
+        let mut when = string.new()
+        rfc3339(mut when, r.published)
+        element(mut out, "updated", when)
+        string.push(mut out, "<link href=\"")
+        directory_html.text(mut out, url)
+        string.push(mut out, "\"/>")
+        let mut summary = string.from("Log index ")
+        string.push(mut summary, pending.decimal(r.leaf_index))
+        string.push(mut summary, " · ")
+        string.push(mut summary, r.status)
+        string.push(mut summary, " · reaches ")
+        if list.len(r.reached) == 0 {
+            string.push(mut summary, "nothing")
+        } else {
+            std.string.join(mut summary, r.reached, ", ")
+        }
+        for f in r.flags {
+            string.push(mut summary, " · flag ")
+            string.push(mut summary, f.flag)
+        }
+        element(mut out, "summary", summary)
+        string.push(mut out, "</entry>\n")
+    }
+    string.push(mut out, "</feed>\n")
+    take out
+}
+
+pub fn feed_text(tx: store.Tx, tables: directory.Tables, scope: String, origin: String) -> Result[
+    String, String] {
+    if !registry_auth.valid_scope(scope) {
+        return Error("invalid scope")
+    }
+    match directory_scope.scope_view(tx, tables, scope) {
+        Ok(Some(v)) => Ok(feed(v, origin)),
+        Ok(None) => Error("unknown scope"),
+        Error(()) => Error("scope lookup failed"),
+    }
+}
+
+/// `/s/SCOPE` and `/s/SCOPE/feed.atom` (the feed is served as Atom, not through a Page).
+pub fn route(rest: String) -> Result[directory_web.Page, directory_html.Html] {
+    if registry_auth.valid_scope(rest) {
+        Ok(Scope(string.from(rest)))
+    } else {
+        Error(directory_web.missing())
+    }
+}
+
+pub fn feed_scope(path: Bytes) -> Option[String] {
+    let text = string.view_utf8(path)?
+    let rest = std.string.strip_prefix(text, "/s/")?
+    let scope = std.string.strip_suffix(rest, "/feed.atom")?
+    if registry_auth.valid_scope(scope) {
+        Some(string.from(scope))
+    } else {
+        None
+    }
+}

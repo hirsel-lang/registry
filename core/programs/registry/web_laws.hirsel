@@ -237,6 +237,19 @@ type WebDb {
 
 fn web_db(parent: Dir, clock: Clock, random: Random, tasks: Tasks, take rows: List[WebRow]) ->
     WebDb waits {
+    web_db_scoped(parent, clock, random, tasks, take rows, list.new())
+}
+
+fn put_web_scopes(mut tx: store.Tx, batch: (directory.Tables, List[directory_scope.Scope])) ->
+    Result[(), store.Error] {
+    for row in batch.1 {
+        store.put(mut tx, batch.0 .scopes, clone(row.name), clone(row))?
+    }
+    Ok(())
+}
+
+fn web_db_scoped(parent: Dir, clock: Clock, random: Random, tasks: Tasks, take rows: List[WebRow],
+    take scopes: List[directory_scope.Scope]) -> WebDb waits {
     let mut name = string.from("registry-web-")
     string.reserve(mut name, host.TEMP_NAME_SPARE_BYTES)
     let destination = result.unwrap(host.mkdtemp(parent, mut name))
@@ -246,6 +259,10 @@ fn web_db(parent: Dir, clock: Clock, random: Random, tasks: Tasks, take rows: Li
     match store.run(mut db, None, (store.copy_env(tables), take rows), put_web_rows) {
         Ok(Committed(_)) => {},
         _ => fail("web fixture rows did not commit"),
+    }
+    match store.run(mut db, None, (store.copy_env(tables), take scopes), put_web_scopes) {
+        Ok(Committed(_)) => {},
+        _ => fail("web fixture scopes did not commit"),
     }
     loop {
         match store.project_step(mut db, "text", store.Limits(rows: 128, byte_limit: 1048576)) {
@@ -1344,6 +1361,11 @@ fn route_samples(pattern: String) -> Result[List[(String, String)], String] {
         for (path, query) in paths {
             list.push(mut out, (string.from(path), string.from(query)))
         }
+    } else if pattern == "/s/{path...}" {
+        list.push(mut out, (string.from("/s/acme.dev"), string.new()))
+        list.push(mut out, (string.from("/s/not a scope"), string.new()))
+    } else if pattern == "/enroll" || pattern == "/policy" {
+        list.push(mut out, (string.from(pattern), string.new()))
     } else {
         return Error(cat2("no themed-page requests for the route ", pattern))
     }
@@ -1357,10 +1379,12 @@ fn page_kind(p: directory_web.Page) -> u64 {
         Package(..) => 4u64,
         Source(..) => 8u64,
         Dependents(..) => 16u64,
+        Scope(_) => 32u64,
+        Guide(_) => 64u64,
     }
 }
 
-const ALL_PAGE_KINDS: u64 = 31
+const ALL_PAGE_KINDS: u64 = 127
 
 fn themed_fallback(take page: directory_html.Html, first: String, mut statuses: String) -> Result[
     (), String] {
@@ -1430,5 +1454,384 @@ fn web_every_route_themed(parent: Dir, clock: Clock, random: Random, tasks: Task
     let checked = check_every_route(w)
     web_close(parent, take w)
     let _ = checked?
+    Ok(())
+}
+
+// Scope fixtures: genesis evidence in the shape registry_auth's genesis writes
+// (registry.md:134), read through the Directory's own parser.
+const FIXTURE_ED25519: String = "AHvVoh09WnPNkNeCJFtAcx0hLqoRfiuiKKrQkaUkEGY="
+
+const GH_ISSUER: String = "https://token.actions.githubusercontent.com"
+
+const GH_WORKFLOW: String = ".github/workflows/hirsel-publish.yml"
+
+fn web_key() -> Bytes {
+    let mut raw: Bytes = list.new()
+    assert(std.base64.decode(mut raw, string.as_bytes(FIXTURE_ED25519)))
+    take raw
+}
+
+fn web_scope(name: String, channel: String, key_list: String, account: String, enrolled: u64,
+    take grants: List[registry_auth.Grant]) -> directory_scope.Scope {
+    let evidence = cat3(cat3("[", pending.quoted(channel), ","), cat3(key_list, ",", account), cat3(
+        ",[\"hirsel-enroll-v1\",\"https://pkg.hirsel.ai\",", pending.quoted(name), ",[]],[]]"))
+    let Ok(proof) = directory_scope.proof(string.into_bytes(take evidence), name) else {
+        fail("fixture scope evidence refused")
+    }
+    directory_scope.Scope(name: string.from(name), generation: 1, enrolled, enrolled_leaf: 0,
+        proof: take proof, grants: directory_scope.holders(grants))
+}
+
+fn sam_scope() -> directory_scope.Scope {
+    let mut pq: Bytes = list.new()
+    for _ in 0u64 .. 1952 {
+        list.push(mut pq, 7u8)
+    }
+    let mut grants: List[registry_auth.Grant] = list.new()
+    list.push(mut grants, Owner(MlDsaKey(take pq)))
+    list.push(mut grants, Publisher(Ed25519Key(web_key()), None, false))
+    let mut labels: List[String] = list.new()
+    list.push(mut labels, "json")
+    list.push(mut grants, Publisher(Workload(GH_ISSUER, "771203114", GH_WORKFLOW, Some("release")),
+        Some(take labels), true))
+    web_scope("github.com/sam", "forge-keys", "\"login\"",
+        "[\"github\",\"https://api.github.com\",\"583231\"]", 1764374400, take grants)
+}
+
+fn acme_scope(name: String, enrolled: u64) -> directory_scope.Scope {
+    let mut grants: List[registry_auth.Grant] = list.new()
+    list.push(mut grants, Owner(Ed25519Key(web_key())))
+    list.push(mut grants, Publisher(SkEd25519Key(web_key(), "ssh:"), None, false))
+    web_scope(name, "dns", "null", "null", enrolled, take grants)
+}
+
+fn tool_get(w: WebDb, take query: directory_query.Query) -> Result[String, String] waits {
+    let reader = result.unwrap(store.reader(w.db, 0))
+    match directory_service.answer(policy.defaults(), reader, store.snapshot(w.db), w.tables, Tool(
+        take query), scoped fn(_r: String) -> Result[Bytes, String] {
+        Error("unexpected frame read")
+    }, fixture_extract) {
+        Data(Ok(text)) => Ok(take text),
+        Data(Error(e)) => Error(mcp_hub.message(take e)),
+        View(_) => Error("a tool request answered a page"),
+    }
+}
+
+fn reached_doc(identity: String, version: String, leaf: u64, reached: List[String]) ->
+    directory_facts.Document {
+    let mut doc = web_doc(identity, version, leaf, Active, "Reach")
+    doc.reached = clone(reached)
+    if list.len(reached) > 0 {
+        doc.verdict = "kinds"
+        doc.kinds = clone(reached)
+    }
+    take doc
+}
+
+fn kinds_of(names: Inline[String, 2], n: u64) -> List[String] {
+    let mut out: List[String] = list.new()
+    for i in 0u64 .. n {
+        list.push(mut out, string.from(names[i]))
+    }
+    take out
+}
+
+/// bug: a scope page that drops or misprints the genesis channel, key list or forge account,
+/// fingerprints a key over the wrong bytes (raw key instead of the OpenSSH blob, a padded
+/// base64), loses an OIDC grant's repository or environment, shows the post-quantum badge
+/// beside a classical owner, or hides the login-key warning.
+/// oracle: registry.md:69-73 (fingerprints; ED25519 and ED25519-SK values printed by
+/// `ssh-keygen -l`, ML-DSA-65 and OIDC values by Python hashlib over the key bytes and the
+/// canonical wire), registry.md:249-251 (login list) and registry.md:530-533 (scope page).
+@test
+fn web_scope_page_values(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(),
+    String] waits {
+    let mut rows: List[WebRow] = list.new()
+    list.push(mut rows, web_row(web_doc("github.com/sam/json@0", "0.2.0", 5, Active, "JSON"),
+        web_facts(list.new())))
+    list.push(mut rows, web_row(web_doc("github.com/sam/json@0", "0.1.0", 3, Active, "JSON"),
+        web_facts(list.new())))
+    let mut scopes: List[directory_scope.Scope] = list.new()
+    list.push(mut scopes, sam_scope())
+    list.push(mut scopes, acme_scope("acme.dev", 1764374400))
+    let w = web_db_scoped(parent, clock, random, tasks, take rows, take scopes)
+    let sam = web_get(w, "/s/github.com/sam", "")
+    let acme = web_get(w, "/s/acme.dev", "")
+    let absent = web_get(w, "/s/absent.dev", "")
+    web_close(parent, take w)
+    require(sam.status == 200 && acme.status == 200 && absent.status == 404,
+        "scope pages answer the wrong status")?
+    let roles = between(sam.body, "id=\"roles\"", "</section>")?
+    for want in["SHA256:u4ieP7FPhUGYuKzCcYacDjtamjX5wxary63AaaTzN48",
+        "SHA256:CjhNBoJynPTxk8lbvgdNdrYq3czSUp8WwL8CDCwRUMc",
+        "SHA256:ddpd93K8uGix7YqOqje+6QHGp5Nd6JzHolDoQDzRyvM", "repository #771203114",
+        "environment release", "json; advise, publish", "every package; publish"] {
+        require(std.string.contains(roles, want), cat2("the sam scope's roles miss ", want))?
+    }
+    let proof = between(sam.body, "id=\"proof\"", "</section>")?
+    for want in["forge SSH key list", "<dd>login</dd>",
+        "github #583231 at https://api.github.com"] {
+        require(std.string.contains(proof, want), cat2("the sam scope's proof misses ", want))?
+    }
+    require(std.string.contains(sam.body, "Login key proof") && std.string.contains(sam.body,
+        "Post-quantum owners"), "the sam scope misses its login warning or post-quantum badge")?
+    let releases = between(sam.body, "id=\"releases\"", "</section>")?
+    let newer = std.string.find(releases, 0, "github.com/sam/json@0 0.2.0")
+    let older = std.string.find(releases, 0, "github.com/sam/json@0 0.1.0")
+    require(newer != None && older != None && newer < older,
+        "the scope's releases are missing or not newest first")?
+    require(std.string.contains(acme.body, "SHA256:3UAPvjgmi18Qz6gYg6DAab7u9c3Jda2/fCQJ8zUsFec") &&
+        std.string.contains(acme.body, "DNS TXT record") && !std.string.contains(acme.body,
+        "Login key proof") && !std.string.contains(acme.body, "Post-quantum owners"),
+        "the acme scope misprints its security key, channel, warning or badge")
+}
+
+fn json_texts(raw: String, key: String) -> Result[List[String], String] {
+    let mut out: List[String] = list.new()
+    for item in directory_facts.array(raw)? {
+        list.push(mut out, directory_facts.text(directory_facts.object(item)?, key)?)
+    }
+    Ok(take out)
+}
+
+fn html_escaped(s: String) -> String {
+    let mut out = string.new()
+    directory_html.text(mut out, s)
+    take out
+}
+
+/// bug: an HTML page and its JSON twin built from different data: a release, grant or guide
+/// step that one shows and the other drops, or a page rendering a stale copy of the guide.
+/// oracle: registry.md:536 (the tools return the data each page renders), compared field by
+/// field against the rendered page.
+@test
+fn web_scope_twins_match_pages(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[
+    (), String] waits {
+    let mut rows: List[WebRow] = list.new()
+    list.push(mut rows, web_row(web_doc("github.com/sam/json@0", "0.1.0", 3, Active, "JSON"),
+        web_facts(list.new())))
+    list.push(mut rows, web_row(web_doc("github.com/sam/yaml@1", "1.0.0", 4, Active, "YAML"),
+        web_facts(list.new())))
+    let mut scopes: List[directory_scope.Scope] = list.new()
+    list.push(mut scopes, sam_scope())
+    let w = web_db_scoped(parent, clock, random, tasks, take rows, take scopes)
+    let page = web_get(w, "/s/github.com/sam", "")
+    let twin = tool_get(w, result.unwrap(directory_query.request("scope",
+        "{\"scope\":\"github.com/sam\"}")))
+    let mut guides: List[(String, String)] = list.new()
+    for topic in["enroll", "policy"] {
+        let html = string.from(web_get(w, cat2("/", topic), "").body)
+        let json = tool_get(w, result.unwrap(directory_query.request("guide", cat3("{\"topic\":\"",
+            topic, "\"}"))))?
+        list.push(mut guides, (take html, take json))
+    }
+    web_close(parent, take w)
+    let data = directory_facts.object(twin?)?
+    let scope = directory_facts.object(directory_facts.member(data, "scope")?)?
+    let releases = directory_facts.member(data, "releases")?
+    let versions = json_texts(releases, "version")?
+    let ids = json_texts(releases, "identity")?
+    require(list.len(ids) == 2 && occurrences(between(page.body, "id=\"releases\"", "</section>")?,
+        "<tr><td><a") == 2, "the page and its twin list different releases")?
+    for i in 0u64 .. list.len(ids) {
+        require(std.string.contains(page.body, cat3(ids[i], " ", versions[i])), cat3(
+            "the page misses the twin's release ", ids[i], versions[i]))?
+    }
+    let grants = directory_facts.member(scope, "grants")?
+    let prints = json_texts(grants, "fingerprint")?
+    require(list.len(prints) == 3 && occurrences(page.body, "<code class=\"hash\">SHA256:") == 3,
+        "the page and its twin list different grants")?
+    for fp in prints {
+        require(std.string.contains(page.body, fp), cat2("the page misses the twin's grant ", fp))?
+    }
+    for (html, json) in guides {
+        let steps = directory_facts.member(directory_facts.object(json)?, "steps")?
+        let heads = json_texts(steps, "heading")?
+        let texts = json_texts(steps, "text")?
+        require(list.len(heads) > 0 && occurrences(html, "<h3>") == list.len(heads),
+            "a guide page and its twin hold different steps")?
+        for i in 0u64 .. list.len(heads) {
+            require(std.string.contains(html, cat3("<h3>", html_escaped(heads[i]), "</h3>")) &&
+                std.string.contains(html, html_escaped(texts[i])), cat2(
+                "a guide page misses its twin's step ", heads[i]))?
+        }
+    }
+    Ok(())
+}
+
+// A reference reader for the subset of XML an Atom feed uses: one prolog, then elements that
+// open, close or self-close in balance. Returns the text of every element named NAME.
+fn xml_texts(doc: String, name: String) -> Result[List[String], String] {
+    let Some(body) = std.string.strip_prefix(doc,
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n") else {
+        return Error("the feed has no XML prolog")
+    }
+    let mut stack: List[String] = list.new()
+    let mut out: List[String] = list.new()
+    let mut at = 0u64
+    let mut text_from = 0u64
+    let mut roots = 0u64
+    while let Some(lt) = std.string.find(body, at, "<") {
+        let Some(gt) = std.string.find(body, lt, ">") else {
+            return Error("an unterminated tag")
+        }
+        let tag = string.slice(body, lt + 1, gt)
+        let closing = std.string.starts_with(tag, "/")
+        let empty = std.string.ends_with(tag, "/")
+        let bare = if closing {
+            string.slice(tag, 1, string.byte_len(tag))
+        } else if empty {
+            string.slice(tag, 0, string.byte_len(tag) - 1)
+        } else {
+            string.slice(tag, 0, string.byte_len(tag))
+        }
+        let tag_name = match std.string.find(bare, 0, " ") {
+            Some(i) => string.from(string.slice(bare, 0, i)),
+            None => string.from(bare),
+        }
+        if closing {
+            let Some(open) = list.pop(mut stack) else {
+                return Error("a close tag without an open tag")
+            }
+            if open != tag_name {
+                return Error(cat3(open, " closed by ", tag_name))
+            }
+            if tag_name == name {
+                list.push(mut out, unescape(string.slice(body, text_from, lt))?)
+            }
+        } else if !empty {
+            if list.len(stack) == 0 {
+                roots += 1
+            }
+            list.push(mut stack, take tag_name)
+            text_from = gt + 1
+        }
+        at = gt + 1
+    }
+    require(list.len(stack) == 0 && roots == 1, "the feed is not one balanced root element")?
+    Ok(take out)
+}
+
+/// bug: a feed that is not well-formed XML, escapes nothing, drops a release, or lists
+/// releases out of log order or with a wrong timestamp.
+/// oracle: RFC 4287 §4.1 (feed and entry elements, RFC 3339 dates), registry.md:534 (log
+/// order), and the dates the fixture's publish times give by hand: leaf 3 is 2025-12-02 and
+/// leaf 5 is 2025-12-04.
+@test
+fn web_scope_feed_log_order(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(),
+    String] waits {
+    let mut rows: List[WebRow] = list.new()
+    list.push(mut rows, web_row(web_doc("acme.dev/a&b@1", "1.1.0", 5, Active, "A"), web_facts(
+        list.new())))
+    list.push(mut rows, web_row(web_doc("acme.dev/zed@1", "1.0.0", 3, Active, "Z"), web_facts(
+        list.new())))
+    let mut scopes: List[directory_scope.Scope] = list.new()
+    list.push(mut scopes, acme_scope("acme.dev", 1764374400))
+    let w = web_db_scoped(parent, clock, random, tasks, take rows, take scopes)
+    let feed = tool_get(w, Feed("acme.dev", "https://pkg.hirsel.ai"))
+    let absent = tool_get(w, Feed("absent.dev", "https://pkg.hirsel.ai"))
+    web_close(parent, take w)
+    let xml = feed?
+    require(absent == Error("unknown scope"), "an unenrolled scope answered a feed")?
+    require(std.string.contains(xml, "<feed xmlns=\"http://www.w3.org/2005/Atom\">"),
+        "the feed is not in the Atom namespace")?
+    let titles = xml_texts(xml, "title")?
+    let updated = xml_texts(xml, "updated")?
+    let want_titles: Inline[String, 3] =["acme.dev releases", "acme.dev/zed@1 1.0.0",
+        "acme.dev/a&b@1 1.1.0"]
+    let want_updated: Inline[String, 3] =["2025-12-04T00:00:00Z", "2025-12-02T00:00:00Z",
+        "2025-12-04T00:00:00Z"]
+    require(list.len(titles) == 3 && list.len(updated) == 3, "the feed lists the wrong entries")?
+    for i in 0u64 .. 3 {
+        require(titles[i] == want_titles[i] && updated[i] == want_updated[i], cat3("feed element ",
+            titles[i], " is out of log order or misdated"))?
+    }
+    Ok(())
+}
+
+fn flag_keys(raw: String) -> Result[List[String], String] {
+    let mut out: List[String] = list.new()
+    for item in directory_facts.array(raw)? {
+        let row = directory_facts.object(item)?
+        let mut key = directory_facts.text(row, "flag")?
+        for k in directory_facts.strings(directory_facts.member(row, "kinds")?)? {
+            string.push(mut key, ":")
+            string.push(mut key, k)
+        }
+        if let Some(against) = mcp.rpc.field_text(row, "against") {
+            string.push(mut key, ">")
+            string.push(mut key, against)
+        }
+        list.push(mut out, take key)
+    }
+    Ok(take out)
+}
+
+fn flag_case(mut rows: List[WebRow], mut cases: List[(String, String, String)],
+    take doc: directory_facts.Document, users: u64, want: String) {
+    let mut row = web_row(take doc, web_facts(list.new()))
+    row.users = users
+    list.push(mut cases, (clone(row.root), directory_graph.package_url(row.doc.identity, Some(clone(
+        row.doc.version))), string.from(want)))
+    list.push(mut rows, take row)
+}
+
+/// bug: an anomaly flag that appears when its condition fails or is missing when it holds: a
+/// new kind compared against a newer or no version, a young scope judged at 30 days or for a
+/// kind outside Exec, Foreign and Cred, or a look-alike judged at exactly ten times the
+/// dependents, on the skeleton before `-` removal, or against the scope itself.
+/// oracle: registry.md:538-545, with each fixture release on one side of its boundary.
+@test
+fn web_flags_exactly_when_conditions_hold(parent: Dir, clock: Clock, random: Random,
+    tasks: Tasks) -> Result[(), String] waits {
+    let net: Inline[String, 2] =["Net", "Exec"]
+    let exec: Inline[String, 2] =["Exec", "Net"]
+    let day = 86400u64
+    let mut rows: List[WebRow] = list.new()
+    let mut cases: List[(String, String, String)] = list.new()
+    flag_case(mut rows, mut cases, reached_doc("acme.dev/net@1", "1.0.0", 0, list.new()), 11, "")
+    flag_case(mut rows, mut cases, reached_doc("acme.dev/net@1", "1.1.0", 1, kinds_of(net, 1)), 0,
+        "new-kind:Net>1.0.0")
+    flag_case(mut rows, mut cases, reached_doc("acme.dev/net@1", "1.2.0", 2, kinds_of(net, 2)), 0,
+        "new-kind:Exec>1.1.1")
+    flag_case(mut rows, mut cases, reached_doc("acme.dev/net@1", "1.1.1", 3, kinds_of(net, 1)), 0,
+        "")
+    flag_case(mut rows, mut cases, reached_doc("young.dev/a@1", "1.0.0", 38, kinds_of(exec, 2)), 0,
+        "young-scope:Exec")
+    flag_case(mut rows, mut cases, reached_doc("young.dev/b@1", "1.0.0", 40, kinds_of(exec, 1)), 0,
+        "")
+    flag_case(mut rows, mut cases, reached_doc("young.dev/c@1", "1.0.0", 11, kinds_of(net, 1)), 0,
+        "")
+    flag_case(mut rows, mut cases, reached_doc("acrne.dev/x@1", "1.0.0", 50, list.new()), 0,
+        "confusable>ac-me.dev,confusable>acme.dev")
+    flag_case(mut rows, mut cases, reached_doc("ac-me.dev/y@1", "1.0.0", 51, list.new()), 2, "")
+    let mut scopes: List[directory_scope.Scope] = list.new()
+    list.push(mut scopes, acme_scope("acme.dev", 0))
+    list.push(mut scopes, acme_scope("young.dev", 1764374400 + 10 * day))
+    list.push(mut scopes, acme_scope("acrne.dev", 0))
+    list.push(mut scopes, acme_scope("ac-me.dev", 0))
+    let w = web_db_scoped(parent, clock, random, tasks, take rows, take scopes)
+    let mut seen: List[(Result[String, String], String)] = list.new()
+    for (root, url, _) in cases {
+        let json = tool_get(w, Flags(directory_scope.FlagArgs(root: clone(root))))
+        list.push(mut seen, (take json, string.from(web_get(w, url, "").body)))
+    }
+    web_close(parent, take w)
+    for i in 0u64 .. list.len(cases) {
+        let (json, html) = view seen[i]
+        let raw = match json {
+            Ok(text) => string.from(text),
+            Error(e) => return Error(string.from(e)),
+        }
+        let got = flag_keys(raw)?
+        let mut joined = string.new()
+        std.string.join(mut joined, got, ",")
+        require(joined == cases[i].2, cat3(cases[i].1, " flags ", joined))?
+        for name in["new-kind", "young-scope", "confusable"] {
+            require(std.string.contains(cases[i].2, name) == std.string.contains(html, cat3(
+                "data-flag=\"", name, "\"")), cat3(cases[i].1, " renders flags unlike its twin: ",
+                name))?
+        }
+    }
     Ok(())
 }

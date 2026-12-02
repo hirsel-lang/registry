@@ -1,0 +1,448 @@
+// The Directory's scope rows (registry.md "Directory scope pages"): who holds which role, which
+// proof channel enrolled the scope, and the display-only anomaly flags of a release.
+/// The forge account a forge channel proved, as the evidence names it.
+pub type Account: codec + send {
+    kind: String,
+    api_base: String,
+    id: String
+}
+
+/// The genesis proof: its channel, the key list it matched (`forge-keys` only) and the account.
+pub type Proof: codec + send {
+    channel: String,
+    list: Option[String],
+    account: Option[Account]
+}
+
+/// One grant of the current grant set, written as a CLI receipt writes it.
+pub type Holder: codec + send {
+    role: String,
+    kind: String,
+    fingerprint: String,
+    packages: Option[List[String]],
+    actions: List[String],
+    issuer: Option[String],
+    repo_id: Option[String],
+    workflow: Option[String],
+    environment: Option[String]
+}
+
+pub type Scope: codec + send {
+    name: String,
+    generation: u64,
+    enrolled: u64,
+    enrolled_leaf: u64,
+    proof: Proof,
+    grants: List[Holder]
+}
+
+/// One display-only anomaly flag on a release (registry.md "Anomaly flags").
+pub type Flag: codec + send {
+    flag: String,
+    kinds: List[String],
+    against: Option[String]
+}
+
+pub type Release: codec + send {
+    identity: String,
+    version: String,
+    root: String,
+    published: u64,
+    leaf_index: u64,
+    reached: List[String],
+    status: String,
+    flags: List[Flag]
+}
+
+/// The `scope` tool's answer and the `/s/<scope>` page's data.
+pub type View: codec + send {
+    scope: Scope,
+    pq_owner: bool,
+    login_key: bool,
+    releases: List[Release]
+}
+
+/// A young scope is one enrolled less than this many seconds before a release.
+pub const YOUNG_SECONDS: u64 = 2592000
+
+/// The most releases a scope page and feed list, newest kept.
+pub const RELEASE_ROWS: u64 = 100
+
+fn known_channel(c: String) -> bool {
+    c == "dns" || c == "https" || c == "forge-keys" || c == "forge-bio" || c == "forge-org" || c ==
+        "self-certified"
+}
+
+fn sensitive_kind(k: String) -> bool {
+    k == "Exec" || k == "Foreign" || k == "Cred"
+}
+
+fn ssh_string(mut out: Bytes, data: Bytes) {
+    list.put_word_be(mut out, (int.narrow(list.len(data)) : u32))
+    list.extend(mut out, data)
+}
+
+fn digest_text(data: Bytes) -> String {
+    let mut text = string.from("SHA256:")
+    let mut encoded = string.new()
+    std.base64.encode(mut encoded, tlog.hash_bytes(std.sha256.hash(data)))
+    match std.string.strip_suffix(encoded, "=") {
+        Some(head) => match std.string.strip_suffix(head, "=") {
+            Some(bare) => string.push(mut text, bare),
+            None => string.push(mut text, head),
+        },
+        None => string.push(mut text, encoded),
+    }
+    take text
+}
+
+/// Registry §1 fingerprint: SHA-256 of the OpenSSH blob, the ML-DSA-65 key bytes or the oidc
+/// subject's canonical wire bytes, unpadded base64 behind `SHA256:`.
+pub fn fingerprint(s: registry_auth.Subject) -> String {
+    match s {
+        MlDsaKey(key) => digest_text(key),
+        Ed25519Key(key) => {
+            let mut blob: Bytes = list.new()
+            ssh_string(mut blob, string.as_bytes("ssh-ed25519"))
+            ssh_string(mut blob, key)
+            digest_text(blob)
+        },
+        SkEd25519Key(key, application) => {
+            let mut blob: Bytes = list.new()
+            ssh_string(mut blob, string.as_bytes("sk-ssh-ed25519@openssh.com"))
+            ssh_string(mut blob, key)
+            ssh_string(mut blob, string.as_bytes(application))
+            digest_text(blob)
+        },
+        Workload(_, _, _, _) => digest_text(string.as_bytes(registry_auth.subject_wire(s))),
+    }
+}
+
+fn subject_row(role: String, s: registry_auth.Subject, packages: Option[List[String]],
+    actions: List[String]) -> Holder {
+    let mut row = Holder(role: clone(role), kind: string.new(), fingerprint: fingerprint(s),
+        packages: clone(packages), actions: clone(actions), issuer: None, repo_id: None,
+        workflow: None, environment: None)
+    match s {
+        MlDsaKey(_) => {
+            row.kind = "ml-dsa-65"
+        },
+        Ed25519Key(_) => {
+            row.kind = "ed25519"
+        },
+        SkEd25519Key(_, _) => {
+            row.kind = "sk-ed25519"
+        },
+        Workload(issuer, repo_id, workflow, environment) => {
+            row.kind = "oidc"
+            row.issuer = Some(clone(issuer))
+            row.repo_id = Some(clone(repo_id))
+            row.workflow = Some(clone(workflow))
+            row.environment = clone(environment)
+        },
+    }
+    take row
+}
+
+fn holder(g: registry_auth.Grant) -> Holder {
+    match g {
+        Owner(s) => subject_row("owner", s, None, list.new()),
+        Publisher(s, packages, advise) => {
+            let mut actions: List[String] = list.new()
+            if advise {
+                list.push(mut actions, "advise")
+            }
+            list.push(mut actions, "publish")
+            subject_row("publisher", s, packages, actions)
+        },
+    }
+}
+
+pub fn holders(grants: List[registry_auth.Grant]) -> List[Holder] {
+    let mut rows: List[Holder] = list.new()
+    for g in grants {
+        list.push(mut rows, holder(g))
+    }
+    take rows
+}
+
+// The genesis evidence `[channel,list,account,enrollment,fetches]` (registry.md:134), read
+// strictly: an unknown channel or list, a malformed account, or an enrollment value for another
+// scope refuses.
+pub fn proof(raw: Bytes, scope: String) -> Result[Proof, String] {
+    let Ok(text) = string.from_utf8(clone(raw)) else {
+        return Error("scope evidence is not UTF-8")
+    }
+    let Ok(items) = pending.read_raw_array(text) else {
+        return Error("malformed scope evidence")
+    }
+    if list.len(items) != 5 {
+        return Error("malformed scope evidence")
+    }
+    let Ok(channel) = pending.decode_json_string(items[0]) else {
+        return Error("malformed scope evidence")
+    }
+    if !known_channel(channel) {
+        return Error("unknown proof channel")
+    }
+    let Ok(matched) = pending.decode_json_opt_string(items[1]) else {
+        return Error("malformed scope evidence")
+    }
+    match view matched {
+        Some(l) if channel != "forge-keys" || (l != "signing" && l != "login") => return Error(
+            "invalid key list"),
+        None if channel == "forge-keys" => return Error("invalid key list"),
+        _ => {},
+    }
+    let account = if items[2] == "null" {
+        None
+    } else {
+        let Ok(parts) = pending.read_raw_array(items[2]) else {
+            return Error("malformed proof account")
+        }
+        if list.len(parts) != 3 {
+            return Error("malformed proof account")
+        }
+        let (Ok(kind), Ok(api_base), Ok(id)) = (pending.decode_json_string(parts[0]),
+            pending.decode_json_string(parts[1]), pending.decode_json_string(parts[2])) else {
+            return Error("malformed proof account")
+        }
+        Some(Account(kind: take kind, api_base: take api_base, id: take id))
+    }
+    let Ok(value) = pending.read_raw_array(items[3]) else {
+        return Error("malformed enrollment value")
+    }
+    if list.len(value) != 4 {
+        return Error("malformed enrollment value")
+    }
+    let (Ok(tag), Ok(named)) = (pending.decode_json_string(value[0]), pending.decode_json_string(
+        value[2])) else {
+        return Error("malformed enrollment value")
+    }
+    if tag != "hirsel-enroll-v1" || named != scope {
+        return Error("enrollment value names another scope")
+    }
+    Ok(Proof(channel: take channel, list: take matched, account: take account))
+}
+
+/// Every owner is an ML-DSA-65 key.
+pub fn pq_owner(s: Scope) -> bool {
+    for g in s.grants {
+        if g.role == "owner" && g.kind != "ml-dsa-65" {
+            return false
+        }
+    }
+    true
+}
+
+/// The proof matched only a forge login key list (registry.md:249-251).
+pub fn login_key(s: Scope) -> bool {
+    s.proof.channel == "forge-keys" && s.proof.list == Some("login")
+}
+
+/// DESIGN §3.5 ASCII skeleton: `-` and `_` removed, `1→l`, `0→o`, then `rn→m`.
+pub fn skeleton(name: String) -> String {
+    let mut a = string.new()
+    std.string.push_replaced(mut a, name, "-", "")
+    let mut b = string.new()
+    std.string.push_replaced(mut b, a, "_", "")
+    let mut c = string.new()
+    std.string.push_replaced(mut c, b, "1", "l")
+    let mut d = string.new()
+    std.string.push_replaced(mut d, c, "0", "o")
+    let mut e = string.new()
+    std.string.push_replaced(mut e, d, "rn", "m")
+    take e
+}
+
+pub fn skeleton_key(_scope: String, row: Scope) -> Result[List[String], Capacity] {
+    let mut keys: List[String] = list.new()
+    list.push(mut keys, skeleton(row.name))
+    Ok(take keys)
+}
+
+// Every release of SCOPE: the identities index from `SCOPE/` up to `SCOPE0`, kept when the
+// release's own scope is SCOPE (a domain scope's range also holds its forge-like tenants).
+fn scope_docs(tx: store.Tx, tables: directory.Tables, scope: String) -> Result[List[(String,
+    directory_facts.Document)], ()] {
+    let mut lo = string.from(scope)
+    string.push(mut lo, "/")
+    let mut hi = string.from(scope)
+    string.push(mut hi, "0")
+    let Ok(cursor) = store.lookup(tx, tables.identities, Included(take lo), Excluded(
+        take hi)) else {
+        return Error(())
+    }
+    let mut iter = take cursor
+    let mut rows: List[(String, directory_facts.Document)] = list.new()
+    loop {
+        match store.next_indexed(mut iter) {
+            Ok(Some((root, doc))) => if doc.scope == scope {
+                list.push(mut rows, (take root, take doc))
+            },
+            Ok(None) => return Ok(take rows),
+            Error(_) => return Error(()),
+        }
+    }
+}
+
+fn dependent_total(tx: store.Tx, tables: directory.Tables, scope: String) -> Result[u64, ()] {
+    let mut seen: List[String] = list.new()
+    let mut total = 0u64
+    for (_, doc) in scope_docs(tx, tables, scope)? {
+        if !list.contains(seen, doc.identity) {
+            let Ok(t) = store.totals(tx, tables.used_count, doc.identity) else {
+                return Error(())
+            }
+            total += t.count
+            list.push(mut seen, clone(doc.identity))
+        }
+    }
+    Ok(total)
+}
+
+/// The display-only flags of DOC (DESIGN §7.6): kinds reached that the previous version of
+/// its identity did not reach, Exec/Foreign/Cred from a scope enrolled under 30 days earlier,
+/// and a scope whose skeleton collides with one holding more than ten times its dependents.
+pub fn flags(tx: store.Tx, tables: directory.Tables, doc: directory_facts.Document) -> Result[List[
+    Flag], ()] {
+    let mut out: List[Flag] = list.new()
+    let mut previous: Option[directory_facts.Document] = None
+    let rows = directory_selection.releases(tx, tables, doc.identity)?
+    for (_, row) in rows {
+        if directory_selection.precedence(row.version, doc.version) == Less {
+            let newer = match view previous {
+                Some(p) => directory_selection.precedence(row.version, p.version) == Greater,
+                None => true,
+            }
+            if newer {
+                previous = Some(clone(row))
+            }
+        }
+    }
+    if let Some(p) = view previous {
+        let mut added: List[String] = list.new()
+        for kind in doc.reached {
+            if !list.contains(p.reached, kind) {
+                list.push(mut added, clone(kind))
+            }
+        }
+        if list.len(added) > 0 {
+            list.push(mut out, Flag(flag: "new-kind", kinds: take added, against: Some(clone(
+                p.version))))
+        }
+    }
+    let Ok(row) = store.fetch(tx, tables.scopes, doc.scope) else {
+        return Error(())
+    }
+    if let Some(s) = view row {
+        let mut sensitive: List[String] = list.new()
+        for kind in doc.reached {
+            if sensitive_kind(kind) {
+                list.push(mut sensitive, clone(kind))
+            }
+        }
+        if list.len(sensitive) > 0 && doc.published < s.enrolled + YOUNG_SECONDS {
+            list.push(mut out, Flag(flag: "young-scope", kinds: take sensitive, against: None))
+        }
+    }
+    let key = skeleton(doc.scope)
+    let Ok(cursor) = store.lookup(tx, tables.skeletons, Included(clone(key)), Included(clone(
+        key))) else {
+        return Error(())
+    }
+    let mut iter = take cursor
+    let mut own: Option[u64] = None
+    loop {
+        let other = match store.next_indexed(mut iter) {
+            Ok(Some((name, _))) => take name,
+            Ok(None) => break,
+            Error(_) => return Error(()),
+        }
+        if other == doc.scope {
+            continue
+        }
+        let mine = match own {
+            Some(n) => n,
+            None => {
+                let n = dependent_total(tx, tables, doc.scope)?
+                own = Some(n)
+                n
+            },
+        }
+        if dependent_total(tx, tables, other)? > 10 * mine {
+            list.push(mut out, Flag(flag: "confusable", kinds: list.new(), against: Some(
+                take other)))
+        }
+    }
+    Ok(take out)
+}
+
+fn status_word(doc: directory_facts.Document) -> String {
+    pending.lifecycle_tag(doc.lifecycle)
+}
+
+/// The scope page's data: the scope row and its newest releases in log order.
+pub fn scope_view(tx: store.Tx, tables: directory.Tables, scope: String) -> Result[Option[View],
+    ()] {
+    let Ok(row) = store.fetch(tx, tables.scopes, scope) else {
+        return Error(())
+    }
+    let Some(s) = row else {
+        return Ok(None)
+    }
+    let mut docs = scope_docs(tx, tables, scope)?
+    std.list.sort(mut docs, scoped fn(a: (String, directory_facts.Document), b: (String,
+        directory_facts.Document)) -> Order {
+        order.compare(a.1 .leaf_index, b.1 .leaf_index)
+    })
+    let skip = if list.len(docs) > RELEASE_ROWS {
+        list.len(docs) - RELEASE_ROWS
+    } else {
+        0
+    }
+    let mut releases: List[Release] = list.new()
+    for i in skip .. list.len(docs) {
+        let (root, doc) = view docs[i]
+        list.push(mut releases, Release(identity: clone(doc.identity), version: clone(doc.version),
+            root: clone(root), published: doc.published, leaf_index: doc.leaf_index, reached: clone(
+            doc.reached), status: status_word(doc), flags: flags(tx, tables, doc)?))
+    }
+    let pq = pq_owner(s)
+    let login = login_key(s)
+    Ok(Some(View(scope: take s, pq_owner: pq, login_key: login, releases: take releases)))
+}
+
+/// `scope` tool arguments.
+pub type ScopeArgs: codec + send {
+    scope: String
+}
+
+/// `flags` tool arguments.
+pub type FlagArgs: codec + send {
+    root: String
+}
+
+pub fn scope_json(tx: store.Tx, tables: directory.Tables, scope: String) -> Result[String, String] {
+    if !registry_auth.valid_scope(scope) {
+        return Error("invalid scope")
+    }
+    match scope_view(tx, tables, scope) {
+        Ok(Some(v)) => Ok(mcp.rpc.typed_json(v)),
+        Ok(None) => Error("unknown scope"),
+        Error(()) => Error("scope lookup failed"),
+    }
+}
+
+pub fn flags_json(tx: store.Tx, tables: directory.Tables, root: String) -> Result[String, String] {
+    if !pending.lower_hex(root, 64) {
+        return Error("invalid release root")
+    }
+    let Ok(Some(doc)) = store.fetch(tx, tables.docs, root) else {
+        return Error("unknown release root")
+    }
+    match flags(tx, tables, doc) {
+        Ok(rows) => Ok(mcp.rpc.typed_json(rows)),
+        Error(()) => Error("flag lookup failed"),
+    }
+}

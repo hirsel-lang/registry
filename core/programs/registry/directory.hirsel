@@ -11,6 +11,8 @@ pub type Tables: shareable + send {
     identities: store.Index[String, String, directory_facts.Document, ()],
     dependents: store.Index[String, String, directory_facts.Document, ()],
     recent: store.Index[u64, String, directory_facts.Document, ()],
+    scopes: store.Table[String, directory_scope.Scope],
+    skeletons: store.Index[String, String, directory_scope.Scope, ()],
     ready: store.Cell[bool],
     heads: store.Table[checkpoint.LogKind, directory_graph.Head]
 }
@@ -96,6 +98,10 @@ pub fn schema(mut decl: store.Declare) -> Result[Tables, store.Error] {
     let heads = store.declare_table(mut decl, "heads", std.codec.key_make(code.describe(put_kind),
         code.describe(read_kind), code.describe(kind_schema)), (std.codec.of() : std.codec.Codec[
         directory_graph.Head]))?
+    let mut scopes = store.declare_table(mut decl, "scopes", std.codec.key_string(),
+        (std.codec.of() : std.codec.Codec[directory_scope.Scope]))?
+    let skeletons = store.index(mut decl, mut scopes, "skeleton", Many, code.describe(
+        directory_scope.skeleton_key), std.codec.key_string())?
     let ready = store.declare_cell(mut decl, "complete", (std.codec.of() : std.codec.Codec[bool]))?
     let (edges, edge_count) = counted(mut decl, "edges", code.describe(edge_group))?
     let (used_by, used_count) = counted(mut decl, "used_by", code.describe(dependent_group))?
@@ -103,8 +109,9 @@ pub fn schema(mut decl: store.Declare) -> Result[Tables, store.Error] {
         mut decl)?, edges: take edges, edge_count: take edge_count, used_by: take used_by,
         used_count: take used_count, docs: store.finish(mut decl, take docs)?, facts: store.finish(
         mut decl, take facts)?, text_index: take text_index, identities: take identities,
-        dependents: take dependents, recent: take recent, ready: take ready, heads: store.finish(
-        mut decl, take heads)?))
+        dependents: take dependents, recent: take recent, scopes: store.finish(mut decl,
+        take scopes)?, skeletons: take skeletons, ready: take ready, heads: store.finish(mut decl,
+        take heads)?))
 }
 
 // Replay can yield at durable boundaries when a response discovers a newer status head.
@@ -155,6 +162,8 @@ pub fn commit_value[R](take result: Result[store.Outcome[R, store.Error], store.
 type Change: codec + send =
     Published(String, directory_facts.Document, directory_facts.Facts)
     | Disposition(String, pending.LifecycleState, Map[String, String])
+    | Bound(directory_scope.Scope)
+    | Rebound(String, u64, List[directory_scope.Holder])
 
 fn apply(mut tx: store.Tx, batch: (Tables, List[Change], checkpoint.LogKind,
     directory_graph.Head)) -> Result[(), store.Error] {
@@ -178,6 +187,16 @@ fn apply(mut tx: store.Tx, batch: (Tables, List[Change], checkpoint.LogKind,
                     directory_graph_index.changed(mut tx, tables, root, row)?
                 }
                 store.put(mut tx, tables.docs, clone(root), take row)?
+            },
+            Bound(row) => store.put(mut tx, tables.scopes, clone(row.name), clone(row))?,
+            Rebound(name, next_generation, grants) => {
+                let Some(old) = store.fetch(tx, tables.scopes, name)? else {
+                    return Error(MigrationFault)
+                }
+                let mut row = take old
+                row.generation = next_generation
+                row.grants = clone(grants)
+                store.put(mut tx, tables.scopes, clone(name), take row)?
             },
         }
     }
@@ -263,15 +282,25 @@ fn ingest(mut db: store.Db, tables: Tables, reader: store.Reader, history: direc
                 let Ok(event) = pending.decode_release_entry(raw) else {
                     return Error(Incomplete)
                 }
-                let Release(row) = take event else {
-                    at += 1
-                    continue
+                match take event {
+                    Release(row) => {
+                        let data = evidence(row.facts_digest, 67108864) ?=> |e| Input(take e)
+                        let intent = evidence(row.auth.intent_digest, 67108864) ?=> |e| Input(
+                            take e)
+                        let (doc, facts) = directory_facts.decode(row, at, data, intent,
+                            origin) ?=> |e| Input(take e)
+                        Published(clone(row.root), take doc, take facts)
+                    },
+                    ScopeBind(scope, _, grants, enroll_digest, time, _) => {
+                        let enrollment = evidence(enroll_digest, 67108864) ?=> |e| Input(take e)
+                        let proof = directory_scope.proof(enrollment, scope) ?=> |e| Input(take e)
+                        Bound(directory_scope.Scope(name: take scope, generation: 1, enrolled: time,
+                            enrolled_leaf: at, proof: take proof, grants: directory_scope.holders(
+                            grants)))
+                    },
+                    ScopeRebind(scope, old_gen, _, grants, _, _) => Rebound(take scope, old_gen + 1,
+                        directory_scope.holders(grants)),
                 }
-                let data = evidence(row.facts_digest, 67108864) ?=> |e| Input(take e)
-                let intent = evidence(row.auth.intent_digest, 67108864) ?=> |e| Input(take e)
-                let (doc, facts) = directory_facts.decode(row, at, data, intent,
-                    origin) ?=> |e| Input(take e)
-                Published(clone(row.root), take doc, take facts)
             }
             let cost = std.codec.encoded_len((std.codec.of() : std.codec.Codec[Change]),
                 item) ?=> |_| Incomplete
@@ -409,7 +438,7 @@ pub fn maintain(mut db: store.Db, control: ReplayControl) -> Result[bool, Error]
 
 // Schema and analyzer revisions select the disposable Directory beneath the grant.
 pub fn generation_name() -> String {
-    let mut name = string.from("registry-search-v6-format-")
+    let mut name = string.from("registry-search-v7-format-")
     string.push_u64(mut name, store.format.DISK_FORMAT)
     take name
 }

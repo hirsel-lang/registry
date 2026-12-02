@@ -30,6 +30,8 @@ pub type Page: send =
         String])
     | Source(identity: String, version: Option[String], path: String, window: u64, files: u64)
     | Dependents(identity: String, after: Option[String])
+    | Scope(String)
+    | Guide(String)
 
 pub type Reply: send {
     status: u16,
@@ -541,7 +543,13 @@ pub fn parse(path: Bytes, query: Bytes) -> Result[Page, directory_html.Html] {
     if let Some(rest) = std.string.strip_prefix(text, "/p/") {
         return package_route(rest, query)
     }
-    Error(missing())
+    if let Some(rest) = std.string.strip_prefix(text, "/s/") {
+        return directory_scope_web.route(rest)
+    }
+    match std.string.strip_prefix(text, "/") {
+        Some(topic) if topic == "enroll" || topic == "policy" => Ok(Guide(string.from(topic))),
+        _ => Error(missing()),
+    }
 }
 
 // URLs. Each value is validated or percent-encoded here, and the whole URL is
@@ -768,7 +776,7 @@ pub fn bad_request(why: String) -> directory_html.Html {
     refusal(400, "Bad request", why, "")
 }
 
-fn missing() -> directory_html.Html {
+pub fn missing() -> directory_html.Html {
     refusal(404, "Not found", "No page here.", "")
 }
 
@@ -1659,7 +1667,10 @@ fn package(tx: store.Tx, tables: directory.Tables, site: Site, name: String, maj
     } else {
         Some(route_block(site))
     })
-    directory_sections.authority_card(mut d, doc)
+    directory_sections.authority_card(mut d, doc, scoped fn(mut c: directory_html.Doc) -> Result[(),
+        ()] {
+        directory_scope_web.card_notes(mut c, tx, tables, doc)
+    })?
     public_api(mut d, tx, tables, content_root, identity, clone(version), api, win)?
     browse_source(mut d, tx, tables, content_root, identity, doc.version)?
     depends_section(mut d, tx, tables, content_root, identity, clone(version), deps)
@@ -1972,6 +1983,9 @@ pub fn answer(tx: store.Tx, inputs: (directory.Tables, Page, Site)) -> directory
         Source(identity, version, path, window, files) => source(tx, tables, site, identity, clone(
             version), path, window, files),
         Dependents(identity, after) => dependents_page(tx, tables, site, identity, clone(after)),
+        Scope(name) => directory_scope_web.scope_page(tx, tables, site, name),
+        Guide(topic) => Ok(directory_scope_web.guide_page(site, option.unwrap(
+            directory_scope_web.guide(topic)))),
     }
     match take rendered {
         Ok(html) => take html,

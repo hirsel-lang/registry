@@ -99,6 +99,9 @@ fn web(req: std.http.Request, scratch: Region, mut responder: std.http.Responder
         }
         return send(directory_web.script_reply(authenticated), None)
     }
+    if let Some(scope) = directory_scope_web.feed_scope(path) {
+        return feed(take scope, front)
+    }
     let vary = path == b"/"
     if vary {
         if let Some(text) = directory_web.root(accept_fields(req), front.site.mode) {
@@ -112,6 +115,21 @@ fn web(req: std.http.Request, scratch: Region, mut responder: std.http.Responder
     send(directory_web.html_reply(take html, vary), head)
 }
 
+// A scope's Atom feed: the same data as `/s/SCOPE` and the `scope` tool.
+fn feed(take scope: String, front: Front) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let (status, body, kind) = match directory_service.tool(front.ctx, Feed(take scope, clone(
+        front.site.origin)), front.clock) {
+        Ok(xml) => (200u16, take xml, "application/atom+xml; charset=utf-8"),
+        Error(Request(e)) => (404u16, take e, "text/plain; charset=utf-8"),
+        Error(e) => (503u16, mcp_hub.message(take e), "text/plain; charset=utf-8"),
+    }
+    let mut reply = std.http.response(status, string.into_bytes(take body), false)?
+    std.http.header(mut reply, b"content-type", string.into_bytes(string.from(kind)))?
+    std.http.header(mut reply, b"x-content-type-options", b"nosniff")?
+    std.http.header(mut reply, b"cache-control", b"no-store")?
+    Ok(Reply(take reply))
+}
+
 /// Every route the discovery front serves. The web laws take their page list from it.
 pub fn routes() -> std.router.Router[Front] {
     let mut table: std.router.Builder[Front] = std.router.builder()
@@ -121,6 +139,9 @@ pub fn routes() -> std.router.Router[Front] {
     result.unwrap(std.router.add(mut table, "GET", "/", std.router.raw(web)))
     result.unwrap(std.router.add(mut table, "GET", "/search", std.router.raw(web)))
     result.unwrap(std.router.add(mut table, "GET", "/p/{path...}", std.router.raw(web)))
+    result.unwrap(std.router.add(mut table, "GET", "/s/{path...}", std.router.raw(web)))
+    result.unwrap(std.router.add(mut table, "GET", "/enroll", std.router.raw(web)))
+    result.unwrap(std.router.add(mut table, "GET", "/policy", std.router.raw(web)))
     result.unwrap(std.router.build(take table))
 }
 

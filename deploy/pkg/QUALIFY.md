@@ -22,6 +22,8 @@ python3 deploy/pkg/qualify.py enroll "$keys" --host "$host"
 python3 deploy/pkg/qualify.py publish "$toolchain/hirsel" "$client" "$publish_work" "$catalog" "$keys" --host "$host"
 ```
 
+If the CLI reports that the covering head is missing, save the refusal and check the signed release head with `Cache-Control: no-cache`. A release can be committed while Cloudflare still serves the pre-submit checkpoint. To continue the replay and withdrawal checks in that case, add a temporary cache bypass for `/log/checkpoint` on the staging hostname, verify that it returns `DYNAMIC`, and publish the same fixtures from a fresh work directory. Remove the bypass before the offload run and report the original refusal.
+
 Delete only the run's `snapshots/` objects and restart the staging Machine. Reconcile the ready timestamp with the Fly start event and check the preparation log for `replayed from empty` and the populated snapshot head. Record `qualification prepare_seconds` and `child_peak_rss_kib` from the staging log. Read `VmHWM` in `/proc/<pid>/status` for the serving processes after readiness. Repeat with the populated snapshot still present to verify hydration. During replay verify the release and status checkpoints and the Directory view of the dependency. Install every exact release into its own empty store and confirm its content root and frozen check.
 
 ```sh

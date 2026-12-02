@@ -4,10 +4,28 @@ type EdgeEvent: send =
     Read(String, u64, Sender[Option[static.StaticResponse]])
     | Fill(String, u64, static.StaticResponse)
     | Evict(Bytes, Sender[bool])
+    | Block(Sender[bool])
+    | Recover
 
 type EdgeCache: send {
     events: Receiver[EdgeEvent],
     url: String,
+}
+
+fn edge_ttl(response: static.StaticResponse) -> Option[u64] {
+    let Some(control) = view response.edge_cache_control else {
+        return None
+    }
+    let Some((_, rest)) = std.string.split_once(control, "max-age=") else {
+        return None
+    }
+    let Some((value, _)) = std.string.split_once(rest, ",") else {
+        return None
+    }
+    match (int.parse(value) : Result[u64, ParseError]) {
+        Ok(ttl) => Some(ttl),
+        Error(_) => None,
+    }
 }
 
 fn edge_cache(take job: EdgeCache) waits {
@@ -15,20 +33,15 @@ fn edge_cache(take job: EdgeCache) waits {
     let mut cached: Option[static.StaticResponse] = None
     let mut expires = 0u64
     let mut refuse = true
+    let mut blocked = false
+    let mut attempts: Option[Sender[bool]] = None
     let expected = cat3("{\"files\":[", pending.quoted(url), "]}")
     while let Ok(e) = channel.receive(events) {
         match take e {
             Fill(key, now, response) => {
                 if key == url && response.status == 200 {
-                    let mut ttl: Option[u64] = None
-                    if let Some((_, text)) = std.string.split_once(response.cache_control,
-                        ", s-maxage=") {
-                        if let Ok(s) = (int.parse(text) : Result[u64, ParseError]) {
-                            ttl = Some(s)
-                        }
-                    }
-                    if let Some(s) = ttl {
-                        expires = now + s
+                    if let Some(ttl) = edge_ttl(response) {
+                        expires = now + ttl
                         cached = Some(take response)
                     }
                 }
@@ -42,24 +55,41 @@ fn edge_cache(take job: EdgeCache) waits {
                 let _ = channel.send(reply, take hit)
             },
             Evict(payload, reply) => {
-                let confirmed = !refuse && payload == string.as_bytes(expected)
+                let confirmed = !blocked && !refuse && payload == string.as_bytes(expected)
                 if confirmed {
                     cached = None
                 }
                 refuse = false
+                if confirmed {
+                    if let Some(observed) = view attempts {
+                        let _ = channel.try_send(observed, true)
+                    }
+                }
                 let _ = channel.send(reply, confirmed)
+            },
+            Block(observed) => {
+                blocked = true
+                attempts = Some(take observed)
+            },
+            Recover => {
+                blocked = false
             },
         }
     }
 }
 
+fn cached_frame(events: Sender[EdgeEvent], key: String, now: u64) -> Option[
+    static.StaticResponse] waits {
+    let (tx, rx): (Sender[Option[static.StaticResponse]], Receiver[Option[static.StaticResponse]]) =
+        channel.new(1)
+    result.unwrap(channel.send(events, Read(string.from(key), now, take tx)))
+    result.unwrap(channel.receive(rx))
+}
+
 fn edge_get(events: Sender[EdgeEvent], mut reader: commit.Sequencer, mut client: std.object.Client,
     path: String, now: u64) -> static.StaticResponse waits {
     let key = cat2(reader.registry_origin, path)
-    let (tx, rx): (Sender[Option[static.StaticResponse]], Receiver[Option[static.StaticResponse]]) =
-        channel.new(1)
-    result.unwrap(channel.send(events, Read(clone(key), now, take tx)))
-    if let Some(take response) = result.unwrap(channel.receive(rx)) {
+    if let Some(take response) = cached_frame(events, key, now) {
         return take response
     }
     let response = static.serve_get(mut reader, mut client, path, DEADLINE)

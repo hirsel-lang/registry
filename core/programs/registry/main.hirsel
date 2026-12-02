@@ -28,7 +28,7 @@ const HANDLER_BYTES: u64 = 1073741824
 
 fn json(code: u16, take body: Bytes) -> static.StaticResponse {
     static.StaticResponse(status: code, content_type: "application/json", cache_control: "no-store",
-        etag: None, body: take body)
+        edge_cache_control: None, etag: None, body: take body)
 }
 
 fn refusal(e: submit.Error) -> static.StaticResponse {
@@ -59,6 +59,7 @@ fn read_route(req: std.http.Request, r: Region, mut body: std.http.Responder, fr
     let mut reply = dispatch(front.tx, std.http.handler_deadline(req), Get(take path))
     if let Some(_) = std.http.field_at(req, b"authorization", 0) {
         reply.cache_control = string.from(static.CC_NO_STORE)
+        reply.edge_cache_control = None
     }
     Ok(Reply(static.to_http_response(take reply)?))
 }
@@ -93,8 +94,9 @@ fn exact(rx: Receiver[Bytes], mut buf: Buffer, n: u64) -> Result[Bytes, submit.E
     Ok(take out)
 }
 
-fn streamed(profile: policy.Bound, origin: String, namespaces: List[String], deny: submit.Deny,
-    take rx: Receiver[Bytes]) -> Result[submit.Submission, submit.Error] waits {
+fn streamed(profile: policy.Bound, origin: String, namespaces: List[String], deny: Latest[
+    submit.DenySnapshot], take rx: Receiver[Bytes]) -> Result[submit.Submission,
+    submit.Error] waits {
     let mut buf = Buffer(data: list.new(), at: 0)
     let mut remaining = policy.max_body(profile)
     let s = submit.read_submission(profile, scoped fn(s: submit.Submission) -> Result[(),
@@ -128,7 +130,7 @@ type Decoder: send {
     profile: policy.Bound,
     origin: String,
     namespaces: List[String],
-    deny: submit.Deny,
+    deny: Latest[submit.DenySnapshot],
     jobs: Receiver[Upload],
     keys: Sender[KeyMsg]
 }
@@ -208,7 +210,7 @@ type Server: send {
     errors: Stderr,
     origin: String,
     namespaces: List[String],
-    deny: submit.Deny,
+    deny: Latest[submit.DenySnapshot],
     forges: List[registry_auth.Forge],
     jwks: List[std.http_client.Client]
 }
@@ -421,7 +423,7 @@ fn settings(profile: policy.Bound, raw: String, release: Secret, status_key: Sec
         return Error(Invalid)
     }
     Ok(Settings(admission: submit.Config(forges: take forges, namespaces: take namespaces,
-        deny: submit.no_denials(), quota_overrides: submit.quota_overrides(fs[11u64])?),
+        deny: submit.deny_register(), quota_overrides: submit.quota_overrides(fs[11u64])?),
         bucket: take bucket, seq: commit.new(profile, take rc, take sc, clone(origin), take legal),
         urls: take urls, port: port, purge: None, resolvers: take resolvers))
 }
@@ -557,27 +559,36 @@ fn start(c: Compiler, n: Net, clock: Clock, random: Random, tasks: Tasks, err: S
     let Ok((site, _)) = host.listen(n, std.net.localhost(port), 32) else {
         return Error(down)
     }
-    let mut admission = take cfg
-    admission.deny = load_denials(mut client, deadline) ?=> |_| down
-    serve(take site, mut seq, mut client, admission, take lookup, scoped fn(
+    serve(take site, mut seq, mut client, cfg, take lookup, scoped fn(
         request: compiler.CheckLibrary) -> Result[compiler.CheckedLibrary, compiler.Refusal] waits {
         compiler.check_library(c, request)
     }, clock, random, tasks, err, HANDLER_BYTES, post)
 }
 
-pub fn load_denials(mut client: std.object.Client, deadline: u64) -> Result[submit.Deny,
+fn publish_denials(mut client: std.object.Client, seq: commit.Sequencer, live: Latest[
+    submit.DenySnapshot], mut projected: Option[u64], deadline: u64) -> Result[(),
     submit.Error] waits {
-    match checkpoint.fetch_object(mut client, "policy/deny.json", 4096, deny_snapshot.MAX_BYTES,
-        deadline) {
-        Error(NotFound) => Ok(submit.no_denials()),
-        Error(_) => Error(Unavailable),
-        Ok((_, take data)) => {
-            let Ok(take raw) = string.from_utf8(take data) else {
-                return Error(Invalid)
-            }
-            submit.parse_denials(raw)
-        },
+    let snapshot = latest.read(live)
+    if projected != Some(snapshot.version) {
+        deny_snapshot.publish(mut client, seq, snapshot.rules, deadline) ?=> |_| Unavailable
+        projected = Some(snapshot.version)
     }
+    Ok(())
+}
+
+fn deny_version(live: Latest[submit.DenySnapshot], projected: Option[u64], requested: String) ->
+    static.StaticResponse {
+    let Some(version) = tlog.note.parse_size(requested) else {
+        return refusal(Invalid)
+    }
+    if version == 0 {
+        return refusal(Invalid)
+    }
+    let snapshot = latest.read(live)
+    if snapshot.version != version || projected != Some(version) {
+        return refusal(Unavailable)
+    }
+    json(200, string.into_bytes("[\"\(version)\",\"\(snapshot.digest)\"]"))
 }
 
 pub fn serve(take site: Listener, mut seq: commit.Sequencer, mut client: std.object.Client,
@@ -602,13 +613,17 @@ pub fn serve(take site: Listener, mut seq: commit.Sequencer, mut client: std.obj
         list.push(mut jwks, registry_auth.keys_client(lookup))
     }
     let startup_deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 30000)
-    deny_snapshot.publish(mut client, seq, cfg.deny, startup_deadline) ?=> |_| down
+    submit.refresh_denials(mut client, cfg.deny, true, startup_deadline) ?=> |_| down
+    let mut projected: Option[u64] = None
+    publish_denials(mut client, seq, cfg.deny, mut projected, startup_deadline) ?=> |_| down
     let http = task.spawn(tasks, bytes (2 * handler_bytes + keyring_bytes(handler_bytes, list.len(
         forges)) + 16777216), Server(profile, listener: take site, clock: clock, tasks: tasks,
         tx: take tx, handler_bytes: handler_bytes, errors: err, origin: clone(seq.registry_origin),
-        namespaces: clone(cfg.namespaces), deny: clone(cfg.deny), forges: take forges,
+        namespaces: clone(cfg.namespaces), deny: latest.handle(cfg.deny), forges: take forges,
         jwks: take jwks), http_server)
     let mut next_refresh = host.mono_ns(clock)
+    let mut next_purge = next_refresh
+    let mut next_denials = std.clock.deadline_after_ms(next_refresh, 5000)
     loop {
         if host.mono_ns(clock) >= next_refresh {
             let until = std.clock.deadline_after_ms(host.mono_ns(clock), 30000)
@@ -626,24 +641,63 @@ pub fn serve(take site: Listener, mut seq: commit.Sequencer, mut client: std.obj
                     refreshed = false
                 }
             }
-            if let Error(_) = commit.reconcile_takedowns(mut seq, mut client, until) {
-                refreshed = false
-            }
             next_refresh = std.clock.deadline_after_ms(host.mono_ns(clock), if refreshed {
                 43200000u64
             } else {
                 60000u64
             })
         }
-        let msg = match channel.receive_until(rx, At(clock, next_refresh)) {
+        let now = host.mono_ns(clock)
+        if commit.withdrawals_pending(seq) && now >= next_purge {
+            let until = std.clock.deadline_after_ms(now, 30000)
+            let _ = commit.reconcile_takedowns(mut seq, mut client, until)
+            next_purge = std.clock.deadline_after_ms(host.mono_ns(clock), 1000)
+        }
+        if now >= next_denials {
+            let until = std.clock.deadline_after_ms(now, 1000)
+            let _ = submit.refresh_denials(mut client, cfg.deny, false, until)
+            if commit.purge_enabled(seq) {
+                // Pick up a committed withdrawal even if its writer died before cleanup.
+                let _ = commit.sync_status(mut seq, mut client, std.clock.deadline_after_ms(
+                    host.mono_ns(clock), 1000))
+            }
+            let snapshot = latest.read(cfg.deny)
+            if projected != Some(snapshot.version) {
+                let settle_deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 30000)
+                // A proposal admitted under a prior version can survive an interrupted commit.
+                // Finish that proposal before reporting readiness for the current version.
+                let recovered = commit.recover_pending(mut seq, mut client, Release, random,
+                    settle_deadline, scoped fn() -> u64 {
+                    host.wall_ms(clock) / 1000
+                }, scoped fn(i: u64, p: String, b: String) -> Result[tlog.witness.HttpResponse,
+                    tlog.witness.Error] waits {
+                    post(Release, i, p, b)
+                })
+                if let Ok(_) = recovered {
+                    let _ = publish_denials(mut client, seq, cfg.deny, mut projected,
+                        settle_deadline)
+                }
+            }
+            next_denials = std.clock.deadline_after_ms(host.mono_ns(clock), 5000)
+        }
+        let next_maintenance = order.min(next_refresh, next_denials)
+        let wake = if commit.withdrawals_pending(seq) {
+            order.min(next_maintenance, next_purge)
+        } else {
+            next_maintenance
+        }
+        let msg = match channel.receive_until(rx, At(clock, wake)) {
             Ok(m) => take m,
             Error(Closed) => break,
             Error(Empty) => continue,
         }
         let Call(query: take query, deadline: end, reply: take reply) = take msg
         let response = match take query {
-            Get(path) => static.serve_get_bounded(mut seq, mut client, path, end, handler_bytes /
-                policy.http_slots(profile) - 65536),
+            Get(path) => match std.string.strip_prefix(path, "/v1/deny-version/") {
+                Some(version) => deny_version(cfg.deny, projected, version),
+                None => static.serve_get_bounded(mut seq, mut client, path, end, handler_bytes /
+                    policy.http_slots(profile) - 65536),
+            },
             Submit(s, keys, completed) => {
                 let response = match submit.apply(worker, mut seq, mut client, cfg, s, keys,
                     mut lookup, clock, random, end, post) {

@@ -337,7 +337,7 @@ pub fn decode(profile: policy.Bound, body: Bytes) -> Result[Submission, Error] w
 pub type Config: send {
     forges: List[registry_auth.Forge],
     namespaces: List[String],
-    deny: Deny,
+    deny: Latest[DenySnapshot],
     quota_overrides: Map[String, ScopeQuota],
 }
 
@@ -394,12 +394,12 @@ fn scope_quota(p: policy.Bound, overrides: Map[String, ScopeQuota], scope: Strin
     q
 }
 
-pub type Deny: send {
+pub type Deny: shareable + send {
     scopes: Map[String, String],
     subjects: Map[String, String],
 }
 
-pub fn no_denials() -> Deny {
+fn no_denials() -> Deny {
     Deny(scopes: map.new(), subjects: map.new())
 }
 
@@ -435,6 +435,65 @@ pub fn parse_denials(raw: String) -> Result[Deny, Error] {
     Ok(take rules)
 }
 
+const DENY_KEY: String = "policy/deny.json"
+
+const DENY_MAX_BYTES: u64 = 1048576
+
+pub type DenySnapshot: shareable + send {
+    version: u64,
+    digest: String,
+    etag: Option[std.object.ETag],
+    rules: Deny,
+}
+
+pub fn deny_register() -> Latest[DenySnapshot] {
+    latest.new(arc.new(DenySnapshot(version: 0, digest: "", etag: None, rules: no_denials())))
+}
+
+pub fn refresh_denials(mut client: std.object.Client, live: Latest[DenySnapshot], startup: bool,
+    deadline: u64) -> Result[(), Error] waits {
+    let current = latest.read(live)
+    if let Some(tag) = current.etag {
+        let (fetched, take data) = std.object.fetch_if_changed(mut client, DENY_KEY, tag,
+            list.with_capacity(4096), deadline)
+        match fetched {
+            Ok(None) => return Ok(()),
+            Ok(Some(meta)) => return install_denials(live, current, meta.etag, take data),
+            Error(TooLarge) => (),
+            Error(_) => return Error(Unavailable),
+        }
+    }
+    match checkpoint.fetch_object(mut client, DENY_KEY, 4096, DENY_MAX_BYTES, deadline) {
+        Ok((meta, take data)) => install_denials(live, current, meta.etag, take data),
+        Error(NotFound) if startup && current.version == 0 => Ok(()),
+        Error(_) => Error(Unavailable),
+    }
+}
+
+fn install_denials(live: Latest[DenySnapshot], current: Arc[DenySnapshot], etag: std.object.ETag,
+    take data: Bytes) -> Result[(), Error] {
+    let digest = pending.sha256_hex(data)
+    let raw = string.from_utf8(take data) ?=> |_| Invalid
+    let snapshot = parts(raw)?
+    if list.len(snapshot) != 2 {
+        return Error(Invalid)
+    }
+    let version = decimal(snapshot[0u64])?
+    if version == 0 || version < current.version || (version == current.version && digest !=
+        current.digest) {
+        return Error(Invalid)
+    }
+    let rules = parse_denials(snapshot[1u64])?
+    let mut tag: Bytes = list.new()
+    std.object.push_tag(mut tag, etag)
+    if !std.object.strong_match(etag, tag) {
+        return Error(Invalid)
+    }
+    latest.publish(live, arc.new(DenySnapshot(version, digest: take digest, etag: Some(etag),
+        rules: take rules)))
+    Ok(())
+}
+
 pub fn denial_rows(rules: Deny, scope: String, current_grants: List[registry_auth.Grant]) -> Bytes {
     let mut rows: List[String] = list.new()
     if let Some(reason) = map.get(rules.scopes, scope) {
@@ -461,21 +520,37 @@ pub fn check_namespace(origin: String, namespaces: List[String], s: Submission) 
     Ok(())
 }
 
-pub fn check_denials(deny: Deny, s: Submission) -> Result[(), Error] {
-    let checks_deny = match s.intent.action {
+fn denies_writes(s: Submission) -> bool {
+    match s.intent.action {
         Publish(_) => true,
         Enroll(_) => true,
         _ => false,
     }
-    if checks_deny {
-        if let Some(reason) = map.get(deny.scopes, s.intent.scope) {
+}
+
+pub fn check_denials(deny: Latest[DenySnapshot], s: Submission) -> Result[(), Error] {
+    if denies_writes(s) {
+        let snapshot = latest.read(deny)
+        if let Some(reason) = map.get(snapshot.rules.scopes, s.intent.scope) {
             return Error(Denied(clone(reason)))
         }
-        if let Some(reason) = map.get(deny.subjects, registry_auth.subject_wire(s.subject)) {
+        if let Some(reason) = map.get(snapshot.rules.subjects, registry_auth.subject_wire(
+            s.subject)) {
             return Error(Denied(clone(reason)))
         }
     }
     Ok(())
+}
+
+fn recheck_denials(mut client: std.object.Client, deny: Latest[DenySnapshot], s: Submission,
+    deadline: u64) -> Result[(), commit.Error] waits {
+    let until = order.min(deadline, std.object.deadline_after_ms(client, 1000))
+    let _ = refresh_denials(mut client, deny, false, until)
+    match check_denials(deny, s) {
+        Error(Denied(reason)) => Error(Denied(take reason)),
+        Error(_) => Error(IntegrityFailure),
+        Ok(()) => Ok(()),
+    }
 }
 
 pub fn auth_error(e: registry_auth.Refusal) -> Error {
@@ -631,11 +706,12 @@ fn scope_bind(mut evidence: List[commit.EvidenceInput], scope: String, a: regist
     Ok(Some(log_entry(b)?))
 }
 
-fn enroll(mut seq: commit.Sequencer, mut client: std.object.Client, i: registry_auth.Intent,
-    a: registry_auth.Admission, saved: Option[Bytes], captured: u64, random: Random, deadline: u64,
-    now_seconds: scoped fn() -> u64, post: scoped fn(checkpoint.LogKind, u64, String, String) ->
-    Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[commit.Receipt,
-    Error] waits {
+fn enroll(mut seq: commit.Sequencer, mut client: std.object.Client, s: Submission, deny: Latest[
+    DenySnapshot], a: registry_auth.Admission, saved: Option[Bytes], captured: u64, random: Random,
+    deadline: u64, now_seconds: scoped fn() -> u64, post: scoped fn(checkpoint.LogKind, u64, String,
+    String) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[
+    commit.Receipt, Error] waits {
+    let i = view s.intent
     let mut evidence: List[commit.EvidenceInput] = list.new()
     let Some(bind) = scope_bind(mut evidence, i.scope, a, saved, pending.quoted(pending.decimal(
         now_seconds())))? else {
@@ -648,7 +724,9 @@ fn enroll(mut seq: commit.Sequencer, mut client: std.object.Client, i: registry_
         scoped fn(index: u64, path: String, body: String) -> Result[tlog.witness.HttpResponse,
         tlog.witness.Error] waits {
         post(Release, index, path, body)
-    }, scoped fn(n: u64, bind_changed: bool) -> Result[(), commit.Error] {
+    }, scoped fn(mut store: std.object.Client, n: u64, bind_changed: bool) -> Result[(),
+        commit.Error] waits {
+        recheck_denials(mut store, deny, s, deadline)?
         if bind_changed {
             return Error(NeedsReadmission)
         }
@@ -743,7 +821,9 @@ fn publish(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: st
         scoped fn(i: u64, path: String, body: String) -> Result[tlog.witness.HttpResponse,
         tlog.witness.Error] waits {
         post(Release, i, path, body)
-    }, scoped fn(n: u64, bind_changed: bool) -> Result[(), commit.Error] {
+    }, scoped fn(mut store: std.object.Client, n: u64, bind_changed: bool) -> Result[(),
+        commit.Error] waits {
+        recheck_denials(mut store, cfg.deny, s, deadline)?
         if bind_changed {
             return Error(NeedsReadmission)
         }
@@ -764,6 +844,7 @@ pub fn commit_error(e: commit.Error) -> Error {
         Unauthorized => Authority,
         Role => Role,
         TokenReused => TokenReused,
+        Denied(reason) => Denied(clone(reason)),
         StaleGeneration => StaleGeneration,
         EnrollmentConflict => StaleGeneration,
         LabelConflict => LabelConflict,
@@ -1005,7 +1086,6 @@ pub fn apply(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: 
     checkpoint.LogKind, u64, String, String) -> Result[tlog.witness.HttpResponse,
     tlog.witness.Error] waits) -> Result[commit.Receipt, Error] waits {
     check_namespace(seq.registry_origin, cfg.namespaces, s)?
-    check_denials(cfg.deny, s)?
     let now_seconds: scoped fn() -> u64 = fn() -> u64 {
         host.wall_ms(clock) / 1000
     }
@@ -1013,6 +1093,7 @@ pub fn apply(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: 
         if host.mono_ns(clock) >= deadline {
             return Error(Unavailable)
         }
+        check_denials(cfg.deny, s)?
         let v = verify(s, keys, now_seconds())?
         // Status admission captures its parent before reading release authority.
         let Ok(Some(sp)) = commit.sync_status(mut seq, mut client, deadline) else {
@@ -1028,9 +1109,7 @@ pub fn apply(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: 
         let digest = registry_auth.digest(intent_wire)
         if let Some(receipt) = repeat(seq, s.intent, s.subject, digest, rp.wire, sp.wire) {
             if let ChangeStatus(root, _, Takedown(_, _)) = view s.intent.action {
-                if let Error(_) = commit.install_deletion_marker(mut client, root, deadline) {
-                    return Error(Unavailable)
-                }
+                commit.finish_takedown(mut seq, mut client, root, deadline) ?=> |e| commit_error(e)
             }
             return Ok(take receipt)
         }
@@ -1110,8 +1189,8 @@ pub fn apply(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: 
                     Error(_) => Error(Unauthorized),
                 }
             }, captured, random, deadline, now_seconds, post),
-            Enroll(_) => enroll(mut seq, mut client, s.intent, a, saved, captured, random, deadline,
-                now_seconds, post),
+            Enroll(_) => enroll(mut seq, mut client, s, cfg.deny, a, saved, captured, random,
+                deadline, now_seconds, post),
             Rebind(_) => rebind(mut seq, mut client, s.intent, a, captured, random, deadline,
                 now_seconds, post),
             ChangeStatus(_, _, _) => change_status(mut seq, mut client, s.intent, s.osv, a, sp,

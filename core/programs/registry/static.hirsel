@@ -45,6 +45,7 @@ pub type StaticResponse: send {
     status: u16,
     content_type: String,
     cache_control: String,
+    edge_cache_control: Option[String],
     etag: Option[String],
     body: Bytes,
 }
@@ -235,12 +236,13 @@ fn takedown_response(reason: String, message: String) -> StaticResponse {
     string.push(mut out, pending.quoted(message))
     string.push(mut out, "]")
     StaticResponse(status: 410, content_type: string.from(CT_JSON), cache_control: string.from(
-        CC_NO_STORE), etag: None, body: string.into_bytes(take out))
+        CC_NO_STORE), edge_cache_control: None, etag: None, body: string.into_bytes(take out))
 }
 
 fn empty_status(status: u16) -> StaticResponse {
     StaticResponse(status: status, content_type: string.from(CT_CHECKPOINT),
-        cache_control: string.from(CC_NO_STORE), etag: None, body: list.new())
+        cache_control: string.from(CC_NO_STORE), edge_cache_control: None, etag: None,
+        body: list.new())
 }
 
 fn etag_option(tag: std.object.ETag) -> Option[String] {
@@ -285,7 +287,7 @@ pub fn serve_get_bounded(mut seq: commit.Sequencer, mut client: std.object.Clien
                     string.from("no-store")
                 } else {
                     mutable_cache_control(seq.profile)
-                }, etag: etag_option(meta.etag), body: take body),
+                }, edge_cache_control: None, etag: etag_option(meta.etag), body: take body),
                 Error(e) => storage_error_status(e),
             }
         },
@@ -295,7 +297,7 @@ pub fn serve_get_bounded(mut seq: commit.Sequencer, mut client: std.object.Clien
                 response_bytes), deadline_ns) {
                 Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(
                     CT_CHECKPOINT), cache_control: mutable_cache_control(seq.profile),
-                    etag: etag_option(meta.etag), body: take body),
+                    edge_cache_control: None, etag: etag_option(meta.etag), body: take body),
                 Error(e) => storage_error_status(e),
             }
         },
@@ -306,7 +308,7 @@ pub fn serve_get_bounded(mut seq: commit.Sequencer, mut client: std.object.Clien
                 deadline_ns) {
                 Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(
                     CT_TILE), cache_control: immutable_cache_control(seq.profile),
-                    etag: etag_option(meta.etag), body: take body),
+                    edge_cache_control: None, etag: etag_option(meta.etag), body: take body),
                 Error(NotFound) if width < 256 => {
                     let full_rel = option.unwrap(tlog.tiles.path(Hashes(level), index, 256))
                     let full_key = checkpoint.tile_key(kind, full_rel)
@@ -319,8 +321,8 @@ pub fn serve_get_bounded(mut seq: commit.Sequencer, mut client: std.object.Clien
                             }
                             StaticResponse(status: 200, content_type: string.from(CT_TILE),
                                 cache_control: immutable_cache_control(seq.profile),
-                                etag: etag_option(meta.etag), body: clone(list.slice(full_body, 0,
-                                need)))
+                                edge_cache_control: None, etag: etag_option(meta.etag), body: clone(
+                                list.slice(full_body, 0, need)))
                         },
                         Error(e) => storage_error_status(e),
                     }
@@ -335,7 +337,7 @@ pub fn serve_get_bounded(mut seq: commit.Sequencer, mut client: std.object.Clien
                 response_bytes), deadline_ns) {
                 Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(
                     CT_TILE), cache_control: immutable_cache_control(seq.profile),
-                    etag: etag_option(meta.etag), body: take body),
+                    edge_cache_control: None, etag: etag_option(meta.etag), body: take body),
                 Error(NotFound) if width < 256 => {
                     let full_rel = option.unwrap(tlog.tiles.path(Entries, index, 256))
                     let full_key = checkpoint.tile_key(kind, full_rel)
@@ -348,8 +350,8 @@ pub fn serve_get_bounded(mut seq: commit.Sequencer, mut client: std.object.Clien
                             }
                             StaticResponse(status: 200, content_type: string.from(CT_TILE),
                                 cache_control: immutable_cache_control(seq.profile),
-                                etag: etag_option(meta.etag), body: clone(list.slice(full_body, 0,
-                                prefix_len)))
+                                edge_cache_control: None, etag: etag_option(meta.etag), body: clone(
+                                list.slice(full_body, 0, prefix_len)))
                         },
                         Error(e) => storage_error_status(e),
                     }
@@ -379,13 +381,15 @@ pub fn serve_get_bounded(mut seq: commit.Sequencer, mut client: std.object.Clien
                         return takedown_response(string.from("removed"), string.from(
                             "content removed"))
                     }
-                    let mut control = string.from("public, max-age=0, must-revalidate")
-                    if let Some(_) = view seq.purge {
-                        string.push(mut control,
-                            ", s-maxage=\(policy.cache_immutable_s(seq.profile))")
+                    let edge = if let Some(_) = view seq.purge {
+                        Some(string.from("public, max-age=31536000, must-revalidate"))
+                    } else {
+                        None
                     }
                     StaticResponse(status: 200, content_type: string.from(CT_FRAME),
-                        cache_control: take control, etag: etag_option(meta.etag), body: take body)
+                        cache_control: "public, max-age=0, must-revalidate",
+                        edge_cache_control: take edge, etag: etag_option(meta.etag),
+                        body: take body)
                 },
                 Error(e) => storage_error_status(e),
             }
@@ -397,7 +401,7 @@ pub fn serve_get_bounded(mut seq: commit.Sequencer, mut client: std.object.Clien
                 response_bytes), deadline_ns) {
                 Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(
                     CT_EVIDENCE), cache_control: immutable_cache_control(seq.profile),
-                    etag: etag_option(meta.etag), body: take body),
+                    edge_cache_control: None, etag: etag_option(meta.etag), body: take body),
                 Error(e) => storage_error_status(e),
             }
         },
@@ -405,8 +409,8 @@ pub fn serve_get_bounded(mut seq: commit.Sequencer, mut client: std.object.Clien
             match checkpoint.fetch_object(mut client, deny_snapshot.key(scope), 4096, order.min(
                 deny_snapshot.MAX_BYTES, response_bytes), deadline_ns) {
                 Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(
-                    CT_JSON), cache_control: string.from(CC_NO_STORE), etag: etag_option(meta.etag),
-                    body: take body),
+                    CT_JSON), cache_control: string.from(CC_NO_STORE), edge_cache_control: None,
+                    etag: etag_option(meta.etag), body: take body),
                 Error(e) => storage_error_status(e),
             }
         },
@@ -416,8 +420,8 @@ pub fn serve_get_bounded(mut seq: commit.Sequencer, mut client: std.object.Clien
             match checkpoint.fetch_object(mut client, key, 16384, order.min(16777216,
                 response_bytes), deadline_ns) {
                 Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(
-                    CT_JSON), cache_control: mutable_cache_control(seq.profile), etag: etag_option(
-                    meta.etag), body: take body),
+                    CT_JSON), cache_control: mutable_cache_control(seq.profile),
+                    edge_cache_control: None, etag: etag_option(meta.etag), body: take body),
                 Error(e) => storage_error_status(e),
             }
         },
@@ -427,13 +431,17 @@ pub fn serve_get_bounded(mut seq: commit.Sequencer, mut client: std.object.Clien
 /// Converts a StaticResponse into a std.http.Response for Slice G's HTTP server.
 pub fn to_http_response(take resp: StaticResponse) -> Result[std.http.Response,
     std.http.ResponseError] {
-    let StaticResponse(status, content_type: take ct, cache_control: take cc, etag: take et,
-        body: take body) = take resp
+    let StaticResponse(status, content_type: take ct, cache_control: take cc,
+        edge_cache_control: take edge, etag: take et, body: take body) = take resp
     let mut reply = std.http.response(status, take body, false)?
     std.http.header(mut reply, string.into_bytes(string.from("content-type")), string.into_bytes(
         take ct))?
     std.http.header(mut reply, string.into_bytes(string.from("cache-control")), string.into_bytes(
         take cc))?
+    if let Some(take control) = take edge {
+        std.http.header(mut reply, b"cloudflare-cdn-cache-control", string.into_bytes(
+            take control))?
+    }
     if let Some(take tag) = take et {
         std.http.header(mut reply, string.into_bytes(string.from("etag")), string.into_bytes(
             take tag))?

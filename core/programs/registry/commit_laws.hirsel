@@ -511,7 +511,8 @@ fn do_pub(mut seq: commit.Sequencer, mut c: std.object.Client, mut w: WitnessPai
     }, scoped fn(i: u64, p: String, b: String) -> Result[tlog.witness.HttpResponse,
         tlog.witness.Error] {
         post_pair(mut w, Release, i, p, b, random)
-    }, scoped fn(_n: u64, _bind_changed: bool) -> Result[(), commit.Error] {
+    }, scoped fn(mut store: std.object.Client, _n: u64, _bind_changed: bool) -> Result[(),
+        commit.Error] {
         Ok(())
     }, scoped fn(pt: commit.StepPoint) -> Result[(), commit.Error] {
         if stop_at == Some(pt) {
@@ -924,7 +925,8 @@ fn do_pub_rpc(mut seq: commit.Sequencer, mut c: std.object.Client, w_tx: Sender[
     }, scoped fn(i: u64, p: String, b: String) -> Result[tlog.witness.HttpResponse,
         tlog.witness.Error] waits {
         rpc_witness(w_tx, Release, i, p, b)
-    }, scoped fn(_n: u64, _bind_changed: bool) -> Result[(), commit.Error] {
+    }, scoped fn(mut store: std.object.Client, _n: u64, _bind_changed: bool) -> Result[(),
+        commit.Error] {
         Ok(())
     }, scoped fn(pt: commit.StepPoint) -> Result[(), commit.Error] {
         if stop_at == Some(pt) {
@@ -1114,8 +1116,8 @@ fn takedown_and_static_plane(tasks: Tasks, random: Random) -> Result[(), String]
     settings.cache_immutable_s = Some(73)
     reader.profile = result.unwrap(policy.resolve(settings))
     let warm = edge_get(events, mut reader, mut c, frame_url, 100)
-    require(warm.cache_control == "public, max-age=0, must-revalidate, s-maxage=73" && warm.body ==
-        before_td.body, "configured frame TTL and downstream revalidation")?
+    require(warm.cache_control == "public, max-age=0, must-revalidate" && warm.body ==
+        before_td.body, "frame Cache-Control must keep downstream caches on revalidation")?
     let checkpoint_cache_reply = static.serve_get(mut reader, mut c, "/log/checkpoint", DEADLINE)
     require(checkpoint_cache_reply.status == 200 && checkpoint_cache_reply.content_type ==
         static.CT_CHECKPOINT && checkpoint_cache_reply.cache_control ==
@@ -1212,7 +1214,7 @@ fn takedown_and_static_plane(tasks: Tasks, random: Random) -> Result[(), String]
     require(err_tag(do_status(mut seq, mut c, mut w, take aft_req, None, random)) == 7,
         "takedown terminal")?
     let absent_root = pending.sha256_hex(string.into_bytes(string.from("never-uploaded")))
-    result.unwrap(commit.install_deletion_marker(mut c, absent_root, DEADLINE))
+    result.unwrap(checkpoint.install_deletion_marker(mut c, absent_root, DEADLINE))
     let (res_abs, _) = std.object.store_no_clobber(mut c, cat3("c/", absent_root, ".zst"), clone(
         req_td.frames[0].compressed), DEADLINE)
     require(is_exists(res_abs), "absent deletion marker fences delayed PUT")?

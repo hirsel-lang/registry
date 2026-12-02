@@ -340,6 +340,8 @@ fn publisher_authority(tasks: Tasks) -> Result[(), ()] waits {
 // ML-DSA-65 proof is a 3309-byte signature by the subject's 1952-byte key over those bytes.
 // The SSH key is the OpenSSH oracle key of hirsel-lang/ssh laws.hirsel and the ML-DSA-65 key
 // is ACVP keyGen tgId 2 tcId 26; both signed an intent built by the fixture generator.
+// The identity as an Ed25519 subject with R = identity and S = 0 satisfies the cofactorless
+// equation for every intent (the audit S11-F1 exploit, hand-built) and is refused.
 @test
 fn key_proofs_bind_the_intent() -> Result[(), ()] {
     let intent = release(DOMAIN, 1, ROOT_A, "fixture", None)
@@ -361,6 +363,13 @@ fn key_proofs_bind_the_intent() -> Result[(), ()] {
     require(denied(verify_key(intent, pq, flipped)), "an altered ML-DSA-65 signature")
     require(denied(verify_key(intent, pq, list.slice(sig, 0, 3308))),
         "an ML-DSA-65 signature that is not 3309 bytes")
+    let mut identity: Bytes = list.with_capacity(32)
+    list.push(mut identity, 1)
+    list.fill(mut identity, 31, 0u8)
+    let mut forged: Bytes = clone(identity)
+    list.fill(mut forged, 32, 0u8)
+    require(denied(verify_key(intent, Ed25519Key(take identity), forged)),
+        "the identity key proves no intent")
     Ok(())
 }
 

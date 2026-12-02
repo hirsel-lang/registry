@@ -139,6 +139,10 @@ class PkgNginxMisrouteTests(unittest.TestCase):
             ('/search', 503),
             ('/search?q=..', 503),
             ('/p/hirsel.ai/std@1.0.0', 503),
+            ('/s/hirsel.ai', 503),
+            ('/s/hirsel.ai/feed.atom', 503),
+            ('/enroll', 503),
+            ('/policy', 503),
             ('/mcp', 503),
             ('/v1/discovery/packages', 503),
             ('/v1/submit', 502),
@@ -157,7 +161,7 @@ class PkgNginxMisrouteTests(unittest.TestCase):
         self.assertEqual(raw_status(self.port, '/v1/discovery/ready', client_ip='192.0.2.1'), 503)
 
     def test_body_budgets_are_scoped_to_the_route(self):
-        for path in ('/search', '/p/example', '/s/example', '/mcp', '/v1/discovery/ready'):
+        for path in ('/search', '/p/example', '/s/example', '/enroll', '/policy', '/mcp', '/v1/discovery/ready'):
             with self.subTest(path=path):
                 self.assertEqual(raw_status(self.port, path, 'POST', 65537), 413)
         self.assertEqual(raw_status(self.port, '/log/checkpoint', 'POST', 1048577), 413)

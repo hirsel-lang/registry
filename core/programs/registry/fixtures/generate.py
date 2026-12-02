@@ -2,7 +2,7 @@
 """Regenerates the signed registry law fixtures from the wire rules of docs/spec/registry.md.
 
 Writes core/programs/registry/publish_fixture.hirsel (publish_laws) and
-core/programs/registry_auth/auth_fixture.hirsel (auth_laws). Every value is built here,
+core/programs/registry/registry_auth/auth_fixture.hirsel (auth_laws). Every value is built here,
 independently of the registry code under test: package content `C` (packages.md §1, encoding
 4), library roots, `hirsel-intent-v1` intents with `publish-v3` bodies, grant sets, Ed25519,
 SSHSIG and ML-DSA-65 signatures, EdDSA JWTs under the `github`, `gitlab` and `forgejo` claim
@@ -36,7 +36,7 @@ import mldsa65_sign
 
 HERE = pathlib.Path(__file__).resolve().parent
 PUBLISH_OUT = HERE.parent / "publish_fixture.hirsel"
-AUTH_OUT = HERE.parent.parent / "registry_auth" / "auth_fixture.hirsel"
+AUTH_OUT = HERE.parent / "registry_auth" / "auth_fixture.hirsel"
 
 MIN_HIRSEL = "0.4.4"
 

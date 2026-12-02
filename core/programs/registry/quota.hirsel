@@ -137,10 +137,18 @@ pub fn note_release(mut state: State, scope: String, time: u64, amount: u64) {
     add_bucket(mut state.releases, time, scope, Totals(count: 1, amount: charge))
 }
 
-pub fn note_genesis(mut state: State, signer: String, time: u64) {
+fn genesis_channel(scope: String) -> String {
+    if registry_auth.self_certifying_scope(scope) {
+        "self-certified"
+    } else {
+        "external"
+    }
+}
+
+pub fn note_genesis(mut state: State, scope: String, signer: String, time: u64) {
     let event = Totals(count: 1, amount: (0u64, 0u64))
     add_bucket(mut state.subjects, time, signer, event)
-    add_bucket(mut state.genesis, time, "", event)
+    add_bucket(mut state.genesis, time, genesis_channel(scope), event)
 }
 
 pub fn merge(mut state: State, take incoming: State) {
@@ -164,13 +172,15 @@ pub fn release_usage(mut state: State, scope: String, now: u64) -> Option[Totals
     Some(totals(state.releases, scope))
 }
 
-pub fn genesis_usage(mut state: State, signer: String, now: u64) -> Option[(u64, u64)] {
-    if now < state.genesis.latest {
+pub fn genesis_usage(mut state: State, scope: String, signer: String, now: u64) -> Option[(u64,
+    u64)] {
+    if now < state.genesis.latest || now < state.subjects.latest {
         return None
     }
     advance_window(mut state.genesis, now)
     advance_window(mut state.subjects, now)
-    Some((totals(state.genesis, "").count, totals(state.subjects, signer).count))
+    Some((totals(state.genesis, genesis_channel(scope)).count, totals(state.subjects,
+        signer).count))
 }
 
 pub fn lifetime(state: State, scope: String) -> BytesUsed {

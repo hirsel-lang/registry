@@ -1306,10 +1306,8 @@ fn serve_conditional_origin(take job: ConditionalOrigin) waits {
     let lookup = result.unwrap(registry_auth.lookup(network, clock, tasks, resolvers(), list.new()))
     let cfg = submit.Config(forges: list.new(), namespaces: namespaces(),
         deny: submit.deny_register(), quota_overrides: map.new())
-    let _ = main.serve(take site, mut seq, mut client, cfg, take lookup, scoped fn(
-        request: compiler.CheckLibrary) -> Result[compiler.CheckedLibrary, compiler.Refusal] waits {
-        compiler.check_library(c, request)
-    }, clock, random, tasks, budget_log, 4194304, scoped fn(k: checkpoint.LogKind, i: u64,
+    let _ = main.serve(take site, mut seq, mut client, cfg, take lookup, c, c, main.compiler_worker,
+        clock, random, tasks, budget_log, 4194304, 8388608, scoped fn(k: checkpoint.LogKind, i: u64,
         p: String, b: String) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] {
         post_pair(mut w, k, i, p, b, random)
     })
@@ -1499,4 +1497,34 @@ fn conditional_reads_and_static_query_guards(c: Compiler, tasks: Tasks, random: 
     let _ = task.join(take link)
     let _ = finish_bucket(take bucket)
     checked
+}
+
+// Seed the current signed log through pending recovery. The HTTP law then crosses
+// each boundary with a real signed enrollment request and observes the bucket.
+fn seed_bind_windows(mut seq: commit.Sequencer, mut client: std.object.Client, mut w: WitnessPair,
+    random: Random) waits {
+    let hash = pending.hash_to_hex(option.unwrap(tlog.root_at(seq.logs.release.log, 0)))
+    let mut rows: List[Bytes] = list.new()
+    let grants = subjects_one(SUB_B)
+    let alphabet = "abcdefghijklmnopqrstuvwxyz234567"
+    for i in 0u64 .. 198 {
+        let scope = if i < 19 {
+            "k.hirsel.ai/aaaaaaaaaaaaaaaaaaaaaaaaa\(string.slice(alphabet, i, i + 1))"
+        } else {
+            "seed\(i).example.net"
+        }
+        let digest = registry_auth.digest(scope)
+        list.push(mut rows, make_scope_bind_entry(scope, grants, digest, 1369353600, SUB_B, digest))
+    }
+    let proposal = result.unwrap(pending.encode_proposal(RELEASE_ORIGIN, 0, hash, rows))
+    let (stored, _) = std.object.store_no_clobber(mut client, "log/pending/0", take proposal,
+        DEADLINE)
+    let _ = result.unwrap(take stored)
+    let _ = result.unwrap(commit.recover_pending(mut seq, mut client, Release, random, DEADLINE,
+        fn() -> u64 {
+        1369353600
+    }, scoped fn(i: u64, p: String, b: String) -> Result[tlog.witness.HttpResponse,
+        tlog.witness.Error] {
+        post_pair(mut w, Release, i, p, b, random)
+    }))
 }

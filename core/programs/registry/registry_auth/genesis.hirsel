@@ -3,6 +3,11 @@
 // to public addresses; DNS and each connection are subject to the same grant.
 pub opaque type Lookup {
     pool: std.http_client.Pool,
+    lane: LookupLane,
+}
+
+pub opaque type LookupLane: send {
+    http: std.http_client.Client,
     clock: Clock,
     resolvers: List[String],
     forges: List[Forge],
@@ -12,6 +17,22 @@ pub opaque type Lookup {
 
 /// The host of self-certifying scopes `k.hirsel.ai/FP` (registry.md:219).
 pub const SELF_CERTIFYING: String = "k.hirsel.ai"
+
+/// The self-certifying proof channel reserved by the scope namespace.
+pub fn self_certifying_scope(scope: String) -> bool {
+    let Some(fp) = std.string.strip_prefix(scope, "\(SELF_CERTIFYING)/") else {
+        return false
+    }
+    if string.byte_len(fp) != 26 {
+        return false
+    }
+    for b in string.as_bytes(fp) {
+        if !(b >= b'a' && b <= b'z') && !(b >= b'2' && b <= b'7') {
+            return false
+        }
+    }
+    true
+}
 
 // Registry §1 "Fetches" defaults (registry.md:276-281).
 const FETCH_NS: u64 = 5000000000
@@ -28,7 +49,7 @@ const MISS_CACHE_SIZE: u64 = 64
 
 const FORGE_DECLARATION: String = "hirsel-forge="
 
-type Miss {
+type Miss: send {
     scope: String,
     at: u64,
 }
@@ -60,13 +81,20 @@ pub fn lookup(n: Net, clock: Clock, tasks: Tasks, resolvers: List[String], forge
     for f in forges {
         list.push(mut rows, shared_forge(f))
     }
-    Ok(Lookup(pool: take pool, clock: clock, resolvers: clone(resolvers), forges: take rows,
-        misses: list.new(), retry_at: map.new()))
+    let http = std.http_client.handle(pool)
+    Ok(Lookup(pool: take pool, lane: LookupLane(http: take http, clock: clock, resolvers: clone(
+        resolvers), forges: take rows, misses: list.new(), retry_at: map.new())))
 }
 
 // The JWKS client the registry's keyring fetches through: the same narrowed public pool.
 pub fn keys_client(client: Lookup) -> std.http_client.Client {
     std.http_client.handle(client.pool)
+}
+
+// Keep the owner in the serving task and move only the proof client's endpoint and caches.
+pub fn split_lookup(take owner: Lookup) -> (std.http_client.Pool, LookupLane) {
+    let Lookup(pool: take pool, lane: take lane) = take owner
+    (take pool, take lane)
 }
 
 // Registry §1 "Fetches" (registry.md:276): a genesis reads https URLs on port 443 only.
@@ -295,7 +323,7 @@ fn doh_disagreement(resolvers: List[String], fetches: List[Fetched]) -> Refusal 
     DohDisagreement(take why)
 }
 
-fn until(client: Lookup, deadline_ns: u64) -> Result[u64, Refusal] {
+fn until(client: LookupLane, deadline_ns: u64) -> Result[u64, Refusal] {
     let now = host.mono_ns(client.clock)
     if now >= deadline_ns {
         return Error(Unavailable)
@@ -306,14 +334,14 @@ fn until(client: Lookup, deadline_ns: u64) -> Result[u64, Refusal] {
     Ok(deadline_ns)
 }
 
-fn archive(client: Lookup, mut fetches: List[Fetched], url: String, body: Bytes) {
+fn archive(client: LookupLane, mut fetches: List[Fetched], url: String, body: Bytes) {
     list.push(mut fetches, Fetched(url: clone(url), time: host.wall_ms(client.clock) / 1000,
         body: clone(body)))
 }
 
 // One genesis GET (registry.md:276-279): a 200 body of at most `cap` bytes, archived; a 404 is
 // no record; a larger body refuses; any other answer is unavailable or rate limited.
-fn genesis_get(mut client: Lookup, url: String, credential: Option[Secret], cap: u64,
+fn genesis_get(mut client: LookupLane, url: String, credential: Option[Secret], cap: u64,
     mut fetches: List[Fetched], deadline_ns: u64) -> Result[Option[String], Refusal] waits {
     let Some(peer) = genesis_host(url) else {
         return Error(EnrollmentRefused)
@@ -327,7 +355,7 @@ fn genesis_get(mut client: Lookup, url: String, credential: Option[Secret], cap:
     let by = until(client, deadline_ns)?
     let req = std.http_client.Fetch(method: "GET", url: clone(url), headers: request_headers(
         credential), body: list.new())
-    let Ok(take incoming_response) = std.http_client.fetch(keys_client(client), req, by) else {
+    let Ok(take incoming_response) = std.http_client.fetch(client.http, req, by) else {
         return Error(Unavailable)
     }
     let mut response = take incoming_response
@@ -410,7 +438,7 @@ fn content_type(h: std.http_client.ResponseHead) -> Option[Bytes] {
 
 // The TXT character-strings one resolver answers for `name` through `std.doh` (RFC 8484),
 // archiving the answer message. A failed or malformed answer is unavailable.
-fn doh_strings(client: Lookup, resolver: String, name: std.dns.Name, mut fetches: List[Fetched],
+fn doh_strings(client: LookupLane, resolver: String, name: std.dns.Name, mut fetches: List[Fetched],
     deadline_ns: u64) -> Result[List[Bytes], Refusal] waits {
     let mut url = string.new()
     let Ok(_) = std.doh.request_url(resolver, name, Txt, mut url) else {
@@ -422,7 +450,7 @@ fn doh_strings(client: Lookup, resolver: String, name: std.dns.Name, mut fetches
         b"application/dns-message")))
     let req = std.http_client.Fetch(method: "GET", url: clone(url), headers: take headers,
         body: list.new())
-    let Ok(take incoming_response) = std.http_client.fetch(keys_client(client), req, by) else {
+    let Ok(take incoming_response) = std.http_client.fetch(client.http, req, by) else {
         return Error(Unavailable)
     }
     let mut response = take incoming_response
@@ -588,7 +616,7 @@ fn key_subject(s: Subject) -> bool {
 // Registry §1 forge channels (registry.md:217-218, 228-251): an organization or group record
 // classifies TENANT and proves it by its description; otherwise the user's signing key list,
 // then login key list, then bio.
-fn forge_proof(mut client: Lookup, site: Site, tenant: String, signer: Subject, line: String,
+fn forge_proof(mut client: LookupLane, site: Site, tenant: String, signer: Subject, line: String,
     mut fetches: List[Fetched], deadline_ns: u64) -> Result[Option[Proof], Refusal] waits {
     let org = genesis_get(mut client, org_url(site, tenant), site.credential, DOCUMENT_BYTES,
         mut fetches, deadline_ns)?
@@ -687,7 +715,7 @@ fn declared_site(kind: String, host: String) -> Result[Site, Refusal] {
 
 // The channel the scope's spelling selects (registry.md:212-219), and whether it proves the
 // scope. Ok(None) is a channel that found no proof.
-fn prove(mut client: Lookup, i: Intent, v: Verified, line: String, mut fetches: List[Fetched],
+fn prove(mut client: LookupLane, i: Intent, v: Verified, line: String, mut fetches: List[Fetched],
     deadline_ns: u64) -> Result[Option[Proof], Refusal] waits {
     let (host, tenant): (String, Option[String]) = match std.string.split_once(i.scope, "/") {
         Some((h, t)) => (string.from(h), Some(string.from(t))),
@@ -695,9 +723,6 @@ fn prove(mut client: Lookup, i: Intent, v: Verified, line: String, mut fetches: 
     }
     if let Some(t) = view tenant {
         if host == SELF_CERTIFYING {
-            if t == key_scope(initial(i)?)? {
-                return proved("self-certified", None, None)
-            }
             return Ok(None)
         }
         if let Some(site) = site_for(client.forges, host) {
@@ -786,6 +811,14 @@ fn remember_miss(mut rows: List[Miss], scope: String, now: u64) {
 // answers from the negative cache for 10 minutes.
 pub fn fetch_enrollment(mut client: Lookup, i: Intent, v: Verified, deadline_ns: u64) -> Result[
     Enrollment, Refusal] waits {
+    prove_enrollment(mut client.lane, i, v, deadline_ns)
+}
+
+pub fn prove_enrollment(mut client: LookupLane, i: Intent, v: Verified, deadline_ns: u64) -> Result[
+    Enrollment, Refusal] waits {
+    if self_certifying_scope(i.scope) {
+        return prove_self_certifying(i, v)
+    }
     if digest(intent_wire(i)?) != v.intent_digest {
         return Error(EnrollmentRefused)
     }
@@ -803,4 +836,19 @@ pub fn fetch_enrollment(mut client: Lookup, i: Intent, v: Verified, deadline_ns:
     }
     Ok(Enrollment(intent_digest: clone(v.intent_digest), signer: subject_wire(v.subject),
         evidence: evidence_wire(p, value, fetches)))
+}
+
+/// Verifies the scope against the signed initial grants without acquiring a lookup slot.
+pub fn prove_self_certifying(i: Intent, v: Verified) -> Result[Enrollment, Refusal] {
+    if !self_certifying_scope(i.scope) || digest(intent_wire(i)?) != v.intent_digest {
+        return Error(EnrollmentRefused)
+    }
+    let grants = genesis(i, v)?
+    if i.scope != "\(SELF_CERTIFYING)/\(key_scope(grants)?)" {
+        return Error(EnrollmentRefused)
+    }
+    let value = enrollment_value(i)?
+    let proof = Proof(channel: "self-certified", list: None, account: None)
+    Ok(Enrollment(intent_digest: clone(v.intent_digest), signer: subject_wire(v.subject),
+        evidence: evidence_wire(proof, value, list.new())))
 }

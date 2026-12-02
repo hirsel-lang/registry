@@ -350,8 +350,8 @@ fn g14_publisher_rebind_under_load(c: Compiler, tasks: Tasks, random: Random) ->
     let (release, latch): (Sender[()], Receiver[()]) = channel.new(1)
     let serving = task.spawn(tasks, bytes 100663296, Origin(site: take site, endpoint: clone(
         bucket.endpoint), net: network, clock: bucket.clock, c, tasks, random, queue: Some(
-        CompileGate(reached: take seen, release: take latch, reject: true)), quota_seed: 0),
-        test_origin)
+        CompileGate(reached: take seen, release: take latch, self_certified: false, reject: true)),
+        quota_seed: 0, bind_seed: false), test_origin)
     let pool = result.unwrap(std.http_client.pool(network, bucket.clock, tasks, System,
         std.http_client.limits(1048576)))
     let client = std.http_client.handle(pool)
@@ -438,15 +438,26 @@ fn g14_fixed_audience_race(c: Compiler, tasks: Tasks, random: Random) -> Result[
                 "the receipt names the winning root and the first post-seed log leaf")?
             winner = Some(contender)
         } else {
+            let busy = status == 503 && body == b"[\"busy\"]"
             let refusal = result.unwrap(string.from_utf8(take body))
-            require(status == 403 && std.string.starts_with(refusal, "[\"token-reused\","),
-                "shared token contender returned HTTP \(status) \(refusal)")?
+            let reused = status == 403 && std.string.starts_with(refusal, "[\"token-reused\",")
+            require(reused || busy, "shared token contender returned HTTP \(status) \(refusal)")?
         }
         contender += 1
     }
     let Some(won) = winner else {
         return Error("the fixed-audience token never authorized a release")
     }
+    let client = std.http_client.handle(origin.pool)
+    for i in 0u64 .. 4 {
+        if i != won {
+            let (status, body) = exchange(client, "POST", "/v1/submit", fixed_packet(scopes[i],
+                roots[i]))?
+            require(status == 403 && coded_body(take body) == Some("token-reused"),
+                "a verified retry cannot use the winning token for another intent")?
+        }
+    }
+    let _ = take client
     let report = finish_abuse_origin(take origin)
     for i in 0u64 .. 4 {
         let label = "l/ci\(i).test/leaf@1/1.0.0"
@@ -504,20 +515,31 @@ fn g14_concurrent_enrollers(c: Compiler, tasks: Tasks, random: Random) -> Result
         list.push(mut bodies, enroller_packet(i, random))
     }
     let posts = contend(tasks, origin.pool, take bodies)
-    let mut admitted: List[bool] = list.with_capacity(100)
-    let mut quota_denied = false
+    let mut admitted: List[bool] = list.with_capacity(108)
     for take post in take posts {
         let (status, body) = result.unwrap(task.join(take post))?
         if status != 200 {
             let quota = status == 429 && body == b"[\"quota\",\"scopes-subject\",\"3\"]"
             let busy = status == 503 && body == b"[\"busy\"]"
             let refusal = result.unwrap(string.from_utf8(take body))
-            require(quota || busy, "enroller returned HTTP \(status) \(refusal)")?
-            quota_denied = quota_denied || quota
+            let readmit = status == 503 && refusal == "[\"unavailable\"]"
+            require(quota || busy || readmit, "enroller returned HTTP \(status) \(refusal)")?
         }
         list.push(mut admitted, status == 200)
     }
-    require(quota_denied, "the burst must reach the log-derived quota")?
+    // Fresh requests after the burst each capture the current parent. Check both
+    // signer limits without depending on which concurrent attempts reached commit.
+    let mut quota_denied: Inline[bool, 2] =[false, false]
+    for i in 101u64 .. 109 {
+        let (status, body) = exchange(client, "POST", "/v1/submit", enroller_packet(i, random))?
+        if status != 200 {
+            require(status == 429 && body == b"[\"quota\",\"scopes-subject\",\"3\"]",
+                "a fresh request must commit or reach the signer quota")?
+            quota_denied[i % 2] = true
+        }
+        list.push(mut admitted, status == 200)
+    }
+    require(quota_denied[0u64] && quota_denied[1u64], "both signers reached the committed limit")?
     let (entries_status, encoded) = exchange(client, "GET", "/log/tile/entries/000.p/6",
         list.new())?
     require(entries_status == 200, "both subjects use their full three-scope quota")?
@@ -526,7 +548,7 @@ fn g14_concurrent_enrollers(c: Compiler, tasks: Tasks, random: Random) -> Result
     let report = finish_abuse_origin(take origin)
     let mut even = 0u64
     let mut odd = 0u64
-    for i in 1u64 .. 101 {
+    for i in 1u64 .. 109 {
         let scope = enroller_scope(i)
         let reserved = map.contains(report.objects, "s/\(scope)")
         require(reserved == admitted[i - 1], "the reservation disagrees with the HTTP result")?

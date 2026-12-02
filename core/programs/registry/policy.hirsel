@@ -6,6 +6,8 @@ pub opaque type Bound: shareable + cross + send {
     mcp_source_bytes: u64,
     http_slots: u64,
     max_body: u64,
+    pending_bytes: u64,
+    attempts_per_subject: u64,
     upload_frame_bytes: u64,
     upload_total_bytes: u64,
     check_raw_bytes: u64,
@@ -44,6 +46,14 @@ pub fn http_slots(p: Bound) -> u64 {
 
 pub fn max_body(p: Bound) -> u64 {
     p.max_body
+}
+
+pub fn pending_bytes(p: Bound) -> u64 {
+    p.pending_bytes
+}
+
+pub fn attempts_per_subject(p: Bound) -> u64 {
+    p.attempts_per_subject
 }
 
 pub fn upload_frame_bytes(p: Bound) -> u64 noalloc {
@@ -88,7 +98,8 @@ pub type QuotaLimits: shareable + send {
     bytes_total: u64,
     frame: u64,
     scopes_subject: u64,
-    scopes_global: u64,
+    scopes_self_certified: u64,
+    scopes_external: u64,
 }
 
 fn default_quota(value: Option[u64], default: u64) -> u64 noalloc {
@@ -104,20 +115,22 @@ pub fn quota_for(p: Bound, self_certified: bool) -> QuotaLimits noalloc {
         return q
     }
     QuotaLimits(releases: q.releases / 2, bytes_day: q.bytes_day / 2, bytes_total: q.bytes_total /
-        2, frame: q.frame / 2, scopes_subject: q.scopes_subject, scopes_global: q.scopes_global)
+        2, frame: q.frame / 2, scopes_subject: q.scopes_subject,
+        scopes_self_certified: q.scopes_self_certified, scopes_external: q.scopes_external)
 }
 
 pub fn empty() -> Registry {
     Registry(zstd_window_bytes: None, witness_fresh_s: None, cache_immutable_s: None, purge: None,
         checkpoint_cache_s: None, mcp_source_bytes: None, http_slots: None, max_body: None,
-        upload: None, quota: None, check: None)
+        pending_bytes: None, attempts_per_subject: None, upload: None, quota: None, check: None)
 }
 
 pub fn defaults() -> Bound {
     Bound(zstd_window_bytes: DEFAULT_ZSTD_WINDOW_BYTES, witness_fresh_s: DEFAULT_WITNESS_FRESH_S,
         cache_immutable_s: DEFAULT_CACHE_IMMUTABLE_S,
         checkpoint_cache_s: DEFAULT_CHECKPOINT_CACHE_S, mcp_source_bytes: DEFAULT_MCP_SOURCE_BYTES,
-        http_slots: DEFAULT_HTTP_SLOTS, max_body: DEFAULT_MAX_BODY,
+        http_slots: DEFAULT_HTTP_SLOTS, max_body: DEFAULT_MAX_BODY, pending_bytes: 2 *
+        DEFAULT_MAX_BODY, attempts_per_subject: DEFAULT_ATTEMPTS_PER_SUBJECT,
         upload_frame_bytes: DEFAULT_UPLOAD_FRAME_BYTES,
         upload_total_bytes: DEFAULT_UPLOAD_TOTAL_BYTES, check_raw_bytes: DEFAULT_CHECK_RAW_BYTES,
         check_total_bytes: DEFAULT_CHECK_TOTAL_BYTES, check_packages: DEFAULT_CHECK_PACKAGES,
@@ -127,7 +140,9 @@ pub fn defaults() -> Bound {
         check_output_bytes: DEFAULT_CHECK_OUTPUT_BYTES, quota: QuotaLimits(
         releases: DEFAULT_RELEASES_PER_DAY, bytes_day: DEFAULT_BYTES_PER_DAY,
         bytes_total: DEFAULT_BYTES_TOTAL, frame: DEFAULT_SCOPE_FRAME,
-        scopes_subject: DEFAULT_SCOPES_PER_SUBJECT, scopes_global: DEFAULT_SCOPES_GLOBAL))
+        scopes_subject: DEFAULT_SCOPES_PER_SUBJECT,
+        scopes_self_certified: DEFAULT_SCOPES_SELF_CERTIFIED,
+        scopes_external: DEFAULT_SCOPES_EXTERNAL))
 }
 
 // The MCP request carries the id and source path within REQUEST_BYTES. JSON
@@ -169,6 +184,8 @@ pub fn resolve(s: Registry) -> Result[Bound, String] {
     if let Some(v) = s.max_body {
         p.max_body = v
     }
+    p.pending_bytes = default_quota(s.pending_bytes, int.saturating_add(p.max_body, p.max_body))
+    p.attempts_per_subject = default_quota(s.attempts_per_subject, p.attempts_per_subject)
     if let Some(section) = s.upload {
         if let Some(v) = section.frame_bytes {
             p.upload_frame_bytes = v
@@ -182,7 +199,9 @@ pub fn resolve(s: Registry) -> Result[Bound, String] {
             bytes_day: default_quota(q.bytes_day, p.quota.bytes_day), bytes_total: default_quota(
             q.bytes_total, p.quota.bytes_total), frame: default_quota(q.frame, p.quota.frame),
             scopes_subject: default_quota(q.scopes_subject, p.quota.scopes_subject),
-            scopes_global: default_quota(q.scopes_global, p.quota.scopes_global))
+            scopes_self_certified: default_quota(q.scopes_self_certified,
+            p.quota.scopes_self_certified), scopes_external: default_quota(q.scopes_external,
+            p.quota.scopes_external))
     }
     if let Some(section) = s.check {
         if let Some(v) = section.raw_bytes {
@@ -215,6 +234,13 @@ pub fn resolve(s: Registry) -> Result[Bound, String] {
     }
     if p.http_slots == 0 {
         return Error("host.registry.http_slots must be positive")
+    }
+    if p.quota.scopes_self_certified > DEFAULT_SCOPES_SELF_CERTIFIED || p.quota.scopes_external >
+        DEFAULT_SCOPES_EXTERNAL {
+        return Error("host.registry.quota exceeds the proof channel's bind allocation")
+    }
+    if p.pending_bytes / 2 < p.max_body {
+        return Error("host.registry.pending_bytes must fund a maximum body in each proof channel")
     }
     if p.max_body == 0 {
         return Error("host.registry.max_body must be positive")

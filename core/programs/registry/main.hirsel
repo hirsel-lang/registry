@@ -2,27 +2,6 @@
 // sequencer owns its object client. Each HTTP request gets a private reply port.
 // A submission reaches the sequencer through the keyring, which attaches the keys of
 // the forge its workload subject names.
-type Query: send =
-    Get(String, List[String])
-    | Submit(submit.Submission, Option[registry_auth.Profile], Sender[KeyMsg])
-
-type Call: send {
-    query: Query,
-    deadline: u64,
-    reply: Sender[static.StaticResponse]
-}
-
-type Upload: send {
-    chunks: Receiver[Bytes],
-    deadline: u64,
-    reply: Sender[static.StaticResponse]
-}
-
-type Front: send {
-    tx: Sender[Call],
-    uploads: Sender[Upload]
-}
-
 // The decoder and the concurrent response handlers have separate reservations.
 const HANDLER_BYTES: u64 = 1073741824
 
@@ -36,14 +15,16 @@ fn refusal(e: submit.Error) -> static.StaticResponse {
     json(code, take body)
 }
 
-fn dispatch(tx: Sender[Call], deadline: u64, take q: Query) -> static.StaticResponse waits {
+fn dispatch(front: Front, deadline: u64, take path: String, take if_none_match: List[String]) ->
+    static.StaticResponse waits {
     let (reply, rx): (Sender[static.StaticResponse], Receiver[static.StaticResponse]) = channel.new(
         1)
-    match channel.try_send(tx, Call(query: take q, deadline: deadline, reply: take reply)) {
-        Ok(()) => match channel.receive(rx) {
-            Ok(r) => take r,
-            Error(_) => refusal(Unavailable),
-        },
+    if let Error(_) = channel.try_send(front.tx, Call(query: Get(take path, take if_none_match,
+        take reply), deadline: deadline)) {
+        return refusal(Unavailable)
+    }
+    match channel.receive_until(rx, At(front.clock, deadline)) {
+        Ok(take response) => take response,
         Error(_) => refusal(Unavailable),
     }
 }
@@ -67,8 +48,7 @@ fn read_route(req: std.http.Request, r: Region, mut body: std.http.Responder, fr
     } else {
         static.request_if_none_match(req)
     }
-    let mut reply = dispatch(front.tx, std.http.handler_deadline(req), Get(take path,
-        take if_none_match))
+    let mut reply = dispatch(front, std.http.handler_deadline(req), take path, take if_none_match)
     if authenticated {
         reply.cache_control = string.from(static.CC_NO_STORE)
         reply.edge_cache_control = None
@@ -76,173 +56,22 @@ fn read_route(req: std.http.Request, r: Region, mut body: std.http.Responder, fr
     Ok(Reply(static.to_http_response(take reply)?))
 }
 
-type Buffer {
-    data: Bytes,
-    at: u64
-}
-
-fn refill(rx: Receiver[Bytes], mut buf: Buffer) -> Result[bool, submit.Error] waits {
-    if buf.at < list.len(buf.data) {
-        return Ok(true)
-    }
-    let Ok(chunk) = channel.receive(rx) else {
-        return Error(Invalid)
-    }
-    buf.data = take chunk
-    buf.at = 0
-    Ok(list.len(buf.data) != 0)
-}
-
-fn exact(rx: Receiver[Bytes], mut buf: Buffer, n: u64) -> Result[Bytes, submit.Error] waits {
-    let mut out: Bytes = list.with_capacity(n)
-    while list.len(out) < n {
-        if !refill(rx, mut buf)? {
-            return Error(Invalid)
-        }
-        let count = order.min(n - list.len(out), list.len(buf.data) - buf.at)
-        list.append(mut out, list.slice(buf.data, buf.at, buf.at + count))
-        buf.at += count
-    }
-    Ok(take out)
-}
-
-fn streamed(profile: policy.Bound, origin: String, namespaces: List[String], deny: Latest[
-    submit.DenySnapshot], take rx: Receiver[Bytes]) -> Result[submit.Submission,
-    submit.Error] waits {
-    let mut buf = Buffer(data: list.new(), at: 0)
-    let mut remaining = policy.max_body(profile)
-    let s = submit.read_submission(profile, scoped fn(s: submit.Submission) -> Result[(),
-        submit.Error] {
-        submit.check_namespace(origin, namespaces, s)?
-        submit.check_denials(deny, s)
-    }, scoped fn(cap: submit.Cap) -> Result[Bytes, submit.Error] waits {
-        if remaining < 4 {
-            return Error(TooLarge("host.registry.max_body", policy.max_body(profile)))
-        }
-        remaining -= 4
-        let prefix = exact(rx, mut buf, 4)?
-        let count: u32 = list.word_be(prefix, 0)
-        let n: u64 = int.widen(count)
-        if n > remaining {
-            return Error(TooLarge("host.registry.max_body", policy.max_body(profile)))
-        }
-        if n > cap.max {
-            return Error(TooLarge(clone(cap.key), cap.limit))
-        }
-        remaining -= n
-        exact(rx, mut buf, n)
-    })?
-    if refill(rx, mut buf)? {
-        return Error(Invalid)
-    }
-    Ok(take s)
-}
-
-type Decoder: send {
-    profile: policy.Bound,
-    origin: String,
-    namespaces: List[String],
-    deny: Latest[submit.DenySnapshot],
-    jobs: Receiver[Upload],
-    keys: Sender[KeyMsg]
-}
-
-// A decoded submission goes to the keyring with its handler's reply port; the handler
-// hears from the keyring or the sequencer.
-fn decode_uploads(take decoder: Decoder) waits {
-    let Decoder(profile, origin: take origin, namespaces: take namespaces, deny: take deny,
-        jobs: take jobs, keys: take keys) = take decoder
-    while let Ok(job) = channel.receive(jobs) {
-        let Upload(chunks: take rx, deadline, reply: take reply) = take job
-        match streamed(profile, origin, namespaces, deny, take rx) {
-            Ok(s) => {
-                let _ = channel.send(keys, Want(Waiter(submission: take s, deadline: deadline,
-                    reply: take reply)))
-            },
-            Error(e) => {
-                let _ = channel.try_send(reply, refusal(e))
-            },
-        }
-    }
-    let _ = channel.send(keys, Done)
-}
-
-fn upload(req: std.http.Request, r: Region, mut body: std.http.Responder, front: Front) -> Result[
-    std.http.Outcome, std.http.HandlerError] waits {
-    let (chunks, rx): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
-    let (reply, result_rx): (Sender[static.StaticResponse], Receiver[static.StaticResponse]) =
-        channel.new(1)
-    let job = Upload(chunks: take rx, deadline: std.http.handler_deadline(req), reply: take reply)
-    let mut early: Option[submit.Error] = None
-    let mut forwarding = true
-    match channel.try_send(front.uploads, take job) {
-        Ok(()) => (),
-        Error(Full(_)) => {
-            early = Some(Busy)
-            forwarding = false
-        },
-        Error(Closed(_)) => {
-            early = Some(Unavailable)
-            forwarding = false
-        },
-    }
-    loop {
-        let mut chunk: Bytes = list.with_capacity(65536)
-        let Ok(n) = std.http.read(mut body, mut chunk) else {
-            break
-        }
-        if forwarding {
-            if let Error(_) = channel.send(chunks, take chunk) {
-                // Finish receiving under the HTTP body budget so a client that sends the
-                // entire request before reading can receive the refusal.
-                forwarding = false
-            }
-        }
-        if n == 0 {
-            break
-        }
-    }
-    // An empty chunk is EOF. Closing without it refuses an interrupted body.
-    let _ = take chunks
-    let response = match early {
-        Some(e) => refusal(e),
-        None => match channel.receive(result_rx) {
-            Ok(response) => take response,
-            Error(_) => refusal(Unavailable),
-        },
-    }
-    upload_reply(take response)
-}
-
-fn upload_reply(take response: static.StaticResponse) -> Result[std.http.Outcome,
-    std.http.HandlerError] {
-    let unavailable = response.status == 503
-    let mut reply = static.to_http_response(take response)?
-    if unavailable {
-        std.http.header(mut reply, b"retry-after", b"1")?
-    }
-    Ok(Reply(take reply))
-}
-
 type Server: send {
     profile: policy.Bound,
     listener: Listener,
     clock: Clock,
     tasks: Tasks,
-    tx: Sender[Call],
+    front: Front,
     handler_bytes: u64,
     errors: Stderr,
-    origin: String,
-    namespaces: List[String],
-    deny: Latest[submit.DenySnapshot],
+    keys: Receiver[KeyMsg],
     forges: List[registry_auth.Forge],
     jwks: List[std.http_client.Client]
 }
 
 fn http_server(take job: Server) -> Result[(), std.http.ServeError] waits {
-    let Server(profile, listener: take site, clock, tasks, tx: take tx, handler_bytes, errors,
-        origin: take origin, namespaces: take namespaces, deny: take deny, forges: take forges,
-        jwks: take jwks) = take job
+    let Server(profile, listener: take site, clock, tasks, front: take front, handler_bytes, errors,
+        keys: take keys, forges: take forges, jwks: take jwks) = take job
     let mut sites: List[Listener] = list.new()
     list.push(mut sites, take site)
     let mut routes: std.router.Builder[Front] = std.router.builder()
@@ -250,25 +79,23 @@ fn http_server(take job: Server) -> Result[(), std.http.ServeError] waits {
     result.unwrap(std.router.add(mut routes, "POST", "/v1/submit", std.router.raw(upload)))
     let mut cfg = std.http.defaults()
     cfg.body_max = policy.max_body(profile)
+    cfg.body_inline = 0
     cfg.handler_bytes = handler_bytes / policy.http_slots(profile)
     cfg.conns_max = policy.http_slots(profile)
     cfg.http_max = policy.http_slots(profile)
-    let (uploads, jobs): (Sender[Upload], Receiver[Upload]) = channel.new(policy.http_slots(
-        profile))
-    let (keys, inbox): (Sender[KeyMsg], Receiver[KeyMsg]) = channel.new(policy.http_slots(profile))
-    let keyring = task.spawn(tasks, bytes keyring_bytes(handler_bytes, list.len(forges)), Keyring(
-        forges: take forges, clients: take jwks, clock: clock, tasks: tasks, inbox: take inbox,
-        back: channel.sender(keys), sequencer: channel.sender(tx)), run_keyring)
-    let decoder = task.spawn(tasks, bytes handler_bytes, Decoder(profile, origin: take origin,
-        namespaces: take namespaces, deny: take deny, jobs: take jobs, keys: take keys),
-        decode_uploads)
+    let keyring = task.spawn(tasks, bytes (2097152 + list.len(forges) * KEY_FETCH_BYTES), Keyring(
+        forges: take forges, clients: take jwks, clock: clock, tasks: tasks, inbox: take keys,
+        back: channel.sender(front.keys)), run_keyring)
     let result = std.http.serve_with_factory(take sites, clock, tasks, errors, take cfg,
         result.unwrap(std.router.build(take routes)), 256, scoped fn() -> Front {
-        Front(tx: channel.sender(tx), uploads: channel.sender(uploads))
+        Front(tx: channel.sender(front.tx), keys: channel.sender(front.keys),
+            proofs: channel.sender(front.proofs), self_checks: channel.sender(front.self_checks),
+            external_checks: channel.sender(front.external_checks), profile: profile, clock: clock,
+            origin: arc.share(front.origin), namespaces: arc.share(front.namespaces),
+            deny: latest.handle(front.deny))
     }, None)
-    let _ = take uploads
-    let _ = task.join(take decoder)
-    let _ = task.join(take keyring)
+    let _ = channel.send(front.tx, Call(query: Stop, deadline: 0))
+    let _ = task.cancel_join(take keyring)
     take result
 }
 
@@ -584,10 +411,15 @@ fn start(c: Compiler, n: Net, clock: Clock, random: Random, tasks: Tasks, err: S
     let Ok((site, _)) = host.listen(n, std.net.localhost(port), 32) else {
         return Error(down)
     }
-    serve(take site, mut seq, mut client, cfg, take lookup, scoped fn(
-        request: compiler.CheckLibrary) -> Result[compiler.CheckedLibrary, compiler.Refusal] waits {
-        compiler.check_library(c, request)
-    }, clock, random, tasks, err, HANDLER_BYTES, post)
+    let grant = compiler.limits(c) ?=> |reason| policy.report(err, reason)
+    if grant.workers < 2 {
+        return Error(policy.report(err, "registry requires two compiler worker opportunities"))
+    }
+    let compile_bytes = 2 * policy.check_total_bytes(seq.profile) + policy.check_history_bytes(
+        seq.profile) + policy.check_output_bytes(seq.profile) + policy.max_body(seq.profile) +
+        16777216
+    serve(take site, mut seq, mut client, cfg, take lookup, c, c, compiler_worker, clock, random,
+        tasks, err, HANDLER_BYTES, compile_bytes, post)
 }
 
 fn publish_denials(mut client: std.object.Client, seq: commit.Sequencer, live: Latest[
@@ -616,16 +448,23 @@ fn deny_version(live: Latest[submit.DenySnapshot], projected: Option[u64], reque
     json(200, string.into_bytes("[\"\(version)\",\"\(snapshot.digest)\"]"))
 }
 
-pub fn serve(take site: Listener, mut seq: commit.Sequencer, mut client: std.object.Client,
-    cfg: submit.Config, take initial_lookup: registry_auth.Lookup, worker: admit.CheckLibrary,
-    clock: Clock, random: Random, tasks: Tasks, err: Stderr, handler_bytes: u64, post: scoped fn(
-    checkpoint.LogKind, u64, String, String) -> Result[tlog.witness.HttpResponse,
-    tlog.witness.Error] waits) -> Result[(), Exit] waits {
+pub fn serve[C: send](take site: Listener, mut seq: commit.Sequencer, mut client: std.object.Client,
+    cfg: submit.Config, take initial_lookup: registry_auth.Lookup, take self_context: C,
+    take external_context: C, worker: CompilerWorker[C], clock: Clock, random: Random, tasks: Tasks,
+    err: Stderr, handler_bytes: u64, compile_bytes: u64, post: scoped fn(checkpoint.LogKind, u64,
+    String, String) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[(),
+    Exit] waits {
     let down = Exit(status: 1)
     let profile = seq.profile
     policy.fund_http(profile, handler_bytes) ?=> |_| down
-    let mut lookup = take initial_lookup
-    let (tx, rx): (Sender[Call], Receiver[Call]) = channel.new(policy.http_slots(profile))
+    let slots = policy.http_slots(profile)
+    if slots < 8 {
+        return Error(down)
+    }
+    let (tx, rx): (Sender[Call], Receiver[Call]) = channel.new(2 * slots)
+    let (freed, releases): (Sender[String], Receiver[String]) = channel.new(slots)
+    let (proofs, proof_jobs): (Sender[ProofJob], Receiver[ProofJob]) = channel.new(1)
+    let (keys, key_jobs): (Sender[KeyMsg], Receiver[KeyMsg]) = channel.new(slots)
     let mut forges: List[registry_auth.Forge] = list.new()
     let mut jwks: List[std.http_client.Client] = list.new()
     let mut issuers: Map[String, bool] = map.new()
@@ -635,17 +474,35 @@ pub fn serve(take site: Listener, mut seq: commit.Sequencer, mut client: std.obj
         }
         map.insert(mut issuers, clone(f.issuer), true)
         list.push(mut forges, registry_auth.shared_forge(f))
-        list.push(mut jwks, registry_auth.keys_client(lookup))
+        list.push(mut jwks, registry_auth.keys_client(initial_lookup))
     }
     let startup_deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 30000)
     submit.refresh_denials(mut client, cfg.deny, true, startup_deadline) ?=> |_| down
     let mut projected: Option[u64] = None
     publish_denials(mut client, seq, cfg.deny, mut projected, startup_deadline) ?=> |_| down
-    let http = task.spawn(tasks, bytes (2 * handler_bytes + keyring_bytes(handler_bytes, list.len(
-        forges)) + 16777216), Server(profile, listener: take site, clock: clock, tasks: tasks,
-        tx: take tx, handler_bytes: handler_bytes, errors: err, origin: clone(seq.registry_origin),
-        namespaces: clone(cfg.namespaces), deny: latest.handle(cfg.deny), forges: take forges,
-        jwks: take jwks), http_server)
+    let (take lookup_owner, take lookup_lane) = registry_auth.split_lookup(take initial_lookup)
+    let proof_worker = task.spawn(tasks, bytes 16777216, ProofWorker(lookup: take lookup_lane,
+        jobs: take proof_jobs, clock: clock), check_proofs)
+    let (self_checks, self_jobs): (Sender[Upload], Receiver[Upload]) = channel.new(slots - 6)
+    let (external_checks, external_jobs): (Sender[Upload], Receiver[Upload]) = channel.new(slots -
+        6)
+    let self_worker = task.spawn(tasks, bytes compile_bytes, CheckWorker(context: take self_context,
+        check: worker, profile: profile, uploads: take self_jobs, tx: channel.sender(tx),
+        objects: std.object.opener(client), clock: clock), check_uploads)
+    let external_worker = task.spawn(tasks, bytes compile_bytes, CheckWorker(
+        context: take external_context, check: worker, profile: profile,
+        uploads: take external_jobs, tx: channel.sender(tx), objects: std.object.opener(client),
+        clock: clock), check_uploads)
+    let http = task.spawn(tasks, bytes (handler_bytes + 2097152 + list.len(forges) *
+        KEY_FETCH_BYTES + 16777216), Server(profile, listener: take site, clock: clock,
+        tasks: tasks, front: Front(tx: take tx, keys: take keys, proofs: take proofs,
+        self_checks: take self_checks, external_checks: take external_checks, profile: profile,
+        clock: clock, origin: arc.new(clone(seq.registry_origin)), namespaces: arc.new(clone(
+        cfg.namespaces)), deny: latest.handle(cfg.deny)), handler_bytes: handler_bytes, errors: err,
+        keys: take key_jobs, forges: take forges, jwks: take jwks), http_server)
+    let mut pending = CapacityPool(active: map.new(), self_bytes: 0, external_bytes: 0,
+        self_count: 0, external_count: 0)
+    let mut attempts: Inline[List[Attempt], 3] =[list.new(), list.new(), list.new()]
     let mut next_refresh = host.mono_ns(clock)
     let mut next_purge = next_refresh
     let mut next_denials = std.clock.deadline_after_ms(next_refresh, 5000)
@@ -716,34 +573,62 @@ pub fn serve(take site: Listener, mut seq: commit.Sequencer, mut client: std.obj
             Error(Closed) => break,
             Error(Empty) => continue,
         }
-        let Call(query: take query, deadline: end, reply: take reply) = take msg
-        if host.mono_ns(clock) >= end {
-            if let Submit(s, _, completed) = take query {
-                let _ = channel.send(completed, Finished(clone(s.intent.scope)))
-            }
-            let _ = channel.try_send(reply, static.StaticResponse(status: 504,
-                content_type: string.from(static.CT_CHECKPOINT), cache_control: string.from(
-                static.CC_NO_STORE), edge_cache_control: None, etag: None, body: list.new()))
-            continue
+        let Call(query: take query, deadline: end) = take msg
+        while let Ok(scope) = channel.try_receive(releases) {
+            release_capacity(mut pending, scope)
         }
-        let response = match take query {
-            Get(path, if_none_match) => match std.string.strip_prefix(path, "/v1/deny-version/") {
-                Some(version) => deny_version(cfg.deny, projected, version),
-                None => static.serve_get_conditional(mut seq, mut client, path, end, handler_bytes /
-                    policy.http_slots(profile) - 65536, if_none_match),
-            },
-            Submit(s, keys, completed) => {
-                let response = match submit.apply(worker, mut seq, mut client, cfg, s, keys,
-                    mut lookup, clock, random, end, post) {
-                    Ok(r) => json(200, submit.locator(r)),
-                    Error(e) => refusal(e),
+        match take query {
+            Stop => break,
+            Get(path, if_none_match, take reply) => {
+                let response = if host.mono_ns(clock) >= end {
+                    json(504, list.new())
+                } else {
+                    match std.string.strip_prefix(path, "/v1/deny-version/") {
+                        Some(version) => deny_version(cfg.deny, projected, version),
+                        None => static.serve_get_conditional(mut seq, mut client, path, end,
+                            handler_bytes / slots - 65536, if_none_match),
+                    }
                 }
-                let _ = channel.send(completed, Finished(clone(s.intent.scope)))
-                take response
+                let _ = channel.try_send(reply, take response)
+            },
+            Inspect(take s, take roots, take verified, take reply) => {
+                let admitted_at = host.mono_ns(clock)
+                let planned: Result[submit.Plan, submit.Error] = if admitted_at >= end {
+                    Error(Unavailable)
+                } else {
+                    inspect(mut seq, mut client, cfg, s, roots, verified, mut attempts, clock, end)
+                }
+                let _ = channel.try_send(reply, take planned)
+            },
+            Claim(scope, bytes_reserved, take reply) => {
+                let permit: Result[Permit, submit.Error] = if host.mono_ns(clock) >= end {
+                    Error(Unavailable)
+                } else {
+                    reserve_capacity(mut pending, profile, scope, bytes_reserved, freed)
+                }
+                let _ = channel.try_send(reply, take permit)
+            },
+            Commit(take job) => {
+                let CommitJob(submission: take s, verified: take verified, prepared: take prepared,
+                    permit: take permit, reply: take reply) = take job
+                let response = if host.mono_ns(clock) >= end {
+                    json(504, list.new())
+                } else {
+                    match submit.apply_queued(mut seq, mut client, cfg, s, verified, take prepared,
+                        clock, random, end, post) {
+                        Ok(r) => json(200, submit.locator(r)),
+                        Error(e) => refusal(e),
+                    }
+                }
+                let _ = take permit
+                let _ = channel.try_send(reply, take response)
             },
         }
-        let _ = channel.try_send(reply, take response)
     }
+    let _ = task.cancel_join(take self_worker)
+    let _ = task.cancel_join(take external_worker)
+    let _ = task.cancel_join(take proof_worker)
+    let _ = take lookup_owner
     match task.join(take http) {
         Ok(Ok(())) => Ok(()),
         _ => Error(down),

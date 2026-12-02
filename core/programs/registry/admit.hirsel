@@ -55,8 +55,7 @@ pub fn owns(namespaces: List[String], scope: String) -> bool {
 
 // Only a leaf in this namespace's authenticated tree may supply a history row.
 // A future upstream verifier can provide the same tuple after checking its route.
-fn logged_child(log: tlog.Log, origin: String, namespaces: List[String], hint: Child) -> Result[
-    compiler.HistoryRow, Error] {
+fn logged_child(log: tlog.Log, namespaces: List[String], hint: Child) -> Result[(), Error] {
     let Some(scope) = registry_auth.scope_of_identity(hint.identity) else {
         return Error(Invalid)
     }
@@ -72,35 +71,43 @@ fn logged_child(log: tlog.Log, origin: String, namespaces: List[String], hint: C
     if row.root != hint.root || row.identity != hint.identity || row.version != hint.version {
         return Error(Invalid)
     }
-    Ok(compiler.HistoryRow(origin: clone(origin), identity: clone(row.identity), version: clone(
-        row.version), root: clone(row.root)))
+    Ok(())
 }
 
 pub type CheckLibrary = scoped fn(compiler.CheckLibrary) -> Result[compiler.CheckedLibrary,
     compiler.Refusal] waits
 
-pub fn check(worker: CheckLibrary, mut seq: commit.Sequencer, mut client: std.object.Client,
-    publication: registry_auth.Publication, frames: List[commit.FrameInput], hints: List[Child],
-    namespaces: List[String], now: u64, deadline: u64) -> Result[compiler.CheckedLibrary,
-    Error] waits {
+pub fn validate_history(seq: commit.Sequencer, publication: registry_auth.Publication, hints: List[
+    Child], namespaces: List[String]) -> Result[(), Error] {
+    if list.len(hints) >= policy.check_packages(seq.profile) {
+        return Error(TooLarge("host.registry.check.packages", policy.check_packages(seq.profile)))
+    }
+    for i in 0u64 .. list.len(hints) {
+        let hint = view hints[i]
+        if hint.root == publication.root || (i > 0 && hints[i - 1].root >= hint.root) ||
+            commit.lookup_takedown(seq, hint.root) != None {
+            return Error(Invalid)
+        }
+        logged_child(seq.logs.release.log, namespaces, hint)?
+    }
+    Ok(())
+}
+
+type FetchFrame = scoped fn(String) -> Result[Bytes, Error] waits
+
+fn check_with_history(worker: CheckLibrary, profile: policy.Bound,
+    publication: registry_auth.Publication, frames: List[commit.FrameInput], take history: List[
+    compiler.HistoryRow], fetch: FetchFrame) -> Result[compiler.CheckedLibrary, Error] waits {
     if list.len(frames) == 0 || frames[0u64].root != publication.root {
         return Error(Invalid)
     }
-    if list.len(frames) > policy.check_packages(seq.profile) || list.len(hints) >=
-        policy.check_packages(seq.profile) {
-        return Error(TooLarge("host.registry.check.packages", policy.check_packages(seq.profile)))
-    }
-    let Ok(Some(current)) = commit.sync_release(mut seq, mut client, deadline) else {
-        return Error(NotReady)
-    }
-    if !checkpoint.cosignatures_fresh(seq.logs.release.cfg, current.head, now) {
-        return Error(NotReady)
+    if list.len(frames) > policy.check_packages(profile) {
+        return Error(TooLarge("host.registry.check.packages", policy.check_packages(profile)))
     }
     let mut total = 0u64
     let mut compressed = 0u64
-    let content = expand(seq.profile, frames[0u64], mut total, mut compressed)?
+    let content = expand(profile, frames[0u64], mut total, mut compressed)?
     let mut closure: List[compiler.LibraryEntry] = list.new()
-    let mut history: List[compiler.HistoryRow] = list.new()
     let mut supplied: Map[String, bool] = map.new()
     for i in 1u64 .. list.len(frames) {
         let frame = view frames[i]
@@ -108,35 +115,19 @@ pub fn check(worker: CheckLibrary, mut seq: commit.Sequencer, mut client: std.ob
             return Error(Invalid)
         }
         list.push(mut closure, compiler.LibraryEntry(root: clone(frame.root), content: expand(
-            seq.profile, frame, mut total, mut compressed)?))
+            profile, frame, mut total, mut compressed)?))
         map.insert(mut supplied, clone(frame.root), true)
     }
-    for i in 0u64 .. list.len(hints) {
-        let hint = view hints[i]
-        if hint.root == publication.root || (i > 0 && hints[i - 1].root >= hint.root) {
-            return Error(Invalid)
-        }
-        list.push(mut history, logged_child(seq.logs.release.log, seq.registry_origin, namespaces,
-            hint)?)
+    for hint in history {
         if !map.contains(supplied, hint.root) {
-            if list.len(closure) >= policy.check_packages(seq.profile) - 1 {
+            if list.len(closure) >= policy.check_packages(profile) - 1 {
                 return Error(TooLarge("host.registry.check.packages", policy.check_packages(
-                    seq.profile)))
+                    profile)))
             }
-            let mut path = string.from("/c/")
-            string.push(mut path, hint.root)
-            string.push(mut path, ".zst")
-            let reply = static.serve_get(mut seq, mut client, path, deadline)
-            if reply.status == 404 || reply.status == 410 {
-                return Error(Invalid)
-            }
-            if reply.status != 200 {
-                return Error(NotReady)
-            }
-            let static.StaticResponse(body: take body, ..) = take reply
+            let body = fetch(hint.root)?
             let frame = commit.FrameInput(root: clone(hint.root), compressed: take body)
             list.push(mut closure, compiler.LibraryEntry(root: clone(hint.root), content: expand(
-                seq.profile, frame, mut total, mut compressed)?))
+                profile, frame, mut total, mut compressed)?))
         }
     }
     let request = compiler.CheckLibrary(root: clone(publication.root), content: take content,
@@ -168,6 +159,59 @@ pub fn check(worker: CheckLibrary, mut seq: commit.Sequencer, mut client: std.ob
         },
         Error(e) => Error(Worker(take e)),
     }
+}
+
+pub fn check_queued(worker: CheckLibrary, objects: std.object.Opener, profile: policy.Bound,
+    publication: registry_auth.Publication, frames: List[commit.FrameInput], origin: String,
+    hints: List[Child], deadline: u64) -> Result[compiler.CheckedLibrary, Error] waits {
+    // At inspection each hint matched its witnessed leaf at the captured release parent.
+    let mut history: List[compiler.HistoryRow] = list.with_capacity(list.len(hints))
+    for hint in hints {
+        list.push(mut history, compiler.HistoryRow(origin: clone(origin), identity: clone(
+            hint.identity), version: clone(hint.version), root: clone(hint.root)))
+    }
+    check_with_history(worker, profile, publication, frames, take history, scoped fn(
+        root: String) -> Result[Bytes, Error] waits {
+        let (part, take upstream) = match std.object.open(objects, "c/\(root).zst", Whole,
+            deadline) {
+            Ok(Ready(part, take upstream)) => (part, take upstream),
+            Error(NotFound) => return Error(Invalid),
+            _ => return Error(NotReady),
+        }
+        if part.size == 0 {
+            return Error(Invalid)
+        }
+        if part.size > policy.upload_frame_bytes(profile) {
+            return Error(TooLarge("host.registry.upload.frame_bytes", policy.upload_frame_bytes(
+                profile)))
+        }
+        let mut data: Bytes = list.with_capacity(part.size)
+        let mut conn = box.unbox(take upstream)
+        while list.len(data) < part.size {
+            let Ok(n) = std.http_client.read(mut conn, mut data) else {
+                return Error(NotReady)
+            }
+            if n == 0 {
+                return Error(NotReady)
+            }
+        }
+        Ok(take data)
+    })
+}
+
+pub fn check(worker: CheckLibrary, mut seq: commit.Sequencer, mut client: std.object.Client,
+    publication: registry_auth.Publication, frames: List[commit.FrameInput], hints: List[Child],
+    namespaces: List[String], now: u64, deadline: u64) -> Result[compiler.CheckedLibrary,
+    Error] waits {
+    let Ok(Some(current)) = commit.sync_release(mut seq, mut client, deadline) else {
+        return Error(NotReady)
+    }
+    if !checkpoint.cosignatures_fresh(seq.logs.release.cfg, current.head, now) {
+        return Error(NotReady)
+    }
+    validate_history(seq, publication, hints, namespaces)?
+    check_queued(worker, std.object.opener(client), seq.profile, publication, frames,
+        seq.registry_origin, hints, deadline)
 }
 
 pub fn array(parts: List[String]) -> String {

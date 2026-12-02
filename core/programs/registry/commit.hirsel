@@ -755,6 +755,27 @@ pub fn commit_publish_with_hook(mut seq: Sequencer, mut client: std.object.Clien
     tlog.witness.Error] waits, recheck: scoped fn(mut std.object.Client, u64, bool) -> Result[(),
     Error] waits, on_step: scoped fn(StepPoint) -> Result[(), Error]) -> Result[Receipt,
     Error] waits {
+    let mut has_head = false
+    for f in req.frames {
+        has_head = has_head || f.root == req.root
+        if let Error(_) = pending.verified_content(seq.profile, f.compressed, f.root,
+            policy.upload_frame_bytes(seq.profile), policy.check_raw_bytes(seq.profile)) {
+            return Error(InvalidInput)
+        }
+    }
+    if !has_head {
+        return Error(InvalidInput)
+    }
+    commit_verified_publish(mut seq, mut client, req, list.new(), random, deadline_ns, now_seconds,
+        post_witness, recheck, on_step)
+}
+
+pub fn commit_verified_publish(mut seq: Sequencer, mut client: std.object.Client,
+    req: PublishRequest, hints: List[String], random: Random, deadline_ns: u64,
+    now_seconds: scoped fn() -> u64, post_witness: scoped fn(u64, String, String) -> Result[
+    tlog.witness.HttpResponse, tlog.witness.Error] waits, recheck: scoped fn(mut std.object.Client,
+    u64, bool) -> Result[(), Error] waits, on_step: scoped fn(StepPoint) -> Result[(), Error]) ->
+    Result[Receipt, Error] waits {
     let Ok(Release(rel_fields)) = pending.decode_release_entry(req.release_entry) else {
         return Error(InvalidInput)
     }
@@ -772,17 +793,6 @@ pub fn commit_publish_with_hook(mut seq: Sequencer, mut client: std.object.Clien
         return Error(InvalidInput)
     }
     let need: registry_auth.Need = PublishIn(take package)
-    let mut has_head = false
-    for f in req.frames {
-        has_head = has_head || f.root == req.root
-        if let Error(_) = pending.verified_content(seq.profile, f.compressed, f.root,
-            policy.upload_frame_bytes(seq.profile), policy.check_raw_bytes(seq.profile)) {
-            return Error(InvalidInput)
-        }
-    }
-    if !has_head {
-        return Error(InvalidInput)
-    }
     validate_evidence(req.scope_bind_evidence)?
     validate_evidence(req.evidence)?
     let Some(initial_parent) = sync_release(mut seq, mut client, deadline_ns)? else {
@@ -793,8 +803,15 @@ pub fn commit_publish_with_hook(mut seq: Sequencer, mut client: std.object.Clien
         req.intent_digest, initial_parent.wire)? {
         return Ok(take receipt)
     }
-    if let Some(_) = lookup_takedown(seq, req.root) {
-        return Error(TakenDown)
+    for frame in req.frames {
+        if let Some(_) = lookup_takedown(seq, frame.root) {
+            return Error(TakenDown)
+        }
+    }
+    for root in hints {
+        if let Some(_) = lookup_takedown(seq, root) {
+            return Error(TakenDown)
+        }
     }
     if let Some(scope_rec) = map.get(seq.folded.scopes, req.scope) {
         if req.generation == 0 || req.scope_bind_entry != None {

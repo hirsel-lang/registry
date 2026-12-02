@@ -4,8 +4,8 @@
 // Authority, Role, TokenReused and EnrollmentRefused; 409 LabelConflict, StaleGeneration and
 // Predecessor; 422 Invalid, NoOwner, OwnerMustBeKey and CheckFailed. TooLarge names the setting
 // or protocol limit a submission exceeded and its value. MinHirsel names a head's minimum
-// Hirsel and the registry compiler's version below it. Readmit never leaves `apply`.
-pub type Error =
+// Hirsel and the registry compiler's version below it. Readmit answers 503; the client may submit again.
+pub type Error: send =
     Authority
     | Denied(String)
     | Role
@@ -135,14 +135,14 @@ fn binary(s: String) -> Result[Bytes, Error] {
 fn subject(raw: String) -> Result[registry_auth.Subject, Error] {
     match registry_auth.parse_subject(raw) {
         Ok(s) => Ok(take s),
-        Error(e) => Error(auth_error(e)),
+        Error(take e) => Error(auth_error(take e)),
     }
 }
 
 fn grants(raw: String) -> Result[List[registry_auth.Grant], Error] {
     match registry_auth.parse_grant_set(raw) {
         Ok(set) => Ok(take set),
-        Error(e) => Error(auth_error(e)),
+        Error(take e) => Error(auth_error(take e)),
     }
 }
 
@@ -210,7 +210,7 @@ pub fn parse_intent(raw: String) -> Result[registry_auth.Intent, Error] {
         generation: decimal(row[4u64])?, action: take action)
     let wire = match registry_auth.intent_wire(i) {
         Ok(w) => take w,
-        Error(e) => return Error(auth_error(e)),
+        Error(take e) => return Error(auth_error(take e)),
     }
     if wire != raw {
         return Error(Invalid)
@@ -298,11 +298,14 @@ pub const METADATA_BYTES: u64 = 1048576
 
 pub const OSV_BYTES: u64 = 1048576
 
-pub fn read_submission(profile: policy.Bound, inspect: scoped fn(Submission) -> Result[(), Error],
+pub fn read_metadata(profile: policy.Bound, read_chunk: scoped fn(Cap) -> Result[Bytes,
+    Error] waits) -> Result[(Submission, List[String]), Error] waits {
+    metadata(profile, read_chunk(Cap(key: "registry.submit.metadata_bytes", limit: METADATA_BYTES,
+        max: METADATA_BYTES))?)
+}
+
+pub fn read_frames(profile: policy.Bound, take base: Submission, roots: List[String],
     read_chunk: scoped fn(Cap) -> Result[Bytes, Error] waits) -> Result[Submission, Error] waits {
-    let (base, roots) = metadata(profile, read_chunk(Cap(key: string.from(
-        "registry.submit.metadata_bytes"), limit: METADATA_BYTES, max: METADATA_BYTES))?)?
-    inspect(base)?
     let mut s = take base
     let mut total = 0u64
     for root in roots {
@@ -329,11 +332,11 @@ pub fn read_submission(profile: policy.Bound, inspect: scoped fn(Submission) -> 
 
 pub fn decode(profile: policy.Bound, body: Bytes) -> Result[Submission, Error] waits {
     let mut at = 0u64
-    let s = read_submission(profile, scoped fn(s: Submission) -> Result[(), Error] {
-        Ok(())
-    }, scoped fn(cap: Cap) -> Result[Bytes, Error] {
+    let read = scoped fn(cap: Cap) -> Result[Bytes, Error] {
         chunk(body, mut at, cap)
-    })?
+    }
+    let (base, roots) = read_metadata(profile, read)?
+    let s = read_frames(profile, take base, roots, read)?
     if at != list.len(body) {
         return Error(Invalid)
     }
@@ -381,8 +384,7 @@ pub fn quota_overrides(raw: String) -> Result[Map[String, ScopeQuota], Error] {
 
 fn scope_quota(p: policy.Bound, overrides: Map[String, ScopeQuota], scope: String) ->
     policy.QuotaLimits {
-    let mut q = policy.quota_for(p, std.string.starts_with(scope,
-        "\(registry_auth.SELF_CERTIFYING)/"))
+    let mut q = policy.quota_for(p, registry_auth.self_certifying_scope(scope))
     if let Some(row) = map.get(overrides, scope) {
         if let Some(n) = row.releases {
             q.releases = n
@@ -548,19 +550,26 @@ pub fn check_denials(deny: Latest[DenySnapshot], s: Submission) -> Result[(), Er
     Ok(())
 }
 
-fn recheck_denials(mut client: std.object.Client, deny: Latest[DenySnapshot], s: Submission,
-    deadline: u64) -> Result[(), commit.Error] waits {
+fn recheck_denials(mut client: std.object.Client, deny: Latest[DenySnapshot], expected: Option[u64],
+    s: Submission, deadline: u64) -> Result[(), commit.Error] waits {
     let until = order.min(deadline, std.object.deadline_after_ms(client, 1000))
     let _ = refresh_denials(mut client, deny, false, until)
     match check_denials(deny, s) {
         Error(Denied(reason)) => Error(Denied(take reason)),
         Error(_) => Error(IntegrityFailure),
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            if let Some(version) = expected {
+                if latest.read(deny).version != version {
+                    return Error(NeedsReadmission)
+                }
+            }
+            Ok(())
+        },
     }
 }
 
-pub fn auth_error(e: registry_auth.Refusal) -> Error {
-    match e {
+pub fn auth_error(take e: registry_auth.Refusal) -> Error noalloc {
+    match take e {
         InvalidIntent => Invalid,
         InvalidGrants => Invalid,
         NoOwner => NoOwner,
@@ -570,7 +579,7 @@ pub fn auth_error(e: registry_auth.Refusal) -> Error {
         Unauthorized => Authority,
         StaleGeneration => StaleGeneration,
         EnrollmentRefused => EnrollmentRefused,
-        DohDisagreement(evidence) => DohDisagreement(clone(evidence)),
+        DohDisagreement(take evidence) => DohDisagreement(take evidence),
         RateLimited => RateLimited,
         Unavailable => Unavailable,
     }
@@ -600,7 +609,14 @@ pub fn forge_of(forges: List[registry_auth.Forge], signer: registry_auth.Subject
 
 // A workload token verifies against the keys its submission carries. The sequencer never
 // fetches them: the keyring in `main` holds them per issuer.
-fn verify(s: Submission, keys: Option[registry_auth.Profile], now: u64) -> Result[
+pub fn proof_result[T](take checked: Result[T, registry_auth.Refusal]) -> Result[T, Error] {
+    match take checked {
+        Ok(take value) => Ok(take value),
+        Error(take e) => Error(auth_error(take e)),
+    }
+}
+
+pub fn verify(s: Submission, keys: Option[registry_auth.Profile], now: u64) -> Result[
     registry_auth.Verified, Error] {
     let checked = match s.subject {
         Workload(_, _, _, _) => {
@@ -613,7 +629,7 @@ fn verify(s: Submission, keys: Option[registry_auth.Profile], now: u64) -> Resul
     }
     match take checked {
         Ok(v) => Ok(take v),
-        Error(e) => Error(auth_error(e)),
+        Error(take e) => Error(auth_error(take e)),
     }
 }
 
@@ -675,10 +691,10 @@ fn auth_token(a: registry_auth.Admission) -> Result[Option[String], Error] {
     optional(cols[2u64])
 }
 
-fn token_unspent(seq: commit.Sequencer, a: registry_auth.Admission, digest: String) -> Result[(),
+fn token_unspent(seq: commit.Sequencer, token: Option[String], digest: String) -> Result[(),
     Error] {
-    if let Some(token) = auth_token(a)? {
-        if let Some(first) = commit.token_intent(seq, token) {
+    if let Some(value) = view token {
+        if let Some(first) = commit.token_intent(seq, value) {
             if first != digest {
                 return Error(TokenReused)
             }
@@ -714,10 +730,10 @@ fn scope_bind(mut evidence: List[commit.EvidenceInput], scope: String, a: regist
 }
 
 fn enroll(mut seq: commit.Sequencer, mut client: std.object.Client, s: Submission, deny: Latest[
-    DenySnapshot], a: registry_auth.Admission, saved: Option[Bytes], captured: u64, random: Random,
-    deadline: u64, now_seconds: scoped fn() -> u64, post: scoped fn(checkpoint.LogKind, u64, String,
-    String) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[
-    commit.Receipt, Error] waits {
+    DenySnapshot], expected_deny: Option[u64], a: registry_auth.Admission, saved: Option[Bytes],
+    captured: u64, random: Random, deadline: u64, now_seconds: scoped fn() -> u64, post: scoped fn(
+    checkpoint.LogKind, u64, String, String) -> Result[tlog.witness.HttpResponse,
+    tlog.witness.Error] waits) -> Result[commit.Receipt, Error] waits {
     let i = view s.intent
     let mut evidence: List[commit.EvidenceInput] = list.new()
     let Some(bind) = scope_bind(mut evidence, i.scope, a, saved, pending.quoted(pending.decimal(
@@ -733,7 +749,7 @@ fn enroll(mut seq: commit.Sequencer, mut client: std.object.Client, s: Submissio
         post(Release, index, path, body)
     }, scoped fn(mut store: std.object.Client, n: u64, bind_changed: bool) -> Result[(),
         commit.Error] waits {
-        recheck_denials(mut store, deny, s, deadline)?
+        recheck_denials(mut store, deny, expected_deny, s, deadline)?
         if bind_changed {
             return Error(NeedsReadmission)
         }
@@ -748,42 +764,28 @@ fn parent_check(parent: u64, captured: u64) -> Result[(), commit.Error] noalloc 
     Ok(())
 }
 
-fn publish(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: std.object.Client,
-    cfg: Config, s: Submission, p: registry_auth.Publication, a: registry_auth.Admission,
-    saved: Option[Bytes], authorize_now: scoped fn() -> Result[(), commit.Error], captured: u64,
-    random: Random, deadline: u64, now_seconds: scoped fn() -> u64, post: scoped fn(
-    checkpoint.LogKind, u64, String, String) -> Result[tlog.witness.HttpResponse,
-    tlog.witness.Error] waits) -> Result[commit.Receipt, Error] waits {
-    for frame in s.frames {
-        if let Some(_) = commit.lookup_takedown(seq, frame.root) {
-            return Error(LabelConflict)
-        }
-    }
-    let mut label = string.from("l/")
-    string.push(mut label, pending.label_key_str(p.identity, p.version))
-    match checkpoint.fetch_object(mut client, label, 4096, 128, deadline) {
-        Ok((_, root)) => {
-            if root != pending.label_reservation(p.root, registry_auth.digest(a.intent)) {
-                return Error(LabelConflict)
-            }
-        },
-        Error(NotFound) => (),
-        Error(_) => return Error(Unavailable),
-    }
-    let checked = match admit.check(worker, mut seq, mut client, p, s.frames, s.children,
-        cfg.namespaces, now_seconds(), deadline) {
-        Ok(value) => take value,
+pub opaque type Checked: send {
+    facts_digest: String,
+    facts_bytes: Bytes,
+    compiler_id: String
+}
+
+fn check_result(profile: policy.Bound, take checked: Result[compiler.CheckedLibrary,
+    admit.Error]) -> Result[Checked, Error] {
+    match take checked {
+        Ok(value) => Ok(Checked(facts_digest: clone(value.facts_digest), facts_bytes: clone(
+            value.facts_bytes), compiler_id: clone(value.compiler_id))),
         Error(TooLarge(key, limit)) => return Error(TooLarge(key, limit)),
         // The writer admits raw, total and package counts before the worker; its remaining
         // input cap is the verified history.
         Error(Worker(Limit(Input))) => return Error(TooLarge("host.registry.check.history_bytes",
-            policy.check_history_bytes(seq.profile))),
+            policy.check_history_bytes(profile))),
         Error(Worker(Limit(Cpu))) => return Error(TooLarge("host.registry.check.cpu_seconds",
-            policy.check_cpu_seconds(seq.profile))),
+            policy.check_cpu_seconds(profile))),
         Error(Worker(Limit(Memory))) => return Error(TooLarge("host.registry.check.memory_bytes",
-            policy.check_memory_bytes(seq.profile))),
+            policy.check_memory_bytes(profile))),
         Error(Worker(Limit(Output))) => return Error(TooLarge("host.registry.check.output_bytes",
-            policy.check_output_bytes(seq.profile))),
+            policy.check_output_bytes(profile))),
         Error(Worker(Minimum(required, running))) => return Error(MinHirsel(take required,
             take running)),
         Error(Worker(Rejected(_))) => return Error(CheckFailed),
@@ -792,6 +794,45 @@ fn publish(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: st
         Error(Worker(Internal(_))) => return Error(Internal),
         Error(_) => return Error(Unavailable),
     }
+}
+
+pub fn compile(worker: admit.CheckLibrary, objects: std.object.Opener, profile: policy.Bound,
+    s: Submission, deadline: u64) -> Result[Checked, Error] waits {
+    let Publish(p) = view s.intent.action else {
+        return Error(Invalid)
+    }
+    check_result(profile, admit.check_queued(worker, objects, profile, p, s.frames, s.intent.origin,
+        s.children, deadline))
+}
+
+fn check_label(mut client: std.object.Client, p: registry_auth.Publication, digest: String,
+    deadline: u64) -> Result[(), Error] waits {
+    let mut label = string.from("l/")
+    string.push(mut label, pending.label_key_str(p.identity, p.version))
+    match checkpoint.fetch_object(mut client, label, 4096, 128, deadline) {
+        Ok((_, root)) => {
+            if root != pending.label_reservation(p.root, digest) {
+                return Error(LabelConflict)
+            }
+        },
+        Error(NotFound) => (),
+        Error(_) => return Error(Unavailable),
+    }
+    Ok(())
+}
+
+fn publish(checked: Checked, mut seq: commit.Sequencer, mut client: std.object.Client, deny: Latest[
+    DenySnapshot], expected_deny: Option[u64], s: Submission, p: registry_auth.Publication,
+    a: registry_auth.Admission, saved: Option[Bytes], authorize_now: scoped fn() -> Result[(),
+    commit.Error], captured: u64, random: Random, deadline: u64, now_seconds: scoped fn() -> u64,
+    post: scoped fn(checkpoint.LogKind, u64, String, String) -> Result[tlog.witness.HttpResponse,
+    tlog.witness.Error] waits) -> Result[commit.Receipt, Error] waits {
+    for frame in s.frames {
+        if let Some(_) = commit.lookup_takedown(seq, frame.root) {
+            return Error(LabelConflict)
+        }
+    }
+    check_label(mut client, p, registry_auth.digest(a.intent), deadline)?
     let mut evidence: List[commit.EvidenceInput] = list.new()
     let digest = public_sidecar(mut evidence, string.into_bytes(clone(a.intent)))
     list.push(mut evidence, commit.EvidenceInput(digest: clone(checked.facts_digest), data: clone(
@@ -824,13 +865,17 @@ fn publish(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: st
     if let Error(_) = authorize_now() {
         return Error(Authority)
     }
-    outcome(commit.commit_publish_with_hook(mut seq, mut client, req, random, deadline, now_seconds,
-        scoped fn(i: u64, path: String, body: String) -> Result[tlog.witness.HttpResponse,
-        tlog.witness.Error] waits {
+    let mut hints: List[String] = list.new()
+    for hint in s.children {
+        list.push(mut hints, clone(hint.root))
+    }
+    outcome(commit.commit_verified_publish(mut seq, mut client, req, hints, random, deadline,
+        now_seconds, scoped fn(i: u64, path: String, body: String) -> Result[
+        tlog.witness.HttpResponse, tlog.witness.Error] waits {
         post(Release, i, path, body)
     }, scoped fn(mut store: std.object.Client, n: u64, bind_changed: bool) -> Result[(),
         commit.Error] waits {
-        recheck_denials(mut store, cfg.deny, s, deadline)?
+        recheck_denials(mut store, deny, expected_deny, s, deadline)?
         if bind_changed {
             return Error(NeedsReadmission)
         }
@@ -997,13 +1042,18 @@ fn repeat(seq: commit.Sequencer, i: registry_auth.Intent, signer: registry_auth.
         root: take root, checkpoint_wire: take wire))
 }
 
-fn check_genesis_quota(mut state: quota.State, signer: String, q: policy.QuotaLimits, now: u64) ->
-    Result[(), Error] {
-    let Some((global, signer_count)) = quota.genesis_usage(mut state, signer, now) else {
+fn check_genesis_quota(mut state: quota.State, scope: String, signer: String, q: policy.QuotaLimits,
+    now: u64) -> Result[(), Error] {
+    let Some((channel_count, signer_count)) = quota.genesis_usage(mut state, scope, signer,
+        now) else {
         return Error(Unavailable)
     }
-    if global >= q.scopes_global {
-        return Error(Quota("scopes-global", q.scopes_global))
+    if registry_auth.self_certifying_scope(scope) {
+        if channel_count >= q.scopes_self_certified {
+            return Error(Quota("scopes-self-certified", q.scopes_self_certified))
+        }
+    } else if channel_count >= q.scopes_external {
+        return Error(Quota("scopes-external", q.scopes_external))
     }
     if signer_count >= q.scopes_subject {
         return Error(Quota("scopes-subject", q.scopes_subject))
@@ -1011,39 +1061,70 @@ fn check_genesis_quota(mut state: quota.State, signer: String, q: policy.QuotaLi
     Ok(())
 }
 
-fn check_release_quota(mut state: quota.State, scope: String, compressed_bytes: u64,
-    q: policy.QuotaLimits, now: u64) -> Result[(), Error] {
-    if compressed_bytes > q.bytes_day {
-        return Error(Quota("bytes-day", q.bytes_day))
-    }
-    if compressed_bytes > q.bytes_total {
-        return Error(Quota("bytes-total", q.bytes_total))
-    }
-    let Some(used) = quota.release_usage(mut state, scope, now) else {
+type ReleaseRoom: send {
+    releases: u64,
+    day: u64,
+    total: u64,
+    quota: policy.QuotaLimits,
+}
+
+fn release_room(mut usage: quota.State, scope: String, q: policy.QuotaLimits, now: u64) -> Result[
+    ReleaseRoom, Error] {
+    let Some(used) = quota.release_usage(mut usage, scope, now) else {
         return Error(Unavailable)
     }
-    if used.count >= q.releases {
-        return Error(Quota("releases", q.releases))
-    }
-    if quota.exceeds(used.amount, q.bytes_day - compressed_bytes) {
+    if quota.exceeds(used.amount, q.bytes_day) {
         return Error(Quota("bytes-day", q.bytes_day))
     }
-    if quota.exceeds(quota.lifetime(state, scope), q.bytes_total - compressed_bytes) {
+    let lifetime = quota.lifetime(usage, scope)
+    if quota.exceeds(lifetime, q.bytes_total) {
         return Error(Quota("bytes-total", q.bytes_total))
+    }
+    Ok(ReleaseRoom(releases: int.saturating_sub(q.releases, used.count), day: q.bytes_day -
+        used.amount.1, total: q.bytes_total - lifetime.1, quota: q))
+}
+
+fn check_room(room: ReleaseRoom, compressed_bytes: u64) -> Result[(), Error] {
+    if room.releases == 0 {
+        return Error(Quota("releases", room.quota.releases))
+    }
+    if compressed_bytes > room.day {
+        return Error(Quota("bytes-day", room.quota.bytes_day))
+    }
+    if compressed_bytes > room.total {
+        return Error(Quota("bytes-total", room.quota.bytes_total))
+    }
+    Ok(())
+}
+
+pub fn check_upload_quota(p: Plan, s: Submission) -> Result[(), Error] {
+    if let Some(room) = view p.room {
+        check_room(room, commit.compressed_bytes(s.frames))?
+        for frame in s.frames {
+            if list.len(frame.compressed) > room.quota.frame {
+                return Error(Quota("frame", room.quota.frame))
+            }
+        }
     }
     Ok(())
 }
 
 fn check_quotas(mut usage: quota.State, s: Submission, saved: Option[Bytes],
-    state: registry_auth.ScopeState, q: policy.QuotaLimits, now: u64) -> Result[(), Error] {
-    match s.intent.action {
-        Publish(_) => check_release_quota(mut usage, s.intent.scope, commit.compressed_bytes(
-            s.frames), q, now)?,
-        Enroll(_) => (),
-        _ => return Ok(()),
+    state: registry_auth.ScopeState, q: policy.QuotaLimits, now: u64) -> Result[Option[ReleaseRoom],
+    Error] {
+    let scope = view s.intent.scope
+    let room = match s.intent.action {
+        Publish(_) => {
+            let room = release_room(mut usage, scope, q, now)?
+            check_room(room, commit.compressed_bytes(s.frames))?
+            Some(take room)
+        },
+        Enroll(_) => None,
+        _ => return Ok(None),
     }
     match state {
-        Unclaimed => check_genesis_quota(mut usage, registry_auth.subject_wire(s.subject), q, now),
+        Unclaimed => check_genesis_quota(mut usage, scope, registry_auth.subject_wire(s.subject), q,
+            now)?,
         Reserved(_) => {
             let Some(bind) = view saved else {
                 return Error(Unavailable)
@@ -1051,10 +1132,99 @@ fn check_quotas(mut usage: quota.State, s: Submission, saved: Option[Bytes],
             let Ok(ScopeBind(_, _, _, _, _, auth)) = pending.decode_release_entry(bind) else {
                 return Error(Unavailable)
             }
-            check_genesis_quota(mut usage, auth.subject, q, now)
+            check_genesis_quota(mut usage, scope, auth.subject, q, now)?
         },
-        Committed(_) => Ok(()),
+        Committed(_) => (),
     }
+    Ok(take room)
+}
+
+pub opaque type Plan: send {
+    repeated: bool,
+    deny_version: u64,
+    release: checkpoint.CurrentCheckpoint,
+    state: registry_auth.ScopeState,
+    saved: Option[Bytes],
+    room: Option[ReleaseRoom],
+}
+
+pub fn planned_repeat(p: Plan) -> bool {
+    p.repeated
+}
+
+pub fn needs_enrollment(p: Plan) -> bool {
+    if p.repeated {
+        return false
+    }
+    match p.state {
+        Unclaimed => true,
+        _ => false,
+    }
+}
+
+pub fn authorize_plan(staged: Plan, s: Submission, v: registry_auth.Verified, doc: Option[
+    registry_auth.Enrollment], now: u64) -> Result[(), Error] {
+    if staged.repeated {
+        return Ok(())
+    }
+    let _ = registry_auth.authorize(s.intent.origin, s.intent, staged.state, v, doc, None,
+        now) ?=> |e| auth_error(take e)
+    Ok(())
+}
+
+pub fn plan(mut seq: commit.Sequencer, mut client: std.object.Client, cfg: Config, s: Submission,
+    roots: List[String], v: registry_auth.Verified, now: u64, deadline: u64) -> Result[Plan,
+    Error] waits {
+    check_namespace(seq.registry_origin, cfg.namespaces, s)?
+    check_denials(cfg.deny, s)?
+    let Ok(Some(release)) = commit.sync_release(mut seq, mut client, deadline) else {
+        return Error(Unavailable)
+    }
+    let Ok(Some(status)) = commit.sync_status(mut seq, mut client, deadline) else {
+        return Error(Unavailable)
+    }
+    let wire = registry_auth.intent_wire(s.intent) ?=> |e| auth_error(take e)
+    let digest = registry_auth.digest(wire)
+    if let Some(_) = repeat(seq, s.intent, s.subject, digest, release.wire, status.wire) {
+        return Ok(Plan(repeated: true, deny_version: latest.read(cfg.deny).version,
+            release: take release, state: Unclaimed, saved: None, room: None))
+    }
+    token_unspent(seq, registry_auth.fixed_audience_digest(v), digest)?
+    let (state, saved) = scope_state(seq, mut client, s.intent, deadline)?
+    let q = scope_quota(seq.profile, cfg.quota_overrides, s.intent.scope)
+    for root in roots {
+        if commit.lookup_takedown(seq, root) != None {
+            return Error(LabelConflict)
+        }
+    }
+    if let Unclaimed = state {
+        registry_auth.check_genesis(s.intent, v, now) ?=> |e| auth_error(take e)
+    } else {
+        let _ = registry_auth.authorize(s.intent.origin, s.intent, state, v, None, None,
+            now) ?=> |e| auth_error(take e)
+    }
+    let room = check_quotas(mut seq.folded.quota, s, saved, state, q, now)?
+    if let Publish(p) = view s.intent.action {
+        check_label(mut client, p, digest, deadline)?
+        if !checkpoint.cosignatures_fresh(seq.logs.release.cfg, release.head, now) {
+            return Error(Unavailable)
+        }
+        admit.validate_history(seq, p, s.children, cfg.namespaces) ?=> |e| {
+            match e {
+                TooLarge(key, limit) => TooLarge(clone(key), limit),
+                Invalid => Invalid,
+                _ => Unavailable,
+            }
+        }
+    }
+    Ok(Plan(repeated: false, deny_version: latest.read(cfg.deny).version, release: take release,
+        state: take state, saved: take saved, room: take room))
+}
+
+pub type Prepared: send {
+    plan: Plan,
+    enrollment: Option[registry_auth.Enrollment],
+    checked: Option[Checked],
 }
 
 pub fn apply(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: std.object.Client,
@@ -1063,6 +1233,37 @@ pub fn apply(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: 
     checkpoint.LogKind, u64, String, String) -> Result[tlog.witness.HttpResponse,
     tlog.witness.Error] waits) -> Result[commit.Receipt, Error] waits {
     check_namespace(seq.registry_origin, cfg.namespaces, s)?
+    check_denials(cfg.deny, s)?
+    let v = verify(s, keys, host.wall_ms(clock) / 1000)?
+    apply_verified(worker, mut seq, mut client, cfg, s, v, None, scoped fn(i: registry_auth.Intent,
+        verified: registry_auth.Verified) -> Result[registry_auth.Enrollment, Error] waits {
+        proof_result(registry_auth.fetch_enrollment(mut lookup, i, verified, deadline))
+    }, clock, random, deadline, post)
+}
+
+pub fn apply_queued(mut seq: commit.Sequencer, mut client: std.object.Client, cfg: Config,
+    s: Submission, v: registry_auth.Verified, take prepared: Option[Prepared], clock: Clock,
+    random: Random, deadline: u64, post: scoped fn(checkpoint.LogKind, u64, String, String) ->
+    Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[commit.Receipt,
+    Error] waits {
+    apply_verified(fn(_request: compiler.CheckLibrary) -> Result[compiler.CheckedLibrary,
+        compiler.Refusal] {
+        Error(Internal("missing registry check"))
+    }, mut seq, mut client, cfg, s, v, take prepared, fn(_i: registry_auth.Intent,
+        _v: registry_auth.Verified) -> Result[registry_auth.Enrollment, Error] {
+        Error(Authority)
+    }, clock, random, deadline, post)
+}
+
+fn apply_verified(worker: admit.CheckLibrary, mut seq: commit.Sequencer,
+    mut client: std.object.Client, cfg: Config, s: Submission, v: registry_auth.Verified,
+    take prepared: Option[Prepared], lookup: scoped fn(registry_auth.Intent,
+    registry_auth.Verified) -> Result[registry_auth.Enrollment, Error] waits, clock: Clock,
+    random: Random, deadline: u64, post: scoped fn(checkpoint.LogKind, u64, String, String) ->
+    Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[commit.Receipt,
+    Error] waits {
+    check_namespace(seq.registry_origin, cfg.namespaces, s)?
+    check_denials(cfg.deny, s)?
     let now_seconds: scoped fn() -> u64 = fn() -> u64 {
         host.wall_ms(clock) / 1000
     }
@@ -1070,8 +1271,9 @@ pub fn apply(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: 
         if host.mono_ns(clock) >= deadline {
             return Error(Unavailable)
         }
-        check_denials(cfg.deny, s)?
-        let v = verify(s, keys, now_seconds())?
+        if !registry_auth.proof_current(v, now_seconds()) {
+            return Error(Authority)
+        }
         // Status admission captures its parent before reading release authority.
         let Ok(Some(sp)) = commit.sync_status(mut seq, mut client, deadline) else {
             return Error(Unavailable)
@@ -1091,22 +1293,25 @@ pub fn apply(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: 
             }
             return Ok(take receipt)
         }
+        token_unspent(seq, registry_auth.fixed_audience_digest(v), digest)?
         let (state, saved) = scope_state(seq, mut client, s.intent, deadline)?
+        if let Some(work) = view prepared {
+            if work.plan.deny_version != latest.read(cfg.deny).version || tlog.note.tree_size(
+                work.plan.release.head) != captured || tlog.note.tree_root(
+                work.plan.release.head) != tlog.note.tree_root(rp.head) || work.plan.saved !=
+                saved {
+                return Error(Readmit)
+            }
+        }
         let q = scope_quota(seq.profile, cfg.quota_overrides, s.intent.scope)
         let mut doc: Option[registry_auth.Enrollment] = None
         if let Unclaimed = state {
-            registry_auth.check_genesis(s.intent, v, now_seconds()) ?=> |e| auth_error(e)
-            if let Some(token) = registry_auth.fixed_audience_digest(v) {
-                if let Some(prior) = map.get(seq.folded.tokens, token) {
-                    if prior != digest {
-                        return Error(TokenReused)
-                    }
-                }
-            }
-            check_quotas(mut seq.folded.quota, s, saved, state, q, now_seconds())?
-            doc = match registry_auth.fetch_enrollment(mut lookup, s.intent, v, deadline) {
-                Ok(enrollment) => Some(take enrollment),
-                Error(e) => return Error(auth_error(e)),
+            registry_auth.check_genesis(s.intent, v, now_seconds()) ?=> |e| auth_error(take e)
+            let _ = check_quotas(mut seq.folded.quota, s, saved, state, q, now_seconds())?
+            doc = if let Some(work) = view prepared {
+                clone(work.enrollment)
+            } else {
+                Some(lookup(s.intent, v)?)
             }
         }
         let mut head: Option[registry_auth.StatusHead] = None
@@ -1145,30 +1350,51 @@ pub fn apply(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: 
         }
         let a = match take checked {
             Ok(value) => take value,
-            Error(e) => return Error(auth_error(e)),
+            Error(take e) => return Error(auth_error(take e)),
         }
         // Registry §1: a token already spent on another intent refuses at admission, before
         // any check or compile; the commit checks again at step 3.
-        token_unspent(seq, a, digest)?
+        token_unspent(seq, auth_token(a)?, digest)?
         if let Unclaimed = state {} else {
-            check_quotas(mut seq.folded.quota, s, saved, state, q, now_seconds())?
+            let _ = check_quotas(mut seq.folded.quota, s, saved, state, q, now_seconds())?
         }
         for frame in s.frames {
             if list.len(frame.compressed) > q.frame {
                 return Error(Quota("frame", q.frame))
             }
         }
+        let expected_deny = match view prepared {
+            Some(work) => Some(work.plan.deny_version),
+            None => None,
+        }
         let result = match s.intent.action {
-            Publish(p) => publish(worker, mut seq, mut client, cfg, s, p, a, saved, scoped fn() ->
-                Result[(), commit.Error] {
-                match registry_auth.authorize(s.intent.origin, s.intent, state, v, doc, None,
-                    now_seconds()) {
-                    Ok(_) => Ok(()),
-                    Error(_) => Error(Unauthorized),
+            Publish(p) => {
+                for hint in s.children {
+                    if commit.lookup_takedown(seq, hint.root) != None {
+                        return Error(LabelConflict)
+                    }
                 }
-            }, captured, random, deadline, now_seconds, post),
-            Enroll(_) => enroll(mut seq, mut client, s, cfg.deny, a, saved, captured, random,
-                deadline, now_seconds, post),
+                let compiled = if let Some(work) = view prepared {
+                    let Some(value) = view work.checked else {
+                        return Error(Internal)
+                    }
+                    clone(value)
+                } else {
+                    check_label(mut client, p, digest, deadline)?
+                    check_result(seq.profile, admit.check(worker, mut seq, mut client, p, s.frames,
+                        s.children, cfg.namespaces, now_seconds(), deadline))?
+                }
+                publish(compiled, mut seq, mut client, cfg.deny, expected_deny, s, p, a, saved,
+                    scoped fn() -> Result[(), commit.Error] {
+                    match registry_auth.authorize(s.intent.origin, s.intent, state, v, doc, None,
+                        now_seconds()) {
+                        Ok(_) => Ok(()),
+                        Error(_) => Error(Unauthorized),
+                    }
+                }, captured, random, deadline, now_seconds, post)
+            },
+            Enroll(_) => enroll(mut seq, mut client, s, cfg.deny, expected_deny, a, saved, captured,
+                random, deadline, now_seconds, post),
             Rebind(_) => rebind(mut seq, mut client, s.intent, a, captured, random, deadline,
                 now_seconds, post),
             ChangeStatus(_, _, _) => change_status(mut seq, mut client, s.intent, s.osv, a, sp,
@@ -1181,7 +1407,11 @@ pub fn apply(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: 
                 }
                 return Ok(take receipt)
             },
-            Error(Readmit) => (),
+            Error(Readmit) => {
+                if let Some(_) = prepared {
+                    return Error(Readmit)
+                }
+            },
             Error(e) => return Error(e),
         }
     }

@@ -417,6 +417,51 @@ pub type ScopeArgs: codec + send {
     scope: String
 }
 
+pub type SubjectScopesArgs: codec + send {
+    fingerprint: String
+}
+
+type SubjectScope: codec + send {
+    scope: String,
+    role: String,
+    bind_leaf_index: u64
+}
+
+type SubjectScopes: codec + send {
+    fingerprint: String,
+    scopes: List[SubjectScope]
+}
+
+pub const SUBJECT_SCOPES_LIMIT_REFUSAL: String = "subject is granted more than 100 scopes"
+
+pub fn valid_fingerprint(key: String) -> bool {
+    let Some(digest) = std.string.strip_prefix(key, "SHA256:") else {
+        return false
+    }
+    if string.byte_len(digest) != 43 {
+        return false
+    }
+    let mut padded = string.from(digest)
+    string.push(mut padded, "=")
+    let mut decoded: Bytes = list.new()
+    std.base64.decode(mut decoded, string.as_bytes(padded)) && list.len(decoded) == 32
+}
+
+pub fn subject_scopes_json(tx: store.Tx, tables: directory.Tables, key: String) -> Result[String,
+    String] {
+    let mut cursor = store.range_prefix(tx, tables.subject_scopes, key,
+        std.codec.key_string()) ?=> |_| "subject scope lookup failed"
+    let mut scopes: List[SubjectScope] = list.new()
+    while let Some(((_, scope), (role, bind_leaf_index))) = store.next_in(tx,
+        mut cursor) ?=> |_| "subject scope lookup failed" {
+        if list.len(scopes) == 100 {
+            return Error(SUBJECT_SCOPES_LIMIT_REFUSAL)
+        }
+        list.push(mut scopes, SubjectScope(scope: take scope, role: take role, bind_leaf_index))
+    }
+    Ok(mcp.rpc.typed_json(SubjectScopes(fingerprint: clone(key), scopes: take scopes)))
+}
+
 /// `flags` tool arguments.
 pub type FlagArgs: codec + send {
     root: String

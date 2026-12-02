@@ -134,6 +134,7 @@ fn check_tools(n: Net, clock: Clock, address: Addr, roots: SampleRoots, expected
     map.insert(mut remaining, "dependencies", "root after limit")
     map.insert(mut remaining, "dependents", "identity after limit")
     map.insert(mut remaining, "scope", "scope")
+    map.insert(mut remaining, "subject_scopes", "fingerprint")
     map.insert(mut remaining, "flags", "root")
     map.insert(mut remaining, "guide", "topic")
     let inputs = sample_queries(roots)
@@ -479,6 +480,11 @@ fn deny_views(w: WebDb, cfg: discovery.Settings, upstream: std.http_client.Pool,
     result.unwrap(channel.send(to, Projection(directory_service.Ready(reader: result.unwrap(
         store.reader(w.db, 0)), snapshot: store.snapshot(w.db), tables: store.copy_env(w.tables),
         head: directory_graph.empty_head()))))
+    start_discovery_views(take to, take dispatcher, n, clock, tasks, random)
+}
+
+fn start_discovery_views(take to: Sender[directory_service.Call], take dispatcher: Task[()], n: Net,
+    clock: Clock, tasks: Tasks, random: Random) -> DenyViews waits {
     let (http_site, http_addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
     let (mcp_site, mcp_addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
     let (stop_http, http_stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
@@ -682,4 +688,190 @@ fn web_conditional_guides_and_script_http(parent: Dir, net: Net, clock: Clock, r
     let _ = task.join(take worker)
     web_close(parent, take w)
     checked
+}
+
+const SUBJECT_SCOPE_KEY: String = "SHA256:bbXpuKG6zhzdmnxq256TlqzFBzRl2f6OOg722cYNbU8"
+
+const OTHER_SCOPE_KEY: String = "SHA256:F34nin7tcaYH6WR5LSWSfj6weFBPfBpuyUUoPFP9YjA"
+
+const UNKNOWN_SCOPE_KEY: String = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
+fn subject_scope_bind(mut history: directory_log.History, mut evidence: Map[String, Bytes],
+    name: String, grants: String, signer: String) {
+    let proof = string.into_bytes(
+        "[\"dns\",null,null,[\"hirsel-enroll-v1\",\"https://pkg.example\",\"\(name)\",\(grants)],[]]")
+    let digest = pending.sha256_hex(proof)
+    map.insert(mut evidence, clone(digest), take proof)
+    let _ = result.unwrap(tlog.append(mut history.logs.release, make_scope_bind_entry(name, grants,
+        digest, 1730000000, signer, digest)))
+}
+
+fn replay_subject_scopes(mut db: store.Db, tables: directory.Tables,
+    mut history: directory_log.History, evidence: Map[String, Bytes]) -> Result[(), String] waits {
+    directory.replay(mut db, tables, mut history, "https://pkg.example", scoped fn(hash: String,
+        _cap: u64) -> Result[Bytes, String] {
+        let Some(raw) = map.get(evidence, hash) else {
+            return Error("missing enrollment evidence")
+        }
+        Ok(clone(raw))
+    }, scoped fn(_root: String) -> Result[directory_project.Load, String] {
+        Error("scope-only log requested a release frame")
+    }, scoped fn(mut _latest: directory_log.History) -> Result[(), String] {
+        Ok(())
+    }, directory.uninterrupted) ?=> |_| "scope projection replay failed"
+    Ok(())
+}
+
+fn subject_scope_dispatch(take input: (Receiver[directory_service.Call], Clock)) waits {
+    let (take from, clock) = take input
+    discovery.dispatch(take from, clock, policy.defaults(), scoped fn(_root: String) -> Result[
+        Bytes, String] {
+        Error("scope lookup requested a release frame")
+    }, fixture_extract, no_deny_rows, scoped fn() -> Result[directory_graph.Head, String] {
+        Ok(directory_graph.empty_head())
+    }, scoped fn() {})
+}
+
+fn subject_scope_pin(calls: Sender[directory_service.Call], w: WebDb,
+    history: directory_log.History) -> String waits {
+    let snapshot = option.unwrap(directory.serving(w.db))
+    let size = tlog.size(history.logs.release)
+    let hash = pending.hash_to_hex(option.unwrap(tlog.root_at(history.logs.release, size)))
+    let reader = result.unwrap(store.reader(w.db, 0))
+    let head = result.unwrap(directory_service.release_head(reader, snapshot, w.tables))
+    result.unwrap(channel.send(calls, Projection(directory_service.Ready(reader: take reader,
+        snapshot, tables: store.copy_env(w.tables), head: take head))))
+    "\(size) \(hash)"
+}
+
+fn subject_scope_http(client: std.http_client.Client, base: String, clock: Clock, args: String,
+    status: u16, stamp: String) -> Result[String, String] waits {
+    let mut segments: List[std.http_client.Segment] = list.new()
+    list.push(mut segments, Plain(string.into_bytes(clone(args))))
+    let request = std.http_client.Fetch(method: "POST", url: "\(base)/v1/discovery/subject_scopes",
+        headers: list.new(), body: take segments)
+    let mut body: Bytes = list.new()
+    let head = std.http_client.fetch_all(client, mut body, request, std.clock.deadline_after_ms(
+        host.mono_ns(clock), 5000)) ?=> |_| "subject scopes HTTP failed"
+    let text = string.from_utf8(take body) ?=> |_| "subject scopes HTTP response is not UTF-8"
+    let found = std.http_client.status(head)
+    require(found == status,
+        "subject scopes HTTP returned \(found), expected \(status). Body \(text)")?
+    let mut uncached = false
+    let mut stamped = false
+    for i in 0u64 .. std.http_client.field_count(head) {
+        let (name, value) = option.unwrap(std.http_client.field_at(head, i))
+        if std.http1.equal_ascii(name, b"cache-control") {
+            uncached = value == b"no-store"
+        }
+        if std.http1.equal_ascii(name, b"hirsel-release-head") {
+            stamped = value == string.as_bytes(stamp)
+        }
+    }
+    require(uncached && (status != 200 || stamped), "subject scopes HTTP response headers")?
+    Ok(take text)
+}
+
+fn subject_scope_mcp(n: Net, clock: Clock, address: Addr, args: String, expected: String) -> Result[
+    (), String] waits {
+    let peer = mcp.client.Endpoint(address: address, authority: "127.0.0.1:\(address.port)",
+        target: "/mcp", origin: "http://registry.test", security: Plain)
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 5000)
+    let session = mcp.client.connect(n, clock, peer, None, mcp.rpc.Identity(
+        name: "directory-subject-scope-law", version: "1"), 1048576, 1048576,
+        deadline) ?=> |_| "subject scopes MCP connect failed"
+    let catalog = mcp.client.call(n, clock, peer, session, None, option.unwrap(mcp.rpc.id_value(
+        "26")), "tools/list", map.new(), 1048576, 1048576, deadline,
+        no_notice) ?=> |_| "subject scopes MCP list failed"
+    let listed = mcp.metadata.tools(catalog.body) ?=> |_| "subject scopes MCP catalog invalid"
+    for tool in listed.tools {
+        if mcp.metadata.tool_name(tool) == "subject_scopes" {
+            let (wire, _) = dispatched(n, clock, peer, session, tool, args)?
+            return require(wire == expected, "subject scopes MCP and HTTP disagree")
+        }
+    }
+    Error("missing subject_scopes MCP tool")
+}
+
+fn subject_scope_read_bound(w: WebDb, args: String, reads: u64) -> Result[(), String] waits {
+    let query = directory_query.request("subject_scopes", args)?
+    let reader = result.unwrap(store.reader(w.db, 0))
+    let Ok(Seen(seen)) = store.look(reader, option.unwrap(directory.serving(w.db)), None, (
+        store.copy_env(w.tables), take query, list.new()), directory_query.answer) else {
+        return Error("subject scopes read was not observed")
+    }
+    let value: Result[String, String] = clone(seen.value)
+    let _ = (take value)?
+    let actual = list.len(seen.reads)
+    require(actual == reads, "subject scopes recorded \(actual) reads, expected \(reads)")
+}
+
+fn check_subject_scopes(mut w: WebDb, calls: Sender[directory_service.Call], views: DenyViews,
+    n: Net, clock: Clock, tasks: Tasks) -> Result[(), String] waits {
+    let mut history = directory_log.empty()
+    let mut evidence: Map[String, Bytes] = map.new()
+    let z_grants = "[[\"publisher\",\(SUB_A),null,[\"publish\"]],[\"owner\",\(SUB_B)]]"
+    subject_scope_bind(mut history, mut evidence, "z.dev", z_grants, SUB_B)
+    let other_grants = subjects_one(SUB_B)
+    for i in 0u64 .. 120 {
+        subject_scope_bind(mut history, mut evidence, "other\(i).dev", other_grants, SUB_B)
+    }
+    let own_grants = subjects_one(SUB_A)
+    subject_scope_bind(mut history, mut evidence, "a.dev", own_grants, SUB_A)
+    replay_subject_scopes(mut w.db, w.tables, mut history, evidence)?
+    let stamp = subject_scope_pin(calls, w, history)
+    let pool = result.unwrap(std.http_client.pool(n, clock, tasks, System, std.http_client.limits(
+        1048576)))
+    let client = std.http_client.handle(pool)
+    let args = "{\"fingerprint\":\"\(SUBJECT_SCOPE_KEY)\"}"
+    let wire = subject_scope_http(client, views.http_base, clock, args, 200, stamp)?
+    require(wire ==
+        "{\"fingerprint\":\"\(SUBJECT_SCOPE_KEY)\",\"scopes\":[{\"scope\":\"a.dev\",\"role\":\"owner\",\"bind_leaf_index\":121},{\"scope\":\"z.dev\",\"role\":\"publisher\",\"bind_leaf_index\":0}]}",
+        "subject scopes returned the wrong ordered grants or leaf indices")?
+    subject_scope_mcp(n, clock, views.mcp_address, args, wire)?
+    // Each cursor step records the candidate and the preceding gap; exhaustion records the tail.
+    subject_scope_read_bound(w, args, 3)?
+    let unknown = "{\"fingerprint\":\"\(UNKNOWN_SCOPE_KEY)\"}"
+    let empty = subject_scope_http(client, views.http_base, clock, unknown, 200, stamp)?
+    require(empty == "{\"fingerprint\":\"\(UNKNOWN_SCOPE_KEY)\",\"scopes\":[]}",
+        "unknown fingerprint did not return an empty result")?
+    subject_scope_read_bound(w, unknown, 1)?
+    let broad = subject_scope_http(client, views.http_base, clock,
+        "{\"fingerprint\":\"\(OTHER_SCOPE_KEY)\"}", 422, stamp)?
+    require(broad == "\"query too broad\"", "subject scope limit did not refuse explicitly")?
+    for invalid in["{}", "{\"fingerprint\":42}",
+        "{\"fingerprint\":\"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"}",
+        "{\"fingerprint\":\"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB\"}"] {
+        let _ = subject_scope_http(client, views.http_base, clock, invalid, 422, stamp)?
+    }
+    let intent = pending.sha256_hex(b"subject scopes rebind")
+    let _ = result.unwrap(tlog.append(mut history.logs.release, make_rebind_entry("z.dev", 1,
+        other_grants, 1730000001, SUB_B, intent)))
+    let _ = result.unwrap(tlog.append(mut history.logs.release, make_rebind_entry("a.dev", 1,
+        own_grants, 1730000001, SUB_A, intent)))
+    replay_subject_scopes(mut w.db, w.tables, mut history, evidence)?
+    let changed = subject_scope_http(client, views.http_base, clock, args, 200, subject_scope_pin(
+        calls, w, history))?
+    require(changed ==
+        "{\"fingerprint\":\"\(SUBJECT_SCOPE_KEY)\",\"scopes\":[{\"scope\":\"a.dev\",\"role\":\"owner\",\"bind_leaf_index\":123}]}",
+        "rebind kept a revoked grant or failed to update the retained grant's leaf index")?
+    subject_scope_mcp(n, clock, views.mcp_address, args, changed)?
+    subject_scope_read_bound(w, args, 2)
+}
+
+@test
+fn directory_subject_scopes(parent: Dir, n: Net, clock: Clock, random: Random, tasks: Tasks) ->
+    Result[(), String] waits {
+    let mut w = web_db(parent, clock, random, tasks, list.new())
+    let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
+        channel.new(8)
+    let calls = channel.sender(to)
+    let dispatcher = task.spawn(tasks, bytes 67108864, (take from, clock), subject_scope_dispatch)
+    let views = start_discovery_views(take to, take dispatcher, n, clock, tasks, random)
+    let checked = check_subject_scopes(mut w, calls, views, n, clock, tasks)
+    let _ = channel.try_send(calls, ClosedListener)
+    let _ = take calls
+    close_deny_views(take views)
+    web_close(parent, take w)
+    take checked
 }

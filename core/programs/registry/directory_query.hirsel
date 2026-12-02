@@ -79,6 +79,7 @@ pub type Query: send =
     | Dependencies(DependenciesArgs)
     | Dependents(DependentsArgs)
     | ScopeInfo(directory_scope.ScopeArgs)
+    | SubjectScopes(directory_scope.SubjectScopesArgs)
     | Flags(directory_scope.FlagArgs)
     | GuideInfo(directory_scope_web.GuideArgs)
     | Feed(String, String)
@@ -119,6 +120,8 @@ pub fn request(name: String, raw: String) -> Result[Query, String] {
         Source(parse(raw)?)
     } else if name == "scope" {
         ScopeInfo(parse(raw)?)
+    } else if name == "subject_scopes" {
+        SubjectScopes(parse(raw)?)
     } else if name == "flags" {
         Flags(parse(raw)?)
     } else if name == "guide" {
@@ -176,6 +179,11 @@ pub fn validate(query: Query) -> Result[(), String] {
         ScopeInfo(q) => {
             if !registry_auth.valid_scope(q.scope) {
                 return Error("invalid scope")
+            }
+        },
+        SubjectScopes(q) => {
+            if !directory_scope.valid_fingerprint(q.fingerprint) {
+                return Error("invalid subject fingerprint")
             }
         },
         Search(q) => {
@@ -625,6 +633,7 @@ pub fn bounded(query: Query) -> bool noalloc {
         Symbols(_) => true,
         Dependencies(_) => true,
         Dependents(_) => true,
+        SubjectScopes(_) => true,
         Source(q) => q.path == None,
         _ => false
     }
@@ -686,6 +695,7 @@ pub fn answer(tx: store.Tx, inputs: (directory.Tables, Query, List[directory_sco
             })
         },
         ScopeInfo(q) => directory_scope.scope_json(tx, tables, q.scope, inputs.2),
+        SubjectScopes(q) => directory_scope.subject_scopes_json(tx, tables, q.fingerprint),
         Flags(q) => directory_scope.flags_json(tx, tables, q.root),
         GuideInfo(q) => directory_scope_web.guide_json(q.topic),
         Feed(scope, origin) => directory_scope_web.feed_text(tx, tables, scope, origin),

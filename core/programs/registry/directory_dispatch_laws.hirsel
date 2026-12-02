@@ -34,8 +34,12 @@ fn read_calls(take job: DiscoveryReader) waits {
     let cfg = result.unwrap(discovery.settings(job.config))
     let pins = result.unwrap(discovery.trust(policy.defaults(), cfg))
     while let Ok(call) = channel.receive(job.calls) {
-        let directory_service.Call(request: take request, reply: take reply) = take call else {
+        let directory_service.Call(request: take request, deadline, reply: take reply) =
+            take call else {
             return
+        }
+        if host.mono_ns(job.clock) >= deadline {
+            continue
         }
         let inventory = match view request {
             Tool(Source(q)) => q.path == None,
@@ -445,8 +449,8 @@ type DenyDispatch: send {
 
 fn deny_dispatch(take job: DenyDispatch) waits {
     let DenyDispatch(calls: take calls, client: take client, writer_clock, cfg: take cfg) = take job
-    discovery.dispatch(take calls, policy.defaults(), scoped fn(_root: String) -> Result[Bytes,
-        String] {
+    discovery.dispatch(take calls, writer_clock, policy.defaults(), scoped fn(_root: String) ->
+        Result[Bytes, String] {
         fail("scope view fetched a frame")
     }, fixture_extract, scoped fn(scope: String) -> Result[List[directory_scope.Denial],
         String] waits {
@@ -548,4 +552,134 @@ fn check_deny_views(views: DenyViews, scope: String, expected: List[String], abs
         }
     }
     Error("missing scope MCP tool")
+}
+
+/// bug: an expired queued discovery call still reads the Store snapshot and fetches fresh status,
+/// wasting origin work for a caller that already timed out.
+/// oracle: enqueue one expired Call (deadline 0) before one live Readiness Call, and assert the
+/// status fence runs once (only for the live call) while the expired call produces no reply.
+@test
+fn dispatch_skips_expired_calls(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[
+    (), String] waits {
+    let w = web_db(parent, clock, random, tasks, list.new())
+    let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
+        channel.new(8)
+    let reader = result.unwrap(store.reader(w.db, 0))
+    result.unwrap(channel.send(to, Projection(directory_service.Ready(reader: take reader,
+        snapshot: store.snapshot(w.db), tables: store.copy_env(w.tables),
+        head: directory_graph.empty_head()))))
+    let (exp_tx, exp_rx): (Sender[directory_service.Response], Receiver[
+        directory_service.Response]) = channel.new(1)
+    result.unwrap(channel.send(to, Call(request: Readiness, deadline: 0u64, reply: take exp_tx)))
+    let live_deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 5000)
+    let (live_tx, live_rx): (Sender[directory_service.Response], Receiver[
+        directory_service.Response]) = channel.new(1)
+    result.unwrap(channel.send(to, Call(request: Readiness, deadline: live_deadline,
+        reply: take live_tx)))
+    result.unwrap(channel.send(to, ClosedListener))
+    let mut fence_calls = 0u64
+    discovery.dispatch(take from, clock, policy.defaults(), scoped fn(_root: String) -> Result[
+        Bytes, String] {
+        Error("unexpected frame read")
+    }, fixture_extract, no_deny_rows, scoped fn() -> Result[directory_graph.Head, String] {
+        fence_calls += 1
+        Ok(directory_graph.empty_head())
+    }, scoped fn() {})
+    let expired_result = channel.try_receive(exp_rx)
+    let live_result = channel.try_receive(live_rx)
+    web_close(parent, take w)
+    require(fence_calls == 1, "expired call still invoked the live status fence")?
+    match expired_result {
+        Error(_) => {},
+        Ok(_) => return Error("expired call should not have been answered"),
+    }
+    match live_result {
+        Ok(directory_service.Response(answer: Data(Ok(body)), ..)) if body == "true" => Ok(()),
+        _ => Error("live call after expired call did not succeed"),
+    }
+}
+
+/// bug: /enroll and /policy queue behind the live Directory snapshot with no-store instead of
+/// serving directly with a deterministic build ETag, minute TTL and conditional 304; /p/copy.js
+/// ignores If-None-Match; stray queries on static routes are accepted; or live Directory routes
+/// lose no-store.
+/// oracle: RFC 9110 §13.1.2 (304 with empty body, matching ETag and Cache-Control), registry.md
+/// (live Directory routes strictly no-store; /enroll, /policy and /p/copy.js use minute TTL +
+/// deterministic ETag and reject stray queries).
+@test
+fn web_conditional_guides_and_script_http(parent: Dir, net: Net, clock: Clock, random: Random,
+    tasks: Tasks) -> Result[(), String] waits {
+    let mut rows: List[WebRow] = list.new()
+    list.push(mut rows, web_row(web_doc("acme.dev/codec@1", "1.0.0", 0, Active, "Codec"), web_facts(
+        list.new())))
+    let mut scopes: List[directory_scope.Scope] = list.new()
+    list.push(mut scopes, acme_scope("acme.dev", 1764374400))
+    let w = web_db_scoped(parent, clock, random, tasks, take rows, take scopes)
+    let (listener, addr) = result.unwrap(host.listen(net, std.net.localhost(0), 8))
+    let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
+        channel.new(8)
+    let worker = task.spawn(tasks, bytes 67108864, (take from, clock), readiness_dispatch)
+    let (stop, stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let server = task.spawn(tasks, bytes 67108864, (take listener, channel.sender(to),
+        take stopping, clock, tasks, web_site()), serve_install)
+    let pool = result.unwrap(std.http_client.pool(net, clock, tasks, System, std.http_client.limits(
+        1048576)))
+    let client = std.http_client.handle(pool)
+    let base = cat2("http://127.0.0.1:", pending.decimal(int.widen(addr.port)))
+    let minute_cc = "public, max-age=60, must-revalidate"
+    let run = scoped fn() -> Result[(), String] waits {
+        let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 5000)
+        // Before any projection is published, /enroll, /policy and /p/copy.js serve directly
+        // with deterministic strong ETags, minute TTL, conditional 304 and no Hirsel-Release-Head.
+        let (enroll_et, enroll_body) = check_conditional_route(client, base, "/enroll", minute_cc,
+            deadline)?
+        let (policy_et, policy_body) = check_conditional_route(client, base, "/policy", minute_cc,
+            deadline)?
+        let (script_et, script_body) = check_conditional_route(client, base, "/p/copy.js",
+            minute_cc, deadline)?
+        require(enroll_et != policy_et && enroll_et == pending.quoted(pending.sha256_hex(clone(
+            enroll_body))) && policy_et == pending.quoted(pending.sha256_hex(clone(policy_body))) &&
+            script_et == pending.quoted(pending.sha256_hex(clone(script_body))),
+            "guide and script ETags must be deterministic SHA-256 validators")?
+        for path in["/enroll", "/policy", "/p/copy.js"] {
+            let (_, _, _, rel_head, _) = http_get_headers(client, base, path, list.new(), deadline)?
+            require(rel_head == None, cat2("static route must not depend on Directory head: ",
+                path))?
+            let mut auth_headers: List[(String, String)] = list.new()
+            list.push(mut auth_headers, ("Authorization", "Bearer tok"))
+            list.push(mut auth_headers, ("If-None-Match", "*"))
+            let (as_, acc, aet, _, abody) = http_get_headers(client, base, path, auth_headers,
+                deadline)?
+            require(as_ == 200 && acc == "no-store" && aet == None && list.len(abody) > 0, cat2(
+                "authenticated static route must return 200 no-store without ETag: ", path))?
+        }
+        // Stray queries on /enroll, /policy and /p/copy.js are refused with 400 no-store.
+        for bad in["/enroll?x=1", "/enroll?", "/policy?x=1", "/p/copy.js?v=1"] {
+            let (bs, bcc, _, _, _) = http_get_headers(client, base, bad, list.new(), deadline)?
+            require(bs == 400 && bcc == "no-store", cat2("stray query accepted for ", bad))?
+        }
+        // Publish a live projection and verify live Directory routes stay strictly no-store.
+        let reader = result.unwrap(store.reader(w.db, 0))
+        result.unwrap(channel.send(to, Projection(directory_service.Ready(reader: take reader,
+            snapshot: store.snapshot(w.db), tables: store.copy_env(w.tables),
+            head: directory_graph.empty_head()))))
+        let mut html_accept: List[(String, String)] = list.new()
+        list.push(mut html_accept, ("Accept", "text/html"))
+        let (rs, rcc, ret, _, _) = http_get_headers(client, base, "/", html_accept, deadline)?
+        require(rs == 200 && rcc == "no-store" && ret == None, "HTML root must stay no-store")?
+        for live in["/", "/search?q=codec", "/p/acme.dev/codec@1", "/s/acme.dev",
+            "/s/acme.dev/feed.atom", "/v1/discovery/ready"] {
+            let (ls, lcc, let_, _, _) = http_get_headers(client, base, live, list.new(), deadline)?
+            require(ls == 200 && lcc == "no-store" && let_ == None, cat2(
+                "live Directory route must stay no-store without ETag: ", live))?
+        }
+        Ok(())
+    }
+    let checked = run()
+    let _ = channel.try_send(stop, 1u64)
+    let _ = task.join(take server)
+    let _ = channel.send(to, ClosedListener)
+    let _ = task.join(take worker)
+    web_close(parent, take w)
+    checked
 }

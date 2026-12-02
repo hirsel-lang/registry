@@ -257,6 +257,188 @@ fn etag_option(tag: std.object.ETag) -> Option[String] {
     }
 }
 
+/// Computes a deterministic strong entity-tag from exact representation bytes.
+pub fn bytes_etag(data: Bytes) -> String {
+    pending.quoted(pending.sha256_hex(clone(data)))
+}
+
+fn ows(b: u8) -> bool {
+    b == b' ' || b == b'\t'
+}
+
+fn skip_ows(value: Bytes, start: u64) -> u64 {
+    let mut at = start
+    while at < list.len(value) && ows(value[at]) {
+        at += 1
+    }
+    at
+}
+
+fn parse_tag_end(value: Bytes, start: u64) -> Option[u64] {
+    let n = list.len(value)
+    if start >= n || value[start] != b'"' {
+        return None
+    }
+    let mut at = start + 1
+    while at < n {
+        let b = value[at]
+        if b == b'"' {
+            return Some(at + 1)
+        }
+        if b == 0x21 || (b >= 0x23 && b <= 0x7e) || b >= 0x80 {
+            at += 1
+        } else {
+            return None
+        }
+    }
+    None
+}
+
+fn opaque_tag_slice(raw: Bytes) -> Option[View[Bytes]] in raw {
+    let n = list.len(raw)
+    let start = if n >= 2 && raw[0] == b'W' && raw[1] == b'/' {
+        2u64
+    } else {
+        0u64
+    }
+    let end = parse_tag_end(raw, start)?
+    if end != n {
+        return None
+    }
+    Some(list.slice(raw, start, end))
+}
+
+// RFC 9110 §13.1.2 / §8.8.3.2 weak comparison for one If-None-Match header value.
+fn match_if_none_match_value(value: Bytes, target_opaque: Bytes) -> bool {
+    let n = list.len(value)
+    let mut at = skip_ows(value, 0)
+    if at < n && value[at] == b'*' {
+        return skip_ows(value, at + 1) == n
+    }
+    let mut matched = false
+    loop {
+        if at == n {
+            return matched
+        }
+        if value[at] == b',' {
+            at = skip_ows(value, at + 1)
+            continue
+        }
+        let start = if n - at >= 2 && value[at] == b'W' && value[at + 1] == b'/' {
+            at + 2
+        } else {
+            at
+        }
+        let Some(end) = parse_tag_end(value, start) else {
+            return false
+        }
+        if list.slice(value, start, end) == target_opaque {
+            matched = true
+        }
+        at = skip_ows(value, end)
+        if at < n && value[at] != b',' {
+            return false
+        }
+    }
+}
+
+/// Returns true iff any If-None-Match header value matches `etag` under RFC 9110 weak comparison.
+pub fn if_none_match_matches(headers: List[String], etag: String) -> bool {
+    if list.len(headers) == 0 {
+        return false
+    }
+    let raw_etag = string.as_bytes(etag)
+    let Some(target_opaque) = opaque_tag_slice(raw_etag) else {
+        return false
+    }
+    for value in headers {
+        if match_if_none_match_value(string.as_bytes(value), target_opaque) {
+            return true
+        }
+    }
+    false
+}
+
+/// Collects all If-None-Match field values from an HTTP request.
+pub fn request_if_none_match(req: std.http.Request) -> List[String] {
+    let mut out: List[String] = list.new()
+    let mut i = 0u64
+    while let Some(value) = std.http.field_at(req, b"if-none-match", i) {
+        if let Some(text) = string.view_utf8(value) {
+            list.push(mut out, string.from(text))
+        }
+        i += 1
+    }
+    take out
+}
+
+fn single_strong_etag(headers: List[String]) -> Option[std.object.ETag] {
+    if list.len(headers) != 1 {
+        return None
+    }
+    let raw = string.as_bytes(headers[0])
+    let n = list.len(raw)
+    let lo = skip_ows(raw, 0)
+    let mut hi = n
+    while hi > lo && ows(raw[hi - 1]) {
+        hi -= 1
+    }
+    let len = hi - lo
+    if len < 2 || len > 64 {
+        return None
+    }
+    if parse_tag_end(raw, lo) != Some(hi) {
+        return None
+    }
+    let mut octets: Inline[u8, 64] =[0u8; 64]
+    for i in 0u64 .. len {
+        octets[i] = raw[lo + i]
+    }
+    Some(std.object.ETag(octets: take octets, len))
+}
+
+fn apply_conditional(if_none_match: List[String], take resp: StaticResponse) -> StaticResponse {
+    let matched = if resp.status == 200 && resp.cache_control != CC_NO_STORE {
+        if let Some(tag) = view resp.etag {
+            if_none_match_matches(if_none_match, tag)
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    if matched {
+        let StaticResponse(content_type: take ct, cache_control: take cc,
+            edge_cache_control: take edge, etag: take et, ..) = take resp
+        return StaticResponse(status: 304, content_type: take ct, cache_control: take cc,
+            edge_cache_control: take edge, etag: take et, body: list.new())
+    }
+    take resp
+}
+
+fn fetch_maybe_conditional(mut client: std.object.Client, key: String, initial_cap: u64,
+    max_cap: u64, deadline_ns: u64, ct: String, cc: String, if_none_match: List[String]) ->
+    StaticResponse waits {
+    if let Some(unchanged) = single_strong_etag(if_none_match) {
+        return match checkpoint.fetch_object_if_changed(mut client, key, unchanged, initial_cap,
+            max_cap, deadline_ns) {
+            Ok(None) => StaticResponse(status: 304, content_type: string.from(ct),
+                cache_control: string.from(cc), edge_cache_control: None, etag: etag_option(
+                unchanged), body: list.new()),
+            Ok(Some((meta, take body))) => apply_conditional(if_none_match, StaticResponse(
+                status: 200, content_type: string.from(ct), cache_control: string.from(cc),
+                edge_cache_control: None, etag: etag_option(meta.etag), body: take body)),
+            Error(e) => storage_error_status(e),
+        }
+    }
+    match checkpoint.fetch_object(mut client, key, initial_cap, max_cap, deadline_ns) {
+        Ok((meta, take body)) => apply_conditional(if_none_match, StaticResponse(status: 200,
+            content_type: string.from(ct), cache_control: string.from(cc), edge_cache_control: None,
+            etag: etag_option(meta.etag), body: take body)),
+        Error(e) => storage_error_status(e),
+    }
+}
+
 fn storage_error_status(e: std.object.Error) -> StaticResponse {
     match e {
         NotFound => empty_status(404),
@@ -275,54 +457,72 @@ pub fn serve_get(mut seq: commit.Sequencer, mut client: std.object.Client, path:
 
 pub fn serve_get_bounded(mut seq: commit.Sequencer, mut client: std.object.Client, path: String,
     deadline_ns: u64, response_bytes: u64) -> StaticResponse waits {
+    serve_get_conditional(mut seq, mut client, path, deadline_ns, response_bytes, list.new())
+}
+
+pub fn serve_get_conditional(mut seq: commit.Sequencer, mut client: std.object.Client, path: String,
+    deadline_ns: u64, response_bytes: u64, if_none_match: List[String]) -> StaticResponse waits {
     match parse_path(path) {
         PrivateDenied => empty_status(403),
         NotFound => empty_status(404),
         Checkpoint(kind) => {
             let key = checkpoint.checkpoint_key(kind)
-            match checkpoint.fetch_object(mut client, key, 4096, order.min(tlog.note.MAX_NOTE_BYTES,
-                response_bytes), deadline_ns) {
-                Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(
-                    CT_CHECKPOINT), cache_control: if kind == Status {
-                    string.from("no-store")
-                } else {
-                    mutable_cache_control(seq.profile)
-                }, edge_cache_control: None, etag: etag_option(meta.etag), body: take body),
-                Error(e) => storage_error_status(e),
+            if kind == Status {
+                return match checkpoint.fetch_object(mut client, key, 4096, order.min(
+                    tlog.note.MAX_NOTE_BYTES, response_bytes), deadline_ns) {
+                    Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(
+                        CT_CHECKPOINT), cache_control: string.from(CC_NO_STORE),
+                        edge_cache_control: None, etag: etag_option(meta.etag), body: take body),
+                    Error(e) => storage_error_status(e),
+                }
             }
+            fetch_maybe_conditional(mut client, key, 4096, order.min(tlog.note.MAX_NOTE_BYTES,
+                response_bytes), deadline_ns, CT_CHECKPOINT, mutable_cache_control(seq.profile),
+                if_none_match)
         },
         HistoricalHead(kind, size) => {
             let key = checkpoint.head_key(kind, size)
-            match checkpoint.fetch_object(mut client, key, 4096, order.min(tlog.note.MAX_NOTE_BYTES,
-                response_bytes), deadline_ns) {
-                Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(
-                    CT_CHECKPOINT), cache_control: mutable_cache_control(seq.profile),
-                    edge_cache_control: None, etag: etag_option(meta.etag), body: take body),
-                Error(e) => storage_error_status(e),
-            }
+            fetch_maybe_conditional(mut client, key, 4096, order.min(tlog.note.MAX_NOTE_BYTES,
+                response_bytes), deadline_ns, CT_CHECKPOINT, mutable_cache_control(seq.profile),
+                if_none_match)
         },
         HashTile(kind, level, index, width) => {
             let rel = option.unwrap(tlog.tiles.path(Hashes(level), index, width))
             let key = checkpoint.tile_key(kind, rel)
-            match checkpoint.fetch_object(mut client, key, 8192, order.min(8192, response_bytes),
-                deadline_ns) {
-                Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(
-                    CT_TILE), cache_control: immutable_cache_control(seq.profile),
-                    edge_cache_control: None, etag: etag_option(meta.etag), body: take body),
+            let cc = immutable_cache_control(seq.profile)
+            let direct = if let Some(unchanged) = single_strong_etag(if_none_match) {
+                match checkpoint.fetch_object_if_changed(mut client, key, unchanged, 8192,
+                    order.min(8192, response_bytes), deadline_ns) {
+                    Ok(None) => return StaticResponse(status: 304, content_type: string.from(
+                        CT_TILE), cache_control: cc, edge_cache_control: None, etag: etag_option(
+                        unchanged), body: list.new()),
+                    Ok(Some((meta, take body))) => Ok((meta, take body)),
+                    Error(e) => Error(e),
+                }
+            } else {
+                checkpoint.fetch_object(mut client, key, 8192, order.min(8192, response_bytes),
+                    deadline_ns)
+            }
+            match take direct {
+                Ok((meta, take body)) => apply_conditional(if_none_match, StaticResponse(
+                    status: 200, content_type: string.from(CT_TILE), cache_control: take cc,
+                    edge_cache_control: None, etag: etag_option(meta.etag), body: take body)),
                 Error(NotFound) if width < 256 => {
                     let full_rel = option.unwrap(tlog.tiles.path(Hashes(level), index, 256))
                     let full_key = checkpoint.tile_key(kind, full_rel)
                     match checkpoint.fetch_object(mut client, full_key, 8192, order.min(8192,
                         response_bytes), deadline_ns) {
-                        Ok((meta, full_body)) => {
+                        Ok((_, full_body)) => {
                             let need = width * 32
                             if list.len(full_body) < need {
                                 return empty_status(502)
                             }
-                            StaticResponse(status: 200, content_type: string.from(CT_TILE),
-                                cache_control: immutable_cache_control(seq.profile),
-                                edge_cache_control: None, etag: etag_option(meta.etag), body: clone(
-                                list.slice(full_body, 0, need)))
+                            let partial: Bytes = clone(list.slice(full_body, 0, need))
+                            let validator = bytes_etag(partial)
+                            apply_conditional(if_none_match, StaticResponse(status: 200,
+                                content_type: string.from(CT_TILE), cache_control: take cc,
+                                edge_cache_control: None, etag: Some(take validator),
+                                body: take partial))
                         },
                         Error(e) => storage_error_status(e),
                     }
@@ -333,25 +533,40 @@ pub fn serve_get_bounded(mut seq: commit.Sequencer, mut client: std.object.Clien
         EntryBundle(kind, index, width) => {
             let rel = option.unwrap(tlog.tiles.path(Entries, index, width))
             let key = checkpoint.tile_key(kind, rel)
-            match checkpoint.fetch_object(mut client, key, 65536, order.min(16777728,
-                response_bytes), deadline_ns) {
-                Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(
-                    CT_TILE), cache_control: immutable_cache_control(seq.profile),
-                    edge_cache_control: None, etag: etag_option(meta.etag), body: take body),
+            let cc = immutable_cache_control(seq.profile)
+            let direct = if let Some(unchanged) = single_strong_etag(if_none_match) {
+                match checkpoint.fetch_object_if_changed(mut client, key, unchanged, 65536,
+                    order.min(16777728, response_bytes), deadline_ns) {
+                    Ok(None) => return StaticResponse(status: 304, content_type: string.from(
+                        CT_TILE), cache_control: cc, edge_cache_control: None, etag: etag_option(
+                        unchanged), body: list.new()),
+                    Ok(Some((meta, take body))) => Ok((meta, take body)),
+                    Error(e) => Error(e),
+                }
+            } else {
+                checkpoint.fetch_object(mut client, key, 65536, order.min(16777728, response_bytes),
+                    deadline_ns)
+            }
+            match take direct {
+                Ok((meta, take body)) => apply_conditional(if_none_match, StaticResponse(
+                    status: 200, content_type: string.from(CT_TILE), cache_control: take cc,
+                    edge_cache_control: None, etag: etag_option(meta.etag), body: take body)),
                 Error(NotFound) if width < 256 => {
                     let full_rel = option.unwrap(tlog.tiles.path(Entries, index, 256))
                     let full_key = checkpoint.tile_key(kind, full_rel)
                     match checkpoint.fetch_object(mut client, full_key, 65536, order.min(16777728,
                         response_bytes), deadline_ns) {
-                        Ok((meta, full_body)) => {
+                        Ok((_, full_body)) => {
                             let Some(prefix_len) = pending.entry_bundle_prefix_len(full_body,
                                 width) else {
                                 return empty_status(502)
                             }
-                            StaticResponse(status: 200, content_type: string.from(CT_TILE),
-                                cache_control: immutable_cache_control(seq.profile),
-                                edge_cache_control: None, etag: etag_option(meta.etag), body: clone(
-                                list.slice(full_body, 0, prefix_len)))
+                            let partial: Bytes = clone(list.slice(full_body, 0, prefix_len))
+                            let validator = bytes_etag(partial)
+                            apply_conditional(if_none_match, StaticResponse(status: 200,
+                                content_type: string.from(CT_TILE), cache_control: take cc,
+                                edge_cache_control: None, etag: Some(take validator),
+                                body: take partial))
                         },
                         Error(e) => storage_error_status(e),
                     }
@@ -386,10 +601,10 @@ pub fn serve_get_bounded(mut seq: commit.Sequencer, mut client: std.object.Clien
                     } else {
                         None
                     }
-                    StaticResponse(status: 200, content_type: string.from(CT_FRAME),
-                        cache_control: "public, max-age=0, must-revalidate",
-                        edge_cache_control: take edge, etag: etag_option(meta.etag),
-                        body: take body)
+                    apply_conditional(if_none_match, StaticResponse(status: 200,
+                        content_type: string.from(CT_FRAME), cache_control: string.from(
+                        "public, max-age=0, must-revalidate"), edge_cache_control: take edge,
+                        etag: etag_option(meta.etag), body: take body))
                 },
                 Error(e) => storage_error_status(e),
             }
@@ -397,13 +612,8 @@ pub fn serve_get_bounded(mut seq: commit.Sequencer, mut client: std.object.Clien
         Evidence(digest) => {
             let mut key = string.from("e/")
             string.push(mut key, digest)
-            match checkpoint.fetch_object(mut client, key, 65536, order.min(67108864,
-                response_bytes), deadline_ns) {
-                Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(
-                    CT_EVIDENCE), cache_control: immutable_cache_control(seq.profile),
-                    edge_cache_control: None, etag: etag_option(meta.etag), body: take body),
-                Error(e) => storage_error_status(e),
-            }
+            fetch_maybe_conditional(mut client, key, 65536, order.min(67108864, response_bytes),
+                deadline_ns, CT_EVIDENCE, immutable_cache_control(seq.profile), if_none_match)
         },
         DenySnapshot(scope) => {
             match checkpoint.fetch_object(mut client, deny_snapshot.key(scope), 4096, order.min(
@@ -417,13 +627,8 @@ pub fn serve_get_bounded(mut seq: commit.Sequencer, mut client: std.object.Clien
         VersionHint(name) => {
             let mut key = string.from("versions/")
             string.push(mut key, name)
-            match checkpoint.fetch_object(mut client, key, 16384, order.min(16777216,
-                response_bytes), deadline_ns) {
-                Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(
-                    CT_JSON), cache_control: mutable_cache_control(seq.profile),
-                    edge_cache_control: None, etag: etag_option(meta.etag), body: take body),
-                Error(e) => storage_error_status(e),
-            }
+            fetch_maybe_conditional(mut client, key, 16384, order.min(16777216, response_bytes),
+                deadline_ns, CT_JSON, mutable_cache_control(seq.profile), if_none_match)
         },
     }
 }

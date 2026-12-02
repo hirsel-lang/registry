@@ -27,6 +27,20 @@ fn set_head(mut reply: std.http.Response, head: Option[directory_graph.Head]) ->
     Ok(())
 }
 
+fn reply_field(fields: List[(String, String)], name: String) -> Option[String] {
+    for (n, v) in fields {
+        if n == name {
+            return Some(clone(v))
+        }
+    }
+    None
+}
+
+fn request_deadline(req: std.http.Request, clock: Clock) -> u64 {
+    order.min(std.http.handler_deadline(req), std.clock.deadline_after_ms(host.mono_ns(clock),
+        30000))
+}
+
 fn send(take r: directory_web.Reply, head: Option[directory_graph.Head]) -> Result[std.http.Outcome,
     std.http.HandlerError] {
     let directory_web.Reply(status, content_type: take content_type, body: take body,
@@ -42,6 +56,26 @@ fn send(take r: directory_web.Reply, head: Option[directory_graph.Head]) -> Resu
     Ok(Reply(take reply))
 }
 
+fn send_conditional(req: std.http.Request, take r: directory_web.Reply, head: Option[
+    directory_graph.Head]) -> Result[std.http.Outcome, std.http.HandlerError] {
+    if r.status == 200 && reply_field(r.fields, "cache-control") != Some("no-store") {
+        if let Some(etag) = reply_field(r.fields, "etag") {
+            if static.if_none_match_matches(static.request_if_none_match(req), etag) {
+                let directory_web.Reply(content_type: take content_type, fields: take fields, ..) =
+                    take r
+                let mut reply = std.http.response(304, list.new(), false)?
+                std.http.header(mut reply, b"content-type", string.into_bytes(take content_type))?
+                for (name, value) in fields {
+                    std.http.header(mut reply, string.into_bytes(clone(name)), string.into_bytes(
+                        clone(value)))?
+                }
+                return Ok(Reply(take reply))
+            }
+        }
+    }
+    send(take r, head)
+}
+
 fn query(req: std.http.Request, scratch: Region, mut responder: std.http.Responder, front: Front) ->
     Result[std.http.Outcome, std.http.HandlerError] waits {
     let segments = std.http.segments(req)
@@ -55,7 +89,8 @@ fn query(req: std.http.Request, scratch: Region, mut responder: std.http.Respond
     let Ok(raw) = string.from_utf8(take data) else {
         return response(400, "\"invalid UTF-8\"")
     }
-    match directory_service.json_tool(front.ctx, segments[2], raw, front.clock) {
+    let deadline = request_deadline(req, front.clock)
+    match directory_service.json_tool_until(front.ctx, segments[2], raw, front.clock, deadline) {
         Ok((take value, head)) => {
             let mut reply = json_reply(200, take value)?
             set_head(mut reply, head)?
@@ -69,9 +104,10 @@ fn query(req: std.http.Request, scratch: Region, mut responder: std.http.Respond
     }
 }
 
-fn readiness(_req: std.http.Request, _scratch: Region, mut _responder: std.http.Responder,
+fn readiness(req: std.http.Request, _scratch: Region, mut _responder: std.http.Responder,
     front: Front) -> Result[std.http.Outcome, std.http.HandlerError] waits {
-    match directory_service.tool_call(front.ctx, Readiness, front.clock) {
+    let deadline = request_deadline(req, front.clock)
+    match directory_service.tool_call_until(front.ctx, Readiness, front.clock, deadline) {
         Ok((value, _)) => response(200, take value),
         Error(_) => response(503, "false"),
     }
@@ -92,15 +128,35 @@ fn accept_fields(req: std.http.Request) -> List[String] {
 fn web(req: std.http.Request, scratch: Region, mut responder: std.http.Responder, front: Front) ->
     Result[std.http.Outcome, std.http.HandlerError] waits {
     let path = std.http.path(req)
-    if path == string.as_bytes(directory_html.COPY_SCRIPT_PATH) {
-        let authenticated = match std.http.field_at(req, b"authorization", 0) {
-            Some(_) => true,
-            None => false,
-        }
-        return send(directory_web.script_reply(authenticated), None)
+    let authenticated = match std.http.field_at(req, b"authorization", 0) {
+        Some(_) => true,
+        None => false,
     }
+    if path == string.as_bytes(directory_html.COPY_SCRIPT_PATH) {
+        if std.http.target(req) != path {
+            let mut bad = std.http.response(400, list.new(), false)?
+            std.http.header(mut bad, b"content-type", b"text/plain; charset=utf-8")?
+            std.http.header(mut bad, b"cache-control", b"no-store")?
+            return Ok(Reply(take bad))
+        }
+        return send_conditional(req, directory_web.script_reply(authenticated), None)
+    }
+    if path == b"/enroll" || path == b"/policy" {
+        if std.http.target(req) != path {
+            return send(directory_web.html_reply(directory_web.bad_request(
+                "This page takes no query parameters."), false, false), None)
+        }
+        let topic = if path == b"/enroll" {
+            "enroll"
+        } else {
+            "policy"
+        }
+        return send_conditional(req, option.unwrap(directory_scope_web.guide_reply(front.site,
+            topic, authenticated)), None)
+    }
+    let deadline = request_deadline(req, front.clock)
     if let Some(scope) = directory_scope_web.feed_scope(path) {
-        return feed(take scope, front)
+        return feed(take scope, front, deadline)
     }
     let vary = path == b"/"
     if vary {
@@ -109,18 +165,18 @@ fn web(req: std.http.Request, scratch: Region, mut responder: std.http.Responder
         }
     }
     let (take html, head) = match directory_web.parse(clone(path), clone(std.http.query(req))) {
-        Ok(page) => directory_service.render(front.ctx, take page, front.site, front.clock),
+        Ok(page) => directory_service.render_until(front.ctx, take page, front.site, front.clock,
+            deadline),
         Error(refused) => (take refused, None),
     }
-    let build_guide = (path == b"/enroll" || path == b"/policy") && std.http.field_at(req,
-        b"authorization", 0) == None
-    send(directory_web.html_reply(take html, vary, build_guide), head)
+    send(directory_web.html_reply(take html, vary, false), head)
 }
 
 // A scope's Atom feed: the same data as `/s/SCOPE` and the `scope` tool.
-fn feed(take scope: String, front: Front) -> Result[std.http.Outcome, std.http.HandlerError] waits {
-    let (status, body, kind) = match directory_service.tool(front.ctx, Feed(take scope, clone(
-        front.site.origin)), front.clock) {
+fn feed(take scope: String, front: Front, deadline: u64) -> Result[std.http.Outcome,
+    std.http.HandlerError] waits {
+    let (status, body, kind) = match directory_service.tool_until(front.ctx, Feed(take scope, clone(
+        front.site.origin)), front.clock, deadline) {
         Ok(xml) => (200u16, take xml, "application/atom+xml; charset=utf-8"),
         Error(Request(e)) => (404u16, take e, "text/plain; charset=utf-8"),
         Error(e) => (503u16, mcp_hub.message(take e), "text/plain; charset=utf-8"),

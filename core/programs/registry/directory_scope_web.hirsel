@@ -140,6 +140,26 @@ pub fn guide_page(site: directory_web.Site, g: Guide) -> directory_html.Html {
     directory_html.close(take d, site.mode)
 }
 
+/// Fixed guides (/enroll, /policy) are served directly with a deterministic build ETag and minute TTL.
+pub fn guide_reply(site: directory_web.Site, topic: String, authenticated: bool) -> Option[
+    directory_web.Reply] {
+    let g = guide(topic)?
+    let page = guide_page(site, g)
+    let mut fields: List[(String, String)] = list.new()
+    list.push(mut fields, ("content-security-policy", directory_html.policy(page)))
+    list.push(mut fields, ("x-content-type-options", "nosniff"))
+    list.push(mut fields, ("referrer-policy", "strict-origin-when-cross-origin"))
+    let body = directory_html.into_body(take page)
+    let mut cache = string.from("no-store")
+    if !authenticated {
+        cache = string.from("public, max-age=60, must-revalidate")
+        list.push(mut fields, ("etag", static.bytes_etag(string.as_bytes(body))))
+    }
+    list.push(mut fields, ("cache-control", take cache))
+    Some(directory_web.Reply(status: 200, content_type: "text/html; charset=utf-8", body: take body,
+        fields: take fields))
+}
+
 fn channel_name(channel: String) -> String {
     if channel == "dns" {
         "DNS TXT record"
@@ -498,6 +518,15 @@ pub fn route(rest: String) -> Result[directory_web.Page, directory_html.Html] {
         Ok(Scope(string.from(rest)))
     } else {
         Error(directory_web.missing())
+    }
+}
+
+/// `/enroll` and `/policy` reject stray query parameters.
+pub fn guide_route(topic: String, query: Bytes) -> Result[directory_web.Page, directory_html.Html] {
+    if list.len(query) > 0 {
+        Error(directory_web.bad_request("This page takes no query parameters."))
+    } else {
+        Ok(Guide(string.from(topic)))
     }
 }
 

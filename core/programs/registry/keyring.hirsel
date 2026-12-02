@@ -63,9 +63,13 @@ fn fetch_keys(take job: Fetcher) waits {
 
 // Registry.md:361-362. The sequencer serves the earliest waiting scope. A scope
 // holds at most one position, including the running compile, until it finishes.
-fn forward(sequencer: Sender[Call], back: Sender[KeyMsg], mut active: Map[String, bool],
-    take w: Waiter, take keys: Option[registry_auth.Profile]) {
+fn forward(clock: Clock, sequencer: Sender[Call], back: Sender[KeyMsg], mut active: Map[String,
+    bool], take w: Waiter, take keys: Option[registry_auth.Profile]) {
     let Waiter(submission: take s, deadline, reply: take reply) = take w
+    if host.mono_ns(clock) >= deadline {
+        let _ = channel.try_send(reply, refusal(Unavailable))
+        return
+    }
     let scope: String = clone(s.intent.scope)
     if map.contains(active, scope) {
         let _ = channel.try_send(reply, refusal(Busy))
@@ -139,10 +143,14 @@ fn run_keyring(take k: Keyring) waits {
         }
         match take msg {
             Want(take w) => {
+                if host.mono_ns(clock) >= w.deadline {
+                    let _ = channel.try_send(w.reply, refusal(Unavailable))
+                    continue
+                }
                 let at = match submit.forge_of(forges, w.submission.subject) {
                     Ok(Some(i)) => i,
                     Ok(None) => {
-                        forward(sequencer, back, mut active, take w, None)
+                        forward(clock, sequencer, back, mut active, take w, None)
                         continue
                     },
                     Error(e) => {
@@ -152,7 +160,7 @@ fn run_keyring(take k: Keyring) waits {
                 }
                 let keys = current_profile(held[at], fetched[at], host.mono_ns(clock))
                 if let Some(take profile) = take keys {
-                    forward(sequencer, back, mut active, take w, Some(take profile))
+                    forward(clock, sequencer, back, mut active, take w, Some(take profile))
                     continue
                 }
                 if !fetching[at] || list.len(waiting[at]) >= KEY_WAITERS {
@@ -172,7 +180,7 @@ fn run_keyring(take k: Keyring) waits {
                         let _ = list.set(mut held, at, Some(take p))
                         for take w in take queue {
                             let keys = current_profile(held[at], fetched[at], host.mono_ns(clock))
-                            forward(sequencer, back, mut active, take w, take keys)
+                            forward(clock, sequencer, back, mut active, take w, take keys)
                         }
                     },
                     Error(e) => {

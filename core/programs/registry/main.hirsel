@@ -3,7 +3,7 @@
 // A submission reaches the sequencer through the keyring, which attaches the keys of
 // the forge its workload subject names.
 type Query: send =
-    Get(String)
+    Get(String, List[String])
     | Submit(submit.Submission, Option[registry_auth.Profile], Sender[KeyMsg])
 
 type Call: send {
@@ -53,11 +53,23 @@ fn read_route(req: std.http.Request, r: Region, mut body: std.http.Responder, fr
     let Ok(path) = string.from_utf8(clone(std.http.path(req))) else {
         return Ok(Reply(static.to_http_response(refusal(Invalid))?))
     }
-    if std.string.starts_with(path, "/c/") && std.http.target(req) != std.http.path(req) {
-        return Ok(Reply(static.to_http_response(json(404, b""))?))
+    if std.http.target(req) != std.http.path(req) {
+        return Ok(Reply(static.to_http_response(static.StaticResponse(status: 400,
+            content_type: string.from(static.CT_CHECKPOINT), cache_control: string.from(
+            static.CC_NO_STORE), edge_cache_control: None, etag: None, body: list.new()))?))
     }
-    let mut reply = dispatch(front.tx, std.http.handler_deadline(req), Get(take path))
-    if let Some(_) = std.http.field_at(req, b"authorization", 0) {
+    let authenticated = match std.http.field_at(req, b"authorization", 0) {
+        Some(_) => true,
+        None => false,
+    }
+    let if_none_match = if authenticated {
+        list.new()
+    } else {
+        static.request_if_none_match(req)
+    }
+    let mut reply = dispatch(front.tx, std.http.handler_deadline(req), Get(take path,
+        take if_none_match))
+    if authenticated {
         reply.cache_control = string.from(static.CC_NO_STORE)
         reply.edge_cache_control = None
     }
@@ -705,11 +717,20 @@ pub fn serve(take site: Listener, mut seq: commit.Sequencer, mut client: std.obj
             Error(Empty) => continue,
         }
         let Call(query: take query, deadline: end, reply: take reply) = take msg
+        if host.mono_ns(clock) >= end {
+            if let Submit(s, _, completed) = take query {
+                let _ = channel.send(completed, Finished(clone(s.intent.scope)))
+            }
+            let _ = channel.try_send(reply, static.StaticResponse(status: 504,
+                content_type: string.from(static.CT_CHECKPOINT), cache_control: string.from(
+                static.CC_NO_STORE), edge_cache_control: None, etag: None, body: list.new()))
+            continue
+        }
         let response = match take query {
-            Get(path) => match std.string.strip_prefix(path, "/v1/deny-version/") {
+            Get(path, if_none_match) => match std.string.strip_prefix(path, "/v1/deny-version/") {
                 Some(version) => deny_version(cfg.deny, projected, version),
-                None => static.serve_get_bounded(mut seq, mut client, path, end, handler_bytes /
-                    policy.http_slots(profile) - 65536),
+                None => static.serve_get_conditional(mut seq, mut client, path, end, handler_bytes /
+                    policy.http_slots(profile) - 65536, if_none_match),
             },
             Submit(s, keys, completed) => {
                 let response = match submit.apply(worker, mut seq, mut client, cfg, s, keys,

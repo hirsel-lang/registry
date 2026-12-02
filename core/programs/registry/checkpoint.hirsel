@@ -99,6 +99,33 @@ pub fn fetch_object(mut client: std.object.Client, key: String, initial_cap: u64
     }
 }
 
+/// Conditional GET against storage using If-None-Match. Returns Ok(None) on HTTP 304.
+pub fn fetch_object_if_changed(mut client: std.object.Client, key: String,
+    unchanged: std.object.ETag, initial_cap: u64, max_cap: u64, deadline_ns: u64) -> Result[Option[(
+    std.object.Meta, Bytes)], std.object.Error] waits {
+    let cap = order.min(initial_cap, max_cap)
+    let (res, take data) = std.object.fetch_if_changed(mut client, key, unchanged,
+        list.with_capacity(cap), deadline_ns)
+    match take res {
+        Ok(Some(meta)) => Ok(Some((meta, take data))),
+        Ok(None) => Ok(None),
+        Error(TooLarge) => {
+            let meta = std.object.stat(std.object.opener(client), key, deadline_ns)?
+            if meta.size > max_cap {
+                return Error(TooLarge)
+            }
+            let (res2, take data2) = std.object.fetch_if_changed(mut client, key, unchanged,
+                list.with_capacity(meta.size), deadline_ns)
+            match take res2 {
+                Ok(Some(m2)) => Ok(Some((m2, take data2))),
+                Ok(None) => Ok(None),
+                Error(e) => Error(e),
+            }
+        },
+        Error(e) => Error(e),
+    }
+}
+
 /// Conditional no-clobber PUT with strict uncertain-PUT readback from origin.
 pub fn put_no_clobber_readback(mut client: std.object.Client, key: String, body: Bytes,
     max_read_cap: u64, deadline_ns: u64) -> Result[NoClobberOutcome, CheckpointError] waits {

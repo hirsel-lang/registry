@@ -1256,3 +1256,247 @@ fn g14_fault_matrix(tasks: Tasks, random: Random) -> Result[(), String] waits {
 fn reviewed_entry_bundles(tasks: Tasks) -> Result[(), String] waits {
     replay_entry_bundles(tasks, C2SP_BUNDLE_JSON)
 }
+
+type ConditionalOrigin: send {
+    site: Listener,
+    endpoint: std.sim.s3.Endpoint,
+    net: Net,
+    clock: Clock,
+    c: Compiler,
+    tasks: Tasks,
+    random: Random,
+    ready: Sender[(String, String)]
+}
+
+fn serve_conditional_origin(take job: ConditionalOrigin) waits {
+    let (budget_log, _) = provide.stderr(bytes 0, None)
+    let ConditionalOrigin(site: take site, endpoint: take endpoint, net: network, clock, c, tasks,
+        random, ready: take ready) = take job
+    let mut client = connect_client(endpoint, tasks, clock, 3451)
+    let mut seq = new_sequencer()
+    let mut input = policy.empty()
+    input.upload = Some(policy.Upload(frame_bytes: Some(262144), total_bytes: Some(2097152)))
+    input.max_body = Some(3145728)
+    seq.profile = result.unwrap(policy.resolve(input))
+    let mut w = new_witness_pair(1730005000)
+    do_init_pair(mut seq, mut client, mut w, random)
+    let req = build_publish_req("acme.dev", "acme.dev/cond@1", "1.0.0", "conditional-pkg", 0, Some(
+        subjects_one(SUB_A)), SUB_A, false)
+    let root = string.from(req.root)
+    let ev_digest = string.from(req.evidence[0].digest)
+    let _ = result.unwrap(do_pub(mut seq, mut client, mut w, take req, None, random))
+    result.unwrap(version_hints.rebuild(mut seq, mut client, DEADLINE))
+    let mut full_hashes: Bytes = list.with_capacity(8192)
+    for i in 0u64 .. 8192 {
+        list.push(mut full_hashes, int.truncate((i * 7 + 3) % 251))
+    }
+    let (hp, _) = std.object.store(mut client, "log/tile/0/001", take full_hashes, DEADLINE)
+    let _ = result.unwrap(take hp)
+    let mut full_bundle: Bytes = list.new()
+    for i in 0u64 .. 256 {
+        let mut s = string.from("cond-entry-")
+        string.push_u64(mut s, i)
+        let b = string.into_bytes(take s)
+        list.put_word_be(mut full_bundle, (int.truncate(list.len(b)) : u16))
+        list.append(mut full_bundle, b)
+    }
+    let (bp, _) = std.object.store(mut client, "log/tile/entries/001", take full_bundle, DEADLINE)
+    let _ = result.unwrap(take bp)
+    let _ = channel.send(ready, (take root, take ev_digest))
+    let lookup = result.unwrap(registry_auth.lookup(network, clock, tasks, resolvers(), list.new()))
+    let cfg = submit.Config(forges: list.new(), namespaces: namespaces(),
+        deny: submit.deny_register(), quota_overrides: map.new())
+    let _ = main.serve(take site, mut seq, mut client, cfg, take lookup, scoped fn(
+        request: compiler.CheckLibrary) -> Result[compiler.CheckedLibrary, compiler.Refusal] waits {
+        compiler.check_library(c, request)
+    }, clock, random, tasks, budget_log, 4194304, scoped fn(k: checkpoint.LogKind, i: u64,
+        p: String, b: String) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] {
+        post_pair(mut w, k, i, p, b, random)
+    })
+}
+
+fn http_get_headers(cl: std.http_client.Client, base: String, target: String, headers: List[(String,
+    String)], deadline: u64) -> Result[(u16, String, Option[String], Option[String], Bytes),
+    String] waits {
+    let mut wire_headers: List[std.http_client.Header] = list.new()
+    for (k, v) in headers {
+        list.push(mut wire_headers, std.http_client.Header(name: clone(k), value: Public(
+            string.into_bytes(clone(v)))))
+    }
+    let req = std.http_client.Fetch(method: "GET", url: cat2(base, target),
+        headers: take wire_headers, body: list.new())
+    let mut data: Bytes = list.new()
+    let Ok(head) = std.http_client.fetch_all(cl, mut data, req, deadline) else {
+        return Error(cat2("HTTP GET failed for ", target))
+    }
+    let mut cc = string.new()
+    let mut etag: Option[String] = None
+    let mut rel_head: Option[String] = None
+    for i in 0u64 .. std.http_client.field_count(head) {
+        if let Some((name, value)) = std.http_client.field_at(head, i) {
+            if std.http1.equal_ascii(name, b"cache-control") {
+                if let Ok(text) = string.from_utf8(clone(value)) {
+                    cc = take text
+                }
+            } else if std.http1.equal_ascii(name, b"etag") {
+                if let Ok(text) = string.from_utf8(clone(value)) {
+                    etag = Some(take text)
+                }
+            } else if std.http1.equal_ascii(name, b"hirsel-release-head") {
+                if let Ok(text) = string.from_utf8(clone(value)) {
+                    rel_head = Some(take text)
+                }
+            }
+        }
+    }
+    Ok((std.http_client.status(head), take cc, take etag, take rel_head, take data))
+}
+
+fn check_conditional_route(cl: std.http_client.Client, base: String, target: String,
+    expected_cc: String, deadline: u64) -> Result[(String, Bytes), String] waits {
+    let (status, cc, etag_opt, _, body) = http_get_headers(cl, base, target, list.new(), deadline)?
+    require(status == 200 && cc == expected_cc && list.len(body) > 0, cat2(
+        "unconditional GET wrong status or Cache-Control for ", target))?
+    let Some(etag) = take etag_opt else {
+        return Error(cat2("missing ETag for ", target))
+    }
+    let mut exact: List[(String, String)] = list.new()
+    list.push(mut exact, ("If-None-Match", clone(etag)))
+    let (s304, cc304, et304, _, body304) = http_get_headers(cl, base, target, exact, deadline)?
+    require(s304 == 304 && cc304 == expected_cc && et304 == Some(clone(etag)) && list.len(
+        body304) == 0, cat2("matching If-None-Match must return 304 for ", target))?
+    let mut weak: List[(String, String)] = list.new()
+    list.push(mut weak, ("If-None-Match", cat2("W/", etag)))
+    let (sw, ccw, etw, _, bodyw) = http_get_headers(cl, base, target, weak, deadline)?
+    require(sw == 304 && ccw == expected_cc && etw == Some(clone(etag)) && list.len(bodyw) == 0,
+        cat2("weak If-None-Match must return 304 for ", target))?
+    let mut multi: List[(String, String)] = list.new()
+    list.push(mut multi, ("If-None-Match", cat2("\"other\", ", etag)))
+    let (sm, _, _, _, bodym) = http_get_headers(cl, base, target, multi, deadline)?
+    require(sm == 304 && list.len(bodym) == 0, cat2("tag-list If-None-Match must return 304 for ",
+        target))?
+    let mut miss: List[(String, String)] = list.new()
+    list.push(mut miss, ("If-None-Match", "\"mismatched-etag\""))
+    let (s200, cc200, et200, _, body200) = http_get_headers(cl, base, target, miss, deadline)?
+    require(s200 == 200 && cc200 == expected_cc && et200 == Some(clone(etag)) && body200 == body,
+        cat2("mismatched If-None-Match must return 200 for ", target))?
+    Ok((take etag, take body))
+}
+
+/// bug: conditional GET on mutable objects or synthesized partials always returns 200, synthesized
+/// partials reuse the full tile's strong ETag, /status/checkpoint returns 304 or becomes cacheable,
+/// or stray queries on canonical static URLs are accepted.
+/// oracle: RFC 9110 §13.1.2 (If-None-Match weak comparison -> 304 with empty body, matching ETag
+/// and Cache-Control), RFC 9110 §8.8.3.1 (distinct strong validators for distinct partial bytes),
+/// and registry.md §3–4 (status checkpoint no-store; canonical static URLs reject queries).
+@test
+fn conditional_reads_and_static_query_guards(c: Compiler, tasks: Tasks, random: Random) -> Result[
+    (), String] waits {
+    let bucket = start_bucket(tasks, 3450, list.new())
+    let (network, link, docs) = document_network(tasks, bucket.clock)
+    let (site, _) = result.unwrap(host.listen(network, std.net.localhost(3450), 8))
+    let (ready_tx, ready_rx): (Sender[(String, String)], Receiver[(String, String)]) = channel.new(
+        1)
+    let mut serving = task.spawn(tasks, bytes 100663296, ConditionalOrigin(site: take site,
+        endpoint: clone(bucket.endpoint), net: network, clock: bucket.clock, c, tasks, random,
+        ready: take ready_tx), serve_conditional_origin)
+    let (root, ev_digest) = result.unwrap(channel.receive(ready_rx))
+    let pool = result.unwrap(std.http_client.pool(network, bucket.clock, tasks, System,
+        std.http_client.limits(1048576)))
+    let client = std.http_client.handle(pool)
+    let base = "http://127.0.0.1:3450"
+    let short_cc = "public, max-age=5, must-revalidate"
+    let year_cc = "public, max-age=31536000, immutable"
+    let run = scoped fn() -> Result[(), String] waits {
+        let (cp_etag, _) = check_conditional_route(client, base, "/log/checkpoint", short_cc,
+            DEADLINE)?
+        let mut auth_inm: List[(String, String)] = list.new()
+        list.push(mut auth_inm, ("If-None-Match", clone(cp_etag)))
+        list.push(mut auth_inm, ("Authorization", "Bearer secret"))
+        let (as_, acc, _, _, abody) = http_get_headers(client, base, "/log/checkpoint", auth_inm,
+            DEADLINE)?
+        require(as_ == 200 && acc == "no-store" && list.len(abody) > 0,
+            "Authorization request must remain 200 no-store")?
+        let _ = check_conditional_route(client, base, "/log/heads/2", short_cc, DEADLINE)?
+        let _ = check_conditional_route(client, base, "/status/heads/0", short_cc, DEADLINE)?
+        let _ = check_conditional_route(client, base, "/versions/acme.dev/cond", short_cc,
+            DEADLINE)?
+        // Synthesized partial hash tiles must carry representation-correct strong validators.
+        let (_, _, full_h_et_opt, _, _) = http_get_headers(client, base, "/log/tile/0/001",
+            list.new(), DEADLINE)?
+        let full_h_et = option.unwrap(take full_h_et_opt)
+        let (p3_h_et, p3_h_body) = check_conditional_route(client, base, "/log/tile/0/001.p/3",
+            year_cc, DEADLINE)?
+        let (p4_h_et, _) = check_conditional_route(client, base, "/log/tile/0/001.p/4", year_cc,
+            DEADLINE)?
+        require(p3_h_et != full_h_et && p3_h_et != p4_h_et && p3_h_et == pending.quoted(
+            pending.sha256_hex(clone(p3_h_body))),
+            "synthesized partial hash tile must have its own content validator")?
+        let mut wrong_full: List[(String, String)] = list.new()
+        list.push(mut wrong_full, ("If-None-Match", clone(full_h_et)))
+        let (wf_s, _, _, _, wf_body) = http_get_headers(client, base, "/log/tile/0/001.p/3",
+            wrong_full, DEADLINE)?
+        require(wf_s == 200 && wf_body == p3_h_body,
+            "full tile ETag must not trigger 304 for synthesized partial hash tile")?
+        // Synthesized partial entry bundles must carry representation-correct strong validators.
+        let (_, _, full_b_et_opt, _, _) = http_get_headers(client, base, "/log/tile/entries/001",
+            list.new(), DEADLINE)?
+        let full_b_et = option.unwrap(take full_b_et_opt)
+        let (p3_b_et, p3_b_body) = check_conditional_route(client, base,
+            "/log/tile/entries/001.p/3", year_cc, DEADLINE)?
+        let (p4_b_et, _) = check_conditional_route(client, base, "/log/tile/entries/001.p/4",
+            year_cc, DEADLINE)?
+        require(p3_b_et != full_b_et && p3_b_et != p4_b_et && p3_b_et == pending.quoted(
+            pending.sha256_hex(clone(p3_b_body))),
+            "synthesized partial entry bundle must have its own content validator")?
+        let mut wrong_b_full: List[(String, String)] = list.new()
+        list.push(mut wrong_b_full, ("If-None-Match", clone(full_b_et)))
+        let (wbf_s, _, _, _, wbf_body) = http_get_headers(client, base, "/log/tile/entries/001.p/3",
+            wrong_b_full, DEADLINE)?
+        require(wbf_s == 200 && wbf_body == p3_b_body,
+            "full entry bundle ETag must not trigger 304 for synthesized partial bundle")?
+        // /status/checkpoint must stay strictly 200 no-store even when If-None-Match matches.
+        let (st_s, st_cc, st_et_opt, _, st_body) = http_get_headers(client, base,
+            "/status/checkpoint", list.new(), DEADLINE)?
+        require(st_s == 200 && st_cc == "no-store" && list.len(st_body) > 0,
+            "/status/checkpoint must be 200 no-store")?
+        if let Some(st_et) = take st_et_opt {
+            let mut st_inm: List[(String, String)] = list.new()
+            list.push(mut st_inm, ("If-None-Match", take st_et))
+            let (st2_s, st2_cc, _, _, st2_body) = http_get_headers(client, base,
+                "/status/checkpoint", st_inm, DEADLINE)?
+            require(st2_s == 200 && st2_cc == "no-store" && st2_body == st_body,
+                "/status/checkpoint must never return 304")?
+        }
+        // Stray queries on canonical static URLs must be rejected with 400 no-store.
+        let stray: Inline[String, 10] =[
+            "/log/checkpoint?x=1",
+            "/log/checkpoint?",
+            "/status/checkpoint?x=1",
+            "/log/heads/2?x=1",
+            "/status/heads/0?x=1",
+            "/versions/acme.dev/cond?x=1",
+            "/log/tile/0/001.p/3?x=1",
+            "/log/tile/entries/001.p/3?x=1",
+            cat3("/e/", ev_digest, "?x=1"),
+            cat3("/c/", root, ".zst?x=1"),
+        ]
+        for bad in stray {
+            let (qs, qcc, _, _, _) = http_get_headers(client, base, bad, list.new(), DEADLINE)?
+            require(qs == 400 && qcc == "no-store", cat2("stray query was not refused for ", bad))?
+        }
+        Ok(())
+    }
+    let checked = run()
+    task.cancel(mut serving)
+    let _ = task.join(take serving)
+    let _ = take client
+    let _ = take pool
+    let mut documents = take docs
+    task.cancel(mut documents)
+    let _ = task.join(take documents)
+    let _ = take network
+    let _ = task.join(take link)
+    let _ = finish_bucket(take bucket)
+    checked
+}

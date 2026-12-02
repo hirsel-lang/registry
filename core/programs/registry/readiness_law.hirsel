@@ -1,6 +1,7 @@
-fn readiness_dispatch(take calls: Receiver[directory_service.Call]) waits {
-    discovery.dispatch(take calls, policy.defaults(), scoped fn(_root: String) -> Result[Bytes,
-        String] {
+fn readiness_dispatch(take job: (Receiver[directory_service.Call], Clock)) waits {
+    let (take calls, clock) = take job
+    discovery.dispatch(take calls, clock, policy.defaults(), scoped fn(_root: String) -> Result[
+        Bytes, String] {
         Error("unexpected frame read")
     }, fixture_extract, no_deny_rows, scoped fn() -> Result[directory_graph.Head, String] {
         Ok(directory_graph.empty_head())
@@ -32,7 +33,7 @@ fn directory_cold_readiness(compiler: Compiler, net: Net, parent: Dir, clock: Cl
     let tables = result.unwrap(store.bind_declaration(mut db, Migrate, directory.schema))
     let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
         channel.new(8)
-    let worker = task.spawn(tasks, bytes 268435456, take from, readiness_dispatch)
+    let worker = task.spawn(tasks, bytes 268435456, (take from, clock), readiness_dispatch)
     let (site, addr) = result.unwrap(host.listen(net, std.net.localhost(0), 8))
     let (stop, stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
     let server = task.spawn(tasks, bytes 536870912, DiscoveryListener(site: take site,

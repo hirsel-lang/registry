@@ -536,7 +536,7 @@ pub fn main(argv: Args, c: Compiler, n: Net, clock: Clock, tasks: Tasks, random:
     let json_job = task.spawn(tasks, bytes 1073741824, ListenerJob(errors: err,
         site: take json_site, ctx: directory_service.Ctx(requests: take to), clock, tasks, random,
         origins: list.new(), web: take site), serve_json)
-    dispatch(take from, profile, scoped fn(root: String) -> Result[Bytes, String] waits {
+    dispatch(take from, clock, profile, scoped fn(root: String) -> Result[Bytes, String] waits {
         frame(profile, std.http_client.handle(pool), writer_origin(cfg), root, clock)
     }, scoped fn(content: Bytes, path: String, limit: u64) -> Result[String, mcp_hub.Error] waits {
         compiler_source(c, content, path, limit)
@@ -554,7 +554,7 @@ pub fn main(argv: Args, c: Compiler, n: Net, clock: Clock, tasks: Tasks, random:
     Error(down)
 }
 
-pub fn dispatch(take from: Receiver[directory_service.Call], profile: policy.Bound,
+pub fn dispatch(take from: Receiver[directory_service.Call], clock: Clock, profile: policy.Bound,
     frame_read: scoped fn(String) -> Result[Bytes, String] waits, extract: mcp_hub.SourceExtractor,
     denials: directory_service.DenialReader, current_status: directory_service.FreshHead,
     refresh_needed: scoped fn()) waits {
@@ -565,7 +565,10 @@ pub fn dispatch(take from: Receiver[directory_service.Call], profile: policy.Bou
             Projection(viewpoint) => {
                 active = Some(take viewpoint)
             },
-            Call(request: take request, reply: take reply) => {
+            Call(request: take request, deadline, reply: take reply) => {
+                if host.mono_ns(clock) >= deadline {
+                    continue
+                }
                 let value = if let Some(v) = view active {
                     let prepared = directory_service.answer(profile, v.reader, v.snapshot, v.tables,
                         request, frame_read, extract, denials)

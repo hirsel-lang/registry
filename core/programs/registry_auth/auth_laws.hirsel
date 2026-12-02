@@ -3,11 +3,105 @@ fn ci_subject() -> Subject {
         None)
 }
 
-fn fixture_profile(kind: ForgeKind, issuer: String, document: String) -> Profile {
+const LAW_DEADLINE: u64 = 1000000000000
+
+type AuthClock: send {
+    world: std.sim.world.World
+}
+
+fn drive_auth_clock(take job: AuthClock) waits {
+    let AuthClock(world: take world) = take job
+    let mut w = take world
+    std.sim.world.run(mut w)
+}
+
+type AuthNetJob: send {
+    network: std.sim.net.Network,
+    port: Served[NetOp],
+    clock: Clock
+}
+
+fn drive_auth_net(take job: AuthNetJob) waits {
+    let AuthNetJob(network: take network, port: take port, clock) = take job
+    let mut plan = std.sim.world.plan(4101)
+    let _ = std.sim.net.serve(network, mut plan, clock, take port)
+}
+
+type JwksServerJob: send {
+    site: Listener,
+    clock: Clock,
+    document: String
+}
+
+fn serve_jwks_fixture(take job: JwksServerJob) waits {
+    let JwksServerJob(site: take site, clock, document: take document) = take job
+    let mut listener = take site
+    loop {
+        let Ok((sock, _)) = host.accept(mut listener, At(clock, LAW_DEADLINE)) else {
+            return
+        }
+        let (rx, tx) = net.split(take sock)
+        let mut reader = take rx
+        let mut writer = take tx
+        let mut input: Bytes = list.with_capacity(16384)
+        loop {
+            let Ok(n) = host.recv_bounded(mut reader, mut input, 16384 - list.len(input), At(clock,
+                LAW_DEADLINE)) else {
+                return
+            }
+            if n == 0 {
+                return
+            }
+            let Ok(text) = string.from_utf8(clone(input)) else {
+                return
+            }
+            if std.string.find(text, 0, "\r\n\r\n") != None {
+                break
+            }
+        }
+        let mut msg = string.from(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ")
+        string.push_u64(mut msg, string.byte_len(document))
+        string.push(mut msg, "\r\n\r\n")
+        string.push(mut msg, document)
+        let _ = std.http.write_wire(mut writer, string.as_bytes(msg), b"", clock, LAW_DEADLINE)
+    }
+}
+
+fn fixture_profile(tasks: Tasks, kind: ForgeKind, issuer: String, document: String) ->
+    Profile waits {
+    let (world, clock) = std.sim.world.new(4100, 0, 100000)
+    let clock_task = task.spawn(tasks, bytes 65536, AuthClock(world: take world), drive_auth_clock)
+    let (root, port) = provide.net(bytes 65536)
+    let mut network = std.sim.net.new(std.sim.net.defaults())
+    let ip = V4(8, 8, 8, 8)
+    let mut ips: List[Ip] = list.new()
+    list.push(mut ips, ip)
+    let host_name = match std.string.strip_prefix(issuer, "https://") {
+        Some(rest) => clone(rest),
+        None => string.new(),
+    }
+    std.sim.net.resolve_as(mut network, clone(host_name), take ips)
+    std.sim.net.handshake_as(mut network, take host_name, Ok(Handshake(protocol: Some(0), peer: (0,
+        0, 0, 0))))
+    let driver = task.spawn(tasks, bytes 8388608, AuthNetJob(network: take network, port: take port,
+        clock: clock), drive_auth_net)
+    let (listener, _) = result.unwrap(host.listen(root, Addr(ip: ip, port: 443), 8))
+    let mut server = task.spawn(tasks, bytes 1048576, JwksServerJob(site: take listener,
+        clock: clock, document: clone(document)), serve_jwks_fixture)
+    let client = result.unwrap(lookup(root, clock, tasks))
     let f = Forge(kind: kind, issuer: clone(issuer), jwks_url: "\(issuer)/keys",
         allow: std.jwt.allow(EdDsa), host: "github.com", org_api: "https://api.github.com",
         org_credential: None, max_token_s: 3600)
-    result.unwrap(load_keys(f, document))
+    let profile = result.unwrap(fetch_profile(keys_client(client), f, LAW_DEADLINE))
+    let _ = take client
+    task.cancel(mut server)
+    let _ = task.join(take server)
+    let _ = take root
+    let _ = task.join(take driver)
+    let _ = take clock
+    let _ = task.join(take clock_task)
+    take profile
 }
 
 fn named(scope: String, name: String, generation: u64, root: String, description: String,
@@ -82,8 +176,8 @@ fn bind_org(p: Profile) -> Authority {
 
 // Registry §1 "Claim profiles", profile `github` (registry.md:169-191): the subject pins the
 // repository ID, the workflow path and optionally the environment, and never a ref or a login.
-fn oidc_authority() {
-    let p = fixture_profile(Github, ISSUER, JWKS)
+fn oidc_authority(tasks: Tasks) waits {
+    let p = fixture_profile(tasks, Github, ISSUER, JWKS)
     let current = bind_org(p)
     let intent = release(SCOPE, 1, ROOT_A, "fixture", None)
     let v = result.unwrap(verify_workload(intent, ci_subject(), RENAME, p, 100))
@@ -130,8 +224,8 @@ fn oidc_authority() {
 // That one token commits at most one intent is the registry package's
 // `fixed_audience_token_commits_one_intent`.
 @test
-fn gitlab_fixed_audience() -> Result[(), ()] {
-    let p = fixture_profile(Gitlab, GITLAB, JWKS)
+fn gitlab_fixed_audience(tasks: Tasks) -> Result[(), ()] waits {
+    let p = fixture_profile(tasks, Gitlab, GITLAB, JWKS)
     let job = Workload(string.from(GITLAB), string.from("77"), string.from(".gitlab-ci.yml"), None)
     let intent = release(SCOPE, 1, ROOT_A, "fixture", None)
     let v = result.unwrap(verify_workload(intent, job, GITLAB_JOB, p, 100))
@@ -168,8 +262,8 @@ fn gitlab_fixed_audience() -> Result[(), ()] {
 // for github under the Fixed audience, and no environment claim, so only a subject whose
 // `environment` is null matches, even when the token carries an `environment` claim.
 @test
-fn forgejo_claim_profile() -> Result[(), ()] {
-    let p = fixture_profile(Forgejo, FORGEJO, JWKS)
+fn forgejo_claim_profile(tasks: Tasks) -> Result[(), ()] waits {
+    let p = fixture_profile(tasks, Forgejo, FORGEJO, JWKS)
     let job = Workload(string.from(FORGEJO), string.from("321"), string.from(
         ".forgejo/workflows/publish.yml"), None)
     let intent = release(SCOPE, 1, ROOT_A, "fixture", None)
@@ -230,11 +324,11 @@ fn key_authority() {
 }
 
 @test
-fn publisher_authority() -> Result[(), ()] {
+fn publisher_authority(tasks: Tasks) -> Result[(), ()] waits {
     let empty_id = Intent(origin: string.from(ORIGIN), scope: string.from(DOMAIN), generation: 1,
         action: ChangeStatus(string.from(ROOT_A), None, Advise(string.new(), string.from(ROOT_B))))
     require(denied(intent_wire(empty_id)), "an advisory needs an OSV ID")
-    oidc_authority()
+    oidc_authority(tasks)
     key_authority()
     Ok(())
 }
@@ -406,8 +500,8 @@ fn proven(i: Intent, signer: Subject) -> Verified {
 // generation "0" with a null root and the initial grant set as its body, any member of that
 // set signs it, and it passes the proof check a publish carrying the same enrollment passes.
 @test
-fn enroll_binds_a_scope_alone() -> Result[(), ()] {
-    let p = fixture_profile(Github, ISSUER, JWKS)
+fn enroll_binds_a_scope_alone(tasks: Tasks) -> Result[(), ()] waits {
+    let p = fixture_profile(tasks, Github, ISSUER, JWKS)
     let enroll = enroll_of(SCOPE, org_grants())
     require(intent_wire(enroll) == Ok(string.from(ENROLL_INTENT)),
         "an enroll's wire: generation 0, null root, the grant set as body")

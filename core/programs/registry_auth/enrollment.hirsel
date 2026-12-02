@@ -75,16 +75,20 @@ fn request_headers(credential: Option[Secret]) -> List[std.http_client.Header] {
     take headers
 }
 
-fn fetch_document(client: Lookup, url: String, credential: Option[Secret], deadline_ns: u64) ->
-    Result[String, Refusal] waits {
+// The JWKS client the registry's keyring fetches through: the same narrowed public pool.
+pub fn keys_client(client: Lookup) -> std.http_client.Client {
+    std.http_client.handle(client.pool)
+}
+
+fn fetch_document(cl: std.http_client.Client, url: String, credential: Option[Secret],
+    deadline_ns: u64) -> Result[String, Refusal] waits {
     if !https_url(url) {
         return Error(EnrollmentRefused)
     }
     let mut body: Bytes = list.new()
     let req = std.http_client.Fetch(method: "GET", url: clone(url), headers: request_headers(
         credential), body: list.new())
-    match std.http_client.fetch_all(std.http_client.handle(client.pool), mut body, req,
-        deadline_ns) {
+    match std.http_client.fetch_all(cl, mut body, req, deadline_ns) {
         Ok(h) if std.http_client.status(h) == 200 => match string.from_utf8(take body) {
             Ok(take text) => Ok(take text),
             Error(_) => Error(EnrollmentRefused),
@@ -316,11 +320,11 @@ pub fn fetch_enrollment(mut client: Lookup, i: Intent, v: Verified, deadline_ns:
             client.clock)) {
             return confirm_document(i, v, body)
         }
-        let body = fetch_document(client, url, org.org_credential, deadline_ns)?
+        let body = fetch_document(keys_client(client), url, org.org_credential, deadline_ns)?
         remember_org(mut client.orgs, org.org_api, tenant, body, host.mono_ns(client.clock))
         return confirm_document(i, v, body)
     }
-    let document = fetch_document(client, url, None, deadline_ns)?
+    let document = fetch_document(keys_client(client), url, None, deadline_ns)?
     confirm_document(i, v, document)
 }
 

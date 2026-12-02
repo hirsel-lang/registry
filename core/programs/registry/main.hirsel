@@ -1,6 +1,8 @@
 // The listener runs behind the deployment's TLS terminator on loopback. The
 // sequencer owns its object client. Each HTTP request gets a private reply port.
-type Query: send = Get(String) | Submit(submit.Submission)
+// A submission reaches the sequencer through the keyring, which attaches the keys of
+// the forge its workload subject names.
+type Query: send = Get(String) | Submit(submit.Submission, Option[registry_auth.Profile])
 
 type Call: send {
     query: Query,
@@ -120,19 +122,26 @@ fn streamed(profile: policy.Bound, take rx: Receiver[Bytes]) -> Result[submit.Su
 type Decoder: send {
     profile: policy.Bound,
     jobs: Receiver[Upload],
-    tx: Sender[Call]
+    keys: Sender[KeyMsg]
 }
 
+// A decoded submission goes to the keyring with its handler's reply port; the handler
+// hears from the keyring or the sequencer.
 fn decode_uploads(take decoder: Decoder) waits {
-    let Decoder(profile, jobs: take jobs, tx: take tx) = take decoder
+    let Decoder(profile, jobs: take jobs, keys: take keys) = take decoder
     while let Ok(job) = channel.receive(jobs) {
         let Upload(chunks: take rx, deadline, reply: take reply) = take job
-        let response = match streamed(profile, take rx) {
-            Ok(s) => dispatch(tx, deadline, Submit(take s)),
-            Error(e) => refusal(e),
+        match streamed(profile, take rx) {
+            Ok(s) => {
+                let _ = channel.send(keys, Want(Waiter(submission: take s, deadline: deadline,
+                    reply: take reply)))
+            },
+            Error(e) => {
+                let _ = channel.try_send(reply, refusal(e))
+            },
         }
-        let _ = channel.try_send(reply, take response)
     }
+    let _ = channel.send(keys, Done)
 }
 
 fn upload(req: std.http.Request, r: Region, mut body: std.http.Responder, front: Front) -> Result[
@@ -172,12 +181,14 @@ type Server: send {
     tasks: Tasks,
     tx: Sender[Call],
     handler_bytes: u64,
-    errors: Stderr
+    errors: Stderr,
+    forges: List[registry_auth.Forge],
+    jwks: List[std.http_client.Client]
 }
 
 fn http_server(take job: Server) -> Result[(), std.http.ServeError] waits {
-    let Server(profile, listener: take site, clock, tasks, tx: take tx, handler_bytes, errors) =
-        take job
+    let Server(profile, listener: take site, clock, tasks, tx: take tx, handler_bytes, errors,
+        forges: take forges, jwks: take jwks) = take job
     let mut sites: List[Listener] = list.new()
     list.push(mut sites, take site)
     let mut routes: std.router.Builder[Front] = std.router.builder()
@@ -189,14 +200,19 @@ fn http_server(take job: Server) -> Result[(), std.http.ServeError] waits {
     cfg.conns_max = policy.http_slots(profile)
     cfg.http_max = policy.http_slots(profile)
     let (uploads, jobs): (Sender[Upload], Receiver[Upload]) = channel.new(1)
+    let (keys, inbox): (Sender[KeyMsg], Receiver[KeyMsg]) = channel.new(policy.http_slots(profile))
+    let keyring = task.spawn(tasks, bytes keyring_bytes(handler_bytes, list.len(forges)), Keyring(
+        forges: take forges, clients: take jwks, clock: clock, tasks: tasks, inbox: take inbox,
+        back: channel.sender(keys), sequencer: channel.sender(tx)), run_keyring)
     let decoder = task.spawn(tasks, bytes handler_bytes, Decoder(profile, jobs: take jobs,
-        tx: channel.sender(tx)), decode_uploads)
+        keys: take keys), decode_uploads)
     let result = std.http.serve_with_factory(take sites, clock, tasks, errors, take cfg,
         result.unwrap(std.router.build(take routes)), 256, scoped fn() -> Front {
         Front(tx: channel.sender(tx), uploads: channel.sender(uploads))
     }, None)
     let _ = take uploads
     let _ = task.join(take decoder)
+    let _ = task.join(take keyring)
     take result
 }
 
@@ -508,9 +524,16 @@ pub fn serve(take site: Listener, mut seq: commit.Sequencer, mut client: std.obj
     policy.fund_http(profile, handler_bytes) ?=> |_| down
     let mut lookup = take initial_lookup
     let (tx, rx): (Sender[Call], Receiver[Call]) = channel.new(policy.http_slots(profile))
-    let http = task.spawn(tasks, bytes (2 * handler_bytes + 16777216), Server(profile,
-        listener: take site, clock: clock, tasks: tasks, tx: take tx, handler_bytes: handler_bytes,
-        errors: err), http_server)
+    let mut forges: List[registry_auth.Forge] = list.new()
+    let mut jwks: List[std.http_client.Client] = list.new()
+    for f in cfg.forges {
+        list.push(mut forges, registry_auth.shared_forge(f))
+        list.push(mut jwks, registry_auth.keys_client(lookup))
+    }
+    let http = task.spawn(tasks, bytes (2 * handler_bytes + keyring_bytes(handler_bytes, list.len(
+        forges)) + 16777216), Server(profile, listener: take site, clock: clock, tasks: tasks,
+        tx: take tx, handler_bytes: handler_bytes, errors: err, forges: take forges,
+        jwks: take jwks), http_server)
     let mut next_refresh = host.mono_ns(clock)
     loop {
         if host.mono_ns(clock) >= next_refresh {
@@ -547,8 +570,8 @@ pub fn serve(take site: Listener, mut seq: commit.Sequencer, mut client: std.obj
         let response = match take query {
             Get(path) => static.serve_get_bounded(mut seq, mut client, path, end, handler_bytes /
                 policy.http_slots(profile) - 65536),
-            Submit(s) => match submit.apply(worker, mut seq, mut client, cfg, s, mut lookup, clock,
-                random, end, post) {
+            Submit(s, keys) => match submit.apply(worker, mut seq, mut client, cfg, s, keys,
+                mut lookup, clock, random, end, post) {
                 Ok(r) => json(200, submit.locator(r)),
                 Error(e) => refusal(e),
             },

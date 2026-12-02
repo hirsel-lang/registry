@@ -105,15 +105,37 @@ fn load_keys(f: Forge, document: String) -> Result[Profile, Refusal] {
     if std.jwt.public_len(keys) == 0 {
         return Error(Unauthorized)
     }
-    Ok(Profile(forge: Forge(kind: f.kind, issuer: clone(f.issuer), jwks_url: clone(f.jwks_url),
-        allow: clone(f.allow), host: clone(f.host), org_api: clone(f.org_api),
-        org_credential: shared_credential(f.org_credential), max_token_s: f.max_token_s),
-        keys: take keys))
+    Ok(Profile(forge: shared_forge(f), keys: take keys))
 }
 
-pub fn fetch_profile(client: Lookup, f: Forge, deadline_ns: u64) -> Result[Profile, Refusal] waits {
+pub fn shared_forge(f: Forge) -> Forge {
+    Forge(kind: f.kind, issuer: clone(f.issuer), jwks_url: clone(f.jwks_url), allow: clone(f.allow),
+        host: clone(f.host), org_api: clone(f.org_api), org_credential: shared_credential(
+        f.org_credential), max_token_s: f.max_token_s)
+}
+
+// One GET of the forge's pinned JWKS. The registry's keyring calls it off the sequencer loop,
+// one fetch in flight per issuer, and shares the profile it returns until it expires.
+pub fn fetch_profile(client: std.http_client.Client, f: Forge, deadline_ns: u64) -> Result[Profile,
+    Refusal] waits {
     let document = fetch_document(client, f.jwks_url, None, deadline_ns)?
     load_keys(f, document)
+}
+
+pub fn shared_profile(p: Profile) -> Profile {
+    Profile(forge: shared_forge(p.forge), keys: clone(p.keys))
+}
+
+// Whether the profile has a key for the token: false only when the token's header names
+// a kid the set does not hold (std.jwt `NoKey`). Every other fault is left to
+// `verify_workload`, which refuses it.
+pub fn names_key(p: Profile, token: String) -> bool {
+    let rules = std.jwt.Rules(allow: clone(p.forge.allow), now_secs: 0, leeway_secs: 0, iss: None,
+        aud: None, require_exp: false)
+    match std.jwt.verify_jwt_public(token, rules, p.keys) {
+        Error(NoKey) => false,
+        _ => true,
+    }
 }
 
 type WorkflowClaims {

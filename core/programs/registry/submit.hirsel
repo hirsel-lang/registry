@@ -347,25 +347,36 @@ pub fn auth_error(e: registry_auth.Refusal) -> Error {
     }
 }
 
-fn verify(s: Submission, cfg: Config, lookup: registry_auth.Lookup, now: u64, deadline: u64) ->
-    Result[registry_auth.Verified, Error] waits {
+// The configured forge a workload subject names: none for a key subject, `authority` for an
+// issuer no forge names and `unavailable` for an issuer two forges name.
+pub fn forge_of(forges: List[registry_auth.Forge], signer: registry_auth.Subject) -> Result[Option[
+    u64], Error] {
+    let Workload(issuer, _, _, _) = view signer else {
+        return Ok(None)
+    }
+    let mut selected: Option[u64] = None
+    for i in 0u64 .. list.len(forges) {
+        if forges[i].issuer == issuer {
+            if let Some(_) = selected {
+                return Error(Unavailable)
+            }
+            selected = Some(i)
+        }
+    }
+    let Some(index) = selected else {
+        return Error(Authority)
+    }
+    Ok(Some(index))
+}
+
+// A workload token verifies against the keys its submission carries. The sequencer never
+// fetches them: the keyring in `main` holds them per issuer.
+fn verify(s: Submission, keys: Option[registry_auth.Profile], now: u64) -> Result[
+    registry_auth.Verified, Error] {
     let checked = match s.subject {
-        Workload(issuer, _, _, _) => {
-            let mut selected: Option[u64] = None
-            for i in 0u64 .. list.len(cfg.forges) {
-                if cfg.forges[i].issuer == issuer {
-                    if let Some(_) = selected {
-                        return Error(Unavailable)
-                    }
-                    selected = Some(i)
-                }
-            }
-            let Some(index) = selected else {
-                return Error(Authority)
-            }
-            let profile = match registry_auth.fetch_profile(lookup, cfg.forges[index], deadline) {
-                Ok(p) => take p,
-                Error(e) => return Error(auth_error(e)),
+        Workload(_, _, _, _) => {
+            let Some(profile) = view keys else {
+                return Error(Unavailable)
             }
             registry_auth.verify_workload(s.intent, s.subject, s.proof, profile, now)
         },
@@ -745,9 +756,10 @@ fn repeat(seq: commit.Sequencer, i: registry_auth.Intent, signer: registry_auth.
 }
 
 pub fn apply(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: std.object.Client,
-    cfg: Config, s: Submission, mut lookup: registry_auth.Lookup, clock: Clock, random: Random,
-    deadline: u64, post: scoped fn(checkpoint.LogKind, u64, String, String) -> Result[
-    tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[commit.Receipt, Error] waits {
+    cfg: Config, s: Submission, keys: Option[registry_auth.Profile],
+    mut lookup: registry_auth.Lookup, clock: Clock, random: Random, deadline: u64, post: scoped fn(
+    checkpoint.LogKind, u64, String, String) -> Result[tlog.witness.HttpResponse,
+    tlog.witness.Error] waits) -> Result[commit.Receipt, Error] waits {
     if !admit.owns(cfg.namespaces, s.intent.scope) || seq.registry_origin != s.intent.origin {
         return Error(Authority)
     }
@@ -767,7 +779,7 @@ pub fn apply(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: 
         }
         let captured = tlog.note.tree_size(rp.head)
         let now = now_seconds()
-        let v = verify(s, cfg, lookup, now, deadline)?
+        let v = verify(s, keys, now)?
         let Ok(intent_wire) = registry_auth.intent_wire(s.intent) else {
             return Error(Invalid)
         }

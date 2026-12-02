@@ -192,10 +192,18 @@ fn run_submit(c: Compiler, mut seq: commit.Sequencer, mut client: std.object.Cli
     cfg: submit.Config, data: Bytes, mut lookup: registry_auth.Lookup, clock: Clock, random: Random,
     mut w: WitnessPair) -> Result[commit.Receipt, submit.Error] waits {
     let s = submit.decode(seq.profile, data)?
+    let keys = match submit.forge_of(cfg.forges, s.subject)? {
+        Some(i) => match registry_auth.fetch_profile(registry_auth.keys_client(lookup),
+            cfg.forges[i], DEADLINE) {
+            Ok(p) => Some(take p),
+            Error(e) => return Error(submit.auth_error(e)),
+        },
+        None => None,
+    }
     submit.apply(scoped fn(request: compiler.CheckLibrary) -> Result[compiler.CheckedLibrary,
         compiler.Refusal] waits {
         compiler.check_library(c, request)
-    }, mut seq, mut client, cfg, s, mut lookup, clock, random, DEADLINE, scoped fn(
+    }, mut seq, mut client, cfg, s, keys, mut lookup, clock, random, DEADLINE, scoped fn(
         kind: checkpoint.LogKind, i: u64, p: String, b: String) -> Result[tlog.witness.HttpResponse,
         tlog.witness.Error] {
         post_pair(mut w, kind, i, p, b, random)
@@ -892,4 +900,234 @@ fn log_grant_sets_keep_a_key_owner() -> Result[(), String] {
     }
     require(registry_auth.standing(grants, SUB_A, Rebinding) == Allowed,
         "the decoded grant set holds its owner")
+}
+
+type CountingDocuments: send {
+    site: Listener,
+    clock: Clock,
+    jwks_hits: Sender[String],
+    stalled_in: Option[Sender[()]],
+    release_stall: Option[Receiver[()]]
+}
+
+fn serve_counting_documents(take docs: CountingDocuments) waits {
+    let CountingDocuments(site: take site, clock, jwks_hits: take jwks_hits,
+        stalled_in: take stalled_in, release_stall: take release_stall) = take docs
+    let mut listener = take site
+    let stall_notify = take stalled_in
+    let stall_wait = take release_stall
+    let mut stalled = false
+    loop {
+        let Ok((sock, _)) = host.accept(mut listener, At(clock, DEADLINE)) else {
+            return
+        }
+        let (rx, tx) = net.split(take sock)
+        let mut reader = take rx
+        let mut writer = take tx
+        let mut input: Bytes = list.with_capacity(16384)
+        let mut head = string.new()
+        loop {
+            let Ok(n) = host.recv_bounded(mut reader, mut input, 16384 - list.len(input), At(clock,
+                DEADLINE)) else {
+                return
+            }
+            if n == 0 {
+                return
+            }
+            let Ok(text) = string.from_utf8(clone(input)) else {
+                return
+            }
+            if std.string.find(text, 0, "\r\n\r\n") != None {
+                head = take text
+                break
+            }
+        }
+        if !stalled && std.string.starts_with(head, "GET /stalled-jwks ") {
+            stalled = true
+            if let Some(ch) = view stall_notify {
+                let _ = channel.try_send(ch, ())
+            }
+            if let Some(waiter) = view stall_wait {
+                let _ = channel.receive_until(waiter, At(clock, DEADLINE))
+            }
+        }
+        if std.string.starts_with(head, "GET /jwks ") || std.string.starts_with(head,
+            "GET /stalled-jwks ") {
+            let _ = channel.try_send(jwks_hits, clone(head))
+        }
+        let data = if std.string.starts_with(head, "GET /jwks ") || std.string.starts_with(head,
+            "GET /stalled-jwks ") {
+            string.from(SERVICE_JWKS)
+        } else if std.string.starts_with(head, "GET /.well-known/hirsel-registry.json ") {
+            string.from(SERVICE_ENROLLMENT)
+        } else {
+            string.from("{}")
+        }
+        let mut msg = string.from(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ")
+        string.push_u64(mut msg, string.byte_len(data))
+        string.push(mut msg, "\r\n\r\n")
+        string.push(mut msg, data)
+        let _ = std.http.write_wire(mut writer, string.as_bytes(msg), b"", clock, DEADLINE)
+    }
+}
+
+type OidcOrigin: send {
+    site: Listener,
+    endpoint: std.sim.s3.Endpoint,
+    net: Net,
+    clock: Clock,
+    c: Compiler,
+    tasks: Tasks,
+    random: Random
+}
+
+fn serve_oidc_origin(take job: OidcOrigin) waits {
+    let (budget_log, _) = provide.stderr(bytes 0, None)
+    let OidcOrigin(site: take site, endpoint: take endpoint, net: network, clock, c, tasks,
+        random) = take job
+    let mut client = connect_client(endpoint, tasks, clock, 3394)
+    let mut seq = service_sequencer()
+    let mut input = policy.empty()
+    input.upload = Some(policy.Upload(frame_bytes: Some(262144), total_bytes: Some(2097152)))
+    input.max_body = Some(3145728)
+    seq.profile = result.unwrap(policy.resolve(input))
+    let mut w = new_witness_pair(1369353600)
+    do_init_pair(mut seq, mut client, mut w, random)
+    let lookup = result.unwrap(registry_auth.lookup(network, clock, tasks))
+    let mut forges: List[registry_auth.Forge] = list.new()
+    list.push(mut forges, registry_auth.Forge(kind: Github, issuer: "https://issuer.example",
+        jwks_url: "https://issuer.example/jwks", allow: std.jwt.allow(EdDsa), host: "github.com",
+        org_api: "https://api.github.com", org_credential: None, max_token_s: 3600))
+    list.push(mut forges, registry_auth.Forge(kind: Github, issuer: "https://stalled.example",
+        jwks_url: "https://stalled.example/stalled-jwks", allow: std.jwt.allow(EdDsa),
+        host: "github.com", org_api: "https://api.github.com", org_credential: None,
+        max_token_s: 3600))
+    let cfg = submit.Config(forges: take forges, namespaces: namespaces())
+    let _ = main.serve(take site, mut seq, mut client, cfg, take lookup, scoped fn(
+        request: compiler.CheckLibrary) -> Result[compiler.CheckedLibrary, compiler.Refusal] waits {
+        compiler.check_library(c, request)
+    }, clock, random, tasks, budget_log, 4194304, scoped fn(k: checkpoint.LogKind, i: u64,
+        p: String, b: String) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] {
+        post_pair(mut w, k, i, p, b, random)
+    })
+}
+
+type PostJob: send {
+    client: std.http_client.Client,
+    url: String,
+    body: Bytes,
+    deadline: u64
+}
+
+fn run_post(take job: PostJob) -> Result[u16, String] waits {
+    let PostJob(client, url: take url, body: take body, deadline) = take job
+    let mut payload: List[std.http_client.Segment] = list.new()
+    list.push(mut payload, Plain(take body))
+    let req = std.http_client.Fetch(method: "POST", url: take url, headers: list.new(),
+        body: take payload)
+    let mut out: Bytes = list.new()
+    let Ok(resp) = std.http_client.fetch_all(client, mut out, req, deadline) else {
+        return Error("POST failed")
+    }
+    Ok(std.http_client.status(resp))
+}
+
+@test
+fn oidc_jwks_cache_and_stalled_issuer_get(c: Compiler, tasks: Tasks, random: Random) -> Result[(),
+    String] waits {
+    let bucket = start_bucket(tasks, 3391, list.new())
+    let (root, port) = provide.net(bytes 65536)
+    let mut network = std.sim.net.new(std.sim.net.defaults())
+    let ip = V4(8, 8, 8, 8)
+    let mut ips: List[Ip] = list.new()
+    list.push(mut ips, ip)
+    std.sim.net.resolve_as(mut network, "acme.dev", clone(ips))
+    std.sim.net.resolve_as(mut network, "issuer.example", clone(ips))
+    std.sim.net.resolve_as(mut network, "stalled.example", take ips)
+    std.sim.net.handshake_as(mut network, "acme.dev", Ok(Handshake(protocol: Some(0), peer: (0, 0,
+        0, 0))))
+    std.sim.net.handshake_as(mut network, "issuer.example", Ok(Handshake(protocol: Some(0), peer: (
+        0, 0, 0, 0))))
+    std.sim.net.handshake_as(mut network, "stalled.example", Ok(Handshake(protocol: Some(0), peer: (
+        0, 0, 0, 0))))
+    let driver = task.spawn(tasks, bytes 8388608, DocumentNetwork(network: take network,
+        port: take port, clock: bucket.clock), drive_documents)
+    let (doc_listener, _) = result.unwrap(host.listen(root, Addr(ip: ip, port: 443), 8))
+    let (jwks_tx, jwks_rx): (Sender[String], Receiver[String]) = channel.new(64)
+    let (stalled_tx, stalled_rx): (Sender[()], Receiver[()]) = channel.new(1)
+    let (release_tx, release_rx): (Sender[()], Receiver[()]) = channel.new(1)
+    let mut doc_server = task.spawn(tasks, bytes 1048576, CountingDocuments(site: take doc_listener,
+        clock: bucket.clock, jwks_hits: take jwks_tx, stalled_in: Some(take stalled_tx),
+        release_stall: Some(take release_rx)), serve_counting_documents)
+    let (site, _) = result.unwrap(host.listen(root, std.net.localhost(3392), 8))
+    let mut serving = task.spawn(tasks, bytes 100663296, OidcOrigin(site: take site,
+        endpoint: clone(bucket.endpoint), net: root, clock: bucket.clock, c: c, tasks: tasks,
+        random: random), serve_oidc_origin)
+    let pool = result.unwrap(std.http_client.pool(root, bucket.clock, tasks, System,
+        std.http_client.limits(1048576)))
+    let http_cl = std.http_client.handle(pool)
+    // 1. N=5 OIDC submits for https://issuer.example cause exactly 1 JWKS fetch.
+    let mut bad_oidc = string.new()
+    std.string.push_replaced(mut bad_oidc, FIRST_META, SERVICE_TOKEN, "bad.jwt.token")
+    for i in 0u64 .. 5 {
+        let body = if i == 0 {
+            packet(FIRST_META, blob(FIRST_C))
+        } else {
+            packet(bad_oidc, blob(FIRST_C))
+        }
+        let req = std.http_client.Fetch(method: "POST", url: "http://127.0.0.1:3392/v1/submit",
+            headers: list.new(), body: {
+            let mut segs: List[std.http_client.Segment] = list.new()
+            list.push(mut segs, Plain(take body))
+            take segs
+        })
+        let mut out: Bytes = list.new()
+        let Ok(resp) = std.http_client.fetch_all(http_cl, mut out, req, DEADLINE) else {
+            return Error("OIDC submit HTTP exchange failed")
+        }
+        let code = std.http_client.status(resp)
+        if i == 0 {
+            require(code == 200, "first OIDC submit must succeed")?
+        } else {
+            require(code == 403, "invalid OIDC submit must return 403")?
+        }
+    }
+    let mut issuer_fetches = 0u64
+    while let Ok(_) = channel.try_receive(jwks_rx) {
+        issuer_fetches += 1
+    }
+    // 2. A stalled issuer does not delay a concurrent Get(path).
+    let mut stalled_meta = string.new()
+    std.string.push_replaced(mut stalled_meta, bad_oidc, "https://issuer.example",
+        "https://stalled.example")
+    let stalled_post = task.spawn(tasks, bytes 2097152, PostJob(client: std.http_client.handle(
+        pool), url: "http://127.0.0.1:3392/v1/submit", body: packet(stalled_meta, blob(FIRST_C)),
+        deadline: DEADLINE), run_post)
+    let stalled = channel.receive_until(stalled_rx, At(bucket.clock, std.clock.deadline_after_ms(
+        host.mono_ns(bucket.clock), 5000)))
+    let get_req = std.http_client.Fetch(method: "GET", url: "http://127.0.0.1:3392/log/checkpoint",
+        headers: list.new(), body: list.new())
+    let mut get_out: Bytes = list.new()
+    let get_result = std.http_client.fetch_all(http_cl, mut get_out, get_req,
+        std.clock.deadline_after_ms(host.mono_ns(bucket.clock), 2000))
+    let _ = channel.try_send(release_tx, ())
+    let _ = task.join(take stalled_post)
+    task.cancel(mut serving)
+    let _ = task.join(take serving)
+    let _ = take pool
+    task.cancel(mut doc_server)
+    let _ = task.join(take doc_server)
+    let _ = take root
+    let _ = task.join(take driver)
+    let _ = finish_bucket(take bucket)
+    require(issuer_fetches == 1, cat2("expected 1 JWKS fetch for 5 OIDC submits, got ",
+        pending.decimal(issuer_fetches)))?
+    let Ok(_) = stalled else {
+        return Error("the stalled issuer's JWKS was never requested")
+    }
+    let Ok(get_head) = get_result else {
+        return Error("stalled OIDC issuer delayed concurrent Get(path)")
+    }
+    require(std.http_client.status(get_head) == 200, "concurrent Get(path) did not return 200")
 }

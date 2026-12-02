@@ -1,0 +1,175 @@
+// Registry §1 workload keys, held off the sequencer loop. The sequencer verifies a workload
+// token against the profile its submission carries and never fetches one. The keyring holds
+// one profile per configured forge for KEY_TTL_NS and fetches it in a child task, at most one
+// fetch in flight per forge; submissions for a forge wait on that fetch, up to KEY_WAITERS.
+// A token whose kid the held keys lack refetches them early at most once per KID_REFETCH_NS.
+const KEY_TTL_NS: u64 = 600000000000
+
+const KID_REFETCH_NS: u64 = 60000000000
+
+const KEY_FETCH_MS: u64 = 10000
+
+const KEY_WAITERS: u64 = 64
+
+// A fetcher holds the response body, its text and the parsed keys of one JWKS.
+const KEY_FETCH_BYTES: u64 = 4 * std.jwt.MAX_JWKS
+
+// The keyring holds what the decoder held for its waiting submissions, plus its fetchers.
+fn keyring_bytes(handler_bytes: u64, forges: u64) -> u64 {
+    handler_bytes + forges * KEY_FETCH_BYTES
+}
+
+type Waiter: send {
+    submission: submit.Submission,
+    deadline: u64,
+    reply: Sender[static.StaticResponse]
+}
+
+type KeyMsg: send =
+    Want(Waiter)
+    | Fetched(u64, Result[registry_auth.Profile, registry_auth.Refusal])
+    | Done
+
+type Keyring: send {
+    forges: List[registry_auth.Forge],
+    clients: List[std.http_client.Client],
+    clock: Clock,
+    tasks: Tasks,
+    inbox: Receiver[KeyMsg],
+    back: Sender[KeyMsg],
+    sequencer: Sender[Call]
+}
+
+// One fetcher per forge: each request is one JWKS GET, so a forge has at most one fetch in
+// flight and a stalled issuer holds only its own fetcher.
+type Fetcher: send {
+    client: std.http_client.Client,
+    forge: registry_auth.Forge,
+    index: u64,
+    clock: Clock,
+    requests: Receiver[()],
+    done: Sender[KeyMsg]
+}
+
+fn fetch_keys(take job: Fetcher) waits {
+    let Fetcher(client: take client, forge: take forge, index, clock, requests: take requests,
+        done: take done) = take job
+    while let Ok(_) = channel.receive(requests) {
+        let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), KEY_FETCH_MS)
+        let fetched = registry_auth.fetch_profile(client, forge, deadline)
+        if let Error(_) = channel.send(done, Fetched(index, take fetched)) {
+            return
+        }
+    }
+}
+
+// Hands a waiter to the sequencer. A full sequencer queue drops its reply port, which the
+// handler answers as `unavailable`.
+fn forward(sequencer: Sender[Call], take w: Waiter, take keys: Option[registry_auth.Profile]) {
+    let Waiter(submission: take s, deadline, reply: take reply) = take w
+    let _ = channel.try_send(sequencer, Call(query: Submit(take s, take keys), deadline: deadline,
+        reply: take reply))
+}
+
+// The held keys for this token: none when they lack its kid, which the sequencer refuses as
+// `unavailable` (registry §1).
+fn keys_for(held: Option[registry_auth.Profile], token: String) -> Option[registry_auth.Profile] {
+    match held {
+        Some(p) if registry_auth.names_key(p, token) => Some(registry_auth.shared_profile(p)),
+        _ => None,
+    }
+}
+
+// Whether the held keys serve this token now: fresh, and either naming its kid or fetched
+// too recently to refetch for an unknown one.
+fn usable(held: Option[registry_auth.Profile], fetched: u64, token: String, now: u64) -> bool {
+    let Some(p) = view held else {
+        return false
+    }
+    if now < fetched || now - fetched >= KEY_TTL_NS {
+        return false
+    }
+    now - fetched < KID_REFETCH_NS || registry_auth.names_key(p, token)
+}
+
+fn run_keyring(take k: Keyring) waits {
+    let Keyring(forges: take forges, clients: take clients, clock, tasks, inbox: take inbox,
+        back: take back, sequencer: take sequencer) = take k
+    let mut held: List[Option[registry_auth.Profile]] = list.new()
+    let mut fetched: List[u64] = list.new()
+    let mut fetching: List[bool] = list.new()
+    let mut waiting: List[List[Waiter]] = list.new()
+    let mut requests: List[Sender[()]] = list.new()
+    let mut fetchers: List[Task[()]] = list.new()
+    let mut index = 0u64
+    for take client in take clients {
+        let (ask, asked): (Sender[()], Receiver[()]) = channel.new(1)
+        list.push(mut fetchers, task.spawn(tasks, bytes KEY_FETCH_BYTES, Fetcher(
+            client: take client, forge: registry_auth.shared_forge(forges[index]), index: index,
+            clock: clock, requests: take asked, done: channel.sender(back)), fetch_keys))
+        list.push(mut requests, take ask)
+        list.push(mut held, None)
+        list.push(mut fetched, 0)
+        list.push(mut fetching, false)
+        list.push(mut waiting, list.new())
+        index += 1
+    }
+    let _ = take back
+    while let Ok(take msg) = channel.receive(inbox) {
+        match take msg {
+            Want(take w) => {
+                let at = match submit.forge_of(forges, w.submission.subject) {
+                    Ok(Some(i)) => i,
+                    Ok(None) => {
+                        forward(sequencer, take w, None)
+                        continue
+                    },
+                    Error(e) => {
+                        let _ = channel.try_send(w.reply, refusal(e))
+                        continue
+                    },
+                }
+                if usable(held[at], fetched[at], w.submission.proof, host.mono_ns(clock)) {
+                    let keys = keys_for(held[at], w.submission.proof)
+                    forward(sequencer, take w, take keys)
+                    continue
+                }
+                if list.len(waiting[at]) >= KEY_WAITERS {
+                    let _ = channel.try_send(w.reply, refusal(Unavailable))
+                    continue
+                }
+                let mut queue = list.set(mut waiting, at, list.new())
+                list.push(mut queue, take w)
+                let _ = list.set(mut waiting, at, take queue)
+                if !fetching[at] {
+                    let _ = list.set(mut fetching, at, true)
+                    let _ = channel.try_send(requests[at], ())
+                }
+            },
+            Fetched(at, take result) => {
+                let _ = list.set(mut fetching, at, false)
+                let queue = list.set(mut waiting, at, list.new())
+                match take result {
+                    Ok(take p) => {
+                        let _ = list.set(mut fetched, at, host.mono_ns(clock))
+                        let _ = list.set(mut held, at, Some(take p))
+                        for take w in take queue {
+                            let keys = keys_for(held[at], w.submission.proof)
+                            forward(sequencer, take w, take keys)
+                        }
+                    },
+                    Error(e) => {
+                        for take w in take queue {
+                            let _ = channel.try_send(w.reply, refusal(submit.auth_error(e)))
+                        }
+                    },
+                }
+            },
+            Done => break,
+        }
+    }
+    let _ = take requests
+    for take child in take fetchers {
+        let _ = task.cancel_join(take child)
+    }
+}

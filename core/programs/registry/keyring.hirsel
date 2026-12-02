@@ -28,6 +28,7 @@ type Waiter: send {
 type KeyMsg: send =
     Want(Waiter)
     | Fetched(u64, Result[registry_auth.Profile, registry_auth.Refusal])
+    | Finished(String)
     | Done
 
 type Keyring: send {
@@ -63,12 +64,22 @@ fn fetch_keys(take job: Fetcher) waits {
     }
 }
 
-// Hands a waiter to the sequencer. A full sequencer queue drops its reply port, which the
-// handler answers as `unavailable`.
-fn forward(sequencer: Sender[Call], take w: Waiter, take keys: Option[registry_auth.Profile]) {
+// Registry.md:361-362. The sequencer serves the earliest waiting scope. A scope
+// holds at most one position, including the running compile, until it finishes.
+fn forward(sequencer: Sender[Call], back: Sender[KeyMsg], mut active: Map[String, bool],
+    take w: Waiter, take keys: Option[registry_auth.Profile]) {
     let Waiter(submission: take s, deadline, reply: take reply) = take w
-    let _ = channel.try_send(sequencer, Call(query: Submit(take s, take keys), deadline: deadline,
-        reply: take reply))
+    let scope: String = clone(s.intent.scope)
+    if map.contains(active, scope) {
+        let _ = channel.try_send(reply, refusal(Unavailable))
+        return
+    }
+    if let Ok(()) = channel.try_send(sequencer, Call(query: Submit(take s, take keys,
+        channel.sender(back)), deadline: deadline, reply: channel.sender(reply))) {
+        map.insert(mut active, take scope, true)
+    } else {
+        let _ = channel.try_send(reply, refusal(Unavailable))
+    }
 }
 
 // The held keys for this token: none when they lack its kid, which the sequencer refuses as
@@ -114,14 +125,14 @@ fn run_keyring(take k: Keyring) waits {
         list.push(mut waiting, list.new())
         index += 1
     }
-    let _ = take back
+    let mut active: Map[String, bool] = map.new()
     while let Ok(take msg) = channel.receive(inbox) {
         match take msg {
             Want(take w) => {
                 let at = match submit.forge_of(forges, w.submission.subject) {
                     Ok(Some(i)) => i,
                     Ok(None) => {
-                        forward(sequencer, take w, None)
+                        forward(sequencer, back, mut active, take w, None)
                         continue
                     },
                     Error(e) => {
@@ -131,7 +142,7 @@ fn run_keyring(take k: Keyring) waits {
                 }
                 if usable(held[at], fetched[at], w.submission.proof, host.mono_ns(clock)) {
                     let keys = keys_for(held[at], w.submission.proof)
-                    forward(sequencer, take w, take keys)
+                    forward(sequencer, back, mut active, take w, take keys)
                     continue
                 }
                 if list.len(waiting[at]) >= KEY_WAITERS {
@@ -155,7 +166,7 @@ fn run_keyring(take k: Keyring) waits {
                         let _ = list.set(mut held, at, Some(take p))
                         for take w in take queue {
                             let keys = keys_for(held[at], w.submission.proof)
-                            forward(sequencer, take w, take keys)
+                            forward(sequencer, back, mut active, take w, take keys)
                         }
                     },
                     Error(e) => {
@@ -164,6 +175,9 @@ fn run_keyring(take k: Keyring) waits {
                         }
                     },
                 }
+            },
+            Finished(scope) => {
+                let _ = map.remove(mut active, scope)
             },
             Done => break,
         }

@@ -62,7 +62,8 @@ pub type AdvisoryArgs: codec + send {
 
 pub type SourceArgs: codec + send {
     root: String,
-    path: String
+    path: Option[String],
+    first: Option[u64]
 }
 
 pub type Query: send =
@@ -141,6 +142,20 @@ pub fn validate(query: Query) -> Result[(), String] {
             if let Some(kind) = q.authority {
                 if !registry_auth.authority_kind(kind) {
                     return Error("unknown authority kind")
+                }
+            }
+        },
+        Source(q) => {
+            if !pending.lower_hex(q.root, 64) {
+                return Error("invalid source root or path")
+            }
+            if let Some(path) = view q.path {
+                if q.first != None || !directory_source.path_ok(path) {
+                    return Error("invalid source root or path")
+                }
+            } else if let Some(first) = q.first {
+                if first % directory_index.INVENTORY_PAGE != 0 {
+                    return Error("invalid source inventory cursor")
                 }
             }
         },
@@ -270,6 +285,35 @@ fn summary(root: String, doc: directory_facts.Document) -> String {
     mcp.rpc.encode_object(f)
 }
 
+fn browse(tx: store.Tx, tables: directory.Tables, q: SearchArgs) -> Result[store.IndexRows[String,
+    directory_facts.Document], store.Error] in tx {
+    let state = match q.status {
+        Some(s) => clone(s),
+        None => "active",
+    }
+    let facet = if let Some(kind) = q.authority {
+        "kind:\(kind)"
+    } else if q.pure_only == Some(true) {
+        "pure"
+    } else if let Some(ceiling) = q.authority_within {
+        if list.len(ceiling) == 0 {
+            "empty-authority"
+        } else {
+            ""
+        }
+    } else {
+        ""
+    }
+    if let Some(prefix) = q.scope {
+        // Registry identities are ASCII and begin with their full scope.
+        let high = "\(prefix)\u{10ffff}"
+        return store.lookup(tx, tables.browse, Included((clone(state), clone(facet), clone(
+            prefix))), Excluded((take state, take facet, take high)))
+    }
+    store.lookup_prefix(tx, tables.browse, (take state, take facet),
+        (std.codec.key_of() : std.codec.Key[(String, String)]))
+}
+
 pub type PackagePage: send {
     releases: List[directory_facts.Document],
     has_more: bool
@@ -310,7 +354,7 @@ pub fn packages(tx: store.Tx, tables: directory.Tables, q: SearchArgs, page: u64
             }
             return Ok(PackagePage(releases: take selected, has_more: false))
         }
-        let mut cursor = store.lookup(tx, tables.identities, Unbounded, Unbounded)?
+        let mut cursor = browse(tx, tables, q)?
         let mut chosen: List[directory_facts.Document] = list.new()
         while let Some((_, take doc)) = store.next_indexed(mut cursor)? {
             if !allows(doc, q) {
@@ -407,17 +451,17 @@ fn search_rows(tx: store.Tx, tables: directory.Tables, q: SearchArgs) -> Result[
             }
         }
     } else {
-        let Ok(cursor) = store.range(tx, tables.docs, Unbounded, Unbounded) else {
-            return Error("release scan failed")
+        let Ok(cursor) = browse(tx, tables, q) else {
+            return Error("release lookup failed")
         }
         let mut iter = take cursor
         while list.len(rows) < k {
-            match store.next_in(tx, mut iter) {
+            match store.next_indexed(mut iter) {
                 Ok(Some((r, doc))) => if allows(doc, q) {
                     list.push(mut rows, summary(r, doc))
                 },
                 Ok(None) => break,
-                Error(_) => return Error("release scan failed"),
+                Error(_) => return Error("release lookup failed"),
             }
         }
     }
@@ -541,12 +585,47 @@ fn forward_json(page: directory_graph.ForwardPage) -> String {
     mcp.rpc.encode_object(result)
 }
 
+type SourceInventoryPage: codec + send {
+    files: List[directory_source.File],
+    total: u64,
+    next: Option[u64]
+}
+
+fn source_inventory(tx: store.Tx, index: directory_index.Index, root: String, first: u64) -> Result[
+    String, String] {
+    let Some(state) = store.fetch(tx, index.inventory,
+        root) ?=> |_| "source inventory unavailable" else {
+        return Error("source inventory unavailable")
+    }
+    let total = match take state {
+        Complete(count) => count,
+        Inaccessible(reason) => return Error("source inventory unavailable: \(reason)"),
+    }
+    let files = if first == 0 && total == 0 {
+        list.new()
+    } else {
+        let Some(page) = store.fetch(tx, index.inventory_pages, (clone(root),
+            first)) ?=> |_| "source inventory unavailable" else {
+            return Error("unknown source inventory page")
+        }
+        take page
+    }
+    let end = first + list.len(files)
+    Ok(mcp.rpc.typed_json(SourceInventoryPage(files: take files, total: total, next: if end <
+        total {
+        Some(end)
+    } else {
+        None
+    })))
+}
+
 pub fn bounded(query: Query) -> bool {
     match query {
         Code(_) => true,
         Symbols(_) => true,
         Dependencies(_) => true,
         Dependents(_) => true,
+        Source(q) => q.path == None,
         _ => false
     }
 }
@@ -598,7 +677,13 @@ pub fn answer(tx: store.Tx, inputs: (directory.Tables, Query, List[directory_sco
             if pending.taken_down(doc_for(tx, tables, q.root)?.lifecycle) {
                 return Error("release taken down")
             }
-            Ok("null")
+            if q.path != None {
+                return Ok("null")
+            }
+            source_inventory(tx, tables.index, q.root, match q.first {
+                Some(first) => first,
+                None => 0u64,
+            })
         },
         ScopeInfo(q) => directory_scope.scope_json(tx, tables, q.scope, inputs.2),
         Flags(q) => directory_scope.flags_json(tx, tables, q.root),

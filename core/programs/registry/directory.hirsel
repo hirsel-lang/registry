@@ -11,8 +11,13 @@ pub type Tables: shareable + send {
     identities: store.Index[String, String, directory_facts.Document, ()],
     dependents: store.Index[String, String, directory_facts.Document, ()],
     recent: store.Index[u64, String, directory_facts.Document, ()],
+    scope_releases: store.Table[(String, u64), directory_scope.ReleaseRow],
+    versions: store.Table[(String, Bytes), directory_scope.Version],
+    scope_members: store.Table[String, u64],
+    scope_counts: store.Table[String, directory_scope.Dependents],
+    browse: store.Index[(String, String, String), String, directory_facts.Document, ()],
     scopes: store.Table[String, directory_scope.Scope],
-    skeletons: store.Index[String, String, directory_scope.Scope, ()],
+    skeletons: store.Index[(String, u64), String, directory_scope.Dependents, ()],
     ready: store.Cell[bool],
     heads: store.Table[checkpoint.LogKind, directory_graph.Head]
 }
@@ -36,6 +41,29 @@ fn recency(_root: String, doc: directory_facts.Document) -> Result[List[u64], Ca
 
 fn dependencies(_root: String, doc: directory_facts.Document) -> Result[List[String], Capacity] {
     Ok(clone(doc.dependencies))
+}
+
+fn browse_keys(_root: String, doc: directory_facts.Document) -> Result[List[(String, String,
+    String)], Capacity] {
+    let mut keys: List[(String, String, String)] = list.new()
+    let mut states: List[String] = list.new()
+    list.push(mut states, pending.lifecycle_tag(doc.lifecycle))
+    if map.len(doc.advisories) != 0 && !pending.taken_down(doc.lifecycle) {
+        list.push(mut states, "advisory")
+    }
+    for state in states {
+        list.push(mut keys, (clone(state), "", clone(doc.identity)))
+        if doc.verdict == "pure" {
+            list.push(mut keys, (clone(state), "pure", clone(doc.identity)))
+        }
+        if doc.verdict != "unknown" && list.len(doc.kinds) == 0 {
+            list.push(mut keys, (clone(state), "empty-authority", clone(doc.identity)))
+        }
+        for kind in doc.reached {
+            list.push(mut keys, (clone(state), "kind:\(kind)", clone(doc.identity)))
+        }
+    }
+    Ok(take keys)
 }
 
 fn count_group(id: String) -> Result[List[(String, u64)], Capacity] {
@@ -93,15 +121,19 @@ pub fn schema(mut decl: store.Declare) -> Result[Tables, store.Error] {
         std.codec.key_string())?
     let recent = store.index(mut decl, mut docs, "recent", Many, code.describe(recency),
         std.codec.key_u64())?
+    let browse = store.index(mut decl, mut docs, "browse", Many, code.describe(browse_keys),
+        (std.codec.key_of() : std.codec.Key[(String, String, String)]))?
     let facts = store.declare_table(mut decl, "facts", std.codec.key_string(),
         (std.codec.of() : std.codec.Codec[directory_facts.Facts]))?
     let heads = store.declare_table(mut decl, "heads", std.codec.key_make(code.describe(put_kind),
         code.describe(read_kind), code.describe(kind_schema)), (std.codec.of() : std.codec.Codec[
         directory_graph.Head]))?
-    let mut scopes = store.declare_table(mut decl, "scopes", std.codec.key_string(),
+    let scopes = store.declare_table(mut decl, "scopes", std.codec.key_string(),
         (std.codec.of() : std.codec.Codec[directory_scope.Scope]))?
-    let skeletons = store.index(mut decl, mut scopes, "skeleton", Many, code.describe(
-        directory_scope.skeleton_key), std.codec.key_string())?
+    let mut scope_counts = store.declare_table(mut decl, "scope_counts", std.codec.key_string(),
+        (std.codec.of() : std.codec.Codec[directory_scope.Dependents]))?
+    let skeletons = store.index(mut decl, mut scope_counts, "skeleton", Many, code.describe(
+        directory_scope.skeleton_key), (std.codec.key_of() : std.codec.Key[(String, u64)]))?
     let ready = store.declare_cell(mut decl, "complete", (std.codec.of() : std.codec.Codec[bool]))?
     let (edges, edge_count) = counted(mut decl, "edges", code.describe(edge_group))?
     let (used_by, used_count) = counted(mut decl, "used_by", code.describe(dependent_group))?
@@ -109,9 +141,12 @@ pub fn schema(mut decl: store.Declare) -> Result[Tables, store.Error] {
         mut decl)?, edges: take edges, edge_count: take edge_count, used_by: take used_by,
         used_count: take used_count, docs: store.finish(mut decl, take docs)?, facts: store.finish(
         mut decl, take facts)?, text_index: take text_index, identities: take identities,
-        dependents: take dependents, recent: take recent, scopes: store.finish(mut decl,
-        take scopes)?, skeletons: take skeletons, ready: take ready, heads: store.finish(mut decl,
-        take heads)?))
+        dependents: take dependents, recent: take recent, scope_releases: directory_index.table(
+        mut decl, "scope_releases")?, versions: directory_index.table(mut decl,
+        "version_precedence")?, scope_members: directory_index.table(mut decl, "scope_members")?,
+        scope_counts: store.finish(mut decl, take scope_counts)?, browse: take browse,
+        scopes: store.finish(mut decl, take scopes)?, skeletons: take skeletons, ready: take ready,
+        heads: store.finish(mut decl, take heads)?))
 }
 
 // Replay can yield at durable boundaries when a response discovers a newer status head.
@@ -165,12 +200,77 @@ type Change: codec + send =
     | Bound(directory_scope.Scope)
     | Rebound(String, u64, List[directory_scope.Holder])
 
+fn record_scope_release(mut tx: store.Tx, tables: Tables, root: String,
+    doc: directory_facts.Document) -> Result[(), store.Error] {
+    store.put(mut tx, tables.scope_releases, (clone(doc.scope), doc.leaf_index),
+        directory_scope.ReleaseRow(root: clone(root), identity: clone(doc.identity), version: clone(
+        doc.version), published: doc.published, reached: clone(doc.reached),
+        status: pending.lifecycle_tag(doc.lifecycle)))
+}
+
+pub fn record_release(mut tx: store.Tx, tables: Tables, root: String,
+    doc: directory_facts.Document) -> Result[(), store.Error] {
+    record_scope_release(mut tx, tables, root, doc)?
+    let parsed = registry_auth.semver.parse(doc.version) ?=> |_| MigrationFault
+    let key = registry_auth.semver.precedence_key(parsed)
+    store.put(mut tx, tables.versions, (clone(doc.identity), take key), directory_scope.Version(
+        version: clone(doc.version), reached: clone(doc.reached)))?
+    if store.fetch(tx, tables.scope_members, doc.identity)? == None {
+        let total = store.totals(tx, tables.used_count, doc.identity)?
+        store.put(mut tx, tables.scope_members, clone(doc.identity), total.count)?
+        if total.count != 0 {
+            update_scope_count(mut tx, tables, doc.scope, 0, total.count)?
+        }
+    }
+    Ok(())
+}
+
+pub fn refresh_scope_members(mut tx: store.Tx, tables: Tables, target: String) -> Result[(),
+    store.Error] {
+    if let Some(previous) = store.fetch(tx, tables.scope_members, target)? {
+        let total = store.totals(tx, tables.used_count, target)?
+        if previous != total.count {
+            store.put(mut tx, tables.scope_members, clone(target), total.count)?
+            let Some(scope) = registry_auth.scope_of_identity(target) else {
+                return Error(MigrationFault)
+            }
+            update_scope_count(mut tx, tables, scope, previous, total.count)?
+        }
+    }
+    Ok(())
+}
+
+fn scope_count(tx: store.Tx, tables: Tables, scope: String) -> Result[directory_scope.Dependents,
+    store.Error] {
+    match store.fetch(tx, tables.scope_counts, scope)? {
+        Some(take count) => Ok(take count),
+        None => Ok(directory_scope.Dependents(enrolled: false, total: 0)),
+    }
+}
+
+fn update_scope_count(mut tx: store.Tx, tables: Tables, scope: String, previous: u64, next: u64) ->
+    Result[(), store.Error] {
+    let mut count = scope_count(tx, tables, scope)?
+    count.total = count.total - previous + next
+    store.put(mut tx, tables.scope_counts, clone(scope), take count)
+}
+
+pub fn record_scope(mut tx: store.Tx, tables: Tables, row: directory_scope.Scope) -> Result[(),
+    store.Error] {
+    let mut count = scope_count(tx, tables, row.name)?
+    count.enrolled = true
+    store.put(mut tx, tables.scope_counts, clone(row.name), take count)?
+    store.put(mut tx, tables.scopes, clone(row.name), clone(row))
+}
+
 fn apply(mut tx: store.Tx, batch: (Tables, List[Change], checkpoint.LogKind,
     directory_graph.Head)) -> Result[(), store.Error] {
     let tables = view batch.0
     for change in batch.1 {
         match change {
             Published(root, row, facts) => {
+                record_release(mut tx, tables, root, row)?
+                store.put(mut tx, tables.index.inventory_pending, clone(root), 0u64)?
                 directory_graph_index.changed(mut tx, tables, root, row)?
                 store.put(mut tx, tables.docs, clone(root), clone(row))?
                 store.put(mut tx, tables.facts, clone(root), clone(facts))?
@@ -184,11 +284,12 @@ fn apply(mut tx: store.Tx, batch: (Tables, List[Change], checkpoint.LogKind,
                 row.lifecycle = clone(lifecycle)
                 row.advisories = clone(advisories)
                 if changed {
+                    record_scope_release(mut tx, tables, root, row)?
                     directory_graph_index.changed(mut tx, tables, root, row)?
                 }
                 store.put(mut tx, tables.docs, clone(root), take row)?
             },
-            Bound(row) => store.put(mut tx, tables.scopes, clone(row.name), clone(row))?,
+            Bound(row) => record_scope(mut tx, tables, row)?,
             Rebound(name, next_generation, grants) => {
                 let Some(old) = store.fetch(tx, tables.scopes, name)? else {
                     return Error(MigrationFault)
@@ -307,7 +408,7 @@ fn ingest(mut db: store.Db, tables: Tables, reader: store.Reader, history: direc
             if cost > 1048576 {
                 return Error(Input("release metadata exceeds transaction input budget"))
             }
-            // Each release updates up to five metadata rows, plus the shared heads.
+            // Batch the metadata and its index updates under the same head.
             if list.len(batch) == 24 || size + cost > 1048576 {
                 commit_metadata(mut db, tables, log, kind, at, replace(mut batch, list.new()))?
                 control(Metadata) ?=> |e| Input(take e)
@@ -355,6 +456,8 @@ pub fn replay(mut db: store.Db, tables: Tables, mut history: directory_log.Histo
     }
     directory_graph_index.reconcile(mut db, tables, reader, control)?
     directory_project.reconcile(mut db, tables, reader, loader, control) ?=> |e| Input(take e)
+    directory_project.reconcile_inventory(mut db, tables, reader, loader, control) ?=> |e| Input(
+        take e)
     for projection in store.projector_names(db) {
         loop {
             let step = store.project_fold_step(mut db, projection,
@@ -438,7 +541,7 @@ pub fn maintain(mut db: store.Db, control: ReplayControl) -> Result[bool, Error]
 
 // Schema and analyzer revisions select the disposable Directory beneath the grant.
 pub fn generation_name() -> String {
-    let mut name = string.from("registry-search-v7-format-")
+    let mut name = string.from("registry-search-v8-format-")
     string.push_u64(mut name, store.format.DISK_FORMAT)
     take name
 }

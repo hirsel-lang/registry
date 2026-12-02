@@ -37,8 +37,19 @@ fn read_calls(take job: DiscoveryReader) waits {
         let directory_service.Call(request: take request, reply: take reply) = take call else {
             return
         }
+        let inventory = match view request {
+            Tool(Source(q)) => q.path == None,
+            JsonTool("source", arguments) => match directory_query.request("source", arguments) {
+                Ok(Source(q)) => q.path == None,
+                _ => false,
+            },
+            _ => false,
+        }
         let value = directory_service.answer(policy.defaults(), job.reader, job.snapshot,
             job.tables, request, scoped fn(root: String) -> Result[Bytes, String] {
+            if inventory {
+                return Error("inventory fetched a frame")
+            }
             if root == job.current_root {
                 return Ok(clone(job.current_frame))
             }
@@ -48,6 +59,9 @@ fn read_calls(take job: DiscoveryReader) waits {
             Ok(clone(job.frame))
         }, scoped fn(content: Bytes, path: String, limit: u64) -> Result[String,
             mcp_hub.Error] waits {
+            if inventory {
+                return Error(Internal)
+            }
             if path == "crashed.hirsel" {
                 return Error(Internal)
             }
@@ -110,7 +124,7 @@ fn check_tools(n: Net, clock: Clock, address: Addr, roots: SampleRoots, expected
     map.insert(mut remaining, "releases", "identity")
     map.insert(mut remaining, "search",
         "query authority_within pure_only scope status signature depends_on depends_on_identity authority limit")
-    map.insert(mut remaining, "source", "root path")
+    map.insert(mut remaining, "source", "root path first")
     map.insert(mut remaining, "code_search", "query page limit")
     map.insert(mut remaining, "symbol_search", "query pure_only authority page limit")
     map.insert(mut remaining, "dependencies", "root after limit")
@@ -166,6 +180,12 @@ fn check_tools(n: Net, clock: Clock, address: Addr, roots: SampleRoots, expected
             let (wire, _) = dispatched(n, clock, peer, session, tool, args)?
             require(directory_facts.text(directory_facts.object(wire)?, "source")? ==
                 "/// quartz quartz quartz\npub fn one() -> u64 { 1 }\n", "source file disagrees")?
+            let inventory = cat3("{\"root\":", pending.quoted(roots.old), "}")
+            let (inventory_wire, _) = dispatched(n, clock, peer, session, tool, inventory)?
+            let fields = directory_facts.object(inventory_wire)?
+            let files = directory_facts.array(directory_facts.member(fields, "files")?)?
+            require(list.len(files) == 1 && directory_facts.text(directory_facts.object(files[0])?,
+                "path")? == "leaf.hirsel", "historical source inventory disagrees")?
         } else {
             let mut matched = false
             for index in 0u64 .. list.len(inputs) {
@@ -192,7 +212,9 @@ fn check_tools(n: Net, clock: Clock, address: Addr, roots: SampleRoots, expected
     for tool in listed.tools {
         let name = mcp.metadata.tool_name(tool)
         let args = if name == "source" {
-            cat3("{\"path\":\"leaf.hirsel\",\"root\":", pending.quoted(roots.old), "}")
+            cat3("{\"root\":", pending.quoted(roots.old), "}")
+        } else if name == "scope" {
+            string.from("{\"scope\":\"acme.dev\"}")
         } else if name == "code_search" {
             string.from("{\"query\":\"store.look\"}")
         } else if name == "interface" {
@@ -254,15 +276,19 @@ fn check_json_queries(n: Net, clock: Clock, tasks: Tasks, address: Addr, roots: 
             require(stamped, "HTTP JSON twin omitted the served release head")?
         }
     }
-    if revoked {
+    for path in["/p/acme.dev/codec@1/1.1.0", "/s/acme.dev", "/s/acme.dev/feed.atom"] {
         let request = std.http_client.Fetch(method: "GET", url: cat3("http://127.0.0.1:",
-            pending.decimal(int.widen(address.port)), "/p/acme.dev/codec@1/1.1.0"),
-            headers: list.new(), body: list.new())
+            pending.decimal(int.widen(address.port)), path), headers: list.new(), body: list.new())
         let mut data: Bytes = list.new()
         let head = std.http_client.fetch_all(std.http_client.handle(pool), mut data, request,
-            std.clock.deadline_after_ms(host.mono_ns(clock),
-            5000)) ?=> |_| "HTTP package page failed"
-        require(std.http_client.status(head) == 503, "HTML served a revoked snapshot")?
+            std.clock.deadline_after_ms(host.mono_ns(clock), 5000)) ?=> |_| "HTTP page failed"
+        let status = if revoked {
+            503u16
+        } else {
+            200u16
+        }
+        require(std.http_client.status(head) == status,
+            "unexpected fresh-status result for \(path)")?
     }
     Ok(())
 }

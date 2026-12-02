@@ -410,6 +410,73 @@ fn build_tab(mut db: store.Db, tables: directory.Tables, id: String, root: Strin
     }
 }
 
+// The immutable inventory is published with the snapshot even when the code
+// search winner changes. Checkpoint each page so a replay resumes its root.
+fn save_inventory(mut db: store.Db, idx: directory_index.Index, reader: store.Reader, root: String,
+    inventory: Load, control: directory.ReplayControl) -> Result[(), String] waits {
+    let Some(offset) = store.get(reader, store.snapshot(db), idx.inventory_pending,
+        root) ?=> |e| directory.store_error(take e, "cannot read inventory progress") else {
+        return Ok(())
+    }
+    let complete: directory_index.Inventory = match inventory {
+        Refused(reason) => Inaccessible(clone(reason)),
+        Members(items) => {
+            let count = list.len(items)
+            let mut first = offset
+            while first < count {
+                let end = order.min(first + directory_index.INVENTORY_PAGE, count)
+                let mut page: List[directory_source.File] = list.new()
+                for i in first .. end {
+                    list.push(mut page, file_info(items[i]))
+                }
+                let env: (directory_index.Index, String, u64, u64, List[directory_source.File]) = (
+                    store.copy_env(idx), clone(root), first, end, take page)
+                let _ = directory.commit_value(store.run(mut db, Some(50000000), take env, fn(
+                    mut tx, batch) -> Result[(), store.Error] {
+                    store.put(mut tx, batch.0 .inventory_pages, (clone(batch.1), batch.2), clone(
+                        batch.4))?
+                    store.put(mut tx, batch.0 .inventory_pending, clone(batch.1), batch.3)
+                }), "cannot write source inventory page")?
+                control(Inventory)?
+                first = end
+            }
+            Complete(count)
+        },
+    }
+    let env: (directory_index.Index, String, directory_index.Inventory) = (store.copy_env(idx),
+        clone(root), take complete)
+    let _ = directory.commit_value(store.run(mut db, Some(50000000), take env, fn(mut tx, done) ->
+        Result[(), store.Error] {
+        store.put(mut tx, done.0 .inventory, clone(done.1), clone(done.2))?
+        let _ = store.delete(mut tx, done.0 .inventory_pending, done.1)?
+        Ok(())
+    }), "cannot complete source inventory")?
+    Ok(())
+}
+
+pub fn reconcile_inventory(mut db: store.Db, tables: directory.Tables, reader: store.Reader,
+    loader: Loader, control: directory.ReplayControl) -> Result[(), String] waits {
+    loop {
+        let snapshot = store.snapshot(db)
+        let mut rows = store.scan(reader, snapshot, tables.index.inventory_pending, Unbounded,
+            Unbounded) ?=> |e| directory.store_error(take e, "cannot scan pending inventories")
+        let Some((root, _)) = store.next(reader, mut rows) ?=> |e| directory.store_error(take e,
+            "cannot read pending inventory") else {
+            return Ok(())
+        }
+        let Some(doc) = store.get(reader, snapshot, tables.docs,
+            root) ?=> |e| directory.store_error(take e, "cannot read inventory release") else {
+            return Error("missing inventory release")
+        }
+        let loaded = if pending.taken_down(doc.lifecycle) {
+            Refused("release taken down")
+        } else {
+            loader(root)?
+        }
+        save_inventory(mut db, tables.index, reader, root, loaded, control)?
+    }
+}
+
 pub fn reconcile(mut db: store.Db, tables: directory.Tables, reader: store.Reader, loader: Loader,
     control: directory.ReplayControl) -> Result[(), String] waits {
     loop {
@@ -474,6 +541,7 @@ pub fn reconcile(mut db: store.Db, tables: directory.Tables, reader: store.Reade
         }
         let result = loader(link.root)?
         control(Inventory)?
+        save_inventory(mut db, tables.index, reader, link.root, result, control)?
         let (code, symbols): (Option[String], Option[String]) = match take result {
             Refused(s) => (Some(clone(s)), Some(take s)),
             Members(items) => {

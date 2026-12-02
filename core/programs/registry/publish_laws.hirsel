@@ -658,6 +658,21 @@ type Origin: send {
     quota_seed: u64,
 }
 
+fn seed_time(raw: Bytes, now: u64) -> Bytes {
+    let row = result.unwrap(string.from_utf8(clone(raw)))
+    let mut dated = string.new()
+    std.string.push_replaced(mut dated, row, "\"1730000000\"", pending.quoted(pending.decimal(now)))
+    string.into_bytes(take dated)
+}
+
+fn date_seed(mut req: commit.PublishRequest, now: u64) {
+    req.release_entry = seed_time(req.release_entry, now)
+    let bind = replace(mut req.scope_bind_entry, None)
+    if let Some(raw) = bind {
+        req.scope_bind_entry = Some(seed_time(raw, now))
+    }
+}
+
 fn test_origin(take job: Origin) waits {
     let (budget_log, _) = provide.stderr(bytes 0, None)
     let Origin(site: take site, endpoint: take endpoint, net: network, clock, c, tasks, random,
@@ -675,8 +690,9 @@ fn test_origin(take job: Origin) waits {
         for scope in["acme.dev", "github.com/example"] {
             let grants = "[\"owner\",\(SUB_A)]"
             let identity = "\(scope)/seed@1"
-            let seed = build_publish_req(scope, identity, "1.0.0", "seed", 0, Some("[\(grants)]"),
-                SUB_A, false)
+            let mut seed = build_publish_req(scope, identity, "1.0.0", "seed", 0, Some(
+                "[\(grants)]"), SUB_A, false)
+            date_seed(mut seed, host.wall_ms(clock) / 1000)
             let _ = result.unwrap(do_pub(mut seq, mut client, mut w, take seed, None, random))
         }
     }
@@ -693,10 +709,7 @@ fn test_origin(take job: Origin) waits {
             } else {
                 None
             }, SUB_A, false)
-            let row = result.unwrap(string.from_utf8(clone(release.release_entry)))
-            let mut dated = string.new()
-            std.string.push_replaced(mut dated, row, "\"1730000000\"", "\"1369353600\"")
-            release.release_entry = string.into_bytes(take dated)
+            date_seed(mut release, host.wall_ms(clock) / 1000)
             let _ = result.unwrap(do_pub(mut seq, mut client, mut w, take release, None, random))
         }
     }
@@ -1877,4 +1890,61 @@ fn http_log_quota(c: Compiler, tasks: Tasks, random: Random) -> Result[(), Strin
             "quota refusal wrote no label reservation")?
     }
     Ok(())
+}
+
+fn quota_history() -> Result[pending.Fold, String] {
+    let seed = build_publish_req("acme.dev", "acme.dev/quota@1", "1.0.0", "seed", 0, Some(
+        "[[\"owner\",\(SUB_A)]]"), SUB_A, false)
+    let mut folded = pending.empty_fold()
+    let mut delta = pending.empty_fold()
+    let labels: Map[String, pending.ReleaseRecord] = map.new()
+    let scopes: Map[String, pending.ScopeRecord] = map.new()
+    pending.fold_release(mut delta, scopes, labels, 0, 1, option.unwrap(clone(
+        seed.scope_bind_entry))) ?=> |_| "cannot fold quota enrollment"
+    let start = 1730000000u64
+    for i in 0u64 .. 103 {
+        let version = "1.0.\(i)"
+        let time = if i < 96 {
+            start + i * 86401
+        } else if i < 98 {
+            start + 95 * 86401 - (86400 + (i - 96))
+        } else {
+            start + 95 * 86401
+        }
+        let entry = make_release_entry("acme.dev/quota@1", version, seed.root, 1, seed.root, 11,
+            time, SUB_A, pending.sha256_hex(string.as_bytes(version)))
+        pending.fold_release(mut delta, folded.scopes, folded.labels, i + 1, i + 2,
+            entry) ?=> |_| "cannot fold quota release"
+        if i % 8 == 7 {
+            pending.apply_fold(mut folded, replace(mut delta, pending.empty_fold()))
+        }
+    }
+    pending.apply_fold(mut folded, take delta)
+    Ok(take folded)
+}
+
+/// A replay across 96 days retains the bucket at the exact 24-hour boundary
+/// and the current bucket. A late release just outside still counts for life.
+@test
+fn quota_replay_expires_history() -> Result[(), String] {
+    let mut folded = quota_history()?
+    let now: u64 = 1730000000 + 95 * 86401
+    let (release_buckets, _, _) = quota.bucket_counts(folded.quota)
+    require(release_buckets == 2, "quota replay retained expired release times")?
+    let Some(usage) = quota.release_usage(mut folded.quota, "acme.dev", now) else {
+        return Error("quota replay lost the active window")
+    }
+    require(usage.count == 7 && usage.amount == (0u64, 77u64),
+        "the inclusive boundary lost or added release bytes")?
+    let Some(remaining) = quota.release_usage(mut folded.quota, "acme.dev", now + 1) else {
+        return Error("quota could not advance by one second")
+    }
+    let (live_buckets, _, _) = quota.bucket_counts(folded.quota)
+    require(remaining.count == 6 && remaining.amount == (0u64, 66u64) && live_buckets == 1,
+        "the release window did not expire its oldest bucket")?
+    require(quota.genesis_usage(mut folded.quota, SUB_A, now) == Some((0u64, 0u64)) &&
+        quota.bucket_counts(folded.quota) == (1u64, 0u64, 0u64),
+        "expired genesis rows remained charged to their subject or the registry")?
+    require(quota.lifetime(folded.quota, "acme.dev") == (0u64, 1133u64),
+        "expiring buckets changed lifetime bytes")
 }

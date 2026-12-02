@@ -152,7 +152,13 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take candidate, None, random))
     let loaded = (refresh_bucket(source_compiler, mut db, tables, mut history, mut c,
         witnesses.a.clock_s, None) ?=> |e| cat2("initial replay: ", e))
-    require(list.len(loaded) == 2, "one frame read per current root")?
+    let initial_roots: Inline[String, 5] =[clone(roots.latest), clone(roots.reader), clone(
+        roots.old), clone(independent_root), clone(candidate_root)]
+    require(list.len(loaded) == 5 && loaded[0] == "c/\(roots.latest).zst" && loaded[1] ==
+        "c/\(independent_root).zst", "current indexes should share their inventory load")?
+    for root in initial_roots {
+        require(list.contains(loaded, "c/\(root).zst"), "missing initial source inventory")?
+    }
     let initial_reader = store.reader(db, 0) ?=> |_| "cannot inspect rebuilt coverage"
     let initial = checked_coverage(db, tables, Code)?
     require(initial.eligible_roots == 2 && initial.indexed_roots == 2 && initial.complete,
@@ -202,12 +208,14 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
     let edge_net = discovery_publish(source_compiler, latency_archive("acme.dev/edge@1", 1,
         "staleness probe", 1, false), None, false, false)?
     let edge_net_root: String = clone(edge_net.root)
+    let edge_pure_root: String = clone(edge_pure.root)
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take edge_pure, None, random))
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take edge_net, None, random))
     let edge_frames = refresh_bucket(source_compiler, mut db, tables, mut history, mut c,
         witnesses.a.clock_s, None) ?=> |e| cat2("effect-edge replay: ", e)
-    require(list.len(edge_frames) == 1 && edge_frames[0] == cat3("c/", edge_net_root, ".zst"),
-        "effect-edge winner read the stale pure frame")?
+    require(list.len(edge_frames) == 2 && edge_frames[0] == "c/\(edge_net_root).zst" &&
+        edge_frames[1] == "c/\(edge_pure_root).zst",
+        "the effect-edge winner and historical inventory did not load exactly once")?
     stale_pure_fixture(db, tables)?
     let legacy = discovery_publish(source_compiler, legacy_content(roots.old), Some(clone(
         roots.old)), false, false)?
@@ -343,8 +351,14 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
     let cold_frames = (refresh_bucket(source_compiler, mut rebuilt, rebound, mut empty, mut c,
         witnesses.a.clock_s, Some(cat3("c/", roots.reader, ".zst"))) ?=> |e| cat2("cold rebuild: ",
         e))
-    require(list.len(cold_frames) == 2 && cold_frames[0] == cat3("c/", roots.latest, ".zst") &&
-        cold_frames[1] == cat3("c/", edge_net_root, ".zst"), "cold replay read a non-current root")?
+    let cold_roots: Inline[String, 7] =[clone(roots.latest), clone(edge_net_root), clone(roots.old),
+        clone(independent_root), clone(over_root), clone(edge_pure_root), clone(legacy_root)]
+    require(list.len(cold_frames) == 7 && cold_frames[0] == "c/\(roots.latest).zst" &&
+        cold_frames[1] == "c/\(edge_net_root).zst",
+        "cold replay repeated an inventory load or attempted a taken-down frame")?
+    for root in cold_roots {
+        require(list.contains(cold_frames, "c/\(root).zst"), "cold replay lost an inventory")?
+    }
     require(before == sample_answers(rebuilt, rebound, roots)?,
         "cold bucket replay changed query bytes")?
     let (_, frame) = result.unwrap(checkpoint.fetch_object(mut c, cat3("c/", roots.old, ".zst"),

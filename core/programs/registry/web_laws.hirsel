@@ -199,6 +199,7 @@ fn put_web_rows(mut tx: store.Tx, batch: (directory.Tables, List[WebRow])) -> Re
     store.Error] {
     let tables = view batch.0
     for row in batch.1 {
+        directory.record_release(mut tx, tables, row.root, row.doc)?
         store.put(mut tx, tables.docs, clone(row.root), clone(row.doc))?
         store.put(mut tx, tables.facts, clone(row.root), clone(row.facts))?
         // The rows graph reconciliation keeps for an active release's dependencies.
@@ -228,6 +229,7 @@ fn put_web_rows(mut tx: store.Tx, batch: (directory.Tables, List[WebRow])) -> Re
                     row.root))
                 store.put(mut tx, tables.used_by, (clone(row.doc.identity), take id), take link)?
             }
+            directory.refresh_scope_members(mut tx, tables, row.doc.identity)?
         }
     }
     Ok(())
@@ -247,7 +249,7 @@ fn web_db(parent: Dir, clock: Clock, random: Random, tasks: Tasks, take rows: Li
 fn put_web_scopes(mut tx: store.Tx, batch: (directory.Tables, List[directory_scope.Scope])) ->
     Result[(), store.Error] {
     for row in batch.1 {
-        store.put(mut tx, batch.0 .scopes, clone(row.name), clone(row))?
+        directory.record_scope(mut tx, batch.0, row)?
     }
     Ok(())
 }
@@ -1751,6 +1753,89 @@ fn web_scope_feed_log_order(parent: Dir, clock: Clock, random: Random, tasks: Ta
             titles[i], " is out of log order or misdated"))?
     }
     Ok(())
+}
+
+/// The same scope has 260 versions of one identity. The two rendered routes
+/// can visit the page window and one lower version per row.
+@test
+fn web_scope_bounded_history(parent: Dir, clock: Clock, random: Random, tasks: Tasks,
+    out: Stdout) -> Result[(), String] waits {
+    let mut rows: List[WebRow] = list.new()
+    for i in 0u64 .. 260 {
+        let version = "1.0.\(i)"
+        let doc = reached_doc("acme.dev/history@1", version, i, if i == 160 {
+            kinds_of(["Net", "Exec"], 1)
+        } else {
+            list.new()
+        })
+        list.push(mut rows, web_row(take doc, web_facts(list.new())))
+    }
+    let mut scopes: List[directory_scope.Scope] = list.new()
+    list.push(mut scopes, acme_scope("acme.dev", 0))
+    let w = web_db_scoped(parent, clock, random, tasks, take rows, take scopes)
+    let reader = result.unwrap(store.reader(w.db, 0))
+    let snapshot = store.snapshot(w.db)
+    let wanted = directory_web.parse(b"/s/acme.dev", b"") ?=> |_| "scope route refused"
+    let denials: List[directory_scope.Denial] = list.new()
+    let html = store.look(reader, snapshot, None, (store.copy_env(w.tables), take wanted,
+        web_site(), clone(denials)), directory_web.answer)
+    let feed_query: directory_query.Query = Feed("acme.dev", "https://pkg.hirsel.ai")
+    let feed = store.look(reader, snapshot, None, (store.copy_env(w.tables), take feed_query, clone(
+        denials)), directory_query.answer)
+    let query = directory_query.request("search",
+        "{\"query\":\"\",\"authority\":\"Net\",\"scope\":\"acme.dev\"}")?
+    let filtered = store.look(reader, snapshot, None, (store.copy_env(w.tables), take query,
+        take denials), directory_query.answer)
+    let json = tool_get(w, ScopeInfo(directory_scope.ScopeArgs(scope: "acme.dev")))
+    web_close(parent, take w)
+    let (Ok(Seen(page)), Ok(Seen(atom))) = (take html, take feed) else {
+        return Error("scope or Atom read did not complete")
+    }
+    let Ok(Seen(search)) = take filtered else {
+        return Error("filtered release search did not complete")
+    }
+    let page_reads = list.len(page.reads)
+    let feed_reads = list.len(atom.reads)
+    let search_reads = list.len(search.reads)
+    let _ = stdout.write(out,
+        "260 releases, scope reads \(page_reads), Atom reads \(feed_reads), filtered search reads \(search_reads)\n")
+    require(page_reads >= 200 && page_reads <= 205 && feed_reads == page_reads,
+        "reading the 100-release window traversed history")?
+    require(search_reads > 0 && search_reads <= 5, "filtered search traversed unrelated releases")?
+    let store.Seen(value: take search_value, ..) = take search
+    let hits = directory_facts.array(search_value?)?
+    require(list.len(hits) == 1 && directory_facts.text(directory_facts.object(hits[0])?,
+        "version")? == "1.0.160", "filtered search dropped or added a release")?
+    require(directory_html.status(page.value) == 200, "scope HTML refused its page")?
+    let store.Seen(value: take page_value, ..) = take page
+    let rendered = directory_web.html_reply(take page_value, false, false)
+    let html_releases = between(rendered.body, "id=\"releases\"", "</section>")?
+    require(!std.string.contains(html_releases, "acme.dev/history@1 1.0.159</a>"),
+        "scope HTML included the predecessor outside the window")?
+    let mut at = 0u64
+    for i in 0u64 .. 100 {
+        let title = "acme.dev/history@1 1.0.\(259 - i)</a>"
+        let Some(found) = std.string.find(html_releases, at, title) else {
+            return Error("scope HTML omitted or misordered a release")
+        }
+        at = found + string.byte_len(title)
+    }
+    let store.Seen(value: take atom_value, ..) = take atom
+    let titles = xml_texts(atom_value?, "title")?
+    let format: std.json.Format[directory_scope.View] = result.unwrap(std.json.interop())
+    let view_data = std.json.from_string(format, json?, 262144) ?=> |_| "scope JSON refused"
+    require(list.len(titles) == 101 && list.len(view_data.releases) == 100,
+        "scope or Atom returned the wrong window size")?
+    for i in 0u64 .. 100 {
+        let version = "1.0.\(160 + i)"
+        require(titles[i + 1] == "acme.dev/history@1 \(version)" && view_data.releases[i].version ==
+            version && view_data.releases[i].leaf_index == 160 + i,
+            "scope or Atom dropped, duplicated or misordered a release")?
+    }
+    let flags = view view_data.releases[0].flags
+    require(list.len(flags) == 1 && flags[0].flag == "new-kind" && flags[0].against == Some(
+        "1.0.159") && list.contains(flags[0].kinds, "Net"),
+        "the first retained release lost its predecessor outside the window")
 }
 
 fn flag_keys(raw: String) -> Result[List[String], String] {

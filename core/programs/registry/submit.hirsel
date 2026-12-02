@@ -990,39 +990,21 @@ fn repeat(seq: commit.Sequencer, i: registry_auth.Intent, signer: registry_auth.
         root: take root, checkpoint_wire: take wire))
 }
 
-fn within_window(time: u64, now: u64, window: u64) -> bool {
-    time <= now && now - time <= window
-}
-
-fn genesis_budget(times: List[u64], now: u64, window: u64, limit: u64) -> bool {
-    let mut remaining = limit
-    for at in times {
-        if within_window(at, now, window) {
-            if remaining == 0 {
-                return false
-            }
-            remaining -= 1
-        }
-    }
-    remaining != 0
-}
-
-fn check_genesis_quota(seq: commit.Sequencer, signer: String, q: policy.QuotaLimits, now: u64) ->
+fn check_genesis_quota(mut state: quota.State, signer: String, q: policy.QuotaLimits, now: u64) ->
     Result[(), Error] {
-    if !genesis_budget(seq.folded.genesis_times, now, 3600, q.scopes_global) {
+    let Some((global, signer_count)) = quota.genesis_usage(mut state, signer, now) else {
+        return Error(Unavailable)
+    }
+    if global >= q.scopes_global {
         return Error(Quota("scopes-global", q.scopes_global))
     }
-    let fits = match map.get(seq.folded.genesis_usage, signer) {
-        Some(times) => genesis_budget(times, now, 86400, q.scopes_subject),
-        None => q.scopes_subject != 0,
-    }
-    if !fits {
+    if signer_count >= q.scopes_subject {
         return Error(Quota("scopes-subject", q.scopes_subject))
     }
     Ok(())
 }
 
-fn check_release_quota(seq: commit.Sequencer, scope: String, compressed_bytes: u64,
+fn check_release_quota(mut state: quota.State, scope: String, compressed_bytes: u64,
     q: policy.QuotaLimits, now: u64) -> Result[(), Error] {
     if compressed_bytes > q.bytes_day {
         return Error(Quota("bytes-day", q.bytes_day))
@@ -1030,43 +1012,31 @@ fn check_release_quota(seq: commit.Sequencer, scope: String, compressed_bytes: u
     if compressed_bytes > q.bytes_total {
         return Error(Quota("bytes-total", q.bytes_total))
     }
-    let mut releases = q.releases
-    let mut day = q.bytes_day - compressed_bytes
-    let mut total = q.bytes_total - compressed_bytes
-    if let Some(rows) = map.get(seq.folded.release_usage, scope) {
-        for (at, size) in rows {
-            if within_window(at, now, 86400) {
-                if releases == 0 {
-                    return Error(Quota("releases", q.releases))
-                }
-                releases -= 1
-                if size > day {
-                    return Error(Quota("bytes-day", q.bytes_day))
-                }
-                day -= size
-            }
-            if size > total {
-                return Error(Quota("bytes-total", q.bytes_total))
-            }
-            total -= size
-        }
+    let Some(used) = quota.release_usage(mut state, scope, now) else {
+        return Error(Unavailable)
     }
-    if releases == 0 {
+    if used.count >= q.releases {
         return Error(Quota("releases", q.releases))
+    }
+    if quota.exceeds(used.amount, q.bytes_day - compressed_bytes) {
+        return Error(Quota("bytes-day", q.bytes_day))
+    }
+    if quota.exceeds(quota.lifetime(state, scope), q.bytes_total - compressed_bytes) {
+        return Error(Quota("bytes-total", q.bytes_total))
     }
     Ok(())
 }
 
-fn check_quotas(seq: commit.Sequencer, s: Submission, saved: Option[Bytes],
+fn check_quotas(mut usage: quota.State, s: Submission, saved: Option[Bytes],
     state: registry_auth.ScopeState, q: policy.QuotaLimits, now: u64) -> Result[(), Error] {
     match s.intent.action {
-        Publish(_) => check_release_quota(seq, s.intent.scope, commit.compressed_bytes(s.frames), q,
-            now)?,
+        Publish(_) => check_release_quota(mut usage, s.intent.scope, commit.compressed_bytes(
+            s.frames), q, now)?,
         Enroll(_) => (),
         _ => return Ok(()),
     }
     match state {
-        Unclaimed => check_genesis_quota(seq, registry_auth.subject_wire(s.subject), q, now),
+        Unclaimed => check_genesis_quota(mut usage, registry_auth.subject_wire(s.subject), q, now),
         Reserved(_) => {
             let Some(bind) = view saved else {
                 return Error(Unavailable)
@@ -1074,7 +1044,7 @@ fn check_quotas(seq: commit.Sequencer, s: Submission, saved: Option[Bytes],
             let Ok(ScopeBind(_, _, _, _, _, auth)) = pending.decode_release_entry(bind) else {
                 return Error(Unavailable)
             }
-            check_genesis_quota(seq, auth.subject, q, now)
+            check_genesis_quota(mut usage, auth.subject, q, now)
         },
         Committed(_) => Ok(()),
     }
@@ -1125,7 +1095,7 @@ pub fn apply(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: 
                     }
                 }
             }
-            check_quotas(seq, s, saved, state, q, now_seconds())?
+            check_quotas(mut seq.folded.quota, s, saved, state, q, now_seconds())?
             doc = match registry_auth.fetch_enrollment(mut lookup, s.intent, v, deadline) {
                 Ok(enrollment) => Some(take enrollment),
                 Error(e) => return Error(auth_error(e)),
@@ -1173,7 +1143,7 @@ pub fn apply(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: 
         // any check or compile; the commit checks again at step 3.
         token_unspent(seq, a, digest)?
         if let Unclaimed = state {} else {
-            check_quotas(seq, s, saved, state, q, now_seconds())?
+            check_quotas(mut seq.folded.quota, s, saved, state, q, now_seconds())?
         }
         for frame in s.frames {
             if list.len(frame.compressed) > q.frame {

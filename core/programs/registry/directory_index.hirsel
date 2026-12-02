@@ -77,7 +77,14 @@ pub type LineKey = (String, u64, u64)
 
 pub type SymbolKey = (String, String)
 
+pub type Inventory: codec + send = Complete(u64) | Inaccessible(String)
+
+pub const INVENTORY_PAGE: u64 = 20
+
 pub type Index: shareable + send {
+    inventory_pending: store.Table[String, u64],
+    inventory: store.Table[String, Inventory],
+    inventory_pages: store.Table[(String, u64), List[directory_source.File]],
     files: store.Table[(String, u64), directory_source.File],
     paths: store.Index[(String, String), (String, u64), directory_source.File, ()],
     blocks: store.Table[LineKey, Block],
@@ -153,7 +160,9 @@ pub fn declare(mut decl: store.Declare) -> Result[Index, store.Error] {
         directory_source.File]))?
     let paths = store.index(mut decl, mut files, "source_paths", Unique, code.describe(path_of),
         (std.codec.key_of() : std.codec.Key[(String, String)]))?
-    Ok(Index(files: store.finish(mut decl, take files)?, paths: take paths, blocks: table(mut decl,
+    Ok(Index(inventory_pending: table(mut decl, "source_inventory_pending")?, inventory: table(
+        mut decl, "source_inventory")?, inventory_pages: table(mut decl, "source_inventory_pages")?,
+        files: store.finish(mut decl, take files)?, paths: take paths, blocks: table(mut decl,
         "source_blocks")?, lines: store.finish(mut decl, take lines)?, code_text: take code_text,
         symbols: store.finish(mut decl, take symbols)?, symbol_text: take symbol_text,
         symbol_grams: take symbol_grams, names: take names, definitions: take definitions))

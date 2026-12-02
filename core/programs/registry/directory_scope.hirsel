@@ -262,74 +262,57 @@ pub fn skeleton(name: String) -> String {
     take e
 }
 
-pub fn skeleton_key(_scope: String, row: Scope) -> Result[List[String], Capacity] {
-    let mut keys: List[String] = list.new()
-    list.push(mut keys, skeleton(row.name))
+pub type Dependents: codec + send {
+    enrolled: bool,
+    total: u64
+}
+
+pub fn skeleton_key(scope: String, row: Dependents) -> Result[List[(String, u64)], Capacity] {
+    let mut keys: List[(String, u64)] = list.new()
+    if row.enrolled {
+        list.push(mut keys, (skeleton(scope), row.total))
+    }
     Ok(take keys)
 }
 
-// Every release of SCOPE: the identities index from `SCOPE/` up to `SCOPE0`, kept when the
-// release's own scope is SCOPE (a domain scope's range also holds its forge-like tenants).
-fn scope_docs(tx: store.Tx, tables: directory.Tables, scope: String) -> Result[List[(String,
-    directory_facts.Document)], ()] {
-    let mut lo = string.from(scope)
-    string.push(mut lo, "/")
-    let mut hi = string.from(scope)
-    string.push(mut hi, "0")
-    let Ok(cursor) = store.lookup(tx, tables.identities, Included(take lo), Excluded(
-        take hi)) else {
+/// Only the release fields rendered on the scope page and feed.
+pub type ReleaseRow: codec + send {
+    root: String,
+    identity: String,
+    version: String,
+    published: u64,
+    reached: List[String],
+    status: String
+}
+
+/// The facts carried by one version in the predecessor projection.
+pub type Version: codec + send {
+    version: String,
+    reached: List[String]
+}
+
+fn predecessor(tx: store.Tx, tables: directory.Tables, identity: String, version: String) -> Result[
+    Option[Version], ()] {
+    let Ok(parsed) = registry_auth.semver.parse(version) else {
         return Error(())
     }
-    let mut iter = take cursor
-    let mut rows: List[(String, directory_facts.Document)] = list.new()
-    loop {
-        match store.next_indexed(mut iter) {
-            Ok(Some((root, doc))) => if doc.scope == scope {
-                list.push(mut rows, (take root, take doc))
-            },
-            Ok(None) => return Ok(take rows),
-            Error(_) => return Error(()),
-        }
+    let key = registry_auth.semver.precedence_key(parsed)
+    let low: (String, Bytes) = (clone(identity), list.new())
+    let high: (String, Bytes) = (clone(identity), take key)
+    let mut rows = store.range_reverse(tx, tables.versions, Included(take low), Excluded(
+        take high)) ?=> |_| ()
+    match store.next_in(tx, mut rows) ?=> |_| () {
+        Some((_, take row)) => Ok(Some(take row)),
+        None => Ok(None),
     }
 }
 
-fn dependent_total(tx: store.Tx, tables: directory.Tables, scope: String) -> Result[u64, ()] {
-    let mut seen: List[String] = list.new()
-    let mut total = 0u64
-    for (_, doc) in scope_docs(tx, tables, scope)? {
-        if !list.contains(seen, doc.identity) {
-            let Ok(t) = store.totals(tx, tables.used_count, doc.identity) else {
-                return Error(())
-            }
-            total += t.count
-            list.push(mut seen, clone(doc.identity))
-        }
-    }
-    Ok(total)
-}
-
-/// The display-only flags of DOC (DESIGN §7.6): kinds reached that the previous version of
-/// its identity did not reach, Exec/Foreign/Cred from a scope enrolled under 30 days earlier,
-/// and a scope whose skeleton collides with one holding more than ten times its dependents.
-pub fn flags(tx: store.Tx, tables: directory.Tables, doc: directory_facts.Document) -> Result[List[
-    Flag], ()] {
+fn release_flags(tx: store.Tx, tables: directory.Tables, identity: String, version: String,
+    reached: List[String], published: u64, enrolled: Option[u64]) -> Result[List[Flag], ()] {
     let mut out: List[Flag] = list.new()
-    let mut previous: Option[directory_facts.Document] = None
-    let rows = directory_selection.releases(tx, tables, doc.identity)?
-    for (_, row) in rows {
-        if directory_selection.precedence(row.version, doc.version) == Less {
-            let newer = match view previous {
-                Some(p) => directory_selection.precedence(row.version, p.version) == Greater,
-                None => true,
-            }
-            if newer {
-                previous = Some(clone(row))
-            }
-        }
-    }
-    if let Some(p) = view previous {
+    if let Some(p) = predecessor(tx, tables, identity, version)? {
         let mut added: List[String] = list.new()
-        for kind in doc.reached {
+        for kind in reached {
             if !list.contains(p.reached, kind) {
                 list.push(mut added, clone(kind))
             }
@@ -339,81 +322,89 @@ pub fn flags(tx: store.Tx, tables: directory.Tables, doc: directory_facts.Docume
                 p.version))))
         }
     }
-    let Ok(row) = store.fetch(tx, tables.scopes, doc.scope) else {
-        return Error(())
-    }
-    if let Some(s) = view row {
+    if let Some(time) = enrolled {
         let mut sensitive: List[String] = list.new()
-        for kind in doc.reached {
+        for kind in reached {
             if sensitive_kind(kind) {
                 list.push(mut sensitive, clone(kind))
             }
         }
-        if list.len(sensitive) > 0 && doc.published < s.enrolled + YOUNG_SECONDS {
+        if list.len(sensitive) > 0 && published < int.saturating_add(time, YOUNG_SECONDS) {
             list.push(mut out, Flag(flag: "young-scope", kinds: take sensitive, against: None))
-        }
-    }
-    let key = skeleton(doc.scope)
-    let Ok(cursor) = store.lookup(tx, tables.skeletons, Included(clone(key)), Included(clone(
-        key))) else {
-        return Error(())
-    }
-    let mut iter = take cursor
-    let mut own: Option[u64] = None
-    loop {
-        let other = match store.next_indexed(mut iter) {
-            Ok(Some((name, _))) => take name,
-            Ok(None) => break,
-            Error(_) => return Error(()),
-        }
-        if other == doc.scope {
-            continue
-        }
-        let mine = match own {
-            Some(n) => n,
-            None => {
-                let n = dependent_total(tx, tables, doc.scope)?
-                own = Some(n)
-                n
-            },
-        }
-        if dependent_total(tx, tables, other)? > 10 * mine {
-            list.push(mut out, Flag(flag: "confusable", kinds: list.new(), against: Some(
-                take other)))
         }
     }
     Ok(take out)
 }
 
-fn status_word(doc: directory_facts.Document) -> String {
-    pending.lifecycle_tag(doc.lifecycle)
+fn confusables(tx: store.Tx, tables: directory.Tables, scope: String) -> Result[List[Flag], ()] {
+    let mine = match store.fetch(tx, tables.scope_counts, scope) ?=> |_| () {
+        Some(count) => count.total,
+        None => 0u64,
+    }
+    let key = skeleton(scope)
+    let threshold = int.saturating_mul(10u64, mine)
+    let mut matches = store.entries(tx, tables.skeletons, Excluded((clone(key), threshold)),
+        Included((take key, 18446744073709551615u64))) ?=> |_| ()
+    let mut names: List[String] = list.new()
+    while let Some((_, name, _)) = store.next_entry(mut matches) ?=> |_| () {
+        list.push(mut names, take name)
+    }
+    std.list.sort_ordered(mut names)
+    let mut out: List[Flag] = list.new()
+    for take name in take names {
+        list.push(mut out, Flag(flag: "confusable", kinds: list.new(), against: Some(take name)))
+    }
+    Ok(take out)
+}
+
+/// The display-only flags of DOC, as defined in the Registry spec.
+pub fn flags(tx: store.Tx, tables: directory.Tables, doc: directory_facts.Document) -> Result[List[
+    Flag], ()] {
+    let enrolled = match store.fetch(tx, tables.scopes, doc.scope) ?=> |_| () {
+        Some(s) => Some(s.enrolled),
+        None => None,
+    }
+    let mut out = release_flags(tx, tables, doc.identity, doc.version, doc.reached, doc.published,
+        enrolled)?
+    for take flag in confusables(tx, tables, doc.scope)? {
+        list.push(mut out, take flag)
+    }
+    Ok(take out)
 }
 
 /// The scope page's data: the scope row and its newest releases in log order.
 pub fn scope_view(tx: store.Tx, tables: directory.Tables, scope: String, denials: List[Denial]) ->
     Result[Option[View], ()] {
-    let Ok(row) = store.fetch(tx, tables.scopes, scope) else {
+    let Ok(scope_row) = store.fetch(tx, tables.scopes, scope) else {
         return Error(())
     }
-    let Some(s) = row else {
+    let Some(s) = scope_row else {
         return Ok(None)
     }
-    let mut docs = scope_docs(tx, tables, scope)?
-    std.list.sort(mut docs, scoped fn(a: (String, directory_facts.Document), b: (String,
-        directory_facts.Document)) -> Order {
-        order.compare(a.1 .leaf_index, b.1 .leaf_index)
-    })
-    let skip = if list.len(docs) > RELEASE_ROWS {
-        list.len(docs) - RELEASE_ROWS
-    } else {
-        0
+    let low: (String, u64) = (clone(scope), 0u64)
+    let high: (String, u64) = (clone(scope), 18446744073709551615u64)
+    let mut rows = store.range_reverse(tx, tables.scope_releases, Included(take low), Included(
+        take high)) ?=> |_| ()
+    let common = confusables(tx, tables, scope)?
+    let mut newest: List[Release] = list.new()
+    while list.len(newest) < RELEASE_ROWS {
+        let Some(((_, leaf_index), row)) = store.next_in(tx, mut rows) ?=> |_| () else {
+            break
+        }
+        let mut release_marks = release_flags(tx, tables, row.identity, row.version, row.reached,
+            row.published, Some(s.enrolled))?
+        for mark in common {
+            list.push(mut release_marks, clone(mark))
+        }
+        let ReleaseRow(root: take root, identity: take identity, version: take version, published,
+            reached: take reached, status: take status) = take row
+        list.push(mut newest, Release(identity: take identity, version: take version,
+            root: take root, published, leaf_index, reached: take reached, status: take status,
+            flags: take release_marks))
     }
-    let mut releases: List[Release] = list.new()
-    for i in skip .. list.len(docs) {
-        let (root, doc) = view docs[i]
-        list.push(mut releases, Release(identity: clone(doc.identity), version: clone(doc.version),
-            root: clone(root), published: doc.published, leaf_index: doc.leaf_index, reached: clone(
-            doc.reached), status: status_word(doc), flags: flags(tx, tables, doc)?))
+    let mut releases: List[Release] = list.with_capacity(list.len(newest))
+    while let Some(take row) = list.pop(mut newest) {
+        list.push(mut releases, take row)
     }
     let pq = pq_owner(s)
     let login = login_key(s)

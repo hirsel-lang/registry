@@ -36,6 +36,9 @@ from cryptography.hazmat.primitives import serialization as ser
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / 'core/tools'))
+from scratch_xdg import scratch_xdg
+
 ORIGIN = 'https://registry.test:4443'
 PUBLISHER = 'fixture.test'
 # An isolated peer owns this address. Enrollment excludes the registry host itself.
@@ -121,7 +124,7 @@ def prepare(args):
     subprocess.run([args.driver, 'build', REPO / 'core/programs/registry', '--libraries', REPO / 'core',
                     '--runtime', args.runtime, '--cc', 'cc', '--dir', w, '--set', 'build.root_limit=4294967296',
                     '--output', w / 'registry', *(v for grant in grants for v in ['--grant', grant])],
-                   env=dict(os.environ, XDG_CACHE_HOME=str(w / 'build-cache')), check=True)
+                   env=os.environ | scratch_xdg(w / 'build-cache', w / 'build-state'), check=True)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -341,8 +344,8 @@ def lock_rows(app):
 
 
 def cli(args, cwd, store, *command, expected=0, trace=None, pin=False):
-    env = dict(os.environ, XDG_CONFIG_HOME=str(args.work / 'config'),
-               XDG_CACHE_HOME=str(store.parent / 'cache'), SSL_CERT_FILE=str(args.work / 'ca.pem'))
+    env = dict(os.environ, XDG_CONFIG_HOME=str(args.work / 'config'), SSL_CERT_FILE=str(args.work / 'ca.pem'),
+               **scratch_xdg(store.parent / 'cache', store.parent / 'state'))
     for k in list(env):
         if k.lower().endswith('_proxy'):
             del env[k]

@@ -100,18 +100,18 @@ fn http_server(take job: Server) -> Result[(), std.http.ServeError] waits {
 }
 
 pub fn restart(mut seq: commit.Sequencer, mut client: s3.Client, random: Random, deadline: u64,
-    now: scoped fn() -> u64, post: scoped fn(checkpoint.LogKind, u64, String, String) -> Result[
-    tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[(), commit.Error] waits {
+    now: scoped fn() -> u64, post: scoped fn(checkpoint.LogKind, u64, String, String, u64) ->
+    Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[(), commit.Error] waits {
     commit.init_genesis(mut seq, mut client, random, deadline, now, post)?
     let _ = commit.recover_pending(mut seq, mut client, Release, random, deadline, now, scoped fn(
-        i: u64, p: String, b: String) -> Result[tlog.witness.HttpResponse,
+        i: u64, p: String, b: String, by: u64) -> Result[tlog.witness.HttpResponse,
         tlog.witness.Error] waits {
-        post(Release, i, p, b)
+        post(Release, i, p, b, by)
     })?
     let _ = commit.recover_pending(mut seq, mut client, Status, random, deadline, now, scoped fn(
-        i: u64, p: String, b: String) -> Result[tlog.witness.HttpResponse,
+        i: u64, p: String, b: String, by: u64) -> Result[tlog.witness.HttpResponse,
         tlog.witness.Error] waits {
-        post(Status, i, p, b)
+        post(Status, i, p, b, by)
     })?
     // An unconfirmed purge leaves its takedown incomplete. The serving loop repeats it.
     match commit.reconcile_takedowns(mut seq, mut client, deadline) {
@@ -395,11 +395,11 @@ fn start(c: Compiler, n: Net, clock: Clock, random: Random, tasks: Tasks, err: S
             take token) ?=> |reason| policy.report(err, reason)
         seq.purge = Some(take target)
     }
-    let post: scoped fn(checkpoint.LogKind, u64, String, String) -> Result[
+    let post: scoped fn(checkpoint.LogKind, u64, String, String, u64) -> Result[
         tlog.witness.HttpResponse, tlog.witness.Error] waits = fn(kind: checkpoint.LogKind, i: u64,
-        p: String, b: String) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits {
-        witness(std.http_client.handle(pool), urls[i], p, b, std.clock.deadline_after_ms(
-            host.mono_ns(clock), 30000))
+        p: String, b: String, by: u64) -> Result[tlog.witness.HttpResponse,
+        tlog.witness.Error] waits {
+        witness(std.http_client.handle(pool), urls[i], p, b, by)
     }
     if let Error(_) = restart(mut seq, mut client, random, deadline, scoped fn() -> u64 {
         host.wall_ms(clock) / 1000
@@ -449,8 +449,8 @@ pub fn serve[C: send](take site: Listener, mut seq: commit.Sequencer, mut client
     cfg: submit.Config, take initial_lookup: registry_auth.Lookup, take self_context: C,
     take external_context: C, worker: CompilerWorker[C], clock: Clock, random: Random, tasks: Tasks,
     err: Stderr, handler_bytes: u64, compile_bytes: u64, post: scoped fn(checkpoint.LogKind, u64,
-    String, String) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[(),
-    Exit] waits {
+    String, String, u64) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[
+    (), Exit] waits {
     let down = Exit(status: 1)
     let profile = seq.profile
     policy.fund_http(profile, handler_bytes) ?=> |_| down
@@ -512,9 +512,9 @@ pub fn serve[C: send](take site: Listener, mut seq: commit.Sequencer, mut client
                 let result = commit.heartbeat(mut seq, mut client, kind, random, until,
                     scoped fn() -> u64 {
                     host.wall_ms(clock) / 1000
-                }, scoped fn(i: u64, p: String, b: String) -> Result[tlog.witness.HttpResponse,
-                    tlog.witness.Error] waits {
-                    post(kind, i, p, b)
+                }, scoped fn(i: u64, p: String, b: String, by: u64) -> Result[
+                    tlog.witness.HttpResponse, tlog.witness.Error] waits {
+                    post(kind, i, p, b, by)
                 })
                 if let Error(_) = result {
                     refreshed = false
@@ -548,9 +548,9 @@ pub fn serve[C: send](take site: Listener, mut seq: commit.Sequencer, mut client
                 let recovered = commit.recover_pending(mut seq, mut client, Release, random,
                     settle_deadline, scoped fn() -> u64 {
                     host.wall_ms(clock) / 1000
-                }, scoped fn(i: u64, p: String, b: String) -> Result[tlog.witness.HttpResponse,
-                    tlog.witness.Error] waits {
-                    post(Release, i, p, b)
+                }, scoped fn(i: u64, p: String, b: String, by: u64) -> Result[
+                    tlog.witness.HttpResponse, tlog.witness.Error] waits {
+                    post(Release, i, p, b, by)
                 })
                 if let Ok(_) = recovered {
                     let _ = publish_denials(mut client, seq, cfg.deny, mut projected,

@@ -339,11 +339,11 @@ pub fn read_checkpoint(mut client: s3.Client, cfg: LogConfig, deadline_ns: u64) 
 
 /// Signs the candidate checkpoint with the log's deterministic Ed25519 key and collects
 /// verified cosignatures from every configured witness.
-pub fn witness_candidate(cfg: LogConfig, log: tlog.Log, size: u64, root: tlog.Hash,
-    mut known_sizes: List[u64], random: Random, now_seconds: scoped fn() -> u64,
-    post_witness: scoped fn(u64, String, String) -> Result[tlog.witness.HttpResponse,
-    tlog.witness.Error] waits, on_witness_reply: scoped fn(u64) -> Result[(), CheckpointError]) ->
-    Result[tlog.note.SignedHead, CheckpointError] waits {
+pub fn witness_candidate(client: s3.Client, deadline_ns: u64, cfg: LogConfig, log: tlog.Log,
+    size: u64, root: tlog.Hash, mut known_sizes: List[u64], random: Random,
+    now_seconds: scoped fn() -> u64, post_witness: scoped fn(u64, String, String, u64) -> Result[
+    tlog.witness.HttpResponse, tlog.witness.Error] waits, on_witness_reply: scoped fn(u64) ->
+    Result[(), CheckpointError]) -> Result[tlog.note.SignedHead, CheckpointError] waits {
     if !valid_config(cfg) {
         return Error(InvalidConfig)
     }
@@ -368,7 +368,10 @@ pub fn witness_candidate(cfg: LogConfig, log: tlog.Log, size: u64, root: tlog.Ha
             match tlog.witness.submit(log, signed, cfg.witnesses[i].key, known, cfg.witness_fresh_s,
                 now_seconds, scoped fn(path: String, body: String) -> Result[
                 tlog.witness.HttpResponse, tlog.witness.Error] waits {
-                post_witness(i, path, body)
+                if s3.deadline_after_ms(client, 0) >= deadline_ns {
+                    return Error(Transport)
+                }
+                post_witness(i, path, body, deadline_ns)
             }) {
                 Ok(take cosig) => {
                     known_sizes[i] = size
@@ -439,7 +442,7 @@ pub fn write_historical_head(mut client: s3.Client, cfg: LogConfig, head: tlog.n
 /// Conditionally initializes genesis (signed empty head at size 0) at <prefix>/checkpoint.
 pub fn init_genesis(mut client: s3.Client, cfg: LogConfig, mut known_sizes: List[u64],
     random: Random, deadline_ns: u64, now_seconds: scoped fn() -> u64, post_witness: scoped fn(u64,
-    String, String) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[
+    String, String, u64) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[
     CurrentCheckpoint, CheckpointError] waits {
     if !valid_config(cfg) {
         return Error(InvalidConfig)
@@ -449,8 +452,9 @@ pub fn init_genesis(mut client: s3.Client, cfg: LogConfig, mut known_sizes: List
     }
     let empty_log = tlog.empty()
     let root = tlog.empty_root()
-    let witnessed = match witness_candidate(cfg, empty_log, 0, root, mut known_sizes, random,
-        now_seconds, post_witness, scoped fn(_idx: u64) -> Result[(), CheckpointError] {
+    let witnessed = match witness_candidate(client, deadline_ns, cfg, empty_log, 0, root,
+        mut known_sizes, random, now_seconds, post_witness, scoped fn(_idx: u64) -> Result[(),
+        CheckpointError] {
         Ok(())
     }) {
         Ok(take h) => take h,

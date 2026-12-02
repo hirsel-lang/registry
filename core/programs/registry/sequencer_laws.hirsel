@@ -108,7 +108,7 @@ fn heartbeat_uses_committed_tree(tasks: Tasks, random: Random) -> Result[(), Str
     let limited = bound bytes 1048576 {
         commit.heartbeat(mut seq, mut client, Release, random, DEADLINE, scoped fn() -> u64 {
             1730000000
-        }, scoped fn(_i: u64, _p: String, _b: String) -> Result[tlog.witness.HttpResponse,
+        }, scoped fn(_i: u64, _p: String, _b: String, by: u64) -> Result[tlog.witness.HttpResponse,
             tlog.witness.Error] {
             Error(Transport)
         })
@@ -142,7 +142,7 @@ fn rejected_proposal_is_atomic(tasks: Tasks, random: Random) -> Result[(), Strin
     let recovered = commit.recover_pending(mut seq, mut client, Release, random, DEADLINE,
         scoped fn() -> u64 {
         1730000000
-    }, scoped fn(i: u64, p: String, b: String) -> Result[tlog.witness.HttpResponse,
+    }, scoped fn(i: u64, p: String, b: String, by: u64) -> Result[tlog.witness.HttpResponse,
         tlog.witness.Error] {
         post_pair(mut pair, Release, i, p, b, random)
     })
@@ -176,7 +176,7 @@ fn stale_rebind_writes_nothing(tasks: Tasks, random: Random) -> Result[(), Strin
     let outcome = commit.commit_rebind(mut seq, mut client, req, random, DEADLINE, scoped fn() ->
         u64 {
         1730000000
-    }, scoped fn(_i: u64, _p: String, _b: String) -> Result[tlog.witness.HttpResponse,
+    }, scoped fn(_i: u64, _p: String, _b: String, by: u64) -> Result[tlog.witness.HttpResponse,
         tlog.witness.Error] {
         Error(Transport)
     })
@@ -234,13 +234,65 @@ fn original_release_receipt_after_restart(tasks: Tasks, random: Random) -> Resul
     let later = build_publish_req("acme.dev", "acme.dev/sample@1", "1.1.0", "second", 1, None,
         SUB_A, false)
     let _ = result.unwrap(do_pub(mut seq, mut client, mut pair, later, None, random))
+    s3.erase(mut client, "log/pending/0", DEADLINE) ?=> |_| "remove the first historical proposal"
+    s3.erase(mut client, "log/pending/2", DEADLINE) ?=> |_| "remove the second historical proposal"
     let mut restarted = new_sequencer()
-    let retry = result.unwrap(do_pub(mut restarted, mut client, mut pair, first, None, random))
+    main.restart(mut restarted, mut client, random, DEADLINE, scoped fn() -> u64 {
+        1730000000
+    }, scoped fn(k: checkpoint.LogKind, i: u64, p: String, b: String, _by: u64) -> Result[
+        tlog.witness.HttpResponse, tlog.witness.Error] {
+        post_pair(mut pair, k, i, p, b, random)
+    }) ?=> |_| "cold replay depends on historical pending objects"
+    let retry = do_pub(mut restarted, mut client, mut pair, first, None,
+        random) ?=> |_| "cold replay lost the original release"
     let _ = take client
-    let _ = finish_bucket(take bucket)
+    let report = finish_bucket(take bucket)
+    let mut restarted_reads = false
+    for row in report.requests {
+        if row.method == "DELETE" && row.key == "log/pending/2" {
+            restarted_reads = true
+        }
+        require(!restarted_reads || row.method != "GET" || !std.string.starts_with(row.key,
+            "log/pending/") || row.key == "log/pending/3",
+            "cold replay read a historical proposal")?
+    }
     require(original.leaf_index == 1 && original.head_size == 2 && retry.origin ==
         original.origin && retry.leaf_index == original.leaf_index && retry.head_size ==
         original.head_size && retry.root == original.root, "restart changed the release locator")
+}
+
+@test
+fn witnesses_stop_at_commit_deadline(tasks: Tasks, random: Random) -> Result[(), String] waits {
+    let bucket = start_bucket(tasks, 30164, list.new())
+    let mut client = connect_client(bucket.endpoint, tasks, bucket.clock, 30165)
+    let mut seq = new_sequencer()
+    let mut pair = new_witness_pair(1730000000)
+    do_init_pair(mut seq, mut client, mut pair, random)
+    let req = build_publish_req("acme.dev", "acme.dev/sample@1", "1.0.0", "deadline", 0, Some(
+        subjects_one(SUB_A)), SUB_A, false)
+    let clock = bucket.clock
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 1000)
+    let mut contacted = 0u64
+    let result = commit.commit_publish(mut seq, mut client, req, random, deadline, scoped fn() ->
+        u64 {
+        1730000000
+    }, scoped fn(i: u64, p: String, b: String, by: u64) -> Result[tlog.witness.HttpResponse,
+        tlog.witness.Error] waits {
+        assert(by == deadline)
+        contacted += 1
+        let now = host.mono_ns(clock)
+        if now < deadline {
+            std.clock.sleep_ns(clock, deadline - now)
+        }
+        post_pair(mut pair, Release, i, p, b, random)
+    })
+    require(contacted == 1, "an expired commit contacted another witness")?
+    if let Ok(_) = result {
+        return Error("an expired commit reported success")
+    }
+    let _ = take client
+    let _ = finish_bucket(take bucket)
+    Ok(())
 }
 
 @test

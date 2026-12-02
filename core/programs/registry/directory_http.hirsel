@@ -27,10 +27,11 @@ fn set_head(mut reply: std.http.Response, head: Option[directory_graph.Head]) ->
     Ok(())
 }
 
-fn reply_field(fields: List[(String, String)], name: String) -> Option[String] {
+fn reply_field(fields: List[(String, String)], name: String) -> Option[View[
+    String]] in fields noalloc {
     for (n, v) in fields {
         if n == name {
-            return Some(clone(v))
+            return Some(view v)
         }
     }
     None
@@ -58,20 +59,27 @@ fn send(take r: directory_web.Reply, head: Option[directory_graph.Head]) -> Resu
 
 fn send_conditional(req: std.http.Request, take r: directory_web.Reply, head: Option[
     directory_graph.Head]) -> Result[std.http.Outcome, std.http.HandlerError] {
-    if r.status == 200 && reply_field(r.fields, "cache-control") != Some("no-store") {
-        if let Some(etag) = reply_field(r.fields, "etag") {
-            if static.if_none_match_matches(static.request_if_none_match(req), etag) {
-                let directory_web.Reply(content_type: take content_type, fields: take fields, ..) =
-                    take r
-                let mut reply = std.http.response(304, list.new(), false)?
-                std.http.header(mut reply, b"content-type", string.into_bytes(take content_type))?
-                for (name, value) in fields {
-                    std.http.header(mut reply, string.into_bytes(clone(name)), string.into_bytes(
-                        clone(value)))?
-                }
-                return Ok(Reply(take reply))
-            }
+    let cacheable = match reply_field(r.fields, "cache-control") {
+        Some(value) => value != "no-store",
+        None => true,
+    }
+    let matched = if r.status == 200 && cacheable {
+        match reply_field(r.fields, "etag") {
+            Some(etag) => static.request_matches_etag(req, etag),
+            None => false,
         }
+    } else {
+        false
+    }
+    if matched {
+        let directory_web.Reply(content_type: take content_type, fields: take fields, ..) = take r
+        let mut reply = std.http.response(304, list.new(), false)?
+        std.http.header(mut reply, b"content-type", string.into_bytes(take content_type))?
+        for (name, value) in fields {
+            std.http.header(mut reply, string.into_bytes(clone(name)), string.into_bytes(clone(
+                value)))?
+        }
+        return Ok(Reply(take reply))
     }
     send(take r, head)
 }

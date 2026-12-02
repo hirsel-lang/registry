@@ -9,7 +9,7 @@ const hint = /^\/versions\/[a-z0-9._-]+(?:\/[a-z0-9._-]+)*$/;
 const denial = /^\/deny\/[a-z0-9.-]+(?:\/[a-z0-9-]+)?\.json$/;
 const asset = /^\/assets\/[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)*$/;
 const staticFiles = new Set([
-  '/log/checkpoint', '/status/checkpoint', '/p/copy.js',
+  '/log/checkpoint', '/status/checkpoint', '/p/datastar-rocket.js', '/p/register.js',
   '/.well-known/hirsel-registry.json', '/enroll', '/policy',
 ]);
 const staticPrefixes = [

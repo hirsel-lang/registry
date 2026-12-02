@@ -4,6 +4,7 @@ pub type Request: send =
     | Tool(directory_query.Query)
     | JsonTool(String, String)
     | Page(directory_web.Page, directory_web.Site)
+    | Fragment(directory_web.Page, directory_web.Site)
 
 pub type Answer: send = Data(Result[String, mcp_hub.Error]) | View(directory_html.Html)
 
@@ -95,23 +96,41 @@ fn read_snapshot[E: inert, R](reader: store.Reader, snapshot: store.Snapshot, en
 }
 
 fn page_answer(reader: store.Reader, snapshot: store.Snapshot, tables: directory.Tables,
-    wanted: directory_web.Page, site: directory_web.Site, denials: DenialReader) ->
+    wanted: directory_web.Page, site: directory_web.Site, denials: DenialReader, sse: bool) ->
     directory_html.Html waits {
     let rows = if let Scope(name) = wanted {
         let Ok(take rows) = denials(name) else {
-            return directory_web.unavailable()
+            return if sse {
+                directory_web.unavailable_fragment()
+            } else {
+                directory_web.unavailable()
+            }
         }
         take rows
     } else {
         list.new()
     }
-    match read_snapshot(reader, snapshot, scoped fn() -> (directory.Tables, directory_web.Page,
-        directory_web.Site, List[directory_scope.Denial]) {
-        (store.copy_env(tables), store.copy_env(wanted), store.copy_env(site), store.copy_env(rows))
-    }, directory_web.answer) {
+    let rendered = if sse {
+        read_snapshot(reader, snapshot, scoped fn() -> (directory.Tables, directory_web.Page,
+            directory_web.Site, List[directory_scope.Denial]) {
+            (store.copy_env(tables), store.copy_env(wanted), store.copy_env(site), store.copy_env(
+                rows))
+        }, directory_web.answer_fragment)
+    } else {
+        read_snapshot(reader, snapshot, scoped fn() -> (directory.Tables, directory_web.Page,
+            directory_web.Site, List[directory_scope.Denial]) {
+            (store.copy_env(tables), store.copy_env(wanted), store.copy_env(site), store.copy_env(
+                rows))
+        }, directory_web.answer)
+    }
+    match take rendered {
         Ok(take page) => take page,
-        Error(QueryTooBroad) => directory_web.query_too_broad(wanted),
-        Error(_) => directory_web.unavailable(),
+        Error(QueryTooBroad) => directory_web.query_too_broad_for(wanted, sse),
+        Error(_) => if sse {
+            directory_web.unavailable_fragment()
+        } else {
+            directory_web.unavailable()
+        },
     }
 }
 
@@ -128,7 +147,10 @@ pub fn answer(profile: policy.Bound, reader: store.Reader, snapshot: store.Snaps
         },
         JsonTool(name, arguments) => Data(tool_answer(profile, reader, snapshot, tables, name,
             arguments, frame, extract, denials)),
-        Page(wanted, site) => View(page_answer(reader, snapshot, tables, wanted, site, denials)),
+        Page(wanted, site) => View(
+            page_answer(reader, snapshot, tables, wanted, site, denials, false)),
+        Fragment(wanted, site) => View(
+            page_answer(reader, snapshot, tables, wanted, site, denials, true)),
     }
 }
 
@@ -179,8 +201,8 @@ pub fn call(ctx: Ctx, take request: Request, clock: Clock) -> Result[Response,
 pub fn call_until(ctx: Ctx, take request: Request, clock: Clock, deadline: u64) -> Result[Response,
     mcp_hub.Error] waits {
     let (to, from): (Sender[Response], Receiver[Response]) = channel.new(1)
-    if let Error(_) = channel.try_send(ctx.requests, Call(request: take request, deadline,
-        reply: take to)) {
+    if let Error(_) = channel.try_send(ctx.requests,
+        Call(request: take request, deadline, reply: take to)) {
         return Error(Temporary("directory busy"))
     }
     match channel.receive_until(from, At(clock, deadline)) {
@@ -242,5 +264,13 @@ pub fn render_until(ctx: Ctx, take wanted: directory_web.Page, site: directory_w
     match call_until(ctx, Page(take wanted, clone(site)), clock, deadline) {
         Ok(Response(answer: View(take html), head: take head)) => (take html, take head),
         _ => (directory_web.unavailable(), None),
+    }
+}
+
+pub fn render_fragment_until(ctx: Ctx, take wanted: directory_web.Page, site: directory_web.Site,
+    clock: Clock, deadline: u64) -> (directory_html.Html, Option[directory_graph.Head]) waits {
+    match call_until(ctx, Fragment(take wanted, clone(site)), clock, deadline) {
+        Ok(Response(answer: View(take html), head: take head)) => (take html, take head),
+        _ => (directory_web.unavailable_fragment(), None),
     }
 }

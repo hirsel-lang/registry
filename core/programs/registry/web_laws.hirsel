@@ -28,8 +28,8 @@ fn unescape(s: String) -> Result[String, String] {
             continue
         }
         let rest = string.slice(s, at, string.byte_len(s))
-        let entities: Inline[(String, char), 5] =[("&amp;", '&'), ("&lt;", '<'), ("&gt;", '>'), (
-            "&quot;", '"'), ("&#39;", '\'')]
+        let entities: Inline[(String, char), 7] = [("&amp;", '&'), ("&lt;", '<'), ("&gt;", '>'), (
+            "&quot;", '"'), ("&#39;", '\''), ("&#10;", '\n'), ("&#13;", '\r')]
         let mut matched = false
         for (entity, plain) in entities {
             if std.string.starts_with(rest, entity) {
@@ -91,7 +91,7 @@ fn web_escape_roundtrip() -> Result[(), ()] {
 /// oracle: RFC 9110 §12.5.1 by hand, and the byte-exact preview text nginx served before.
 @test
 fn web_root_negotiation() -> Result[(), String] {
-    let html: Inline[String, 3] =["text/html,application/xhtml+xml,*/*;q=0.8",
+    let html: Inline[String, 3] = ["text/html,application/xhtml+xml,*/*;q=0.8",
         "application/xhtml+xml", "TEXT/HTML"]
     for accept in html {
         let mut fields: List[String] = list.new()
@@ -100,7 +100,7 @@ fn web_root_negotiation() -> Result[(), String] {
             return Error(cat2("expected HTML for ", accept))
         }
     }
-    let text: Inline[String, 6] =["*/*", "", "text/plain", "application/json", "text/html;q=0",
+    let text: Inline[String, 6] = ["*/*", "", "text/plain", "application/json", "text/html;q=0",
         "text/htmlx"]
     for accept in text {
         let mut fields: List[String] = list.new()
@@ -111,8 +111,8 @@ fn web_root_negotiation() -> Result[(), String] {
             return Error(cat2("expected the text notice for ", accept))
         }
         require(reply.status == 200 && reply.content_type == "text/plain" && reply.body ==
-            "single-operator signed-log wipeable preview (quorum 0), unwitnessed\n", cat2(
-            "text notice differs for ", accept))?
+            "single-operator signed-log wipeable preview (quorum 0), unwitnessed\n",
+            cat2("text notice differs for ", accept))?
         require(list.contains(reply.fields, ("vary", "Accept")), "text notice lacks Vary")?
     }
     let page = directory_web.bad_request("x")
@@ -126,10 +126,10 @@ fn web_doc(identity: String, version: String, leaf: u64, lifecycle: pending.Life
     let scope = option.unwrap(registry_auth.scope_of_identity(identity))
     directory_facts.Document(identity: string.from(identity), version: string.from(version),
         scope: take scope, published: 1764374400 + leaf * 86400, leaf_index: leaf,
-        source_commit: None, description: string.from(description), search_text: cat3(identity, " ",
-        description), signatures: list.new(), dependencies: list.new(), dependency_ids: list.new(),
-        reached: list.new(), verdict: "pure", kinds: list.new(), lifecycle: clone(lifecycle),
-        advisories: map.new())
+        source_commit: None, description: string.from(description),
+        search_text: cat3(identity, " ", description), signatures: list.new(),
+        dependencies: list.new(), dependency_ids: list.new(), reached: list.new(), verdict: "pure",
+        kinds: list.new(), lifecycle: clone(lifecycle), advisories: map.new())
 }
 
 fn web_export(module_path: String, name: String, signature: String, doc: String) ->
@@ -210,8 +210,8 @@ fn put_web_rows(mut tx: store.Tx, batch: (directory.Tables, List[WebRow])) -> Re
             let key: directory_graph_index.EdgeKey = (clone(target), clone(row.doc.identity),
                 directory_graph_index.rank(row.doc.version)?, clone(row.root))
             store.put(mut tx, tables.graph.active_edges, take key, directory_graph.Link(
-                identity: clone(row.doc.identity), version: clone(row.doc.version), root: clone(
-                row.root)))?
+                identity: clone(row.doc.identity), version: clone(row.doc.version),
+                root: clone(row.root)))?
         }
         for i in 0u64 .. list.len(row.files) {
             let (path, text) = view row.files[i]
@@ -225,8 +225,8 @@ fn put_web_rows(mut tx: store.Tx, batch: (directory.Tables, List[WebRow])) -> Re
         if row.users > 0 {
             for n in 0u64 .. row.users {
                 let id = user_identity(n)
-                let link = directory_graph.Link(identity: clone(id), version: "1.0.0", root: clone(
-                    row.root))
+                let link = directory_graph.Link(identity: clone(id), version: "1.0.0",
+                    root: clone(row.root))
                 store.put(mut tx, tables.used_by, (clone(row.doc.identity), take id), take link)?
             }
             directory.refresh_scope_members(mut tx, tables, row.doc.identity)?
@@ -337,8 +337,8 @@ fn install_get(w: WebDb, take site: directory_web.Site, net: Net, clock: Clock, 
     let (stop, stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
     let server = task.spawn(tasks, bytes 67108864, (take listener, channel.sender(to),
         take stopping, clock, tasks, take site), serve_install)
-    let pool = result.unwrap(std.http_client.pool(net, clock, tasks, System, std.http_client.limits(
-        1048576)))
+    let pool = result.unwrap(
+        std.http_client.pool(net, clock, tasks, System, std.http_client.limits(1048576)))
     let base = cat2("http://127.0.0.1:", pending.decimal(int.widen(addr.port)))
     let page = probe_page(std.http_client.handle(pool), base, "/p/acme.dev/codec@1", clock)
     let _ = channel.try_send(stop, 1u64)
@@ -416,7 +416,7 @@ fn visible(body: String) -> Result[String, String] {
 
 // Every element this view may emit. Nothing here runs code.
 const ALLOWED: String =
-    " !doctype html head meta title link style body header a svg rect path circle span nav main div h1 h2 h3 p form input label select option button ol ul li code pre time section table thead tbody tr th td dl dt dd details summary footer strong em mark i "
+    " !doctype html head meta title link style body header a svg rect path circle span nav main div h1 h2 h3 p form input label select option button ol ul li code pre time section table thead tbody tr th td dl dt dd details summary footer strong em mark i template slot pkg-copy pkg-search pkg-switcher "
 
 fn lower_byte(b: u8) -> u8 {
     if b >= b'A' && b <= b'Z' {
@@ -446,17 +446,17 @@ fn inert(body: String, page: String) -> Result[(), String] {
         let mut padded = string.from(" ")
         string.push(mut padded, name)
         string.push(mut padded, " ")
-        // The scripts are the same-origin copy script, with no inline body, and the two theme
-        // scripts, byte for byte.
-        let copy_tag = "<script src=\"/p/copy.js\""
+        // The scripts are the same-origin Rocket registration module, with no inline body, and
+        // the two theme scripts, byte for byte.
+        let register_tag = "<script src=\"/p/register.js\" type=\"module\""
         let rest = string.slice(body, gt + 1, string.byte_len(body))
         let inline_ok = string.slice(body, lt, gt) == "<script" && (std.string.starts_with(rest,
-            cat2(directory_html.THEME_BOOT, "</script>")) || std.string.starts_with(rest, cat2(
-            directory_html.THEME_TOGGLE, "</script>")))
+            cat2(directory_html.THEME_BOOT, "</script>")) || std.string.starts_with(rest,
+            cat2(directory_html.THEME_TOGGLE, "</script>")))
         let script_ok = name == "script" && (raw[lt + 1] == b'/' || string.slice(body, lt, gt) ==
-            copy_tag && std.string.starts_with(rest, "</script>") || inline_ok)
-        require(script_ok || std.string.contains(ALLOWED, padded), cat3(page, " emits the element ",
-            name))?
+            register_tag && std.string.starts_with(rest, "</script>") || inline_ok)
+        require(script_ok || std.string.contains(ALLOWED, padded),
+            cat3(page, " emits the element ", name))?
         // The tag lowercased with its quoted attribute values dropped, so text inside a
         // value cannot pass for an attribute.
         let mut tag = string.new()
@@ -465,8 +465,8 @@ fn inert(body: String, page: String) -> Result[(), String] {
             if raw[j] == b'"' {
                 quoted = !quoted
             } else if !quoted {
-                string.push_char(mut tag, option.unwrap(char.from_u32(int.widen(lower_byte(
-                    raw[j])))))
+                string.push_char(mut tag,
+                    option.unwrap(char.from_u32(int.widen(lower_byte(raw[j])))))
             }
         }
         let mut whole = string.new()
@@ -480,8 +480,8 @@ fn inert(body: String, page: String) -> Result[(), String] {
             while e < list.len(t) && t[e] >= b'a' && t[e] <= b'z' {
                 e += 1
             }
-            require(e == on + 3 || e >= list.len(t) || t[e] != b'=', cat3(page,
-                " has an event attribute in ", tag))?
+            require(e == on + 3 || e >= list.len(t) || t[e] != b'=',
+                cat3(page, " has an event attribute in ", tag))?
             k = on + 3
         }
         require(!std.string.contains(whole, "\"javascript:") && !std.string.contains(tag,
@@ -517,8 +517,9 @@ fn csp_matches(reply: directory_web.Reply) -> Result[(), String] {
     let policy = field_value(reply, "content-security-policy")
     require(std.string.contains(policy, cat2("style-src ", sha256_source(style))),
         "the CSP hash does not match the served <style>")?
-    require(std.string.contains(policy, "default-src 'none'") && !std.string.contains(policy,
-        "unsafe-inline"), "the CSP must deny by default and never allow inline code")?
+    require(std.string.contains(policy, "default-src 'none'") && std.string.contains(policy,
+        "connect-src 'self'") && !std.string.contains(policy, "unsafe-inline"),
+        "the CSP must deny by default, scope fetch/SSE to 'self', and never allow inline code")?
     // Every inline script the page carries is pinned by its hash.
     let mut sources = string.from("script-src")
     let mut at = 0u64
@@ -531,12 +532,13 @@ fn csp_matches(reply: directory_web.Reply) -> Result[(), String] {
         string.push(mut sources, sha256_source(string.slice(reply.body, from, end)))
         at = end
     }
-    // script-src is the last directive: the inline hashes, then 'self' only for the copy script.
-    if std.string.contains(reply.body, "<script src=\"/p/copy.js\"></script>") {
-        string.push(mut sources, " 'self'")
+    // script-src is the last directive: the inline hashes, then 'self' 'unsafe-eval' for the
+    // same-origin Datastar Rocket runtime.
+    if std.string.contains(reply.body, "<script src=\"/p/register.js\" type=\"module\"></script>") {
+        string.push(mut sources, " 'self' 'unsafe-eval'")
     }
     require(std.string.ends_with(policy, sources),
-        "the CSP script-src must be exactly the inline hashes, plus 'self' only with the copy script")
+        "the CSP script-src must be exactly the inline hashes plus same-origin Datastar Rocket")
 }
 
 /// bug: one call site that pushes an untrusted field or source line raw (stored XSS), a doc
@@ -550,21 +552,22 @@ fn csp_matches(reply: directory_web.Reply) -> Result[(), String] {
 fn web_hostile_fields_render_inert(parent: Dir, clock: Clock, random: Random, tasks: Tasks) ->
     Result[(), String] waits {
     let mut rows: List[WebRow] = list.new()
-    let mut retired = web_doc("acme.dev/evil@1", "1.0.0", 0, Retired("<script>reason</script>",
-        "<img src=x>"), HOSTILE_DESCRIPTION)
+    let mut retired = web_doc("acme.dev/evil@1", "1.0.0", 0,
+        Retired("<script>reason</script>", "<img src=x>"), HOSTILE_DESCRIPTION)
     map.insert(mut retired.advisories, "OSV-<b>1</b>", "{\"summary\":\"<img src=x>\"}")
     let mut exports: List[directory_facts.Export] = list.new()
     list.push(mut exports, web_export("evil/a&b", "f", HOSTILE_SIGNATURE, HOSTILE_DOC))
-    list.push(mut rows, web_file(web_row(take retired, web_facts(clone(exports))), "evil.hirsel",
-        HOSTILE_SOURCE))
-    list.push(mut rows, web_file(web_row(web_doc("acme.dev/evil@1", "1.1.0", 1, Active,
-        HOSTILE_DESCRIPTION), web_facts(take exports)), "evil.hirsel", HOSTILE_SOURCE))
+    list.push(mut rows,
+        web_file(web_row(take retired, web_facts(clone(exports))), "evil.hirsel", HOSTILE_SOURCE))
+    list.push(mut rows, web_file(web_row(
+        web_doc("acme.dev/evil@1", "1.1.0", 1, Active, HOSTILE_DESCRIPTION),
+        web_facts(take exports)), "evil.hirsel", HOSTILE_SOURCE))
     let w = web_db(parent, clock, random, tasks, take rows)
     let mut q = string.from("q=")
     std.uri.encode(mut q, string.as_bytes(HOSTILE_QUERY), QueryPart)
     let mut symbols = string.from("tab=symbols&")
     string.push(mut symbols, q)
-    let pages: Inline[(String, String), 8] =[("/", ""), ("/search", q), ("/search", "q=alert"), (
+    let pages: Inline[(String, String), 8] = [("/", ""), ("/search", q), ("/search", "q=alert"), (
         "/search", symbols), ("/p/acme.dev/evil@1", ""), ("/p/acme.dev/evil@1/1.0.0", ""), (
         "/p/acme.dev/evil@1/src/evil.hirsel", ""), ("/p/acme.dev/evil@1/1.0.0/src/evil.hirsel", "")]
     let mut checked: Result[(), String] = Ok(())
@@ -593,12 +596,12 @@ fn check_hostile(reply: directory_web.Reply, page: String, path: String, query: 
     require(field_value(reply, "cache-control") == "no-store", cat2(page, " may be cached"))?
     inert(reply.body, page)?
     csp_matches(reply)?
-    // Only the package page has a copy button, and it ships hidden until the script runs.
+    // Every page mounts same-origin Datastar Rocket, and only package pages emit <pkg-copy>.
     let package = std.string.starts_with(path, "/p/") && !std.string.contains(path, "/src/")
-    require(std.string.contains(reply.body, "<script src=\"/p/copy.js\">") == package &&
-        std.string.contains(reply.body, "<button type=\"button\" class=\"copy\" hidden>") ==
-        package, cat2(page,
-        " has the copy script where it should not, or a copy button visible without it"))?
+    require(std.string.contains(reply.body,
+        "<script src=\"/p/register.js\" type=\"module\"></script>") && std.string.contains(
+        reply.body, "<pkg-copy ") == package,
+        cat2(page, " must mount same-origin Rocket and emit pkg-copy only on package pages"))?
     let seen = visible(reply.body)?
     if path == "/search" && query != "q=alert" {
         require(std.string.contains(reply.body, "value=\"&quot;&gt;&lt;svg onload=1&gt;\""),
@@ -612,25 +615,26 @@ fn check_hostile(reply: directory_web.Reply, page: String, path: String, query: 
         string.push(mut bidi_line, "\" // <img src=x>")
         require(std.string.contains(seen, "// </code></div><script>alert(1)</script>") &&
             std.string.contains(seen, "let s = \"\" onmouseover=\"steal()\"") &&
-            std.string.contains(seen, bidi_line), cat2(page,
-            " does not show the source exactly, with bidi controls made visible"))?
+            std.string.contains(seen, bidi_line),
+            cat2(page, " does not show the source exactly, with bidi controls made visible"))?
     } else {
-        require(std.string.contains(seen, HOSTILE_DESCRIPTION), cat2(page,
-            " lacks the escaped description"))?
+        require(std.string.contains(seen, HOSTILE_DESCRIPTION),
+            cat2(page, " lacks the escaped description"))?
     }
     if std.string.starts_with(path, "/p/") && !std.string.contains(path, "/src/") {
         require(std.string.contains(seen, HOSTILE_SIGNATURE),
             "the signature does not read back exactly")?
         require(std.string.contains(reply.body,
-            "Takes &lt;T&gt;. &quot; onmouseover=&quot;steal() <code>&lt;b&gt;</code> <strong>&lt;i&gt;x&lt;/i&gt;</strong> <em>&amp;</em>"),
+            "Takes &lt;T&gt;. \" onmouseover=\"steal() <code>&lt;b&gt;</code> <strong>&lt;i&gt;x&lt;/i&gt;</strong> <em>&amp;</em>"),
             "the export doc must escape first and add only code, strong and em")?
         require(std.string.contains(reply.body, "evil/a&amp;b"), "the module path is not escaped")?
     }
     if path == "/p/acme.dev/evil@1/1.0.0" {
         require(std.string.contains(reply.body, "&lt;script&gt;reason&lt;/script&gt;"),
             "the retirement reason is not escaped")?
-        require(std.string.contains(reply.body,
-            "OSV-&lt;b&gt;1&lt;/b&gt;</strong> &lt;img src=x&gt;"), "the advisory is not escaped")?
+        require(
+            std.string.contains(reply.body, "OSV-&lt;b&gt;1&lt;/b&gt;</strong> &lt;img src=x&gt;"),
+            "the advisory is not escaped")?
     }
     Ok(())
 }
@@ -653,8 +657,8 @@ fn occurrences(s: String, needle: String) -> u64 {
 fn no_preview(reply: directory_web.Reply, page: String) -> Result[(), String] {
     let mut lower = visible(reply.body)?
     string.make_ascii_lower(mut lower)
-    require(!std.string.contains(lower, "preview"), cat2(page,
-        " still carries a preview disclaimer"))
+    require(!std.string.contains(lower, "preview"),
+        cat2(page, " still carries a preview disclaimer"))
 }
 
 fn install_settings() -> discovery.Settings {
@@ -668,11 +672,11 @@ fn check_route_block(status: u16, body: String, pin: String) -> Result[(), Strin
     let instructions = between(body, "<h3>Configure this registry (once)</h3>",
         "<h3>Add the package</h3>")?
     require(status == 200 && std.string.contains(instructions, "~/.config/hirsel/config.hcfg") &&
-        std.string.contains(instructions, "routes: [Route(\n        prefix: Global,") &&
+        std.string.contains(instructions, "routes: [Route(&#10;        prefix: Global,") &&
         std.string.contains(instructions, pin) && std.string.contains(body,
-        "<pre><code>hirsel add acme.dev/codec@1</code></pre>") && !std.string.contains(body,
-        "built-in registry route"), cat2("the site must give its config route before the add: ",
-        pin))
+        "<pre>&#10;<code>hirsel add acme.dev/codec@1</code></pre>") && !std.string.contains(body,
+        "built-in registry route"),
+        cat2("the site must give its config route before the add: ", pin))
 }
 
 fn check_install(w: WebDb, config: Dir, net: Net, clock: Clock, tasks: Tasks) -> Result[(),
@@ -680,7 +684,7 @@ fn check_install(w: WebDb, config: Dir, net: Net, clock: Clock, tasks: Tasks) ->
     let active = install_settings()
     let (without_pins, custom) = install_get(w, discovery.web_site(active, config), net, clock,
         tasks)?
-    check_route_block(without_pins, custom, "url: &quot;https://pkg.hirsel.ai&quot;")?
+    check_route_block(without_pins, custom, "url: \"https://pkg.hirsel.ai\"")?
     let bundled = mcp.rpc.typed_json(active)
     result.unwrap(std.file.write(config, "builtin-discovery.json", string.as_bytes(bundled)))
     let (status, body) = install_get(w, discovery.web_site(active, config), net, clock, tasks)?
@@ -691,15 +695,15 @@ fn check_install(w: WebDb, config: Dir, net: Net, clock: Clock, tasks: Tasks) ->
         "Configure this registry"), "the built-in registry package page must omit the route block")?
     require(std.string.contains(body,
         "No configuration is needed with Hirsel's built-in registry route.") && std.string.contains(
-        body, "<pre><code>hirsel add acme.dev/codec@1</code></pre>"),
+        body, "<pre>&#10;<code>hirsel add acme.dev/codec@1</code></pre>"),
         "the built-in registry package page must explain the named add")?
     let mut other = install_settings()
     other.origin = string.from("https://registry.acme.dev")
     let (alternate, body_alt) = install_get(w, discovery.web_site(other, config), net, clock,
         tasks)?
     check_route_block(alternate, body_alt,
-        "<pre><code>user_v1.Config(\n    contexts: [],\n    routes: [Route(\n        prefix: Global,\n        url: &quot;https://registry.acme.dev&quot;,\n        release_key: &quot;pkg.hirsel.ai/log+68717913+AddamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea&quot;,\n        status_key: &quot;pkg.hirsel.ai/status+419b7d2c+AT1AF8PoQ4lakrcKp00bfrycmCzPLsSWjMDNVfEq9GYM&quot;,\n        legal_key: &quot;rwdIgW0t0iNMEmbGMP1ITHVmJQVikWfmpSF89kgMimA=&quot;,\n        quorum: Preview,\n    )],\n)</code></pre>")?
-    let changed: Inline[(String, String), 3] =[("release_key", WEB_STATUS_KEY), ("status_key",
+        "<pre>&#10;<code>user_v1.Config(&#10;    contexts: [],&#10;    routes: [Route(&#10;        prefix: Global,&#10;        url: \"https://registry.acme.dev\",&#10;        release_key: \"pkg.hirsel.ai/log+68717913+AddamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea\",&#10;        status_key: \"pkg.hirsel.ai/status+419b7d2c+AT1AF8PoQ4lakrcKp00bfrycmCzPLsSWjMDNVfEq9GYM\",&#10;        legal_key: \"rwdIgW0t0iNMEmbGMP1ITHVmJQVikWfmpSF89kgMimA=\",&#10;        quorum: Preview,&#10;    )],&#10;)</code></pre>")?
+    let changed: Inline[(String, String), 3] = [("release_key", WEB_STATUS_KEY), ("status_key",
         WEB_RELEASE_KEY), ("legal_key", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")]
     for (field, key) in changed {
         let mut rotated = install_settings()
@@ -716,7 +720,7 @@ fn check_install(w: WebDb, config: Dir, net: Net, clock: Clock, tasks: Tasks) ->
         }
         let (rotated_status, rotated_body) = install_get(w, discovery.web_site(rotated, config),
             net, clock, tasks)?
-        check_route_block(rotated_status, rotated_body, "\(field): &quot;\(key)&quot;")?
+        check_route_block(rotated_status, rotated_body, "\(field): \"\(key)\"")?
     }
     other.mode = string.from("witnessed")
     list.push(mut other.witness_keys, "first.example/witness+11111111+A")
@@ -724,7 +728,7 @@ fn check_install(w: WebDb, config: Dir, net: Net, clock: Clock, tasks: Tasks) ->
     let (witnessed, body_witnessed) = install_get(w, discovery.web_site(other, config), net, clock,
         tasks)?
     check_route_block(witnessed, body_witnessed,
-        "quorum: Witnessed(first: &quot;first.example/witness+11111111+A&quot;, second: &quot;second.example/witness+22222222+B&quot;),")
+        "quorum: Witnessed(first: \"first.example/witness+11111111+A\", second: \"second.example/witness+22222222+B\"),")
 }
 
 /// bug: lexicographic version order, a prerelease or takedown chosen as latest, a takedown page
@@ -738,12 +742,13 @@ fn check_install(w: WebDb, config: Dir, net: Net, clock: Clock, tasks: Tasks) ->
 fn web_package_states(parent: Dir, clock: Clock, random: Random, tasks: Tasks, net: Net) -> Result[
     (), String] waits {
     let mut rows: List[WebRow] = list.new()
-    list.push(mut rows, web_row(web_doc("acme.dev/codec@1", "1.8.0", 0, Retired("deprecated", ""),
-        "Codecs"), web_facts(list.new())))
+    list.push(mut rows, web_row(
+        web_doc("acme.dev/codec@1", "1.8.0", 0, Retired("deprecated", ""), "Codecs"),
+        web_facts(list.new())))
     list.push(mut rows, web_row(web_doc("acme.dev/codec@1", "1.9.0", 1, Active, "Previous source"),
         web_facts(list.new())))
-    list.push(mut rows, web_row(web_doc("acme.dev/codec@1", "1.10.0", 2, Active, "Codecs"),
-        web_facts(list.new())))
+    list.push(mut rows,
+        web_row(web_doc("acme.dev/codec@1", "1.10.0", 2, Active, "Codecs"), web_facts(list.new())))
     list.push(mut rows, web_row(web_doc("acme.dev/codec@1", "2.0.0-rc.1", 3, Active, "Codecs"),
         web_facts(list.new())))
     let gone = web_doc("acme.dev/gone@1", "1.0.0", 4, TakenDown("legal", ""), "Gone")
@@ -766,16 +771,16 @@ fn web_package_states(parent: Dir, clock: Clock, random: Random, tasks: Tasks, n
         }
         list.push(mut many, web_export("big/a", name, sig, long_doc))
     }
-    list.push(mut rows, web_row(web_doc("acme.dev/big@1", "1.0.0", 6, Active, "Big"), web_facts(
-        take many)))
+    list.push(mut rows,
+        web_row(web_doc("acme.dev/big@1", "1.0.0", 6, Active, "Big"), web_facts(take many)))
     let mut short: List[directory_facts.Export] = list.new()
     for i in 0u64 .. 320 {
         let mut name = string.from("g")
         string.push_u64(mut name, i)
         list.push(mut short, web_export("wide/a", name, cat3("pub fn ", name, "() -> u64"), ""))
     }
-    list.push(mut rows, web_row(web_doc("acme.dev/wide@1", "1.0.0", 7, Active, "Wide"), web_facts(
-        take short)))
+    list.push(mut rows,
+        web_row(web_doc("acme.dev/wide@1", "1.0.0", 7, Active, "Wide"), web_facts(take short)))
     let w = web_db(parent, clock, random, tasks, take rows)
     let checked = check_states(w, parent, net, clock, tasks)
     web_close(parent, take w)
@@ -796,7 +801,7 @@ fn check_states(w: WebDb, config: Dir, net: Net, clock: Clock, tasks: Tasks) -> 
     no_preview(historical, "search")?
     let latest = web_get(w, "/p/acme.dev/codec@1", "")
     require(latest.status == 200, "the identity page did not answer 200")?
-    require(std.string.contains(latest.body, "</main>\n<footer class=\"reg-foot\">"),
+    require(std.string.contains(latest.body, "</main><footer class=\"reg-foot\">"),
         "the footer must follow main, not sit inside it")?
     require(std.string.contains(latest.body, "<span class=\"mono\">1.10.0</span>"),
         "the latest of 1.8.0 (retired), 1.9.0, 1.10.0 and 2.0.0-rc.1 must be 1.10.0")?
@@ -804,19 +809,23 @@ fn check_states(w: WebDb, config: Dir, net: Net, clock: Clock, tasks: Tasks) -> 
         "the identity page must install by major")?
     let bare = web_get(w, "/p/acme.dev/codec", "")
     require(bare.status == 200 && std.string.contains(bare.body,
-        "<link rel=\"canonical\" href=\"https://pkg.hirsel.ai/p/acme.dev/codec@1\">"),
+        "<meta name=\"canonical\" content=\"https://pkg.hirsel.ai/p/acme.dev/codec@1\">") &&
+        field_value(bare, "link") ==
+        "<https://pkg.hirsel.ai/p/acme.dev/codec@1>; rel=\"canonical\"",
         "the bare name must render the highest major with its canonical link")?
     let pinned = web_get(w, "/p/acme.dev/codec@1/1.9.0", "")
     require(pinned.status == 200 && std.string.contains(pinned.body,
-        "The latest is <a href=\"/p/acme.dev/codec@1\">1.10.0</a>"),
-        "a version page must point at the latest")?
+        "The latest is <a href=\"/p/acme.dev/codec@1\"") && std.string.contains(pinned.body,
+        ">1.10.0</a>"), "a version page must point at the latest")?
     // The major add stays the default; the exact add is labelled with the age wait it skips.
     require(std.string.contains(pinned.body,
-        "<pre><code>hirsel add acme.dev/codec@1</code></pre>\n        </div>\n        <p class=\"hint\"><code>hirsel add acme.dev/codec@1 --plan</code> shows the version it resolves to. To take this exact version:</p>\n        <div class=\"code-block install\">\n          <div class=\"code-bar\"><span class=\"code-lang\">Exact version · skips the default 72-hour age wait</span>") &&
-        std.string.contains(pinned.body, "<pre><code>hirsel add acme.dev/codec@1.9.0</code></pre>"),
+        "<pre>&#10;<code>hirsel add acme.dev/codec@1</code></pre></div><p class=\"hint\"><code>hirsel add acme.dev/codec@1 --plan</code> shows the version it resolves to. To take this exact version:</p><div class=\"code-block install\"><div class=\"code-bar\"><span class=\"code-lang\">Exact version · skips the default 72-hour age wait</span>") &&
+        std.string.contains(pinned.body,
+        "<pre>&#10;<code>hirsel add acme.dev/codec@1.9.0</code></pre>"),
         "a version page must offer the major add first, then the exact add labelled as skipping the age wait")?
-    require(!std.string.contains(latest.body, "--plan") && !std.string.contains(latest.body,
-        "age wait"), "the identity page must offer only the major add")?
+    require(
+        !std.string.contains(latest.body, "--plan") && !std.string.contains(latest.body, "age wait"),
+        "the identity page must offer only the major add")?
     let gone = web_get(w, "/p/acme.dev/gone@1", "")
     require(gone.status == 410, "a takedown must answer 410")?
     require(!std.string.contains(gone.body, "hirsel add") && !std.string.contains(gone.body,
@@ -829,14 +838,14 @@ fn check_states(w: WebDb, config: Dir, net: Net, clock: Clock, tasks: Tasks) -> 
     let vuln = web_get(w, "/p/acme.dev/vuln@1", "")
     require(vuln.status == 200 && std.string.contains(vuln.body,
         "<strong>Advisory OSV-2026-1</strong> Overflow in parse"), "the advisory note is missing")?
-    let missing: Inline[(String, String), 8] =[("/p/acme.dev/nothing@1", ""), ("/p/acme.dev/codec/",
-        ""), ("/p/acme.dev/codec@1/1.10", ""), ("/p/Acme.dev/codec@1", ""), (
+    let missing: Inline[(String, String), 8] = [("/p/acme.dev/nothing@1", ""), (
+        "/p/acme.dev/codec/", ""), ("/p/acme.dev/codec@1/1.10", ""), ("/p/Acme.dev/codec@1", ""), (
         "/p/acme.dev/codec@1/2.0.0", ""), ("/p/acme.dev/codec@1/1.10.0+b", ""), (
         "/p/acme.dev/codec@01", ""), ("/p/acme.dev/codec@1/1.10.0/extra", "")]
     for (path, query) in missing {
         let reply = web_get(w, path, query)
-        require(reply.status == 404 && field_value(reply, "cache-control") == "no-store", cat2(
-            "expected an uncached 404 for ", path))?
+        require(reply.status == 404 && field_value(reply, "cache-control") == "no-store",
+            cat2("expected an uncached 404 for ", path))?
     }
     let absent = web_get(w, "/p/acme.dev/codec@1/1.11.0", "")
     require(absent.status == 404 && std.string.contains(absent.body,
@@ -846,21 +855,22 @@ fn check_states(w: WebDb, config: Dir, net: Net, clock: Clock, tasks: Tasks) -> 
     for _ in 0u64 .. 201 {
         string.push(mut long_q, "a")
     }
-    let refused: Inline[(String, String), 6] =[("/search", long_q), ("/search", "q=codec&page=6"), (
-        "/search", "q=a&q=b"), ("/p/acme.dev/big@1", "api=0"), ("/p/acme.dev/big@1", "api=x"), (
+    let refused: Inline[(String, String), 6] = [("/search", long_q), ("/search", "q=codec&page=6"),
+        ("/search", "q=a&q=b"), ("/p/acme.dev/big@1", "api=0"), ("/p/acme.dev/big@1", "api=x"), (
         "/p/acme.dev/big@1", "api=01")]
     for (path, query) in refused {
         let reply = web_get(w, path, query)
-        require(reply.status == 400 && field_value(reply, "cache-control") == "no-store", cat2(
-            "expected an uncached 400 for ", query))?
+        require(reply.status == 400 && field_value(reply, "cache-control") == "no-store",
+            cat2("expected an uncached 400 for ", query))?
     }
     // 400 exports of about 2 KiB rendered each: no window may pass 300 exports or 512 KiB,
     // the first stays query-free, and an anchor past export 300 resolves in a later window.
     let big = web_get(w, "/p/acme.dev/big@1", "")
     require(big.status == 200 && string.byte_len(big.body) <= 524288,
         "a package page must stay within 512 KiB")?
-    require(occurrences(big.body, "<li id=\"sym-") <= 300 && std.string.contains(big.body, cat3(
-        "<li id=\"", anchor_of("big/a.f0"), "\"")), "the first API window must open at export one")?
+    require(occurrences(big.body, "<li id=\"sym-") <= 300 && std.string.contains(big.body,
+        cat3("<li id=\"", anchor_of("big/a.f0"), "\"")),
+        "the first API window must open at export one")?
     require(std.string.contains(big.body, "href=\"/p/acme.dev/big@1?api=2#api\""),
         "the first window must link the next one")?
     let mut found = false
@@ -886,8 +896,8 @@ fn check_states(w: WebDb, config: Dir, net: Net, clock: Clock, tasks: Tasks) -> 
         windows += 1
         if windows > 1 {
             require(std.string.contains(reply.body, cat3(
-                "<link rel=\"canonical\" href=\"https://pkg.hirsel.ai/p/acme.dev/wide@1?", query,
-                "\">")), "a later window has its own canonical URL")?
+                "<meta name=\"canonical\" content=\"https://pkg.hirsel.ai/p/acme.dev/wide@1?",
+                query, "\">")), "a later window has its own canonical URL")?
         }
         string.push(mut all, reply.body)
         let Ok(next) = href_of(reply.body, "next") else {
@@ -928,7 +938,7 @@ fn numbered(lines: u64, filler: String) -> String {
 }
 
 fn href_of(body: String, rel: String) -> Result[String, String] {
-    let raw = between(body, cat3("<a rel=\"", rel, "\" href=\""), "\"")?
+    let raw = between(body, cat3("<a data-rel=\"", rel, "\" href=\""), "\"")?
     unescape(raw)
 }
 
@@ -942,8 +952,8 @@ fn href_of(body: String, rel: String) -> Result[String, String] {
 fn web_source_viewer(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(),
     String] waits {
     let mut rows: List[WebRow] = list.new()
-    let mut row = web_row(web_doc("acme.dev/src@1", "1.0.0", 0, Active, "Source"), web_facts(
-        list.new()))
+    let mut row = web_row(web_doc("acme.dev/src@1", "1.0.0", 0, Active, "Source"),
+        web_facts(list.new()))
     add_file(mut row, "a.hirsel", numbered(400, "1"))
     let mut long_line = string.from("let wide = \"")
     for _ in 0u64 .. 16000 {
@@ -971,10 +981,11 @@ fn web_source_viewer(parent: Dir, clock: Clock, random: Random, tasks: Tasks) ->
         add_file(mut row, path, "let x = 1\n")
     }
     list.push(mut rows, take row)
-    list.push(mut rows, web_row(web_doc("acme.dev/src@1", "1.1.0", 1, Retired("deprecated", ""),
-        "Source"), web_facts(list.new())))
-    list.push(mut rows, web_row(web_doc("acme.dev/bare@1", "1.0.0", 2, Active, "Bare"), web_facts(
-        list.new())))
+    list.push(mut rows, web_row(
+        web_doc("acme.dev/src@1", "1.1.0", 1, Retired("deprecated", ""), "Source"),
+        web_facts(list.new())))
+    list.push(mut rows,
+        web_row(web_doc("acme.dev/bare@1", "1.0.0", 2, Active, "Bare"), web_facts(list.new())))
     let w = web_db(parent, clock, random, tasks, take rows)
     let checked = check_viewer(w)
     web_close(parent, take w)
@@ -1005,8 +1016,7 @@ fn check_viewer(w: WebDb) -> Result[(), String] waits {
         "<a class=\"skip\" href=\"#after-source\">") && std.string.contains(first.body,
         "<div id=\"after-source\" tabindex=\"-1\"></div>"),
         "line numbers stay out of the tab order and a skip link passes the source")?
-    require(std.string.contains(first.body,
-        "<details class=\"drawer\">\n    <summary>Files</summary>"),
+    require(std.string.contains(first.body, "<details class=\"drawer\"><summary>Files</summary>"),
         "the narrow layout needs its Files drawer")?
     let later = href_of(first.body, "next")?
     require(later == "/p/acme.dev/src@1/1.0.0/src/a.hirsel?from=161",
@@ -1014,9 +1024,9 @@ fn check_viewer(w: WebDb) -> Result[(), String] waits {
     let window = web_get(w, "/p/acme.dev/src@1/1.0.0/src/a.hirsel", "from=161")
     require(window.status == 200 && std.string.contains(window.body, "id=\"L200\"") &&
         !std.string.contains(window.body, "id=\"L160\"") && std.string.contains(window.body,
-        "<link rel=\"canonical\" href=\"https://pkg.hirsel.ai/p/acme.dev/src@1/1.0.0/src/a.hirsel?from=161\">"),
+        "<meta name=\"canonical\" content=\"https://pkg.hirsel.ai/p/acme.dev/src@1/1.0.0/src/a.hirsel?from=161\">"),
         "line 200 resolves in the window from 161")?
-    let statuses: Inline[(String, String, u16), 14] =[("/p/acme.dev/src@1/src/a.hirsel", "from=0",
+    let statuses: Inline[(String, String, u16), 14] = [("/p/acme.dev/src@1/src/a.hirsel", "from=0",
         400), ("/p/acme.dev/src@1/src/a.hirsel", "from=x", 400), ("/p/acme.dev/src@1/src/a.hirsel",
         "files=-1", 400), ("/p/acme.dev/src@1/src/a.hirsel", "from=2", 404), (
         "/p/acme.dev/src@1/src/a.hirsel", "from=999", 404), ("/p/acme.dev/src@1/src/../a.hirsel",
@@ -1027,8 +1037,8 @@ fn check_viewer(w: WebDb) -> Result[(), String] waits {
         ("/p/acme.dev/src@1/src/wide.hirsel", "", 200)]
     for (path, query, expected) in statuses {
         let reply = web_get(w, path, query)
-        require(reply.status == expected && field_value(reply, "cache-control") == "no-store", cat3(
-            path, "?", cat2(query, " answered the wrong status")))?
+        require(reply.status == expected && field_value(reply, "cache-control") == "no-store",
+            cat3(path, "?", cat2(query, " answered the wrong status")))?
         if expected == 503 {
             require(field_value(reply, "retry-after") != "", "a 503 must say when to retry")?
         }
@@ -1037,13 +1047,13 @@ fn check_viewer(w: WebDb) -> Result[(), String] waits {
     require(std.string.contains(bare.body, "No source files are indexed for this version."),
         "a release without indexed files must say so")?
     let pkg = web_get(w, "/p/acme.dev/src@1", "")
-    require(std.string.contains(pkg.body,
-        "href=\"/p/acme.dev/src@1/1.0.0/src/a.hirsel\">Browse source</a>"),
+    require(std.string.contains(pkg.body, "href=\"/p/acme.dev/src@1/1.0.0/src/a.hirsel\"") &&
+        std.string.contains(pkg.body, ">Browse source</a>"),
         "the package page must open its first file pinned")?
     // 29 files list 20 at a time; the selected file stays listed outside its page.
     require(occurrences(first.body, "aria-current=\"page\">a.hirsel</a>") == 2 &&
-        std.string.contains(first.body,
-        "href=\"/p/acme.dev/src@1/1.0.0/src/a.hirsel?files=20\">More files</a>"),
+        std.string.contains(first.body, "href=\"/p/acme.dev/src@1/1.0.0/src/a.hirsel?files=20\"") &&
+        std.string.contains(first.body, ">More files</a>"),
         "the rail and the drawer must each list the selected file and link the next 20")?
     let paged = web_get(w, "/p/acme.dev/src@1/1.0.0/src/a.hirsel", "files=20")
     require(paged.status == 200 && occurrences(paged.body, "aria-current=\"page\">a.hirsel</a>") ==
@@ -1072,10 +1082,10 @@ fn check_viewer(w: WebDb) -> Result[(), String] waits {
 fn web_graph_pages(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(),
     String] waits {
     let mut rows: List[WebRow] = list.new()
-    list.push(mut rows, web_row(web_doc("acme.dev/core@1", "1.0.0", 0, Active, "Core"), web_facts(
-        list.new())))
-    let mut current = web_row(web_doc("acme.dev/core@1", "1.1.0", 1, Active, "Core"), web_facts(
-        list.new()))
+    list.push(mut rows,
+        web_row(web_doc("acme.dev/core@1", "1.0.0", 0, Active, "Core"), web_facts(list.new())))
+    let mut current = web_row(web_doc("acme.dev/core@1", "1.1.0", 1, Active, "Core"),
+        web_facts(list.new()))
     current.users = 25
     list.push(mut rows, take current)
     let w = web_db(parent, clock, random, tasks, take rows)
@@ -1092,10 +1102,10 @@ fn check_graph(w: WebDb) -> Result[(), String] waits {
         "<li>") == 8 && std.string.contains(used, ">acme.dev/user_07@1</a>") &&
         !std.string.contains(used, ">acme.dev/user_08@1</a>"),
         "Used by shows the first 8 of 25 in identity order")?
-    require(std.string.contains(used, "href=\"/p/acme.dev/core@1/dependents\">View all 25</a>") &&
-        std.string.contains(used,
-        "href=\"/search?depends_on=acme.dev/core@1\">Search packages</a>"),
-        "Used by links the full list and the filtered search")?
+    require(std.string.contains(used, "href=\"/p/acme.dev/core@1/dependents\"") &&
+        std.string.contains(used, ">View all 25</a>") && std.string.contains(used,
+        "href=\"/search?depends_on=acme.dev/core@1\"") && std.string.contains(used,
+        ">Search packages</a>"), "Used by links the full list and the filtered search")?
     let pinned = web_get(w, "/p/acme.dev/core@1/1.0.0", "")
     require(std.string.contains(pinned.body, "Used by · all versions of acme.dev/core@1"),
         "a pinned page must say its dependents span every version")?
@@ -1111,7 +1121,7 @@ fn check_graph(w: WebDb) -> Result[(), String] waits {
     let two = web_get(w, path, query)
     require(two.status == 200 && occurrences(two.body, "<li>") == 5 && std.string.contains(two.body,
         ">acme.dev/user_20@1</a>") && std.string.contains(two.body, ">acme.dev/user_24@1</a>") &&
-        !std.string.contains(two.body, "rel=\"next\""),
+        !std.string.contains(two.body, "data-rel=\"next\""),
         "dependents page two holds the last 5 and ends")?
     require(href_of(two.body, "prev")? == "/p/acme.dev/core@1/dependents",
         "page two links back to the first page")?
@@ -1165,11 +1175,14 @@ fn check_tabs(w: WebDb) -> Result[(), String] waits {
     require(code.status == 200 && std.string.contains(code.body, "Enter source text to find"),
         "a blank code search shows the prompt")?
     let filtered = web_get(w, "/search", "tab=symbols&q=widget&pure=1&authority=Net")
-    require(std.string.contains(filtered.body,
-        "href=\"/search?q=widget&amp;pure=1&amp;authority=Net\">Packages</a>") &&
-        std.string.contains(filtered.body, "href=\"/search?tab=code&amp;q=widget\">Code</a>") &&
-        std.string.contains(filtered.body,
-        "href=\"/search?tab=symbols&amp;q=widget&amp;pure=1&amp;authority=Net\" aria-current=\"page\">Symbols</a>"),
+    let tab_bar = between(filtered.body, "<nav class=\"tabs\"", "</nav>")?
+    require(std.string.contains(tab_bar,
+        "href=\"/search?q=widget&amp;pure=1&amp;authority=Net\"") && std.string.contains(tab_bar,
+        ">Packages</a>") && std.string.contains(tab_bar,
+        "href=\"/search?tab=code&amp;q=widget\"") && std.string.contains(tab_bar, ">Code</a>") &&
+        std.string.contains(tab_bar,
+        "href=\"/search?tab=symbols&amp;q=widget&amp;pure=1&amp;authority=Net\"") &&
+        std.string.contains(tab_bar, "aria-current=\"page\">Symbols</a>"),
         "tab links keep the query and only the filters each tab accepts")?
     require(filtered.status == 503 && field_value(filtered, "retry-after") != "",
         "a symbol search without index coverage answers 503")?
@@ -1177,7 +1190,7 @@ fn check_tabs(w: WebDb) -> Result[(), String] waits {
     for _ in 0u64 .. 33 {
         string.push(mut atoms, "a+")
     }
-    let refused: Inline[String, 9] =["tab=bogus", "tab=code&q=x&pure=1",
+    let refused: Inline[String, 9] = ["tab=bogus", "tab=code&q=x&pure=1",
         "tab=code&q=x&authority=Net", "tab=symbols&q=x&depends_on=acme.dev/core@1",
         "authority=Bogus", "depends_on=acme.dev/Core", "pure=2", "page=0", atoms]
     for query in refused {
@@ -1185,10 +1198,11 @@ fn check_tabs(w: WebDb) -> Result[(), String] waits {
         require(reply.status == 400, cat2("expected 400 for ", query))?
     }
     let kept = web_get(w, "/search", "tab=code&q=x%3Cy&pure=1")
-    require(kept.status == 400 && std.string.contains(kept.body,
-        "href=\"/search?tab=code&amp;q=x%3Cy\" aria-current=\"page\">Code</a>") &&
-        std.string.contains(kept.body, "name=\"q\" value=\"x&lt;y\""),
-        "a refused search keeps its tab and query in the form")?
+    let kept_tabs = between(kept.body, "<nav class=\"tabs\"", "</nav>")?
+    require(kept.status == 400 && std.string.contains(kept_tabs,
+        "href=\"/search?tab=code&amp;q=x%3Cy\"") && std.string.contains(kept_tabs,
+        "aria-current=\"page\">Code</a>") && std.string.contains(kept.body,
+        "name=\"q\" value=\"x&lt;y\""), "a refused search keeps its tab and query in the form")?
     let by_kind = web_get(w, "/search", "authority=Net")
     require(by_kind.status == 200 && occurrences(by_kind.body, "<li class=\"pkg\">") == 1 &&
         std.string.contains(by_kind.body, "widget_03"),
@@ -1202,12 +1216,12 @@ fn check_tabs(w: WebDb) -> Result[(), String] waits {
         "a blank unfiltered search is the homepage")?
     let one = web_get(w, "/search", "q=widget")
     require(occurrences(one.body, "<li class=\"pkg\">") == 20 && href_of(one.body, "next")? ==
-        "/search?q=widget&page=2" && !std.string.contains(one.body, "rel=\"prev\"") &&
-        !std.string.contains(visible(one.body)?, " of 25") && !std.string.contains(visible(
-        one.body)?, "25 "), "page one shows 20 hits, a Next link and no corpus count")?
+        "/search?q=widget&page=2" && !std.string.contains(one.body, "data-rel=\"prev\"") &&
+        !std.string.contains(visible(one.body)?, " of 25") && !std.string.contains(
+        visible(one.body)?, "25 "), "page one shows 20 hits, a Next link and no corpus count")?
     let two = web_get(w, "/search", "q=widget&page=2")
     require(occurrences(two.body, "<li class=\"pkg\">") == 5 && !std.string.contains(two.body,
-        "rel=\"next\"") && href_of(two.body, "prev")? == "/search?q=widget",
+        "data-rel=\"next\"") && href_of(two.body, "prev")? == "/search?q=widget",
         "page two shows the last 5 and ends")
 }
 
@@ -1246,19 +1260,19 @@ fn colour_literal(css: String) -> Option[String] {
             return Some(string.from(string.slice(css, i, e)))
         }
     }
-    let calls: Inline[String, 4] =["rgb(", "rgba(", "hsl(", "hsla("]
+    let calls: Inline[String, 4] = ["rgb(", "rgba(", "hsl(", "hsla("]
     for call in calls {
         let mut at = 0u64
         while let Some(k) = std.string.find(css, at, call) {
             let after = k + string.byte_len(call)
-            if (k == 0 || !word_byte(raw[k - 1])) && !std.string.starts_with(string.slice(css,
-                after, n), "var(") {
+            if (k == 0 || !word_byte(raw[k - 1])) && !std.string.starts_with(
+                string.slice(css, after, n), "var(") {
                 return Some(string.from(string.slice(css, k, after)))
             }
             at = after
         }
     }
-    let names: Inline[String, 3] =["white", "black", "red"]
+    let names: Inline[String, 3] = ["white", "black", "red"]
     for name in names {
         let mut at = 0u64
         while let Some(k) = std.string.find(css, at, name) {
@@ -1277,17 +1291,17 @@ fn colour_literal(css: String) -> Option[String] {
 // The stylesheet without its two token blocks, the only place a colour value may be written.
 fn outside_tokens(css: String) -> Result[String, String] {
     let mut rest = string.from(css)
-    let blocks: Inline[String, 2] =[":root{--ink:#11110F;",
+    let blocks: Inline[String, 2] = [":root{--ink:#11110F;",
         ":root[data-theme=\"dark\"]{--ink:#EEE8DE;"]
     for block in blocks {
         let Some(start) = std.string.find(rest, 0, block) else {
             return Error(cat2("the stylesheet lacks the PALETTE token block ", block))
         }
-        let Some(end) = std.string.find(rest, start, "}\n") else {
+        let Some(end) = std.string.find(rest, start, "}") else {
             return Error("an unterminated token block")
         }
         let mut cut = string.from(string.slice(rest, 0, start))
-        string.push(mut cut, string.slice(rest, end + 2, string.byte_len(rest)))
+        string.push(mut cut, string.slice(rest, end + 1, string.byte_len(rest)))
         rest = take cut
     }
     Ok(take rest)
@@ -1311,7 +1325,7 @@ fn themed(reply: directory_web.Reply, page: String) -> Result[String, String] {
     let body = view reply.body
     require(reply.content_type == "text/html; charset=utf-8", cat2(page, " is not HTML"))?
     let metas =
-        "<meta name=\"theme-color\" content=\"#FBF6EC\">\n<meta name=\"color-scheme\" content=\"light dark\">\n"
+        "<meta name=\"theme-color\" content=\"#FBF6EC\"><meta name=\"color-scheme\" content=\"light dark\">"
     let Some(meta) = std.string.find(body, 0, metas) else {
         return Error(cat2(page, " lacks the theme-color and color-scheme metas"))
     }
@@ -1327,21 +1341,21 @@ fn themed(reply: directory_web.Reply, page: String) -> Result[String, String] {
     }
     require(meta < boot && boot < style && boot < sheet, cat2(page,
         " must run the boot script after the theme-color meta and before the first style"))?
-    require(occurrences(body, "<header") == 1 && occurrences(body, "class=\"theme-tg\"") == 1, cat2(
-        page, " must have one header with one theme switch"))?
+    require(occurrences(body, "<header") == 1 && occurrences(body, "class=\"theme-tg\"") == 1,
+        cat2(page, " must have one header with one theme switch"))?
     let head = between(body, "<header class=\"top\">", "</header>")?
     let Some(switch) = std.string.find(head, 0, "class=\"theme-tg\"") else {
         return Error(cat2(page, " keeps its theme switch outside the header"))
     }
-    require(hrefs(head) == HEADER_HREFS && !std.string.contains(string.slice(head, switch,
-        string.byte_len(head)), " href="), cat2(page,
-        " does not render hirsel.ai's header with the switch at its far right"))?
-    require(std.string.ends_with(body, cat3("<script>", directory_html.THEME_TOGGLE,
-        "</script>\n</body>\n</html>\n")), cat2(page,
-        " does not end with the theme toggle script"))?
-    require(occurrences(body, "fill=\"#") == 2 && std.string.contains(body, "fill=\"#CB271F\"") &&
-        std.string.contains(body, "fill=\"#FBF6EC\""), cat2(page,
-        " paints a hard fill other than the brand mark's vermilion and paper"))?
+    require(hrefs(head) == HEADER_HREFS && !std.string.contains(
+        string.slice(head, switch, string.byte_len(head)), " href="),
+        cat2(page, " does not render hirsel.ai's header with the switch at its far right"))?
+    require(std.string.ends_with(body,
+        cat3("<script>", directory_html.THEME_TOGGLE, "</script></body></html>")),
+        cat2(page, " does not end with the theme toggle script"))?
+    require(occurrences(body, "fill=\"#") == 2 && std.string.contains(body, "fill=\"#cb271f\"") &&
+        std.string.contains(body, "fill=\"#fbf6ec\""),
+        cat2(page, " paints a hard fill other than the brand mark's vermilion and paper"))?
     let css = between(body, "<style>", "</style>")?
     require(std.string.contains(css, "html:not([data-theme]) .theme-tg{display:none}") &&
         !std.string.contains(css, "prefers-color-scheme"), cat2(page,
@@ -1365,7 +1379,7 @@ fn route_samples(pattern: String) -> Result[List[(String, String)], String] {
         list.push(mut out, (string.from("/search"), string.from("tab=symbols&q=theme")))
         list.push(mut out, (string.from("/search"), string.from("tab=nope")))
     } else if pattern == "/p/{path...}" {
-        let paths: Inline[(String, String), 10] =[("/p/acme.dev/theme@1", ""), (
+        let paths: Inline[(String, String), 10] = [("/p/acme.dev/theme@1", ""), (
             "/p/acme.dev/theme@1/1.0.0", ""), ("/p/acme.dev/theme@1/src/lib.hirsel", ""), (
             "/p/acme.dev/theme@1/1.0.0/src/lib.hirsel", ""), ("/p/acme.dev/theme@1/dependents", ""),
             ("/p/acme.dev/absent@1", ""), ("/p/acme.dev/theme@1/9.9.9", ""), (
@@ -1443,8 +1457,8 @@ fn check_every_route(w: WebDb) -> Result[u64, String] waits {
     count += 3
     require(kinds == ALL_PAGE_KINDS, "the route requests miss a page kind")?
     require(std.string.contains(statuses, " 200") && std.string.contains(statuses, " 400") &&
-        std.string.contains(statuses, " 404") && std.string.contains(statuses, " 503"), cat2(
-        "the requests miss a status class:", statuses))?
+        std.string.contains(statuses, " 404") && std.string.contains(statuses, " 503"),
+        cat2("the requests miss a status class:", statuses))?
     Ok(count)
 }
 
@@ -1458,8 +1472,8 @@ fn check_every_route(w: WebDb) -> Result[u64, String] waits {
 @test
 fn web_every_route_themed(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(),
     String] waits {
-    let mut row = web_row(web_doc("acme.dev/theme@1", "1.0.0", 0, Active, "Themes"), web_facts(
-        list.new()))
+    let mut row = web_row(web_doc("acme.dev/theme@1", "1.0.0", 0, Active, "Themes"),
+        web_facts(list.new()))
     add_file(mut row, "lib.hirsel", "pub fn f() -> u64 {\n    1\n}\n")
     let mut rows: List[WebRow] = list.new()
     list.push(mut rows, take row)
@@ -1486,8 +1500,8 @@ fn web_key() -> Bytes {
 
 fn web_scope(name: String, channel: String, key_list: String, account: String, enrolled: u64,
     take grants: List[registry_auth.Grant]) -> directory_scope.Scope {
-    let evidence = cat3(cat3("[", pending.quoted(channel), ","), cat3(key_list, ",", account), cat3(
-        ",[\"hirsel-enroll-v1\",\"https://pkg.hirsel.ai\",", pending.quoted(name), ",[]],[]]"))
+    let evidence = cat3(cat3("[", pending.quoted(channel), ","), cat3(key_list, ",", account),
+        cat3(",[\"hirsel-enroll-v1\",\"https://pkg.hirsel.ai\",", pending.quoted(name), ",[]],[]]"))
     let Ok(proof) = directory_scope.proof(string.into_bytes(take evidence), name) else {
         fail("fixture scope evidence refused")
     }
@@ -1520,8 +1534,8 @@ fn acme_scope(name: String, enrolled: u64) -> directory_scope.Scope {
 
 fn tool_get(w: WebDb, take query: directory_query.Query) -> Result[String, String] waits {
     let reader = result.unwrap(store.reader(w.db, 0))
-    match directory_service.answer(policy.defaults(), reader, store.snapshot(w.db), w.tables, Tool(
-        take query), scoped fn(_r: String) -> Result[Bytes, String] {
+    match directory_service.answer(policy.defaults(), reader, store.snapshot(w.db), w.tables,
+        Tool(take query), scoped fn(_r: String) -> Result[Bytes, String] {
         Error("unexpected frame read")
     }, fixture_extract, no_deny_rows) {
         Data(Ok(text)) => Ok(take text),
@@ -1575,14 +1589,14 @@ fn web_scope_page_values(parent: Dir, clock: Clock, random: Random, tasks: Tasks
     require(sam.status == 200 && acme.status == 200 && absent.status == 404,
         "scope pages answer the wrong status")?
     let roles = between(sam.body, "id=\"roles\"", "</section>")?
-    for want in["SHA256:u4ieP7FPhUGYuKzCcYacDjtamjX5wxary63AaaTzN48",
+    for want in ["SHA256:u4ieP7FPhUGYuKzCcYacDjtamjX5wxary63AaaTzN48",
         "SHA256:CjhNBoJynPTxk8lbvgdNdrYq3czSUp8WwL8CDCwRUMc",
         "SHA256:ddpd93K8uGix7YqOqje+6QHGp5Nd6JzHolDoQDzRyvM", "repository #771203114",
         "environment release", "json; advise, publish", "every package; publish"] {
         require(std.string.contains(roles, want), cat2("the sam scope's roles miss ", want))?
     }
     let proof = between(sam.body, "id=\"proof\"", "</section>")?
-    for want in["forge SSH key list", "<dd>login</dd>",
+    for want in ["forge SSH key list", "<dd>login</dd>",
         "github #583231 at https://api.github.com"] {
         require(std.string.contains(proof, want), cat2("the sam scope's proof misses ", want))?
     }
@@ -1629,13 +1643,13 @@ fn web_scope_twins_match_pages(parent: Dir, clock: Clock, random: Random, tasks:
     list.push(mut scopes, sam_scope())
     let w = web_db_scoped(parent, clock, random, tasks, take rows, take scopes)
     let page = web_get(w, "/s/github.com/sam", "")
-    let twin = tool_get(w, result.unwrap(directory_query.request("scope",
-        "{\"scope\":\"github.com/sam\"}")))
+    let twin = tool_get(w,
+        result.unwrap(directory_query.request("scope", "{\"scope\":\"github.com/sam\"}")))
     let mut guides: List[(String, String)] = list.new()
-    for topic in["enroll", "policy"] {
+    for topic in ["enroll", "policy"] {
         let html = string.from(web_get(w, cat2("/", topic), "").body)
-        let json = tool_get(w, result.unwrap(directory_query.request("guide", cat3("{\"topic\":\"",
-            topic, "\"}"))))?
+        let json = tool_get(w,
+            result.unwrap(directory_query.request("guide", cat3("{\"topic\":\"", topic, "\"}"))))?
         list.push(mut guides, (take html, take json))
     }
     web_close(parent, take w)
@@ -1647,8 +1661,8 @@ fn web_scope_twins_match_pages(parent: Dir, clock: Clock, random: Random, tasks:
     require(list.len(ids) == 2 && occurrences(between(page.body, "id=\"releases\"", "</section>")?,
         "<tr><td><a") == 2, "the page and its twin list different releases")?
     for i in 0u64 .. list.len(ids) {
-        require(std.string.contains(page.body, cat3(ids[i], " ", versions[i])), cat3(
-            "the page misses the twin's release ", ids[i], versions[i]))?
+        require(std.string.contains(page.body, cat3(ids[i], " ", versions[i])),
+            cat3("the page misses the twin's release ", ids[i], versions[i]))?
     }
     let grants = directory_facts.member(scope, "grants")?
     let prints = json_texts(grants, "fingerprint")?
@@ -1661,12 +1675,13 @@ fn web_scope_twins_match_pages(parent: Dir, clock: Clock, random: Random, tasks:
         let steps = directory_facts.member(directory_facts.object(json)?, "steps")?
         let heads = json_texts(steps, "heading")?
         let texts = json_texts(steps, "text")?
+        let seen = visible(html)?
         require(list.len(heads) > 0 && occurrences(html, "<h3>") == list.len(heads),
             "a guide page and its twin hold different steps")?
         for i in 0u64 .. list.len(heads) {
-            require(std.string.contains(html, cat3("<h3>", html_escaped(heads[i]), "</h3>")) &&
-                std.string.contains(html, html_escaped(texts[i])), cat2(
-                "a guide page misses its twin's step ", heads[i]))?
+            require(std.string.contains(html, cat3("<h3>", heads[i], "</h3>")) &&
+                std.string.contains(seen, texts[i]),
+                cat2("a guide page misses its twin's step ", heads[i]))?
         }
     }
     Ok(())
@@ -1734,10 +1749,10 @@ fn xml_texts(doc: String, name: String) -> Result[List[String], String] {
 fn web_scope_feed_log_order(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(),
     String] waits {
     let mut rows: List[WebRow] = list.new()
-    list.push(mut rows, web_row(web_doc("acme.dev/a&b@1", "1.1.0", 5, Active, "A"), web_facts(
-        list.new())))
-    list.push(mut rows, web_row(web_doc("acme.dev/zed@1", "1.0.0", 3, Active, "Z"), web_facts(
-        list.new())))
+    list.push(mut rows,
+        web_row(web_doc("acme.dev/a&b@1", "1.1.0", 5, Active, "A"), web_facts(list.new())))
+    list.push(mut rows,
+        web_row(web_doc("acme.dev/zed@1", "1.0.0", 3, Active, "Z"), web_facts(list.new())))
     let mut scopes: List[directory_scope.Scope] = list.new()
     list.push(mut scopes, acme_scope("acme.dev", 1764374400))
     let w = web_db_scoped(parent, clock, random, tasks, take rows, take scopes)
@@ -1750,14 +1765,14 @@ fn web_scope_feed_log_order(parent: Dir, clock: Clock, random: Random, tasks: Ta
         "the feed is not in the Atom namespace")?
     let titles = xml_texts(xml, "title")?
     let updated = xml_texts(xml, "updated")?
-    let want_titles: Inline[String, 3] =["acme.dev releases", "acme.dev/zed@1 1.0.0",
+    let want_titles: Inline[String, 3] = ["acme.dev releases", "acme.dev/zed@1 1.0.0",
         "acme.dev/a&b@1 1.1.0"]
-    let want_updated: Inline[String, 3] =["2025-12-04T00:00:00Z", "2025-12-02T00:00:00Z",
+    let want_updated: Inline[String, 3] = ["2025-12-04T00:00:00Z", "2025-12-02T00:00:00Z",
         "2025-12-04T00:00:00Z"]
     require(list.len(titles) == 3 && list.len(updated) == 3, "the feed lists the wrong entries")?
     for i in 0u64 .. 3 {
-        require(titles[i] == want_titles[i] && updated[i] == want_updated[i], cat3("feed element ",
-            titles[i], " is out of log order or misdated"))?
+        require(titles[i] == want_titles[i] && updated[i] == want_updated[i],
+            cat3("feed element ", titles[i], " is out of log order or misdated"))?
     }
     Ok(())
 }
@@ -1787,8 +1802,8 @@ fn web_scope_bounded_history(parent: Dir, clock: Clock, random: Random, tasks: T
     let html = store.look(reader, snapshot, None, (store.copy_env(w.tables), take wanted,
         web_site(), clone(denials)), directory_web.answer)
     let feed_query: directory_query.Query = Feed("acme.dev", "https://pkg.hirsel.ai")
-    let feed = store.look(reader, snapshot, None, (store.copy_env(w.tables), take feed_query, clone(
-        denials)), directory_query.answer)
+    let feed = store.look(reader, snapshot, None,
+        (store.copy_env(w.tables), take feed_query, clone(denials)), directory_query.answer)
     let query = directory_query.request("search",
         "{\"query\":\"\",\"authority\":\"Net\",\"scope\":\"acme.dev\"}")?
     let filtered = store.look(reader, snapshot, None, (store.copy_env(w.tables), take query,
@@ -1867,8 +1882,8 @@ fn flag_case(mut rows: List[WebRow], mut cases: List[(String, String, String)],
     take doc: directory_facts.Document, users: u64, want: String) {
     let mut row = web_row(take doc, web_facts(list.new()))
     row.users = users
-    list.push(mut cases, (clone(row.root), directory_graph.package_url(row.doc.identity, Some(clone(
-        row.doc.version))), string.from(want)))
+    list.push(mut cases, (clone(row.root), directory_graph.package_url(row.doc.identity,
+        Some(clone(row.doc.version))), string.from(want)))
     list.push(mut rows, take row)
 }
 
@@ -1880,8 +1895,8 @@ fn flag_case(mut rows: List[WebRow], mut cases: List[(String, String, String)],
 @test
 fn web_flags_exactly_when_conditions_hold(parent: Dir, clock: Clock, random: Random,
     tasks: Tasks) -> Result[(), String] waits {
-    let net: Inline[String, 2] =["Net", "Exec"]
-    let exec: Inline[String, 2] =["Exec", "Net"]
+    let net: Inline[String, 2] = ["Net", "Exec"]
+    let exec: Inline[String, 2] = ["Exec", "Net"]
     let day = 86400u64
     let mut rows: List[WebRow] = list.new()
     let mut cases: List[(String, String, String)] = list.new()
@@ -1923,10 +1938,10 @@ fn web_flags_exactly_when_conditions_hold(parent: Dir, clock: Clock, random: Ran
         let mut joined = string.new()
         std.string.join(mut joined, got, ",")
         require(joined == cases[i].2, cat3(cases[i].1, " flags ", joined))?
-        for name in["new-kind", "young-scope", "confusable"] {
-            require(std.string.contains(cases[i].2, name) == std.string.contains(html, cat3(
-                "data-flag=\"", name, "\"")), cat3(cases[i].1, " renders flags unlike its twin: ",
-                name))?
+        for name in ["new-kind", "young-scope", "confusable"] {
+            require(std.string.contains(cases[i].2, name) == std.string.contains(html,
+                cat3("data-flag=\"", name, "\"")),
+                cat3(cases[i].1, " renders flags unlike its twin: ", name))?
         }
     }
     Ok(())

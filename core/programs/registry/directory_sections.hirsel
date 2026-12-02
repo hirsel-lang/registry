@@ -4,66 +4,91 @@ const MAX_VERSIONS: u64 = 100
 
 const MAX_SUMMARY: u64 = 200
 
+const ARIA_CURRENT: html.Name = option.unwrap(html.name("current"))
+
+const ARIA_LABEL: html.Name = option.unwrap(html.name("label"))
+
+fn code_block(mut h: html.Writer, class_name: String, lang: String, snippet: String) {
+    html.div(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, class_name)
+    }, scoped fn(mut b: html.Writer) {
+        html.div(mut b, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "code-bar")
+        }, scoped fn(mut bar: html.Writer) {
+            html.span_text(mut bar, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "code-lang")
+            }, lang)
+            directory_rocket.copy_button(mut bar, snippet)
+        })
+        html.pre(mut b, html.plain, scoped fn(mut p: html.Writer) {
+            html.code_text(mut p, html.plain, directory_html.sanitize(snippet))
+        })
+    })
+}
+
 // Only a site without a built-in route needs a trust step. The major add stays
 // first on version pages, where the exact add skips the selection age wait.
-pub fn install(mut d: directory_html.Doc, identity: String, name: String, version: Option[String],
+pub fn install(mut h: html.Writer, identity: String, name: String, version: Option[String],
     take trust: Option[String]) {
     let mut add = string.from("hirsel add ")
     string.push(mut add, identity)
     let Some(route) = trust else {
-        directory_html.mark(mut d,
-            "  <section class=\"block\">\n    <p>No configuration is needed with Hirsel's built-in registry route.</p>\n    <div class=\"code-block install\">\n      <div class=\"code-bar\"><span class=\"code-lang\">Add to a package</span>")
-        directory_html.copy_button(mut d)
-        directory_html.mark(mut d, "</div>\n      <pre><code>")
-        directory_html.put(mut d, add)
-        directory_html.mark(mut d, "</code></pre>\n    </div>\n")
-        exact_add(mut d, add, name, version, "    ")
-        directory_html.mark(mut d, "  </section>\n")
+        html.section(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "block")
+        }, scoped fn(mut s: html.Writer) {
+            html.p_text(mut s, html.plain,
+                "No configuration is needed with Hirsel's built-in registry route.")
+            code_block(mut s, "code-block install", "Add to a package", add)
+            exact_add(mut s, add, name, version)
+        })
         return
     }
-    directory_html.mark(mut d,
-        "  <section class=\"block\" aria-labelledby=\"install\">\n    <h2 id=\"install\">Install</h2>\n    <ol class=\"steps\">\n      <li>\n        <h3>Configure this registry (once)</h3>\n        <p>Add this route to <code>~/.config/hirsel/config.hcfg</code> before adding the package.</p>\n        <div class=\"code-block route\">\n          <div class=\"code-bar\"><span class=\"code-lang\">config.hcfg</span>")
-    directory_html.copy_button(mut d)
-    directory_html.mark(mut d, "</div>\n          <pre><code>")
-    directory_html.put(mut d, route)
-    directory_html.mark(mut d,
-        "</code></pre>\n        </div>\n      </li>\n      <li>\n        <h3>Add the package</h3>\n        <div class=\"code-block install\">\n          <div class=\"code-bar\"><span class=\"code-lang\">Terminal</span>")
-    directory_html.copy_button(mut d)
-    directory_html.mark(mut d, "</div>\n          <pre><code>")
-    directory_html.put(mut d, add)
-    directory_html.mark(mut d, "</code></pre>\n        </div>\n")
-    exact_add(mut d, add, name, version, "        ")
-    directory_html.mark(mut d, "      </li>\n    </ol>\n  </section>\n")
+    html.section(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "block")
+        html.idref(mut a, Labelledby, directory_html.id_of("install"))
+    }, scoped fn(mut s: html.Writer) {
+        html.h2_text(mut s, scoped fn(mut a: html.Attrs) {
+            html.set_id(mut a, directory_html.id_of("install"))
+        }, "Install")
+        html.ol(mut s, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "steps")
+        }, scoped fn(mut ol: html.Writer) {
+            html.li(mut ol, html.plain, scoped fn(mut li: html.Writer) {
+                html.h3_text(mut li, html.plain, "Configure this registry (once)")
+                html.p(mut li, html.plain, scoped fn(mut p: html.Writer) {
+                    html.text(mut p, "Add this route to ")
+                    html.code_text(mut p, html.plain, "~/.config/hirsel/config.hcfg")
+                    html.text(mut p, " before adding the package.")
+                })
+                code_block(mut li, "code-block route", "config.hcfg", route)
+            })
+            html.li(mut ol, html.plain, scoped fn(mut li: html.Writer) {
+                html.h3_text(mut li, html.plain, "Add the package")
+                code_block(mut li, "code-block install", "Terminal", add)
+                exact_add(mut li, add, name, version)
+            })
+        })
+    })
 }
 
-// The --plan hint under the major add and, on a version page, the exact add
-// labelled with the age wait it skips.
-fn exact_add(mut d: directory_html.Doc, add: String, name: String, version: Option[String],
-    indent: String) {
+fn exact_add(mut h: html.Writer, add: String, name: String, version: Option[String]) {
     let Some(v) = view version else {
         return
     }
-    directory_html.mark(mut d, indent)
-    directory_html.mark(mut d, "<p class=\"hint\"><code>")
-    directory_html.put(mut d, add)
-    directory_html.mark(mut d,
-        " --plan</code> shows the version it resolves to. To take this exact version:</p>\n")
-    directory_html.mark(mut d, indent)
-    directory_html.mark(mut d, "<div class=\"code-block install\">\n")
-    directory_html.mark(mut d, indent)
-    directory_html.mark(mut d,
-        "  <div class=\"code-bar\"><span class=\"code-lang\">Exact version · skips the default 72-hour age wait</span>")
-    directory_html.copy_button(mut d)
-    directory_html.mark(mut d, "</div>\n")
-    directory_html.mark(mut d, indent)
-    directory_html.mark(mut d, "  <pre><code>")
-    directory_html.mark(mut d, "hirsel add ")
-    directory_html.put(mut d, name)
-    directory_html.mark(mut d, "@")
-    directory_html.put(mut d, v)
-    directory_html.mark(mut d, "</code></pre>\n")
-    directory_html.mark(mut d, indent)
-    directory_html.mark(mut d, "</div>\n")
+    html.p(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "hint")
+    }, scoped fn(mut p: html.Writer) {
+        let mut plan = string.from(add)
+        string.push(mut plan, " --plan")
+        html.code_text(mut p, html.plain, directory_html.sanitize(plan))
+        html.text(mut p, " shows the version it resolves to. To take this exact version:")
+    })
+    let mut exact = string.from("hirsel add ")
+    string.push(mut exact, name)
+    string.push(mut exact, "@")
+    string.push(mut exact, v)
+    code_block(mut h, "code-block install", "Exact version · skips the default 72-hour age wait",
+        exact)
 }
 
 // What each grant kind lets code do, from packages §11 Operations.
@@ -107,40 +132,116 @@ fn kind_meaning(kind: String) -> String {
     })
 }
 
-pub fn authority_card(mut d: directory_html.Doc, doc: directory_facts.Document, notes: scoped fn(
-    mut directory_html.Doc) -> Result[(), ()]) -> Result[(), ()] {
-    directory_html.mark(mut d,
-        "  <section class=\"block\" id=\"authority\">\n    <h2>Authority</h2>\n    <p>What this release's code can reach outside itself, as Hirsel's checker found it. A package that depends on it grants these kinds in its <code>hirsel.hcfg</code>, and the build refuses anything more. <a href=\"https://hirsel.ai/docs/spec/packages/\">How authority works</a></p>\n")
-    if doc.verdict == "pure" {
-        directory_html.mark(mut d,
-            "    <div class=\"card pure\">\n      <p class=\"card-title\"><i></i>Pure</p>\n      <p>Reaches nothing outside its own code: no files, network, clock or other capability. Its dependency row needs <code>authority: []</code>.</p>\n    </div>\n")
-    } else if doc.verdict == "kinds" {
-        directory_html.mark(mut d,
-            "    <div class=\"card kinds\">\n      <p class=\"card-title\"><i></i>Reaches</p>\n      <dl class=\"kinds\">")
-        for kind in doc.kinds {
-            directory_html.mark(mut d, "<dt><code>")
-            directory_html.put(mut d, kind)
-            directory_html.mark(mut d, "</code></dt><dd>")
-            directory_html.put(mut d, kind_meaning(kind))
-            directory_html.mark(mut d, "</dd>")
+pub fn authority_card(mut h: html.Writer, doc: directory_facts.Document, notes: scoped fn(
+    mut html.Writer) -> Result[(), ()]) -> Result[(), ()] {
+    let mut note_err = false
+    html.section(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "block")
+        html.set_id(mut a, directory_html.id_of("authority"))
+    }, scoped fn(mut s: html.Writer) {
+        html.h2_text(mut s, html.plain, "Authority")
+        html.p(mut s, html.plain, scoped fn(mut p: html.Writer) {
+            html.text(mut p,
+                "What this release's code can reach outside itself, as Hirsel's checker found it. A package that depends on it grants these kinds in its ")
+            html.code_text(mut p, html.plain, "hirsel.hcfg")
+            html.text(mut p, ", and the build refuses anything more. ")
+            html.a_text(mut p, scoped fn(mut a: html.Attrs) {
+                html.href(mut a, directory_html.safe_url("https://hirsel.ai/docs/spec/packages/"))
+            }, "How authority works")
+        })
+        if doc.verdict == "pure" {
+            html.div(mut s, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "card pure")
+            }, scoped fn(mut card: html.Writer) {
+                html.p(mut card, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "card-title")
+                }, scoped fn(mut t: html.Writer) {
+                    html.i(mut t, html.plain, html.empty)
+                    html.text(mut t, "Pure")
+                })
+                html.p(mut card, html.plain, scoped fn(mut p: html.Writer) {
+                    html.text(mut p,
+                        "Reaches nothing outside its own code: no files, network, clock or other capability. Its dependency row needs ")
+                    html.code_text(mut p, html.plain, "authority: []")
+                    html.text(mut p, ".")
+                })
+            })
+        } else if doc.verdict == "kinds" {
+            html.div(mut s, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "card kinds")
+            }, scoped fn(mut card: html.Writer) {
+                html.p(mut card, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "card-title")
+                }, scoped fn(mut t: html.Writer) {
+                    html.i(mut t, html.plain, html.empty)
+                    html.text(mut t, "Reaches")
+                })
+                html.dl(mut card, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "kinds")
+                }, scoped fn(mut dl: html.Writer) {
+                    for kind in doc.kinds {
+                        html.dt(mut dl, html.plain, scoped fn(mut dt: html.Writer) {
+                            html.code_text(mut dt, html.plain, directory_html.sanitize(kind))
+                        })
+                        html.dd_text(mut dl, html.plain, kind_meaning(kind))
+                    }
+                })
+                html.p(mut card, html.plain, scoped fn(mut p: html.Writer) {
+                    html.text(mut p, "Its dependency row needs ")
+                    html.code(mut p, html.plain, scoped fn(mut c: html.Writer) {
+                        html.text(mut c, "authority: [")
+                        directory_html.put_joined(mut c, doc.kinds, ", ")
+                        html.text(mut c, "]")
+                    })
+                    html.text(mut p, ".")
+                })
+            })
+        } else if doc.verdict == "conditional" {
+            html.div(mut s, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "card conditional")
+            }, scoped fn(mut card: html.Writer) {
+                html.p(mut card, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "card-title")
+                }, scoped fn(mut t: html.Writer) {
+                    html.i(mut t, html.plain, html.empty)
+                    html.text(mut t, "Conditional")
+                })
+                html.p(mut card, html.plain, scoped fn(mut p: html.Writer) {
+                    html.text(mut p,
+                        "Reaches nothing itself, but some exports take a capability or a function, so what happens depends on what the caller passes. Its dependency row needs ")
+                    html.code_text(mut p, html.plain, "authority: []")
+                    html.text(mut p, ".")
+                })
+            })
+        } else {
+            html.div(mut s, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "card unknown")
+            }, scoped fn(mut card: html.Writer) {
+                html.p(mut card, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "card-title")
+                }, scoped fn(mut t: html.Writer) {
+                    html.i(mut t, html.plain, html.empty)
+                    html.text(mut t, "Unknown")
+                })
+                html.p(mut card, html.plain, scoped fn(mut p: html.Writer) {
+                    html.text(mut p,
+                        "The checker could not work out what this release reaches. A build refuses it as a dependency under every ")
+                    html.code_text(mut p, html.plain, "authority")
+                    html.text(mut p, " list.")
+                })
+            })
         }
-        directory_html.mark(mut d, "</dl>\n      <p>Its dependency row needs <code>authority: [")
-        directory_html.put_joined(mut d, doc.kinds, ", ")
-        directory_html.mark(mut d, "]</code>.</p>\n    </div>\n")
-    } else if doc.verdict == "conditional" {
-        directory_html.mark(mut d,
-            "    <div class=\"card conditional\">\n      <p class=\"card-title\"><i></i>Conditional</p>\n      <p>Reaches nothing itself, but some exports take a capability or a function, so what happens depends on what the caller passes. Its dependency row needs <code>authority: []</code>.</p>\n    </div>\n")
-    } else {
-        directory_html.mark(mut d,
-            "    <div class=\"card unknown\">\n      <p class=\"card-title\"><i></i>Unknown</p>\n      <p>The checker could not work out what this release reaches. A build refuses it as a dependency under every <code>authority</code> list.</p>\n    </div>\n")
+        if let Error(()) = notes(mut s) {
+            note_err = true
+        }
+    })
+    if note_err {
+        return Error(())
     }
-    notes(mut d)?
-    directory_html.mark(mut d, "  </section>\n")
     Ok(())
 }
 
-pub fn versions(mut d: directory_html.Doc, rows: List[(String, directory_facts.Document)],
-    selected: u64) {
+pub fn versions(mut h: html.Writer, rows: List[(String, directory_facts.Document)], selected: u64) {
     let mut order_: List[u64] = list.new()
     for i in 0u64 .. list.len(rows) {
         list.push(mut order_, i)
@@ -148,38 +249,69 @@ pub fn versions(mut d: directory_html.Doc, rows: List[(String, directory_facts.D
     std.list.sort(mut order_, scoped fn(a: u64, b: u64) -> Order {
         directory_selection.precedence(rows[b].1 .version, rows[a].1 .version)
     })
-    directory_html.mark(mut d,
-        "  <section class=\"block\" id=\"versions\">\n    <h2>Versions</h2>\n    <table class=\"versions\">\n      <thead><tr><th>Version</th><th>Published</th><th class=\"num\">Log index</th><th>Status</th></tr></thead>\n      <tbody>\n")
     let shown = order.min(list.len(order_), MAX_VERSIONS)
-    for j in 0u64 .. shown {
-        let i = order_[j]
-        let doc = view rows[i].1
-        directory_html.mark(mut d, if i == selected {
-            "        <tr aria-current=\"true\"><td><a"
-        } else {
-            "        <tr><td><a"
+    html.section(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "block")
+        html.set_id(mut a, directory_html.id_of("versions"))
+    }, scoped fn(mut s: html.Writer) {
+        html.h2_text(mut s, html.plain, "Versions")
+        html.table(mut s, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "versions")
+        }, scoped fn(mut tbl: html.Writer) {
+            html.thead(mut tbl, html.plain, scoped fn(mut th_wrap: html.Writer) {
+                html.tr(mut th_wrap, html.plain, scoped fn(mut tr: html.Writer) {
+                    html.th_text(mut tr, html.plain, "Version")
+                    html.th_text(mut tr, html.plain, "Published")
+                    html.th_text(mut tr, scoped fn(mut a: html.Attrs) {
+                        html.class(mut a, "num")
+                    }, "Log index")
+                    html.th_text(mut tr, html.plain, "Status")
+                })
+            })
+            html.tbody(mut tbl, html.plain, scoped fn(mut tb: html.Writer) {
+                for j in 0u64 .. shown {
+                    let i = order_[j]
+                    let doc = view rows[i].1
+                    let url = directory_graph.package_url(doc.identity, Some(clone(doc.version)))
+                    html.tr(mut tb, scoped fn(mut a: html.Attrs) {
+                        if i == selected {
+                            html.aria(mut a, ARIA_CURRENT, "true")
+                        }
+                    }, scoped fn(mut tr: html.Writer) {
+                        html.td(mut tr, html.plain, scoped fn(mut td: html.Writer) {
+                            html.a_text(mut td, scoped fn(mut a: html.Attrs) {
+                                directory_rocket.live_href(mut a, url)
+                            }, directory_html.sanitize(doc.version))
+                        })
+                        html.td(mut tr, html.plain, scoped fn(mut td: html.Writer) {
+                            directory_html.day(mut td, doc.published)
+                        })
+                        html.td(mut tr, scoped fn(mut a: html.Attrs) {
+                            html.class(mut a, "num")
+                        }, scoped fn(mut td: html.Writer) {
+                            html.text(mut td, "#")
+                            directory_html.num(mut td, doc.leaf_index)
+                        })
+                        html.td(mut tr, scoped fn(mut a: html.Attrs) {
+                            html.class(mut a, "st")
+                        }, scoped fn(mut td: html.Writer) {
+                            if doc.lifecycle != Active {
+                                directory_html.put(mut td, pending.lifecycle_tag(doc.lifecycle))
+                            }
+                        })
+                    })
+                }
+            })
         })
-        directory_html.href(mut d, directory_graph.package_url(doc.identity, Some(clone(
-            doc.version))))
-        directory_html.mark(mut d, ">")
-        directory_html.put(mut d, doc.version)
-        directory_html.mark(mut d, "</a></td><td>")
-        directory_html.day(mut d, doc.published)
-        directory_html.mark(mut d, "</td><td class=\"num\">#")
-        directory_html.num(mut d, doc.leaf_index)
-        directory_html.mark(mut d, "</td><td class=\"st\">")
-        if doc.lifecycle != Active {
-            directory_html.put(mut d, pending.lifecycle_tag(doc.lifecycle))
+        if list.len(order_) > shown {
+            html.p(mut s, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "hint")
+            }, scoped fn(mut p: html.Writer) {
+                directory_html.num(mut p, list.len(order_) - shown)
+                html.text(mut p, " older versions.")
+            })
         }
-        directory_html.mark(mut d, "</td></tr>\n")
-    }
-    directory_html.mark(mut d, "      </tbody>\n    </table>\n")
-    if list.len(order_) > shown {
-        directory_html.mark(mut d, "    <p class=\"hint\">")
-        directory_html.num(mut d, list.len(order_) - shown)
-        directory_html.mark(mut d, " older versions.</p>\n")
-    }
-    directory_html.mark(mut d, "  </section>\n")
+    })
 }
 
 pub fn advisory_summary(osv: String) -> String {
@@ -201,7 +333,7 @@ pub fn advisory_summary(osv: String) -> String {
 pub fn symbol_name(sig: String) -> String {
     let raw = string.as_bytes(sig)
     let mut best: Option[u64] = None
-    for keyword in["fn ", "type ", "const ", "resource "] {
+    for keyword in ["fn ", "type ", "const ", "resource "] {
         let mut at = 0u64
         while let Some(i) = std.string.find(sig, at, keyword) {
             if i == 0 || raw[i - 1] == b' ' {
@@ -226,40 +358,41 @@ pub fn symbol_name(sig: String) -> String {
     string.from(string.slice(sig, start, end))
 }
 
-// One context line with its matches marked. Spans are offsets into the original
-// line; the context text starts at start_byte.
-pub fn context_line(mut d: directory_html.Doc, c: directory_source.Context, at: u64) {
-    directory_html.mark(mut d, if c.line == at {
-        "<div class=\"at\"><span class=\"no\">"
-    } else {
-        "<div><span class=\"no\">"
-    })
-    directory_html.num(mut d, c.line)
-    directory_html.mark(mut d, "</span>")
-    if c.clipped_before {
-        directory_html.mark(mut d, "…")
-    }
-    let size = string.byte_len(c.text)
-    let mut marks: List[(u64, u64)] = list.new()
-    let mut done = 0u64
-    for span in c.matches {
-        let start = order.min(order.max(span.start, c.start_byte) - c.start_byte, size)
-        let end = order.min(order.max(span.end, c.start_byte) - c.start_byte, size)
-        if start < done || end <= start {
-            continue
+// One context line with its matches marked.
+pub fn context_line(mut h: html.Writer, c: directory_source.Context, at: u64) {
+    html.div(mut h, scoped fn(mut a: html.Attrs) {
+        if c.line == at {
+            html.class(mut a, "at")
         }
-        list.push(mut marks, (start, end))
-        done = end
-    }
-    directory_html.code_line_marked(mut d, c.text, marks)
-    if c.clipped_after {
-        directory_html.mark(mut d, "…")
-    }
-    directory_html.mark(mut d, "</div>")
+    }, scoped fn(mut row: html.Writer) {
+        html.span(mut row, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "no")
+        }, scoped fn(mut n: html.Writer) {
+            directory_html.num(mut n, c.line)
+        })
+        if c.clipped_before {
+            html.text(mut row, "…")
+        }
+        let size = string.byte_len(c.text)
+        let mut marks: List[(u64, u64)] = list.new()
+        let mut done = 0u64
+        for span in c.matches {
+            let start = order.min(order.max(span.start, c.start_byte) - c.start_byte, size)
+            let end = order.min(order.max(span.end, c.start_byte) - c.start_byte, size)
+            if start < done || end <= start {
+                continue
+            }
+            list.push(mut marks, (start, end))
+            done = end
+        }
+        directory_html.code_line_marked(mut row, c.text, marks)
+        if c.clipped_after {
+            html.text(mut row, "…")
+        }
+    })
 }
 
 // Source viewer (DESIGN §5)
-// The file's bytes, joined from its indexed blocks in key order.
 pub fn source_text(tx: store.Tx, index: directory_index.Index, content: String,
     file: directory_source.File) -> Result[String, store.Error] {
     let mut out = string.with_capacity(order.min(file.byte_count, directory_source.MAX_FILE))
@@ -274,22 +407,31 @@ pub fn source_text(tx: store.Tx, index: directory_index.Index, content: String,
     Ok(take out)
 }
 
-pub fn source_lines(mut d: directory_html.Doc, win: directory_source.SourceWindow, decorate: bool) {
+pub fn source_lines(mut h: html.Writer, win: directory_source.SourceWindow, decorate: bool) {
     for (n, line) in win.rows {
-        directory_html.mark(mut d, "<div class=\"ln\" id=\"L")
-        directory_html.num(mut d, n)
-        directory_html.mark(mut d, "\"><a class=\"no\" tabindex=\"-1\" href=\"#L")
-        directory_html.num(mut d, n)
-        directory_html.mark(mut d, "\" aria-label=\"Line ")
-        directory_html.num(mut d, n)
-        directory_html.mark(mut d, "\">")
-        directory_html.num(mut d, n)
-        directory_html.mark(mut d, "</a><code>")
-        if decorate {
-            directory_html.code_line(mut d, line)
-        } else {
-            directory_html.put(mut d, line)
-        }
-        directory_html.mark(mut d, "</code></div>\n")
+        let mut hash_href = string.from("#L")
+        string.push_u64(mut hash_href, n)
+        let mut line_label = string.from("Line ")
+        string.push_u64(mut line_label, n)
+        html.div(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "ln")
+            html.set_id_n(mut a, directory_html.id_of("L"), n)
+        }, scoped fn(mut row: html.Writer) {
+            html.a(mut row, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "no")
+                html.tabindex(mut a, -1)
+                html.href(mut a, directory_html.safe_url(hash_href))
+                html.aria(mut a, ARIA_LABEL, line_label)
+            }, scoped fn(mut num_w: html.Writer) {
+                directory_html.num(mut num_w, n)
+            })
+            html.code(mut row, html.plain, scoped fn(mut code: html.Writer) {
+                if decorate {
+                    directory_html.code_line(mut code, line)
+                } else {
+                    directory_html.put(mut code, line)
+                }
+            })
+        })
     }
 }

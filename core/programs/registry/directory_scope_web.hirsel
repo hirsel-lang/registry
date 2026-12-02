@@ -19,7 +19,8 @@ pub type GuideArgs: codec + send {
     topic: String
 }
 
-// COMMANDS holds one shell command per line.
+const FLAG_DATA: html.Name = option.unwrap(html.name("flag"))
+
 fn step(heading: String, text: String, commands: String) -> Step {
     let mut lines: List[String] = list.new()
     let mut at = 0u64
@@ -32,7 +33,6 @@ fn step(heading: String, text: String, commands: String) -> Step {
     Step(heading: clone(heading), text: clone(text), commands: take lines)
 }
 
-// DESIGN §6.2: the sessions that take a scope from nothing to a published release.
 fn enroll_guide() -> Guide {
     let mut steps: List[Step] = list.new()
     list.push(mut steps, step("A personal forge account with an SSH key",
@@ -58,7 +58,6 @@ fn enroll_guide() -> Guide {
         steps: take steps)
 }
 
-// DESIGN §7.5: abuse, takedown and appeal.
 fn policy_guide() -> Guide {
     let mut steps: List[Step] = list.new()
     list.push(mut steps, step("What the registry checks",
@@ -95,49 +94,83 @@ pub fn guide_json(topic: String) -> Result[String, String] {
     }
 }
 
-fn hero(mut d: directory_html.Doc, eyebrow: String, title: String, lead: String) {
-    directory_html.mark(mut d, "  <div class=\"hero-doc\">\n    <p class=\"eyebrow\">")
-    directory_html.put(mut d, eyebrow)
-    directory_html.mark(mut d, "</p>\n    <h1>")
-    directory_html.put(mut d, title)
-    directory_html.mark(mut d, "</h1>\n    <p class=\"lead\">")
-    directory_html.put(mut d, lead)
-    directory_html.mark(mut d, "</p>\n  </div>\n")
+fn hero(mut h: html.Writer, eyebrow: String, title: String, lead: String) {
+    html.div(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "hero-doc")
+    }, scoped fn(mut div: html.Writer) {
+        html.p_text(mut div, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "eyebrow")
+        }, directory_html.sanitize(eyebrow))
+        html.h1_text(mut div, html.plain, directory_html.sanitize(title))
+        html.p_text(mut div, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "lead")
+        }, directory_html.sanitize(lead))
+    })
 }
 
 pub fn guide_page(site: directory_web.Site, g: Guide) -> directory_html.Html {
+    guide_render(site, g, false)
+}
+
+pub fn guide_render(site: directory_web.Site, g: Guide, sse: bool) -> directory_html.Html {
     let mut path = string.from("/")
     string.push(mut path, g.topic)
-    let mut d = directory_html.open(200, g.title, g.lead, site.origin, path)
-    hero(mut d, "Registry", g.title, g.lead)
-    directory_html.mark(mut d, "  <section class=\"block\">\n    <h2>")
-    directory_html.mark(mut d, if g.topic == "enroll" {
-        "Sessions"
-    } else {
-        "Process"
-    })
-    directory_html.mark(mut d, "</h2>\n    <ol class=\"steps\">\n")
-    for s in g.steps {
-        directory_html.mark(mut d, "      <li>\n        <h3>")
-        directory_html.put(mut d, s.heading)
-        directory_html.mark(mut d, "</h3>\n        <p>")
-        directory_html.put(mut d, s.text)
-        directory_html.mark(mut d, "</p>\n")
-        if list.len(s.commands) > 0 {
-            directory_html.mark(mut d, "        <div class=\"code-block\"><pre><code>")
-            for i in 0u64 .. list.len(s.commands) {
-                if i > 0 {
-                    directory_html.mark(mut d, "\n")
+    directory_html.render_view(sse, 200, g.title, g.lead, site.origin, path, site.mode, false,
+        scoped fn(mut h: html.Writer) {
+        hero(mut h, "Registry", g.title, g.lead)
+        html.section(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "block")
+        }, scoped fn(mut sec: html.Writer) {
+            html.h2_text(mut sec, html.plain, if g.topic == "enroll" {
+                "Sessions"
+            } else {
+                "Process"
+            })
+            html.ol(mut sec, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "steps")
+            }, scoped fn(mut ol: html.Writer) {
+                for s in g.steps {
+                    html.li(mut ol, html.plain, scoped fn(mut li: html.Writer) {
+                        html.h3_text(mut li, html.plain, directory_html.sanitize(s.heading))
+                        html.p_text(mut li, html.plain, directory_html.sanitize(s.text))
+                        if list.len(s.commands) > 0 {
+                            let mut raw_cmds = string.new()
+                            for i in 0u64 .. list.len(s.commands) {
+                                if i > 0 {
+                                    string.push(mut raw_cmds, "\n")
+                                }
+                                string.push(mut raw_cmds, s.commands[i])
+                            }
+                            html.div(mut li, scoped fn(mut a: html.Attrs) {
+                                html.class(mut a, "code-block")
+                            }, scoped fn(mut box: html.Writer) {
+                                html.div(mut box, scoped fn(mut a: html.Attrs) {
+                                    html.class(mut a, "code-bar")
+                                }, scoped fn(mut bar: html.Writer) {
+                                    html.span_text(mut bar, scoped fn(mut a: html.Attrs) {
+                                        html.class(mut a, "code-lang")
+                                    }, "Terminal")
+                                    directory_rocket.copy_button(mut bar, raw_cmds)
+                                })
+                                html.pre(mut box, html.plain, scoped fn(mut pre: html.Writer) {
+                                    html.code(mut pre, html.plain, scoped fn(
+                                        mut code: html.Writer) {
+                                        for i in 0u64 .. list.len(s.commands) {
+                                            if i > 0 {
+                                                html.text(mut code, "\n")
+                                            }
+                                            html.text(mut code, "$ ")
+                                            directory_html.put(mut code, s.commands[i])
+                                        }
+                                    })
+                                })
+                            })
+                        }
+                    })
                 }
-                directory_html.mark(mut d, "$ ")
-                directory_html.put(mut d, s.commands[i])
-            }
-            directory_html.mark(mut d, "</code></pre></div>\n")
-        }
-        directory_html.mark(mut d, "      </li>\n")
-    }
-    directory_html.mark(mut d, "    </ol>\n  </section>\n")
-    directory_html.close(take d, site.mode)
+            })
+        })
+    })
 }
 
 /// Fixed guides (/enroll, /policy) are served directly with a deterministic build ETag and minute TTL.
@@ -149,6 +182,13 @@ pub fn guide_reply(site: directory_web.Site, topic: String, authenticated: bool)
     list.push(mut fields, ("content-security-policy", directory_html.policy(page)))
     list.push(mut fields, ("x-content-type-options", "nosniff"))
     list.push(mut fields, ("referrer-policy", "strict-origin-when-cross-origin"))
+    let canon = directory_html.canonical(page)
+    if canon != "" {
+        let mut link = string.from("<")
+        string.push(mut link, canon)
+        string.push(mut link, ">; rel=\"canonical\"")
+        list.push(mut fields, ("link", take link))
+    }
     let body = directory_html.into_body(take page)
     let mut cache = string.from("no-store")
     if !authenticated {
@@ -201,56 +241,64 @@ fn scope_url(scope: String) -> String {
     take url
 }
 
-fn flag_note(mut d: directory_html.Doc, f: directory_scope.Flag) {
-    directory_html.mark(mut d, "    <p class=\"note alert flag\" data-flag=\"")
-    directory_html.put(mut d, f.flag)
-    directory_html.mark(mut d, "\"><strong>")
-    if f.flag == "new-kind" {
-        directory_html.mark(mut d, "New reach</strong> This release reaches ")
-        directory_html.put_joined(mut d, f.kinds, ", ")
-        if let Some(prev) = view f.against {
-            directory_html.mark(mut d, ", which ")
-            directory_html.put(mut d, prev)
-            directory_html.mark(mut d, " did not.")
+fn flag_note(mut h: html.Writer, f: directory_scope.Flag) {
+    html.p(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "note alert flag")
+        html.data(mut a, FLAG_DATA, directory_html.sanitize(f.flag))
+    }, scoped fn(mut p: html.Writer) {
+        if f.flag == "new-kind" {
+            html.strong_text(mut p, html.plain, "New reach")
+            html.text(mut p, " This release reaches ")
+            directory_html.put_joined(mut p, f.kinds, ", ")
+            if let Some(prev) = view f.against {
+                html.text(mut p, ", which ")
+                directory_html.put(mut p, prev)
+                html.text(mut p, " did not.")
+            }
+        } else if f.flag == "young-scope" {
+            html.strong_text(mut p, html.plain, "Young scope")
+            html.text(mut p, " This release reaches ")
+            directory_html.put_joined(mut p, f.kinds, ", ")
+            html.text(mut p, " and its scope enrolled less than 30 days before it.")
+        } else {
+            html.strong_text(mut p, html.plain, "Look-alike name")
+            html.text(mut p, " This scope's name looks like ")
+            if let Some(other) = view f.against {
+                html.a_text(mut p, scoped fn(mut a: html.Attrs) {
+                    html.href(mut a, directory_html.safe_url(scope_url(other)))
+                }, directory_html.sanitize(other))
+            }
+            html.text(mut p, ", which has more than ten times its dependents.")
         }
-    } else if f.flag == "young-scope" {
-        directory_html.mark(mut d, "Young scope</strong> This release reaches ")
-        directory_html.put_joined(mut d, f.kinds, ", ")
-        directory_html.mark(mut d, " and its scope enrolled less than 30 days before it.")
-    } else {
-        directory_html.mark(mut d, "Look-alike name</strong> This scope's name looks like ")
-        if let Some(other) = view f.against {
-            directory_html.mark(mut d, "<a")
-            directory_html.href(mut d, scope_url(other))
-            directory_html.mark(mut d, ">")
-            directory_html.put(mut d, other)
-            directory_html.mark(mut d, "</a>")
-        }
-        directory_html.mark(mut d, ", which has more than ten times its dependents.")
-    }
-    directory_html.mark(mut d, "</p>\n")
+    })
 }
 
 /// The authority card's scope line and anomaly flags (DESIGN §7.6); display only.
-pub fn card_notes(mut d: directory_html.Doc, tx: store.Tx, tables: directory.Tables,
+pub fn card_notes(mut h: html.Writer, tx: store.Tx, tables: directory.Tables,
     doc: directory_facts.Document) -> Result[(), ()] {
     let Ok(row) = store.fetch(tx, tables.scopes, doc.scope) else {
         return Error(())
     }
     if let Some(s) = view row {
-        directory_html.mark(mut d, "    <p class=\"scope-line\">Scope <a")
-        directory_html.href(mut d, scope_url(s.name))
-        directory_html.mark(mut d, ">")
-        directory_html.put(mut d, s.name)
-        directory_html.mark(mut d, "</a> · ")
-        directory_html.put(mut d, proof_line(s.proof))
-        if directory_scope.pq_owner(s) {
-            directory_html.mark(mut d, " · <span class=\"badge\">Post-quantum owners</span>")
-        }
-        directory_html.mark(mut d, "</p>\n")
+        html.p(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "scope-line")
+        }, scoped fn(mut p: html.Writer) {
+            html.text(mut p, "Scope ")
+            html.a_text(mut p, scoped fn(mut a: html.Attrs) {
+                html.href(mut a, directory_html.safe_url(scope_url(s.name)))
+            }, directory_html.sanitize(s.name))
+            html.text(mut p, " · ")
+            directory_html.put(mut p, proof_line(s.proof))
+            if directory_scope.pq_owner(s) {
+                html.text(mut p, " · ")
+                html.span_text(mut p, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "badge")
+                }, "Post-quantum owners")
+            }
+        })
     }
     for f in directory_scope.flags(tx, tables, doc)? {
-        flag_note(mut d, f)
+        flag_note(mut h, f)
     }
     Ok(())
 }
@@ -267,75 +315,90 @@ fn kind_label(h: directory_scope.Holder) -> String {
     }
 }
 
-fn holder_row(mut d: directory_html.Doc, h: directory_scope.Holder) {
-    directory_html.mark(mut d, "        <tr><td>")
-    directory_html.put(mut d, h.role)
-    directory_html.mark(mut d, "</td><td>")
-    directory_html.put(mut d, kind_label(h))
-    directory_html.mark(mut d, "</td><td><code class=\"hash\">")
-    directory_html.put(mut d, h.fingerprint)
-    directory_html.mark(mut d, "</code>")
-    if let (Some(issuer), Some(repo), Some(workflow)) = (view h.issuer, view h.repo_id,
-        view h.workflow) {
-        directory_html.mark(mut d, "<br><span class=\"st\">")
-        directory_html.put(mut d, issuer)
-        directory_html.mark(mut d, " · repository #")
-        directory_html.put(mut d, repo)
-        directory_html.mark(mut d, " · ")
-        directory_html.put(mut d, workflow)
-        if let Some(env) = view h.environment {
-            directory_html.mark(mut d, " · environment ")
-            directory_html.put(mut d, env)
-        }
-        directory_html.mark(mut d, "</span>")
-    }
-    directory_html.mark(mut d, "</td><td>")
-    if h.role == "owner" {
-        directory_html.mark(mut d, "every package; rebind, retire, reinstate")
-    } else {
-        match view h.packages {
-            Some(names) => directory_html.put_joined(mut d, names, ", "),
-            None => directory_html.mark(mut d, "every package"),
-        }
-        directory_html.mark(mut d, "; ")
-        directory_html.put_joined(mut d, h.actions, ", ")
-    }
-    directory_html.mark(mut d, "</td></tr>\n")
+fn holder_row(mut h: html.Writer, holder: directory_scope.Holder) {
+    html.tr(mut h, html.plain, scoped fn(mut tr: html.Writer) {
+        html.td_text(mut tr, html.plain, directory_html.sanitize(holder.role))
+        html.td_text(mut tr, html.plain, kind_label(holder))
+        html.td(mut tr, html.plain, scoped fn(mut td: html.Writer) {
+            html.code_text(mut td, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "hash")
+            }, directory_html.sanitize(holder.fingerprint))
+            if let (Some(issuer), Some(repo), Some(workflow)) = (view holder.issuer,
+                view holder.repo_id, view holder.workflow) {
+                html.br(mut td, html.plain)
+                html.span(mut td, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "st")
+                }, scoped fn(mut st: html.Writer) {
+                    directory_html.put(mut st, issuer)
+                    html.text(mut st, " · repository #")
+                    directory_html.put(mut st, repo)
+                    html.text(mut st, " · ")
+                    directory_html.put(mut st, workflow)
+                    if let Some(env) = view holder.environment {
+                        html.text(mut st, " · environment ")
+                        directory_html.put(mut st, env)
+                    }
+                })
+            }
+        })
+        html.td(mut tr, html.plain, scoped fn(mut td: html.Writer) {
+            if holder.role == "owner" {
+                html.text(mut td, "every package; rebind, retire, reinstate")
+            } else {
+                match view holder.packages {
+                    Some(names) => directory_html.put_joined(mut td, names, ", "),
+                    None => html.text(mut td, "every package"),
+                }
+                html.text(mut td, "; ")
+                directory_html.put_joined(mut td, holder.actions, ", ")
+            }
+        })
+    })
 }
 
-fn deny_rows(mut d: directory_html.Doc, rows: List[directory_scope.Denial]) {
+fn deny_rows(mut h: html.Writer, rows: List[directory_scope.Denial]) {
     if list.len(rows) == 0 {
         return
     }
-    directory_html.mark(mut d,
-        "  <section class=\"block\" id=\"denials\">\n    <h2>Write denials</h2>\n    <ul>\n")
-    for row in rows {
-        directory_html.mark(mut d, "      <li>")
-        directory_html.put(mut d, if row.kind == "scope" {
-            "Scope "
-        } else {
-            "Subject "
+    html.section(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "block")
+        html.set_id(mut a, directory_html.id_of("denials"))
+    }, scoped fn(mut sec: html.Writer) {
+        html.h2_text(mut sec, html.plain, "Write denials")
+        html.ul(mut sec, html.plain, scoped fn(mut ul: html.Writer) {
+            for row in rows {
+                html.li(mut ul, html.plain, scoped fn(mut li: html.Writer) {
+                    html.text(mut li, if row.kind == "scope" {
+                        "Scope "
+                    } else {
+                        "Subject "
+                    })
+                    html.code_text(mut li, html.plain, directory_html.sanitize(row.target))
+                    html.text(mut li, ": ")
+                    directory_html.put(mut li, row.reason)
+                })
+            }
         })
-        directory_html.mark(mut d, "<code>")
-        directory_html.put(mut d, row.target)
-        directory_html.mark(mut d, "</code>: ")
-        directory_html.put(mut d, row.reason)
-        directory_html.mark(mut d, "</li>\n")
-    }
-    directory_html.mark(mut d, "    </ul>\n  </section>\n")
+    })
 }
 
 pub fn scope_page(tx: store.Tx, tables: directory.Tables, site: directory_web.Site, scope: String,
-    denials: List[directory_scope.Denial]) -> Result[directory_html.Html, ()] {
+    denials: List[directory_scope.Denial], sse: bool) -> Result[directory_html.Html, ()] {
     let Some(v) = directory_scope.scope_view(tx, tables, scope, denials)? else {
         let mut lead = string.from("No scope named ")
         string.push(mut lead, scope)
         string.push(mut lead, " has enrolled.")
-        let mut d = directory_html.open(404, "Not found", lead, site.origin, scope_url(scope))
-        hero(mut d, "Scope", "Not found", lead)
-        directory_html.mark(mut d,
-            "  <p class=\"hint\"><a href=\"/enroll\">How a scope enrolls</a></p>\n")
-        return Ok(directory_html.close(take d, site.mode))
+        return Ok(directory_html.render_view(sse, 404, "Not found", lead, site.origin,
+            scope_url(scope), site.mode, false, scoped fn(mut h: html.Writer) {
+            hero(mut h, "Scope", "Not found", lead)
+            html.p(mut h, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "hint")
+            }, scoped fn(mut p: html.Writer) {
+                html.a_text(mut p, scoped fn(mut a: html.Attrs) {
+                    html.href(mut a, directory_html.safe_url("/enroll"))
+                }, "How a scope enrolls")
+            })
+        }))
     }
     let s = view v.scope
     let mut lead = string.from("Enrolled through the ")
@@ -343,81 +406,157 @@ pub fn scope_page(tx: store.Tx, tables: directory.Tables, site: directory_web.Si
     string.push(mut lead, ". Grant set generation ")
     string.push(mut lead, pending.decimal(s.generation))
     string.push(mut lead, ".")
-    let mut d = directory_html.open(200, s.name, lead, site.origin, scope_url(s.name))
-    hero(mut d, "Scope", s.name, lead)
-    deny_rows(mut d, v.denials)
-    if v.pq_owner {
-        directory_html.mark(mut d,
-            "  <p class=\"note\"><span class=\"badge\">Post-quantum owners</span> Every owner key is ML-DSA-65, so control of this scope does not rest on a classical key.</p>\n")
-    }
-    if v.login_key {
-        directory_html.mark(mut d,
-            "  <p class=\"note alert\"><strong>Login key proof</strong> The enrolling key was found only in the account's login key list, not its signing key list. Anyone who can sign in over SSH as this account could have enrolled the scope.</p>\n")
-    }
-    directory_html.mark(mut d,
-        "  <section class=\"block\" id=\"proof\">\n    <h2>Proof</h2>\n    <dl class=\"details\">\n      <dt>Channel</dt><dd>")
-    directory_html.put(mut d, channel_name(s.proof.channel))
-    directory_html.mark(mut d, "</dd>\n")
-    if let Some(l) = view s.proof.list {
-        directory_html.mark(mut d, "      <dt>Key list</dt><dd>")
-        directory_html.put(mut d, l)
-        directory_html.mark(mut d, "</dd>\n")
-    }
-    if let Some(a) = view s.proof.account {
-        directory_html.mark(mut d, "      <dt>Account</dt><dd>")
-        directory_html.put(mut d, account_text(a))
-        directory_html.mark(mut d, "</dd>\n")
-    }
-    directory_html.mark(mut d, "      <dt>Enrolled</dt><dd>")
-    directory_html.date(mut d, s.enrolled)
-    directory_html.mark(mut d, " · log index ")
-    directory_html.num(mut d, s.enrolled_leaf)
-    directory_html.mark(mut d,
-        "</dd>\n    </dl>\n  </section>\n  <section class=\"block\" id=\"roles\">\n    <h2>Roles</h2>\n    <table class=\"versions\">\n      <thead><tr><th>Role</th><th>Key</th><th>Fingerprint</th><th>May</th></tr></thead>\n      <tbody>\n")
-    for h in s.grants {
-        holder_row(mut d, h)
-    }
-    directory_html.mark(mut d,
-        "      </tbody>\n    </table>\n  </section>\n  <section class=\"block\" id=\"releases\">\n    <h2>Releases</h2>\n    <p><a")
-    let mut feed_url = scope_url(s.name)
-    string.push(mut feed_url, "/feed.atom")
-    directory_html.href(mut d, feed_url)
-    directory_html.mark(mut d, ">Atom feed of this scope's releases</a></p>\n")
-    if list.len(v.releases) == 0 {
-        directory_html.mark(mut d, "    <p class=\"empty\">No releases yet.</p>\n")
-    } else {
-        directory_html.mark(mut d,
-            "    <table class=\"versions\">\n      <thead><tr><th>Release</th><th>Published</th><th class=\"num\">Log index</th><th>Status</th><th>Flags</th></tr></thead>\n      <tbody>\n")
-        let mut i = list.len(v.releases)
-        while i > 0 {
-            i -= 1
-            let r = view v.releases[i]
-            directory_html.mark(mut d, "        <tr><td><a")
-            directory_html.href(mut d, directory_graph.package_url(r.identity, Some(clone(
-                r.version))))
-            directory_html.mark(mut d, ">")
-            directory_html.put(mut d, r.identity)
-            directory_html.mark(mut d, " ")
-            directory_html.put(mut d, r.version)
-            directory_html.mark(mut d, "</a></td><td>")
-            directory_html.date(mut d, r.published)
-            directory_html.mark(mut d, "</td><td class=\"num\">")
-            directory_html.num(mut d, r.leaf_index)
-            directory_html.mark(mut d, "</td><td class=\"st\">")
-            directory_html.put(mut d, r.status)
-            directory_html.mark(mut d, "</td><td class=\"st\">")
-            for j in 0u64 .. list.len(r.flags) {
-                if j > 0 {
-                    directory_html.mark(mut d, ", ")
-                }
-                directory_html.put(mut d, r.flags[j].flag)
-            }
-            directory_html.mark(mut d, "</td></tr>\n")
+    let url = scope_url(s.name)
+    Ok(directory_html.render_view(sse, 200, s.name, lead, site.origin, url, site.mode, false,
+        scoped fn(mut h: html.Writer) {
+        directory_rocket.switcher(mut h, "scope", url, "", s.name)
+        hero(mut h, "Scope", s.name, lead)
+        deny_rows(mut h, v.denials)
+        if v.pq_owner {
+            html.p(mut h, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "note")
+            }, scoped fn(mut p: html.Writer) {
+                html.span_text(mut p, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "badge")
+                }, "Post-quantum owners")
+                html.text(mut p,
+                    " Every owner key is ML-DSA-65, so control of this scope does not rest on a classical key.")
+            })
         }
-        directory_html.mark(mut d, "      </tbody>\n    </table>\n")
-    }
-    directory_html.mark(mut d, "  </section>\n")
-    Ok(directory_html.close(take d, site.mode))
+        if v.login_key {
+            html.p(mut h, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "note alert")
+            }, scoped fn(mut p: html.Writer) {
+                html.strong_text(mut p, html.plain, "Login key proof")
+                html.text(mut p,
+                    " The enrolling key was found only in the account's login key list, not its signing key list. Anyone who can sign in over SSH as this account could have enrolled the scope.")
+            })
+        }
+        html.section(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "block")
+            html.set_id(mut a, directory_html.id_of("proof"))
+        }, scoped fn(mut sec: html.Writer) {
+            html.h2_text(mut sec, html.plain, "Proof")
+            html.dl(mut sec, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "details")
+            }, scoped fn(mut dl: html.Writer) {
+                html.dt_text(mut dl, html.plain, "Channel")
+                html.dd_text(mut dl, html.plain, channel_name(s.proof.channel))
+                if let Some(l) = view s.proof.list {
+                    html.dt_text(mut dl, html.plain, "Key list")
+                    html.dd_text(mut dl, html.plain, directory_html.sanitize(l))
+                }
+                if let Some(a) = view s.proof.account {
+                    html.dt_text(mut dl, html.plain, "Account")
+                    html.dd_text(mut dl, html.plain, directory_html.sanitize(account_text(a)))
+                }
+                html.dt_text(mut dl, html.plain, "Enrolled")
+                html.dd(mut dl, html.plain, scoped fn(mut dd: html.Writer) {
+                    directory_html.date(mut dd, s.enrolled)
+                    html.text(mut dd, " · log index ")
+                    directory_html.num(mut dd, s.enrolled_leaf)
+                })
+            })
+        })
+        html.section(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "block")
+            html.set_id(mut a, directory_html.id_of("roles"))
+        }, scoped fn(mut sec: html.Writer) {
+            html.h2_text(mut sec, html.plain, "Roles")
+            html.table(mut sec, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "versions")
+            }, scoped fn(mut tbl: html.Writer) {
+                html.thead(mut tbl, html.plain, scoped fn(mut th: html.Writer) {
+                    html.tr(mut th, html.plain, scoped fn(mut tr: html.Writer) {
+                        html.th_text(mut tr, html.plain, "Role")
+                        html.th_text(mut tr, html.plain, "Key")
+                        html.th_text(mut tr, html.plain, "Fingerprint")
+                        html.th_text(mut tr, html.plain, "May")
+                    })
+                })
+                html.tbody(mut tbl, html.plain, scoped fn(mut tb: html.Writer) {
+                    for holder in s.grants {
+                        holder_row(mut tb, holder)
+                    }
+                })
+            })
+        })
+        html.section(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "block")
+            html.set_id(mut a, directory_html.id_of("releases"))
+        }, scoped fn(mut sec: html.Writer) {
+            html.h2_text(mut sec, html.plain, "Releases")
+            let mut feed_url = scope_url(s.name)
+            string.push(mut feed_url, "/feed.atom")
+            html.p(mut sec, html.plain, scoped fn(mut p: html.Writer) {
+                html.a_text(mut p, scoped fn(mut a: html.Attrs) {
+                    html.href(mut a, directory_html.safe_url(feed_url))
+                }, "Atom feed of this scope's releases")
+            })
+            if list.len(v.releases) == 0 {
+                html.p_text(mut sec, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "empty")
+                }, "No releases yet.")
+            } else {
+                html.table(mut sec, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "versions")
+                }, scoped fn(mut tbl: html.Writer) {
+                    html.thead(mut tbl, html.plain, scoped fn(mut th: html.Writer) {
+                        html.tr(mut th, html.plain, scoped fn(mut tr: html.Writer) {
+                            html.th_text(mut tr, html.plain, "Release")
+                            html.th_text(mut tr, html.plain, "Published")
+                            html.th_text(mut tr, scoped fn(mut a: html.Attrs) {
+                                html.class(mut a, "num")
+                            }, "Log index")
+                            html.th_text(mut tr, html.plain, "Status")
+                            html.th_text(mut tr, html.plain, "Flags")
+                        })
+                    })
+                    html.tbody(mut tbl, html.plain, scoped fn(mut tb: html.Writer) {
+                        let mut i = list.len(v.releases)
+                        while i > 0 {
+                            i -= 1
+                            let r = view v.releases[i]
+                            let rel_url = directory_graph.package_url(r.identity,
+                                Some(clone(r.version)))
+                            html.tr(mut tb, html.plain, scoped fn(mut tr: html.Writer) {
+                                html.td(mut tr, html.plain, scoped fn(mut td: html.Writer) {
+                                    html.a(mut td, scoped fn(mut a: html.Attrs) {
+                                        html.href(mut a, directory_html.safe_url(rel_url))
+                                    }, scoped fn(mut link: html.Writer) {
+                                        directory_html.put(mut link, r.identity)
+                                        html.text(mut link, " ")
+                                        directory_html.put(mut link, r.version)
+                                    })
+                                })
+                                html.td(mut tr, html.plain, scoped fn(mut td: html.Writer) {
+                                    directory_html.date(mut td, r.published)
+                                })
+                                html.td(mut tr, scoped fn(mut a: html.Attrs) {
+                                    html.class(mut a, "num")
+                                }, scoped fn(mut td: html.Writer) {
+                                    directory_html.num(mut td, r.leaf_index)
+                                })
+                                html.td_text(mut tr, scoped fn(mut a: html.Attrs) {
+                                    html.class(mut a, "st")
+                                }, directory_html.sanitize(r.status))
+                                html.td(mut tr, scoped fn(mut a: html.Attrs) {
+                                    html.class(mut a, "st")
+                                }, scoped fn(mut td: html.Writer) {
+                                    for j in 0u64 .. list.len(r.flags) {
+                                        if j > 0 {
+                                            html.text(mut td, ", ")
+                                        }
+                                        directory_html.put(mut td, r.flags[j].flag)
+                                    }
+                                })
+                            })
+                        }
+                    })
+                })
+            }
+        })
+    }))
 }
 
 fn rfc3339(mut out: String, secs: u64) {

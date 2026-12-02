@@ -1,18 +1,10 @@
-// The only ways bytes enter a registry page. Doc is opaque, so a page exists
-// only through this builder. text escapes every element content and attribute
-// value; mark takes this program's own literal markup and never data.
+// Typed HTML builder facade for pkg.hirsel.ai built on hirsel.ai/html + hirsel.ai/datastar.
+// All HTML and SVG markup is constructed through typed writers; zero hand-concatenated tags.
 pub opaque type Html: send {
     status: u16,
     body: String,
-    script: bool,
+    canonical: String,
     request_only: bool
-}
-
-pub opaque type Doc: send {
-    out: String,
-    status: u16,
-    script: bool,
-    wide: bool
 }
 
 pub fn status(h: Html) -> u16 {
@@ -24,19 +16,24 @@ pub fn request_only(h: Html) -> bool {
 }
 
 pub fn as_request_only(take h: Html) -> Html {
-    let mut page = take h
-    page.request_only = true
-    take page
+    let mut doc = take h
+    doc.request_only = true
+    take doc
 }
 
-/// The Content-Security-Policy for this page. Every page runs the two inline theme scripts;
-/// only a page that drew a copy button also loads the same-origin COPY_SCRIPT_PATH.
-pub fn policy(h: Html) -> String {
-    if h.script {
-        string.from(SCRIPT_CSP)
-    } else {
-        string.from(CSP)
-    }
+pub fn byte_len(h: Html) -> u64 {
+    string.byte_len(h.body)
+}
+
+pub fn canonical(h: Html) -> String {
+    string.from(h.canonical)
+}
+
+/// The Content-Security-Policy for every registry HTML page.
+/// Pins the SHA-256 of REGISTRY_CSS and both inline theme scripts, allows same-origin scripts
+/// (vendored Datastar Rocket) and same-origin fetch/SSE, with zero external CDN origins.
+pub fn policy(_h: Html) -> String {
+    string.from(CSP)
 }
 
 pub fn into_body(take h: Html) -> String {
@@ -57,8 +54,24 @@ fn unsafe_scalar(code: u32) -> bool {
     (code < 32 && code != 9 && code != 10) || code == 127 || bidi(code)
 }
 
-/// Escapes the five HTML specials and replaces C0 controls other than tab and
-/// newline, DEL and the Bidi_Control scalars with U+FFFD.
+/// Replaces C0 controls other than tab/newline, DEL, and Bidi_Control scalars with U+FFFD.
+pub fn sanitize(s: String) -> String {
+    let mut out = string.with_capacity(string.byte_len(s))
+    let mut at = 0u64
+    while let Some((c, next)) = string.next_scalar(s, at) {
+        let code = char.to_u32(c)
+        if unsafe_scalar(code) {
+            string.push_char(mut out, option.unwrap(char.from_u32(REPLACEMENT)))
+        } else {
+            string.push_char(mut out, c)
+        }
+        at = next
+    }
+    take out
+}
+
+/// Escapes the five HTML/XML specials and replaces unsafe C0/DEL/Bidi scalars with U+FFFD.
+/// Used by Atom XML feeds, window budgets, and the escaping roundtrip law.
 pub fn text(mut out: String, s: String) {
     let mut at = 0u64
     while let Some((c, next)) = string.next_scalar(s, at) {
@@ -104,13 +117,6 @@ pub fn escaped_len(s: String) -> u64 {
     n
 }
 
-/// Percent-encodes q for one query value, then escapes it as text.
-pub fn href_query(mut out: String, q: String) {
-    let mut encoded = string.new()
-    std.uri.encode(mut encoded, string.as_bytes(q), QueryPart)
-    text(mut out, encoded)
-}
-
 pub const REGISTRY_CSS: String =
     #|@font-face{font-family:'Archivo Black';font-style:normal;font-weight:400;font-display:swap;src:url(/assets/fonts/archivo-black-latin.woff2) format('woff2')}
     #|@font-face{font-family:'Inter';font-style:normal;font-weight:400 600;font-display:swap;src:url(/assets/fonts/inter-latin.woff2) format('woff2')}
@@ -125,7 +131,7 @@ pub const REGISTRY_CSS: String =
     #|a{color:inherit}
     #|:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
     #|.wmfont{font-family:var(--display);font-weight:400;font-synthesis:none;letter-spacing:-.035em}
-    #|
+    #|.live-sync{display:none}
     #|.theme-tg{border:0;background:none;padding:0;cursor:pointer;font:inherit}
     #|.theme-tg{position:relative;display:inline-flex;align-items:center;justify-content:center;flex:none;width:34px;height:34px;border-radius:50%;color:var(--ink);opacity:.82;transition:opacity var(--t-state) var(--ease),background-color var(--t-state) var(--ease),transform var(--t-press) var(--ease)}
     #|.theme-tg:hover,.theme-tg:focus-visible{opacity:1;background:rgb(var(--ink-rgb) / .07)}
@@ -154,7 +160,6 @@ pub const REGISTRY_CSS: String =
     #|header.top .gh.x{margin-right:-2px}
     #|header.top .theme-tg{margin:0 -6px 0 -2px}
     #|header.top .gh.x svg{width:15px;height:15px}
-    #|
     #|main.reg{max-width:780px;margin:0 auto;padding:48px 28px 56px}
     #|.hero-doc{padding:0 0 28px;margin-bottom:32px;border-bottom:1px solid var(--rule)}
     #|.hero-doc h1{margin:0 0 12px;font-family:var(--display);font-weight:400;font-synthesis:none;font-size:clamp(34px,5vw,48px);line-height:1.02;letter-spacing:-.03em;color:var(--ink);overflow-wrap:anywhere}
@@ -163,7 +168,6 @@ pub const REGISTRY_CSS: String =
     #|.facts{margin:14px 0 0;font-size:13.5px;color:var(--mute)}
     #|.mono,.ver,.n{font-family:var(--mono)}
     #|.dot{margin:0 8px;color:var(--faint)}
-    #|
     #|.find{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px;margin-top:24px}
     #|.find .q{flex:1 1 280px;min-width:0;padding:10px 14px;border-radius:8px;border:1px solid var(--rule-strong);background:var(--cream);color:var(--ink);font:400 15px/1.3 var(--sans)}
     #|.find .q::placeholder{color:var(--mute)}
@@ -172,13 +176,11 @@ pub const REGISTRY_CSS: String =
     #|.find .pure input{accent-color:var(--ink);margin:0}
     #|.find button{font:500 14px/1 var(--sans);color:var(--ink);background:none;border:0;border-bottom:1.5px solid var(--ink);padding:4px 0 5px;cursor:pointer}
     #|.find button:hover,.find button:focus-visible{color:var(--red);border-bottom-color:var(--red)}
-    #|
     #|.note{margin:18px 0 0;padding:11px 14px;border-radius:8px;background:var(--paper);border-left:3px solid var(--rule-strong);font-size:14px;line-height:1.56;color:var(--body);max-width:62ch}
     #|main.reg>.note{margin:0 0 28px}
     #|.note.alert{border-left-color:var(--red)}
     #|.note strong{font-weight:600;color:var(--ink)}
     #|.badge{display:inline-block;margin-left:8px;padding:1px 8px;border-radius:999px;border:1px solid var(--rule-strong);font:600 12px/1.6 var(--mono);color:var(--ink);white-space:nowrap}
-    #|
     #|.count{margin:0 0 4px;font:500 12px/1 var(--mono);letter-spacing:.07em;text-transform:uppercase;color:var(--mute)}
     #|.pkgs{list-style:none;margin:0;padding:0}
     #|.pkg{position:relative;padding:18px 0;border-bottom:1px solid var(--rule)}
@@ -197,15 +199,13 @@ pub const REGISTRY_CSS: String =
     #|.pager{display:flex;justify-content:space-between;margin-top:28px;padding-top:16px;border-top:1px solid var(--rule);font-size:14px;font-weight:500}
     #|.pager a{color:var(--mute);text-decoration:none}
     #|.pager a:hover,.pager a:focus-visible{color:var(--ink)}
-    #|.pager [rel=next]{margin-left:auto}
-    #|
+    #|.pager [data-rel=next]{margin-left:auto}
     #|.auth{display:inline-flex;align-items:center;gap:6px;font-family:var(--mono);font-size:12px}
     #|.auth i,.card-title i{width:8px;height:8px;flex:none;clip-path:polygon(50% 0,100% 50%,50% 100%,0 50%);background:var(--faint)}
     #|.auth.pure,.card.pure .card-title{color:var(--moss)} .auth.pure i,.card.pure i{background:var(--moss)}
     #|.auth.kinds,.card.kinds .card-title{color:var(--umber)} .auth.kinds i,.card.kinds i{background:var(--umber)}
     #|.auth.conditional,.card.conditional .card-title{color:var(--ink)} .auth.conditional i,.card.conditional i{background:var(--ink)}
     #|.auth.unknown,.card.unknown .card-title{color:var(--red)} .auth.unknown i,.card.unknown i{background:var(--red)} .card.unknown{border-color:rgb(var(--red-rgb) / .4);background:var(--red-soft)}
-    #|
     #|.block{margin:0 0 44px}
     #|.block h2{margin:0 0 14px;font-family:var(--display);font-weight:400;font-synthesis:none;font-size:22px;line-height:1.18;letter-spacing:-.022em;color:var(--ink)}
     #|.block h2 .n{margin-left:8px;font-size:12.5px;letter-spacing:0;color:var(--mute);vertical-align:middle}
@@ -213,12 +213,12 @@ pub const REGISTRY_CSS: String =
     #|:not(pre)>code{font-family:var(--mono);font-size:.86em;background:rgb(var(--ink-rgb) / .055);border:1px solid rgb(var(--ink-rgb) / .08);padding:.08em .34em;border-radius:4px;color:var(--ink)}
     #|.block a,.note a,.reg-foot a{color:var(--ink);text-decoration:underline;text-decoration-color:rgb(var(--red-rgb) / .42);text-underline-offset:3px;text-decoration-thickness:1.5px;transition:color var(--t-state) var(--ease),text-decoration-color var(--t-state) var(--ease)}
     #|.block a:hover,.note a:hover{color:var(--red);text-decoration-color:var(--red)}
-    #|
     #|.code-block{margin:0 0 14px;border-radius:10px;overflow:hidden;background:var(--code-bg);border:1px solid rgb(var(--ink-rgb) / .13)}
     #|.code-bar{display:flex;align-items:center;min-height:34px;padding:4px 14px;background:rgb(var(--ink-rgb) / .038);border-bottom:1px solid rgb(var(--ink-rgb) / .08)}
     #|.code-lang{font:500 11.5px/1 var(--mono);letter-spacing:.03em;color:var(--mute)}
-    #|.copy{margin-left:auto;min-height:26px;padding:4px 10px;border:1px solid var(--rule-strong);border-radius:6px;background:var(--cream);font:500 12px/1 var(--mono);color:var(--ink);cursor:pointer}
-    #|.copy:hover{border-color:var(--red);color:var(--red)}.copy:focus-visible{outline:2px solid var(--red);outline-offset:2px}.copy[hidden]{display:none}
+    #|pkg-copy{margin-left:auto;display:inline-flex;align-items:center}
+    #|.copy{min-height:26px;padding:4px 10px;border:1px solid var(--rule-strong);border-radius:6px;background:var(--cream);font:500 12px/1 var(--mono);color:var(--ink);cursor:pointer}
+    #|.copy:hover{border-color:var(--red);color:var(--red)}.copy.copied{border-color:var(--ok);color:var(--ok)}.copy:focus-visible{outline:2px solid var(--red);outline-offset:2px}.copy[hidden]{display:none}
     #|.copy-status{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
     #|.code-block pre{margin:0;padding:14px 16px;overflow-x:auto;font:400 13.5px/1.62 var(--mono);color:var(--ink);font-variant-ligatures:none}
     #|.code-block pre code{background:none;border:0;padding:0;font-size:inherit}
@@ -229,7 +229,6 @@ pub const REGISTRY_CSS: String =
     #|.steps>li{position:relative;padding-left:34px;counter-increment:step}.steps>li+li{margin-top:18px}
     #|.steps>li::before{content:counter(step);position:absolute;left:0;top:1px;width:22px;height:22px;border-radius:50%;background:var(--ink);color:var(--cream);font:600 12px/22px var(--mono);text-align:center}
     #|.steps h3{margin:0 0 6px;font-size:16px;font-weight:600;line-height:1.5;color:var(--ink)}.steps p{margin:0 0 10px;font-size:14.5px;color:var(--body)}
-    #|
     #|.card{padding:16px 18px;border-radius:10px;background:var(--paper);border:1px solid var(--rule)}
     #|.card-title{display:flex;align-items:center;gap:8px;margin:0 0 6px!important;font:600 15px/1.3 var(--sans)}
     #|.card p{font-size:14.5px;color:var(--body);max-width:none}
@@ -238,7 +237,6 @@ pub const REGISTRY_CSS: String =
     #|.card dl.kinds dt{margin:0}
     #|.card dl.kinds dd{margin:0;color:var(--body)}
     #|.card .what{color:var(--mute)}
-    #|
     #|.mod{margin:28px 0 10px;padding:6px 12px;border-left:3px solid var(--red);border-radius:0 6px 6px 0;background:var(--paper);font:600 14px/1.4 var(--mono);color:var(--ink);overflow-wrap:anywhere}
     #|.block h2+.mod{margin-top:0}
     #|.api{list-style:none;margin:0;padding:0;border-top:1px solid var(--rule)}
@@ -251,7 +249,6 @@ pub const REGISTRY_CSS: String =
     #|.api .sig,.hit .sig{border-radius:0;background:linear-gradient(90deg,var(--cream) 40%,rgb(var(--cream-rgb) / 0)) left center/28px 100% no-repeat local,linear-gradient(270deg,var(--cream) 40%,rgb(var(--cream-rgb) / 0)) right center/28px 100% no-repeat local,linear-gradient(90deg,var(--edge-shade),rgb(var(--shade-rgb) / 0)) left center/14px 100% no-repeat scroll,linear-gradient(270deg,var(--edge-shade),rgb(var(--shade-rgb) / 0)) right center/14px 100% no-repeat scroll;background-color:var(--cream)}
     #|.api .doc{margin:6px 0 0;font-size:14.5px;line-height:1.55;color:var(--body);max-width:68ch}
     #|.api .doc code{font-size:.9em}
-    #|
     #|.deps{list-style:none;margin:0;padding:0}
     #|.deps li{padding:6px 0;font-size:15px}
     #|.deps .ver{margin-left:6px;font-size:12.5px;color:var(--mute)}
@@ -266,14 +263,12 @@ pub const REGISTRY_CSS: String =
     #|.details dt{color:var(--mute)}
     #|.details dd{margin:0;min-width:0}
     #|.hash{overflow-wrap:anywhere;white-space:normal}
-    #|
     #|.reg-foot{max-width:780px;margin:0 auto;padding:0 28px 88px;font-size:13px;color:var(--mute)}
     #|.reg-foot.wide{max-width:1180px}
     #|.reg-foot .foot-in{padding-top:18px;border-top:1px solid var(--rule);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px}
     #|main.reg>.hero-doc:last-child{margin-bottom:0;padding-bottom:0;border-bottom:0}
     #|.reg-foot a{color:var(--mute);text-decoration-color:var(--rule)}
     #|.reg-foot a:hover{color:var(--ink);text-decoration-color:var(--ink)}
-    #|
     #|main.reg.wide{max-width:1180px}
     #|.jump{display:flex;flex-wrap:wrap;gap:4px 18px;margin:18px 0 0;font-size:14px;font-weight:500}
     #|.jump a{padding:4px 0;color:var(--mute);text-decoration:none}.jump a:hover,.jump a:focus-visible{color:var(--ink);text-decoration:underline;text-decoration-color:rgb(var(--red-rgb) / .42);text-underline-offset:3px}
@@ -328,187 +323,120 @@ pub const REGISTRY_CSS: String =
     #|.code .s,.code .n,.sig .s,.sig .n,.ctx .s,.ctx .n{color:var(--moss)}
     #|.code .c,.code .d,.sig .c,.sig .d,.ctx .c,.ctx .d{color:var(--mute)}
     #|.winnav{display:flex;justify-content:space-between;gap:12px;margin:10px 0;font-size:14px;color:var(--mute)}
-    #|.winnav [rel=next]{margin-left:auto}
+    #|.winnav [data-rel=next]{margin-left:auto}
     #|.sym .src{font:400 12.5px/1.4 var(--mono);color:var(--mute);white-space:nowrap}
     #|.preview-note{margin:0 0 10px;text-align:right;font-size:12.5px;line-height:1.4;color:var(--mute)}
     #|@media (max-width:900px){.viewer{grid-template-columns:minmax(0,1fr);gap:0}.viewer>.files{display:none}.drawer{display:block;margin:0 0 14px}.drawer .files{position:static;max-height:none;margin-top:8px}}
-    #|@media (max-width:640px){
-    #|  header.top .brand .wm{display:none}
-    #|  header.top .nav{gap:14px}
-    #|  header.top .nav a{font-size:13.5px}
-    #|  main.reg{padding:32px 18px 44px}
-    #|  .reg-foot{padding:0 18px 64px}
-    #|  .hero-doc{margin-bottom:24px;padding-bottom:22px}
-    #|  .pkg-head{flex-direction:column;gap:2px}
-    #|  .api .sig{font-size:12.5px}
-    #|  .code-block pre{font-size:12.5px;padding:12px 14px}
-    #|  .install pre{font-size:13px}
-    #|  .details{grid-template-columns:1fr;gap:2px}
-    #|  .card dl.kinds{grid-template-columns:1fr;gap:0}
-    #|  .card dl.kinds dd{margin-bottom:8px}
-    #|  .details dd{margin-bottom:10px}
-    #|  .versions th:nth-child(3),.versions td:nth-child(3){display:none}
-    #|}
+    #|@media (max-width:640px){header.top .brand .wm{display:none}header.top .nav{gap:14px}header.top .nav a{font-size:13.5px}main.reg{padding:32px 18px 44px}.reg-foot{padding:0 18px 64px}.hero-doc{margin-bottom:24px;padding-bottom:22px}.pkg-head{flex-direction:column;gap:2px}.api .sig{font-size:12.5px}.code-block pre{font-size:12.5px;padding:12px 14px}.install pre{font-size:13px}.details{grid-template-columns:1fr;gap:2px}.card dl.kinds{grid-template-columns:1fr;gap:0}.card dl.kinds dd{margin-bottom:8px}.details dd{margin-bottom:10px}.versions th:nth-child(3),.versions td:nth-child(3){display:none}}
     #|@media (max-width:960px){header.top{padding:0 16px;gap:12px}}
     #|@media (max-width:420px){header.top .right .gh.x{display:none}}
     #|@media (prefers-reduced-motion:reduce){header.top .nav a::after,.block a{transition:none}}
-    #|
-
-fn push_hash(mut s: String, source: String) {
-    string.push(mut s, "'sha256-")
-    std.base64.encode(mut s, tlog.hash_bytes(std.sha256.hash(string.as_bytes(source))))
-    string.push(mut s, "'")
-}
-
-fn csp(script: bool) -> String {
-    let mut s = string.from("default-src 'none'; style-src ")
-    push_hash(mut s, REGISTRY_CSS)
-    string.push(mut s,
-        "; font-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; script-src ")
-    push_hash(mut s, THEME_BOOT)
-    string.push(mut s, " ")
-    push_hash(mut s, THEME_TOGGLE)
-    if script {
-        string.push(mut s, " 'self'")
-    }
-    take s
-}
-
-/// The Content-Security-Policy value. It pins the hashes of REGISTRY_CSS and of the two inline
-/// theme scripts, and loads no script file.
-pub const CSP: String = csp(false)
-
-/// CSP plus the one same-origin script, for pages with a copy button.
-const SCRIPT_CSP: String = csp(true)
-
-/// Where discovery serves COPY_SCRIPT; deploy/pkg/nginx.conf already proxies /p/.
-pub const COPY_SCRIPT_PATH: String = "/p/copy.js"
-
-/// Progressive enhancement for copy buttons. A button ships hidden and is revealed only when
-/// the clipboard API exists, so with scripts off the snippet stays plain selectable text.
-pub const COPY_SCRIPT: String =
-    "\"use strict\";\ndocument.querySelectorAll(\"button.copy\").forEach(function (button) {\n  var box = button.closest(\".code-block\");\n  var code = box && box.querySelector(\"pre code\");\n  var status = box && box.querySelector(\".copy-status\");\n  if (!code || !status || !navigator.clipboard) { return; }\n  var timer = 0;\n  button.hidden = false;\n  button.addEventListener(\"click\", function () {\n    navigator.clipboard.writeText(code.textContent).then(function () {\n      button.textContent = \"Copied\";\n      status.textContent = \"Copied to clipboard\";\n      clearTimeout(timer);\n      timer = setTimeout(function () { button.textContent = \"Copy\"; status.textContent = \"\"; }, 2000);\n    }, function () {\n      button.textContent = \"Copy failed\";\n      status.textContent = \"Copy failed; select the text instead\";\n      clearTimeout(timer);\n      timer = setTimeout(function () { button.textContent = \"Copy\"; status.textContent = \"\"; }, 4000);\n    });\n  });\n});\n"
-
-/// A copy button for the enclosing .code-block's pre code, plus its live status region.
-/// Marks the page as loading COPY_SCRIPT.
-pub fn copy_button(mut d: Doc) {
-    d.script = true
-    string.push(mut d.out,
-        "<button type=\"button\" class=\"copy\" hidden>Copy</button><span class=\"copy-status\" role=\"status\" aria-live=\"polite\"></span>")
-}
-
-const RAM_MARK_SVG: String =
-    "<svg class=\"mark\" viewBox=\"0 0 512 512\" width=\"24\" height=\"24\" aria-hidden=\"true\"><rect width=\"512\" height=\"512\" rx=\"96\" fill=\"#CB271F\"/><path d=\"M96.91,16.08 Q95.84,15.44 94.76,16.07 L27.58,55.01 Q26.50,55.64 26.50,56.89 L26.50,122.73 Q26.50,123.98 27.54,124.67 L63.64,148.42 Q64.69,149.11 64.69,150.36 L64.69,204.13 Q64.69,205.38 65.76,206.02 L80.69,214.80 Q81.77,215.44 83.00,215.23 L86.57,214.64 Q87.80,214.43 87.84,213.18 L88.77,183.52 Q88.81,182.27 90.04,182.45 L94.60,183.10 Q95.84,183.27 96.88,183.97 L112.89,194.64 Q113.93,195.33 113.93,196.58 L113.93,231.27 Q113.93,232.52 114.97,233.21 L125.03,239.92 Q125.99,240.56 127.15,240.56 L129.86,240.56 Q131.01,240.56 131.96,239.90 L140.04,234.24 Q141.06,233.52 141.06,232.27 L141.06,200.61 Q141.06,199.36 142.15,198.74 L200.64,165.60 Q201.36,165.19 202.06,165.65 L203.69,166.73 Q204.38,167.19 204.38,168.03 L204.38,202.13 Q204.38,203.38 205.54,203.84 L208.25,204.92 Q209.40,205.38 210.51,204.81 L227.39,195.92 Q228.50,195.33 228.52,194.09 L229.48,135.28 Q229.50,134.03 228.44,133.38 L186.27,107.50 Q185.28,106.89 184.13,106.89 L181.42,106.89 Q180.26,106.89 179.26,107.47 L116.02,143.46 Q114.94,144.08 113.88,143.41 L63.38,111.36 Q62.67,110.92 62.21,110.22 L61.13,108.59 Q60.66,107.90 60.69,107.07 L61.64,71.96 Q61.67,70.72 62.73,70.06 L94.78,50.27 Q95.84,49.61 96.93,50.22 L119.87,63.07 Q120.96,63.68 120.96,64.93 L120.96,80.52 Q120.96,81.77 119.92,82.46 L106.71,91.28 Q105.89,91.82 105.20,91.13 L103.57,89.50 Q102.88,88.81 102.88,87.82 L102.88,76.90 Q102.88,75.74 101.95,75.05 L99.78,73.42 Q98.85,72.73 97.72,72.95 L94.99,73.50 Q93.83,73.73 92.84,74.36 L83.83,80.09 Q82.78,80.77 82.83,82.01 L83.72,101.63 Q83.78,102.88 84.84,103.54 L101.90,114.32 Q102.88,114.94 104.03,114.94 L106.74,114.94 Q107.90,114.94 108.89,114.34 L145.02,92.47 Q146.09,91.82 146.09,90.57 L146.09,46.84 Q146.09,45.59 145.02,44.95 L96.91,16.08 Z\" transform=\"translate(50 44) scale(1.609375)\" fill=\"#FBF6EC\"/></svg>"
 
 /// Picks the theme before the first paint (hirsel-site tools/site_theme.py THEME_BOOT_JS).
 pub const THEME_BOOT: String =
     "(function(){var d=document.documentElement,t=null;try{var m=document.cookie.match(/(?:^|;\\s*)hirsel_theme=(dark|light)(?:;|$)/);t=m?m[1]:localStorage.getItem('hirsel-theme')}catch(e){}if(t!=='dark'&&t!=='light')t=matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light';d.dataset.theme=t;d.style.colorScheme=t;var c=document.querySelector('meta[name=\"theme-color\"]');if(c)c.content=t==='dark'?'#141311':'#FBF6EC'})();"
 
-/// The header switch and its live follow-ups (hirsel-site tools/site_theme.py THEME_TOGGLE_JS).
+/// The header switch and its live follow-ups (single-line for html.script).
 pub const THEME_TOGGLE: String =
-    "\n(() => {\n  const root = document.documentElement, os = matchMedia('(prefers-color-scheme: dark)');\n  const COLOR = { light: '#FBF6EC', dark: '#141311' };\n  const saved = () => {\n    try {\n      const m = document.cookie.match(/(?:^|;\\s*)hirsel_theme=(dark|light)(?:;|$)/);\n      if (m) return m[1];\n      const v = localStorage.getItem('hirsel-theme');\n      if (v === 'dark' || v === 'light') return v;\n    } catch (e) {}\n    return null;\n  };\n  const label = t => t === 'dark' ? 'Switch to light theme' : 'Switch to dark theme';\n  function apply(t) {\n    const was = root.dataset.theme;\n    root.dataset.theme = t; root.style.colorScheme = t;\n    const meta = document.querySelector('meta[name=\"theme-color\"]');\n    if (meta) meta.content = COLOR[t];\n    document.querySelectorAll('.theme-tg').forEach(b => { b.setAttribute('aria-label', label(t)); b.title = label(t); });\n    if (was !== t) dispatchEvent(new CustomEvent('hirsel:theme', { detail: t }));\n  }\n  function store(t) {\n    try { localStorage.setItem('hirsel-theme', t); } catch (e) {}\n    const h = location.hostname;\n    document.cookie = 'hirsel_theme=' + t + '; path=/; max-age=31536000; SameSite=Lax'\n      + (h === 'hirsel.ai' || h.endsWith('.hirsel.ai') ? '; domain=.hirsel.ai' : '')\n      + (location.protocol === 'https:' ? '; Secure' : '');\n  }\n  apply(root.dataset.theme === 'dark' ? 'dark' : 'light');\n  document.querySelectorAll('.theme-tg').forEach(b => b.addEventListener('click', () => {\n    const next = root.dataset.theme === 'dark' ? 'light' : 'dark';\n    store(next); apply(next);\n  }));\n  os.addEventListener('change', () => { if (!saved()) apply(os.matches ? 'dark' : 'light'); });\n  /* another tab chose: follow it */\n  addEventListener('storage', e => { if (e.key === 'hirsel-theme' && (e.newValue === 'dark' || e.newValue === 'light')) apply(e.newValue); });\n})();\n"
+    "(()=>{const root=document.documentElement,os=matchMedia('(prefers-color-scheme: dark)');const COLOR={light:'#FBF6EC',dark:'#141311'};const saved=()=>{try{const m=document.cookie.match(/(?:^|;\\s*)hirsel_theme=(dark|light)(?:;|$)/);if(m)return m[1];const v=localStorage.getItem('hirsel-theme');if(v==='dark'||v==='light')return v;}catch(e){}return null;};const label=t=>t==='dark'?'Switch to light theme':'Switch to dark theme';function apply(t){const was=root.dataset.theme;root.dataset.theme=t;root.style.colorScheme=t;const meta=document.querySelector('meta[name=\"theme-color\"]');if(meta)meta.content=COLOR[t];document.querySelectorAll('.theme-tg').forEach(b=>{b.setAttribute('aria-label',label(t));b.title=label(t);});if(was!==t)dispatchEvent(new CustomEvent('hirsel:theme',{detail:t}));}function store(t){try{localStorage.setItem('hirsel-theme',t);}catch(e){}const h=location.hostname;document.cookie='hirsel_theme='+t+'; path=/; max-age=31536000; SameSite=Lax'+(h==='hirsel.ai'||h.endsWith('.hirsel.ai')?'; domain=.hirsel.ai':'')+(location.protocol==='https:'?'; Secure':'');}apply(root.dataset.theme==='dark'?'dark':'light');document.querySelectorAll('.theme-tg').forEach(b=>b.addEventListener('click',()=>{const next=root.dataset.theme==='dark'?'light':'dark';store(next);apply(next);}));os.addEventListener('change',()=>{if(!saved())apply(os.matches?'dark':'light');});addEventListener('storage',e=>{if(e.key==='hirsel-theme'&&(e.newValue==='dark'||e.newValue==='light'))apply(e.newValue);});})();"
 
-const X_ICON: String =
-    "<svg viewBox=\"0 0 24 24\" aria-hidden=\"true\" fill=\"currentColor\"><path d=\"M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z\"/></svg>"
+fn flat_css_bytes(source: String) -> FrozenBytes {
+    let raw = string.as_bytes(source)
+    let mut out: Bytes = list.with_capacity(list.len(raw))
+    for c in raw {
+        if c == b'\n' || c == b'\r' {
+            list.push(mut out, b' ')
+        } else {
+            list.push(mut out, c)
+        }
+    }
+    bytebuf.freeze(take out)
+}
 
-const GITHUB_ICON: String =
-    "<svg viewBox=\"0 0 16 16\" aria-hidden=\"true\" fill=\"currentColor\"><path d=\"M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z\"/></svg>"
+const REGISTRY_CSS_BYTES: FrozenBytes = flat_css_bytes(REGISTRY_CSS)
 
-const THEME_SWITCH: String =
-    "<button class=\"theme-tg\" id=\"themeTg\" type=\"button\" aria-label=\"Switch to dark theme\" title=\"Switch to dark theme\"><svg class=\"tg-moon\" viewBox=\"0 0 20 20\" aria-hidden=\"true\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linejoin=\"round\"><path d=\"M16.2 12.6A6.6 6.6 0 0 1 7.4 3.8a6.6 6.6 0 1 0 8.8 8.8Z\"/></svg><svg class=\"tg-sun\" viewBox=\"0 0 20 20\" aria-hidden=\"true\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\"><circle cx=\"10\" cy=\"10\" r=\"3.4\"/><path d=\"M10 2.2v1.9M10 15.9v1.9M2.2 10h1.9M15.9 10h1.9M4.48 4.48l1.35 1.35M14.17 14.17l1.35 1.35M4.48 15.52l1.35-1.35M14.17 5.83l1.35-1.35\"/></svg></button>"
+const THEME_BOOT_BYTES: FrozenBytes = bytebuf.freeze(string.into_bytes(string.from(THEME_BOOT)))
+
+const THEME_TOGGLE_BYTES: FrozenBytes = bytebuf.freeze(string.into_bytes(string.from(THEME_TOGGLE)))
+
+fn push_hash_bytes(mut s: String, raw: Bytes) {
+    string.push(mut s, "'sha256-")
+    std.base64.encode(mut s, tlog.hash_bytes(std.sha256.hash(raw)))
+    string.push(mut s, "'")
+}
+
+fn csp() -> String {
+    let mut s = string.from("default-src 'none'; style-src ")
+    push_hash_bytes(mut s, bytebuf.as_bytes(REGISTRY_CSS_BYTES))
+    string.push(mut s,
+        "; font-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; script-src ")
+    push_hash_bytes(mut s, string.as_bytes(THEME_BOOT))
+    string.push(mut s, " ")
+    push_hash_bytes(mut s, string.as_bytes(THEME_TOGGLE))
+    string.push(mut s, " 'self' 'unsafe-eval'")
+    take s
+}
+
+/// The Content-Security-Policy value for all registry pages.
+pub const CSP: String = csp()
 
 const MONTHS: String = "JanFebMarAprMayJunJulAugSepOctNovDec"
 
-pub fn open(code: u16, title: String, description: String, origin: String, canonical: String) ->
-    Doc {
-    open_layout(code, title, description, origin, canonical, false)
+const LANG_EN: html.Name = option.unwrap(html.name("en"))
+
+const META_VIEWPORT: html.Name = option.unwrap(html.name("viewport"))
+
+const META_DESCRIPTION: html.Name = option.unwrap(html.name("description"))
+
+const META_THEME_COLOR: html.Name = option.unwrap(html.name("theme-color"))
+
+const META_COLOR_SCHEME: html.Name = option.unwrap(html.name("color-scheme"))
+
+const META_CANONICAL: html.Name = option.unwrap(html.name("canonical"))
+
+const ARIA_LABEL: html.Name = option.unwrap(html.name("label"))
+
+const ARIA_CURRENT: html.Name = option.unwrap(html.name("current"))
+
+fn favicon_url() -> html.ResourceUrl {
+    option.unwrap(html.asset(b"/assets/favicon.svg"))
 }
 
-/// A page whose main column is wide enough for the source viewer's rail and code.
-pub fn open_wide(code: u16, title: String, description: String, origin: String,
-    canonical: String) -> Doc {
-    open_layout(code, title, description, origin, canonical, true)
+fn main_id() -> html.Id {
+    option.unwrap(html.id("reg-main"))
 }
 
-fn open_layout(code: u16, title: String, description: String, origin: String, canonical: String,
-    wide: bool) -> Doc {
-    let mut out = string.with_capacity(32768)
-    string.push(mut out,
-        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n<title>")
-    text(mut out, title)
-    if title != "Hirsel packages" {
-        string.push(mut out, " — Hirsel packages")
-    }
-    string.push(mut out, "</title>\n<meta name=\"description\" content=\"")
-    text(mut out, description)
-    string.push(mut out,
-        "\">\n<meta name=\"theme-color\" content=\"#FBF6EC\">\n<meta name=\"color-scheme\" content=\"light dark\">\n<script>")
-    string.push(mut out, THEME_BOOT)
-    string.push(mut out,
-        "</script>\n<link rel=\"icon\" href=\"/assets/favicon.svg\" type=\"image/svg+xml\">\n<link rel=\"canonical\" href=\"")
-    text(mut out, origin)
-    text(mut out, canonical)
-    string.push(mut out,
-        "\">\n<link rel=\"preload\" href=\"/assets/fonts/inter-latin.woff2\" as=\"font\" type=\"font/woff2\" crossorigin>\n<link rel=\"preload\" href=\"/assets/fonts/archivo-black-latin.woff2\" as=\"font\" type=\"font/woff2\" crossorigin>\n<style>")
-    string.push(mut out, REGISTRY_CSS)
-    string.push(mut out,
-        "</style>\n</head>\n<body>\n<header class=\"top\">\n  <a class=\"brand\" href=\"https://hirsel.ai/\" aria-label=\"Hirsel home\">")
-    string.push(mut out, RAM_MARK_SVG)
-    string.push(mut out,
-        "<span class=\"wm wmfont\">hirsel</span></a>\n  <nav class=\"nav\" aria-label=\"Site\"><a href=\"https://hirsel.ai/docs/\">Docs</a><a href=\"/\" aria-current=\"page\">Packages</a><a href=\"https://hirsel.ai/gallery/\">Gallery</a><a href=\"https://hirsel.ai/blog/\">Blog</a></nav>\n  <div class=\"right\">\n    <a class=\"gh x\" href=\"https://x.com/hirselai\" aria-label=\"Hirsel on X\" title=\"Hirsel on X\">")
-    string.push(mut out, X_ICON)
-    string.push(mut out,
-        "</a>\n    <a class=\"gh\" href=\"https://github.com/hirsel-lang/hirsel\" aria-label=\"Source on GitHub\" title=\"Source on GitHub\">")
-    string.push(mut out, GITHUB_ICON)
-    string.push(mut out, "</a>\n    ")
-    string.push(mut out, THEME_SWITCH)
-    string.push(mut out, "\n  </div>\n</header>\n<main class=\"")
-    string.push(mut out, if wide {
-        "reg wide"
-    } else {
-        "reg"
-    })
-    string.push(mut out, "\">\n")
-    Doc(out: take out, status: code, script: false, wide)
+fn theme_tg_id() -> html.Id {
+    option.unwrap(html.id("themeTg"))
 }
 
-/// The bytes written so far.
-pub fn size(d: Doc) -> u64 {
-    string.byte_len(d.out)
+pub fn safe_url(url: String) -> html.SafeUrl {
+    option.unwrap(html.url(sanitize(url)))
 }
 
-/// Drops everything written after an earlier size(d). The page then
-/// continues from that boundary, which held only complete markup.
-pub fn rewind(mut d: Doc, at: u64) {
-    if at <= string.byte_len(d.out) {
-        string.truncate(mut d.out, at)
-    }
+pub fn id_of(name: String) -> html.Id {
+    option.unwrap(html.id(string.from(name)))
 }
 
-/// Appends this program's own literal markup. Never pass data here.
-pub fn mark(mut d: Doc, literal: String) {
-    string.push(mut d.out, literal)
+pub fn name_of(name: String) -> html.Name {
+    option.unwrap(html.name(name))
 }
 
-pub fn put(mut d: Doc, s: String) {
-    text(mut d.out, s)
+pub fn put(mut h: html.Writer, s: String) {
+    html.text(mut h, sanitize(s))
 }
 
-pub fn put_joined(mut d: Doc, parts: List[String], sep: String) {
-    for i in 0 .. list.len(parts) {
+pub fn put_joined(mut h: html.Writer, parts: List[String], sep: String) {
+    for i in 0u64 .. list.len(parts) {
         if i != 0 {
-            put(mut d, sep)
+            put(mut h, sep)
         }
-        put(mut d, parts[i])
+        put(mut h, parts[i])
     }
 }
 
-pub fn put_query(mut d: Doc, q: String) {
-    href_query(mut d.out, q)
-}
-
-pub fn num(mut d: Doc, n: u64) {
-    string.push_u64(mut d.out, n)
+pub fn num(mut h: html.Writer, n: u64) {
+    html.text_u64(mut h, n)
 }
 
 fn civil(secs: u64) -> Option[std.time.Date] {
@@ -528,50 +456,438 @@ fn push_day(mut out: String, d: std.time.Date) {
 }
 
 /// A UTC log time as a time element, 29 Nov 2026.
-pub fn date(mut d: Doc, secs: u64) {
+pub fn date(mut h: html.Writer, secs: u64) {
     let Some(when) = civil(secs) else {
         return
     }
-    string.push(mut d.out, "<time datetime=\"")
-    std.time.push_date(mut d.out, when)
-    string.push(mut d.out, "\">")
-    push_day(mut d.out, when)
-    string.push(mut d.out, "</time>")
+    let mut iso = string.new()
+    std.time.push_date(mut iso, when)
+    let mut label = string.new()
+    push_day(mut label, when)
+    html.time_text(mut h, scoped fn(mut a: html.Attrs) {
+        html.attr(mut a, Datetime, iso)
+    }, label)
 }
 
 /// A UTC log time as plain text, 29 Nov 2026.
-pub fn day(mut d: Doc, secs: u64) {
+pub fn day(mut h: html.Writer, secs: u64) {
     if let Some(when) = civil(secs) {
-        push_day(mut d.out, when)
+        let mut label = string.new()
+        push_day(mut label, when)
+        html.text(mut h, label)
     }
 }
 
-pub fn close(take d: Doc, mode: String) -> Html {
-    let Doc(out: take out, status: code, script, wide) = take d
-    let mut body = take out
-    string.push(mut body, if wide {
-        "</main>\n<footer class=\"reg-foot wide\">\n  <div class=\"foot-in\">\n  <span>"
-    } else {
-        "</main>\n<footer class=\"reg-foot\">\n  <div class=\"foot-in\">\n  <span>"
+fn ram_mark_svg(mut h: html.Writer) {
+    html.svg.svg(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "mark")
+        html.svg.view_box(mut a, 0.0, 0.0, 512.0, 512.0)
+        html.svg.num(mut a, Width, 24.0)
+        html.svg.num(mut a, Height, 24.0)
+        html.toggle(mut a, AriaHidden, true)
+    }, scoped fn(mut c: html.Writer) {
+        html.svg.rect(mut c, scoped fn(mut a: html.Attrs) {
+            html.svg.num(mut a, Width, 512.0)
+            html.svg.num(mut a, Height, 512.0)
+            html.svg.num(mut a, Rx, 96.0)
+            html.svg.paint(mut a, Fill, Rgb(203, 39, 31))
+        }, html.empty)
+        html.svg.path(mut c, scoped fn(mut a: html.Attrs) {
+            html.svg.d(mut a, scoped fn(mut p: html.svg.Path) {
+                html.svg.move_to(mut p, 96.91, 16.08)
+                html.svg.quad_to(mut p, 95.84, 15.44, 94.76, 16.07)
+                html.svg.line_to(mut p, 27.58, 55.01)
+                html.svg.quad_to(mut p, 26.5, 55.64, 26.5, 56.89)
+                html.svg.line_to(mut p, 26.5, 122.73)
+                html.svg.quad_to(mut p, 26.5, 123.98, 27.54, 124.67)
+                html.svg.line_to(mut p, 63.64, 148.42)
+                html.svg.quad_to(mut p, 64.69, 149.11, 64.69, 150.36)
+                html.svg.line_to(mut p, 64.69, 204.13)
+                html.svg.quad_to(mut p, 64.69, 205.38, 65.76, 206.02)
+                html.svg.line_to(mut p, 80.69, 214.8)
+                html.svg.quad_to(mut p, 81.77, 215.44, 83.0, 215.23)
+                html.svg.line_to(mut p, 86.57, 214.64)
+                html.svg.quad_to(mut p, 87.8, 214.43, 87.84, 213.18)
+                html.svg.line_to(mut p, 88.77, 183.52)
+                html.svg.quad_to(mut p, 88.81, 182.27, 90.04, 182.45)
+                html.svg.line_to(mut p, 94.6, 183.1)
+                html.svg.quad_to(mut p, 95.84, 183.27, 96.88, 183.97)
+                html.svg.line_to(mut p, 112.89, 194.64)
+                html.svg.quad_to(mut p, 113.93, 195.33, 113.93, 196.58)
+                html.svg.line_to(mut p, 113.93, 231.27)
+                html.svg.quad_to(mut p, 113.93, 232.52, 114.97, 233.21)
+                html.svg.line_to(mut p, 125.03, 239.92)
+                html.svg.quad_to(mut p, 125.99, 240.56, 127.15, 240.56)
+                html.svg.line_to(mut p, 129.86, 240.56)
+                html.svg.quad_to(mut p, 131.01, 240.56, 131.96, 239.9)
+                html.svg.line_to(mut p, 140.04, 234.24)
+                html.svg.quad_to(mut p, 141.06, 233.52, 141.06, 232.27)
+                html.svg.line_to(mut p, 141.06, 200.61)
+                html.svg.quad_to(mut p, 141.06, 199.36, 142.15, 198.74)
+                html.svg.line_to(mut p, 200.64, 165.6)
+                html.svg.quad_to(mut p, 201.36, 165.19, 202.06, 165.65)
+                html.svg.line_to(mut p, 203.69, 166.73)
+                html.svg.quad_to(mut p, 204.38, 167.19, 204.38, 168.03)
+                html.svg.line_to(mut p, 204.38, 202.13)
+                html.svg.quad_to(mut p, 204.38, 203.38, 205.54, 203.84)
+                html.svg.line_to(mut p, 208.25, 204.92)
+                html.svg.quad_to(mut p, 209.4, 205.38, 210.51, 204.81)
+                html.svg.line_to(mut p, 227.39, 195.92)
+                html.svg.quad_to(mut p, 228.5, 195.33, 228.52, 194.09)
+                html.svg.line_to(mut p, 229.48, 135.28)
+                html.svg.quad_to(mut p, 229.5, 134.03, 228.44, 133.38)
+                html.svg.line_to(mut p, 186.27, 107.5)
+                html.svg.quad_to(mut p, 185.28, 106.89, 184.13, 106.89)
+                html.svg.line_to(mut p, 181.42, 106.89)
+                html.svg.quad_to(mut p, 180.26, 106.89, 179.26, 107.47)
+                html.svg.line_to(mut p, 116.02, 143.46)
+                html.svg.quad_to(mut p, 114.94, 144.08, 113.88, 143.41)
+                html.svg.line_to(mut p, 63.38, 111.36)
+                html.svg.quad_to(mut p, 62.67, 110.92, 62.21, 110.22)
+                html.svg.line_to(mut p, 61.13, 108.59)
+                html.svg.quad_to(mut p, 60.66, 107.9, 60.69, 107.07)
+                html.svg.line_to(mut p, 61.64, 71.96)
+                html.svg.quad_to(mut p, 61.67, 70.72, 62.73, 70.06)
+                html.svg.line_to(mut p, 94.78, 50.27)
+                html.svg.quad_to(mut p, 95.84, 49.61, 96.93, 50.22)
+                html.svg.line_to(mut p, 119.87, 63.07)
+                html.svg.quad_to(mut p, 120.96, 63.68, 120.96, 64.93)
+                html.svg.line_to(mut p, 120.96, 80.52)
+                html.svg.quad_to(mut p, 120.96, 81.77, 119.92, 82.46)
+                html.svg.line_to(mut p, 106.71, 91.28)
+                html.svg.quad_to(mut p, 105.89, 91.82, 105.2, 91.13)
+                html.svg.line_to(mut p, 103.57, 89.5)
+                html.svg.quad_to(mut p, 102.88, 88.81, 102.88, 87.82)
+                html.svg.line_to(mut p, 102.88, 76.9)
+                html.svg.quad_to(mut p, 102.88, 75.74, 101.95, 75.05)
+                html.svg.line_to(mut p, 99.78, 73.42)
+                html.svg.quad_to(mut p, 98.85, 72.73, 97.72, 72.95)
+                html.svg.line_to(mut p, 94.99, 73.5)
+                html.svg.quad_to(mut p, 93.83, 73.73, 92.84, 74.36)
+                html.svg.line_to(mut p, 83.83, 80.09)
+                html.svg.quad_to(mut p, 82.78, 80.77, 82.83, 82.01)
+                html.svg.line_to(mut p, 83.72, 101.63)
+                html.svg.quad_to(mut p, 83.78, 102.88, 84.84, 103.54)
+                html.svg.line_to(mut p, 101.9, 114.32)
+                html.svg.quad_to(mut p, 102.88, 114.94, 104.03, 114.94)
+                html.svg.line_to(mut p, 106.74, 114.94)
+                html.svg.quad_to(mut p, 107.9, 114.94, 108.89, 114.34)
+                html.svg.line_to(mut p, 145.02, 92.47)
+                html.svg.quad_to(mut p, 146.09, 91.82, 146.09, 90.57)
+                html.svg.line_to(mut p, 146.09, 46.84)
+                html.svg.quad_to(mut p, 146.09, 45.59, 145.02, 44.95)
+                html.svg.line_to(mut p, 96.91, 16.08)
+                html.svg.close(mut p)
+            })
+            html.svg.transform(mut a, scoped fn(mut t: html.svg.Transform) {
+                html.svg.translate(mut t, 50.0, 44.0)
+                html.svg.scale(mut t, 1.609375, 1.609375)
+            })
+            html.svg.paint(mut a, Fill, Rgb(251, 246, 236))
+        }, html.empty)
     })
-    if mode == "witnessed" {
-        string.push(mut body, "Witnessed registry · quorum 2 · ")
+}
+
+fn x_icon_svg(mut h: html.Writer) {
+    html.svg.svg(mut h, scoped fn(mut a: html.Attrs) {
+        html.svg.view_box(mut a, 0.0, 0.0, 24.0, 24.0)
+        html.toggle(mut a, AriaHidden, true)
+        html.svg.paint(mut a, Fill, CurrentColor)
+    }, scoped fn(mut c: html.Writer) {
+        html.svg.path(mut c, scoped fn(mut a: html.Attrs) {
+            html.svg.d(mut a, scoped fn(mut p: html.svg.Path) {
+                html.svg.move_to(mut p, 18.244, 2.25)
+                html.svg.line_to(mut p, 21.552, 2.25)
+                html.svg.line_to(mut p, 14.325, 10.51)
+                html.svg.line_to(mut p, 22.827, 21.75)
+                html.svg.line_to(mut p, 16.17, 21.75)
+                html.svg.line_to(mut p, 10.956, 14.933)
+                html.svg.line_to(mut p, 4.99, 21.75)
+                html.svg.line_to(mut p, 1.68, 21.75)
+                html.svg.line_to(mut p, 9.41, 12.915)
+                html.svg.line_to(mut p, 1.254, 2.25)
+                html.svg.line_to(mut p, 8.08, 2.25)
+                html.svg.line_to(mut p, 12.793, 8.481)
+                html.svg.close(mut p)
+                html.svg.move_to(mut p, 17.083, 19.77)
+                html.svg.line_to(mut p, 18.916, 19.77)
+                html.svg.line_to(mut p, 7.084, 4.126)
+                html.svg.line_to(mut p, 5.117, 4.126)
+                html.svg.close(mut p)
+            })
+        }, html.empty)
+    })
+}
+
+fn github_icon_svg(mut h: html.Writer) {
+    html.svg.svg(mut h, scoped fn(mut a: html.Attrs) {
+        html.svg.view_box(mut a, 0.0, 0.0, 16.0, 16.0)
+        html.toggle(mut a, AriaHidden, true)
+        html.svg.paint(mut a, Fill, CurrentColor)
+    }, scoped fn(mut c: html.Writer) {
+        html.svg.path(mut c, scoped fn(mut a: html.Attrs) {
+            html.svg.d(mut a, scoped fn(mut p: html.svg.Path) {
+                html.svg.move_to(mut p, 8.0, 0.0)
+                html.svg.curve_to(mut p, 3.58, 0.0, 0.0, 3.58, 0.0, 8.0)
+                html.svg.curve_to(mut p, 0.0, 11.54, 2.29, 14.53, 5.47, 15.59)
+                html.svg.curve_to(mut p, 5.87, 15.66, 6.02, 15.42, 6.02, 15.21)
+                html.svg.curve_to(mut p, 6.02, 15.02, 6.01, 14.39, 6.01, 13.72)
+                html.svg.curve_to(mut p, 4.0, 14.09, 3.48, 13.23, 3.32, 12.78)
+                html.svg.curve_to(mut p, 3.23, 12.55, 2.84, 11.84, 2.5, 11.65)
+                html.svg.curve_to(mut p, 2.22, 11.5, 1.82, 11.13, 2.49, 11.12)
+                html.svg.curve_to(mut p, 3.12, 11.11, 3.57, 11.7, 3.72, 11.94)
+                html.svg.curve_to(mut p, 4.44, 13.15, 5.59, 12.81, 6.05, 12.6)
+                html.svg.curve_to(mut p, 6.12, 12.08, 6.33, 11.73, 6.56, 11.53)
+                html.svg.curve_to(mut p, 4.78, 11.33, 2.92, 10.64, 2.92, 7.58)
+                html.svg.curve_to(mut p, 2.92, 6.71, 3.23, 5.99, 3.74, 5.43)
+                html.svg.curve_to(mut p, 3.66, 5.23, 3.38, 4.41, 3.82, 3.31)
+                html.svg.curve_to(mut p, 3.82, 3.31, 4.49, 3.1, 6.02, 4.13)
+                html.svg.curve_to(mut p, 6.66, 3.95, 7.34, 3.86, 8.02, 3.86)
+                html.svg.curve_to(mut p, 8.7, 3.86, 9.38, 3.95, 10.02, 4.13)
+                html.svg.curve_to(mut p, 11.55, 3.09, 12.22, 3.31, 12.22, 3.31)
+                html.svg.curve_to(mut p, 12.66, 4.41, 12.38, 5.23, 12.3, 5.43)
+                html.svg.curve_to(mut p, 12.81, 5.99, 13.12, 6.7, 13.12, 7.58)
+                html.svg.curve_to(mut p, 13.12, 10.65, 11.25, 11.33, 9.47, 11.53)
+                html.svg.curve_to(mut p, 9.76, 11.78, 10.01, 12.26, 10.01, 13.01)
+                html.svg.curve_to(mut p, 10.01, 14.08, 10.0, 14.94, 10.0, 15.21)
+                html.svg.curve_to(mut p, 10.0, 15.42, 10.15, 15.67, 10.55, 15.59)
+                html.svg.arc_to(mut p, 8.013, 8.013, 0.0, false, false, 16.0, 8.0)
+                html.svg.curve_to(mut p, 16.0, 3.58, 12.42, 0.0, 8.0, 0.0)
+                html.svg.close(mut p)
+            })
+        }, html.empty)
+    })
+}
+
+fn theme_switch_button(mut h: html.Writer) {
+    html.button(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "theme-tg")
+        html.set_id(mut a, theme_tg_id())
+        html.button_type(mut a, Button)
+        html.aria(mut a, ARIA_LABEL, "Switch to dark theme")
+        html.attr(mut a, Title, "Switch to dark theme")
+    }, scoped fn(mut c: html.Writer) {
+        html.svg.svg(mut c, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "tg-moon")
+            html.svg.view_box(mut a, 0.0, 0.0, 20.0, 20.0)
+            html.toggle(mut a, AriaHidden, true)
+            html.svg.paint(mut a, Fill, NoPaint)
+            html.svg.paint(mut a, Stroke, CurrentColor)
+            html.svg.num(mut a, StrokeWidth, 1.5)
+            html.svg.linejoin(mut a, Round)
+        }, scoped fn(mut g: html.Writer) {
+            html.svg.path(mut g, scoped fn(mut a: html.Attrs) {
+                html.svg.d(mut a, scoped fn(mut p: html.svg.Path) {
+                    html.svg.move_to(mut p, 16.2, 12.6)
+                    html.svg.arc_to(mut p, 6.6, 6.6, 0.0, false, true, 7.4, 3.8)
+                    html.svg.arc_to(mut p, 6.6, 6.6, 0.0, true, false, 16.2, 12.6)
+                    html.svg.close(mut p)
+                })
+            }, html.empty)
+        })
+        html.svg.svg(mut c, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "tg-sun")
+            html.svg.view_box(mut a, 0.0, 0.0, 20.0, 20.0)
+            html.toggle(mut a, AriaHidden, true)
+            html.svg.paint(mut a, Fill, NoPaint)
+            html.svg.paint(mut a, Stroke, CurrentColor)
+            html.svg.num(mut a, StrokeWidth, 1.5)
+            html.svg.linecap(mut a, Round)
+        }, scoped fn(mut g: html.Writer) {
+            html.svg.circle(mut g, scoped fn(mut a: html.Attrs) {
+                html.svg.num(mut a, Cx, 10.0)
+                html.svg.num(mut a, Cy, 10.0)
+                html.svg.num(mut a, R, 3.4)
+            }, html.empty)
+            html.svg.path(mut g, scoped fn(mut a: html.Attrs) {
+                html.svg.d(mut a, scoped fn(mut p: html.svg.Path) {
+                    html.svg.move_to(mut p, 10.0, 2.2)
+                    html.svg.line_to(mut p, 10.0, 4.1)
+                    html.svg.move_to(mut p, 10.0, 15.9)
+                    html.svg.line_to(mut p, 10.0, 17.8)
+                    html.svg.move_to(mut p, 2.2, 10.0)
+                    html.svg.line_to(mut p, 4.1, 10.0)
+                    html.svg.move_to(mut p, 15.9, 10.0)
+                    html.svg.line_to(mut p, 17.8, 10.0)
+                    html.svg.move_to(mut p, 4.48, 4.48)
+                    html.svg.line_to(mut p, 5.83, 5.83)
+                    html.svg.move_to(mut p, 14.17, 14.17)
+                    html.svg.line_to(mut p, 15.52, 15.52)
+                    html.svg.move_to(mut p, 4.48, 15.52)
+                    html.svg.line_to(mut p, 5.83, 14.17)
+                    html.svg.move_to(mut p, 14.17, 5.83)
+                    html.svg.line_to(mut p, 15.52, 4.48)
+                })
+            }, html.empty)
+        })
+    })
+}
+
+fn site_header(mut h: html.Writer) {
+    html.header(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "top")
+    }, scoped fn(mut c: html.Writer) {
+        html.a(mut c, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "brand")
+            html.href(mut a, safe_url("https://hirsel.ai/"))
+            html.aria(mut a, ARIA_LABEL, "Hirsel home")
+        }, scoped fn(mut b: html.Writer) {
+            ram_mark_svg(mut b)
+            html.span_text(mut b, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "wm wmfont")
+            }, "hirsel")
+        })
+        html.nav(mut c, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "nav")
+            html.aria(mut a, ARIA_LABEL, "Site")
+        }, scoped fn(mut n: html.Writer) {
+            html.a_text(mut n, scoped fn(mut a: html.Attrs) {
+                html.href(mut a, safe_url("https://hirsel.ai/docs/"))
+            }, "Docs")
+            html.a_text(mut n, scoped fn(mut a: html.Attrs) {
+                html.href(mut a, safe_url("/"))
+                html.aria(mut a, ARIA_CURRENT, "page")
+            }, "Packages")
+            html.a_text(mut n, scoped fn(mut a: html.Attrs) {
+                html.href(mut a, safe_url("https://hirsel.ai/gallery/"))
+            }, "Gallery")
+            html.a_text(mut n, scoped fn(mut a: html.Attrs) {
+                html.href(mut a, safe_url("https://hirsel.ai/blog/"))
+            }, "Blog")
+        })
+        html.div(mut c, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "right")
+        }, scoped fn(mut r: html.Writer) {
+            html.a(mut r, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "gh x")
+                html.href(mut a, safe_url("https://x.com/hirselai"))
+                html.aria(mut a, ARIA_LABEL, "Hirsel on X")
+                html.attr(mut a, Title, "Hirsel on X")
+            }, x_icon_svg)
+            html.a(mut r, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "gh")
+                html.href(mut a, safe_url("https://github.com/hirsel-lang/hirsel"))
+                html.aria(mut a, ARIA_LABEL, "Source on GitHub")
+                html.attr(mut a, Title, "Source on GitHub")
+            }, github_icon_svg)
+            theme_switch_button(mut r)
+        })
+    })
+}
+
+fn site_footer(mut h: html.Writer, mode: String, wide: bool) {
+    html.footer(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, if wide {
+            "reg-foot wide"
+        } else {
+            "reg-foot"
+        })
+    }, scoped fn(mut f: html.Writer) {
+        html.div(mut f, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "foot-in")
+        }, scoped fn(mut inner: html.Writer) {
+            html.span(mut inner, html.plain, scoped fn(mut s: html.Writer) {
+                if mode == "witnessed" {
+                    html.text(mut s, "Witnessed registry · quorum 2 · ")
+                }
+                html.a_text(mut s, scoped fn(mut a: html.Attrs) {
+                    html.href(mut a, safe_url("/log/checkpoint"))
+                }, "Log checkpoint")
+            })
+            html.span(mut inner, html.plain, scoped fn(mut s: html.Writer) {
+                html.a_text(mut s, scoped fn(mut a: html.Attrs) {
+                    html.href(mut a, safe_url("https://hirsel.ai/"))
+                }, "hirsel.ai")
+                html.text(mut s, " · ")
+                html.a_text(mut s, scoped fn(mut a: html.Attrs) {
+                    html.href(mut a, safe_url("https://hirsel.ai/docs/spec/registry/"))
+                }, "Registry spec")
+                html.text(mut s, " · ")
+                html.a_text(mut s, scoped fn(mut a: html.Attrs) {
+                    html.href(mut a, safe_url("https://github.com/hirsel-lang/hirsel"))
+                }, "GitHub")
+            })
+        })
+    })
+}
+
+fn full_canonical(origin: String, path: String) -> String {
+    let mut url = sanitize(origin)
+    string.push(mut url, sanitize(path))
+    take url
+}
+
+/// Renders one complete registry HTML document via hirsel.ai/html + Datastar Rocket.
+pub fn page(code: u16, title: String, description: String, origin: String, canonical_path: String,
+    mode: String, wide: bool, content: scoped fn(mut html.Writer)) -> Html {
+    let mut full_title = sanitize(title)
+    if title != "Hirsel packages" {
+        string.push(mut full_title, " — Hirsel packages")
     }
-    string.push(mut body,
-        "<a href=\"/log/checkpoint\">Log checkpoint</a></span>\n  <span><a href=\"https://hirsel.ai/\">hirsel.ai</a> · <a href=\"https://hirsel.ai/docs/spec/registry/\">Registry spec</a> · <a href=\"https://github.com/hirsel-lang/hirsel\">GitHub</a></span>\n  </div>\n</footer>\n")
-    if script {
-        string.push(mut body, "<script src=\"/p/copy.js\"></script>\n")
+    let canon = full_canonical(origin, canonical_path)
+    let desc = sanitize(description)
+    let mut out: Bytes = list.with_capacity(32768)
+    result.unwrap(html.document(mut out, LANG_EN, full_title, scoped fn(mut head: html.Writer) {
+        html.meta(mut head, META_VIEWPORT,
+            "width=device-width, initial-scale=1, viewport-fit=cover")
+        html.meta(mut head, META_DESCRIPTION, desc)
+        html.meta(mut head, META_THEME_COLOR, "#FBF6EC")
+        html.meta(mut head, META_COLOR_SCHEME, "light dark")
+        html.meta(mut head, META_CANONICAL, canon)
+        html.script(mut head, THEME_BOOT_BYTES)
+        html.link(mut head, Icon, favicon_url())
+        html.style_block(mut head, REGISTRY_CSS_BYTES)
+        datastar.mount(mut head, directory_rocket.register_js_url())
+    }, scoped fn(mut body: html.Writer) {
+        site_header(mut body)
+        directory_rocket.declare_all(mut body)
+        html.main(mut body, scoped fn(mut a: html.Attrs) {
+            html.set_id(mut a, main_id())
+            html.class(mut a, if wide {
+                "reg wide"
+            } else {
+                "reg"
+            })
+        }, content)
+        site_footer(mut body, mode, wide)
+        html.script(mut body, THEME_TOGGLE_BYTES)
+    }))
+    Html(status: code, body: result.unwrap(string.from_utf8(take out)), canonical: take canon,
+        request_only: false)
+}
+
+/// Renders one Datastar SSE `datastar-patch-elements` event morphing `<main id="reg-main">`.
+pub fn fragment(code: u16, origin: String, canonical_path: String, wide: bool, content: scoped fn(
+    mut html.Writer)) -> Html {
+    let canon = full_canonical(origin, canonical_path)
+    let event = result.unwrap(datastar.patch_elements(datastar.patch_options(), scoped fn(
+        mut h: html.Writer) {
+        html.main(mut h, scoped fn(mut a: html.Attrs) {
+            html.set_id(mut a, main_id())
+            html.class(mut a, if wide {
+                "reg wide"
+            } else {
+                "reg"
+            })
+        }, content)
+    }))
+    Html(status: code, body: result.unwrap(string.from_utf8(take event)), canonical: take canon,
+        request_only: false)
+}
+
+/// Renders either a full HTML document or a Datastar SSE fragment depending on `sse`.
+pub fn render_view(sse: bool, code: u16, title: String, description: String, origin: String,
+    canonical_path: String, mode: String, wide: bool, content: scoped fn(mut html.Writer)) -> Html {
+    if sse {
+        fragment(code, origin, canonical_path, wide, content)
+    } else {
+        page(code, title, description, origin, canonical_path, mode, wide, content)
     }
-    string.push(mut body, "<script>")
-    string.push(mut body, THEME_TOGGLE)
-    string.push(mut body, "</script>\n</body>\n</html>\n")
-    Html(status: code, body: take body, script, request_only: false)
 }
 
 // Signatures. A long one is laid out one variant, field or parameter per line.
 const PRETTY_WIDTH: u64 = 72
 
-// Offsets in [lo, hi) of sep at bracket depth zero, outside string literals.
 fn splits(sig: String, lo: u64, hi: u64, sep: u8) -> List[u64] {
     let raw = string.as_bytes(sig)
     let mut found: List[u64] = list.new()
@@ -600,7 +916,6 @@ fn splits(sig: String, lo: u64, hi: u64, sep: u8) -> List[u64] {
     take found
 }
 
-// The first parameter or field group at depth zero, as (open, close) offsets.
 fn first_group(sig: String) -> Option[(u64, u64)] {
     let raw = string.as_bytes(sig)
     let mut depth = 0u64
@@ -641,8 +956,7 @@ fn indented(part: String, lead: String) -> String {
     take line
 }
 
-/// A long signature laid out one variant, field or parameter per line, so a
-/// line never breaks inside a variant's arguments.
+/// A long signature laid out one variant, field or parameter per line.
 pub fn pretty(sig: String) -> List[String] {
     let mut lines: List[String] = list.new()
     let n = string.byte_len(sig)
@@ -690,31 +1004,37 @@ pub fn pretty(sig: String) -> List[String] {
     take lines
 }
 
-// A checked signature, laid out and decorated by the source scanner.
-pub fn signature(mut d: Doc, sig: String) {
-    string.push(mut d.out, "<code class=\"sig\">")
-    let lines = pretty(sig)
-    for i in 0u64 .. list.len(lines) {
-        if i > 0 {
-            string.push(mut d.out, "\n")
+/// A checked signature, laid out and decorated by the source scanner.
+pub fn signature(mut h: html.Writer, sig: String) {
+    html.code(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "sig")
+    }, scoped fn(mut c: html.Writer) {
+        let lines = pretty(sig)
+        for i in 0u64 .. list.len(lines) {
+            if i > 0 {
+                html.text(mut c, "\n")
+            }
+            code_line(mut c, lines[i])
         }
-        code_line(mut d, lines[i])
-    }
-    string.push(mut d.out, "</code>")
+    })
 }
 
 /// The exact bytes signature(_, sig) appends, for window budgets.
 pub fn signature_len(sig: String) -> u64 {
-    let mut d = Doc(out: string.new(), status: 200, script: false, wide: false)
-    signature(mut d, sig)
-    string.byte_len(d.out)
+    let mut out: Bytes = list.new()
+    result.unwrap(html.render(mut out, scoped fn(mut h: html.Writer) {
+        signature(mut h, sig)
+    }))
+    list.len(out)
 }
 
 /// The exact bytes inline_doc(_, s) appends, for window budgets.
 pub fn doc_len(s: String) -> u64 {
-    let mut out = string.new()
-    inline(mut out, s, 2)
-    string.byte_len(out)
+    let mut out: Bytes = list.new()
+    result.unwrap(html.render(mut out, scoped fn(mut h: html.Writer) {
+        inline_doc(mut h, s)
+    }))
+    list.len(out)
 }
 
 fn trim_blank(s: String) -> String {
@@ -730,8 +1050,6 @@ fn trim_blank(s: String) -> String {
     string.from(string.slice(s, lo, hi))
 }
 
-// The end of a delimited span opened at start, or None when it never closes,
-// is empty or would start inside a longer run of the marker.
 fn closing(raw: Bytes, start: u64, marker: String) -> Option[u64] {
     let m = string.byte_len(marker)
     let mut i = start
@@ -753,7 +1071,7 @@ fn closing(raw: Bytes, start: u64, marker: String) -> Option[u64] {
     None
 }
 
-fn inline(mut out: String, s: String, depth: u64) {
+fn inline(mut h: html.Writer, s: String, depth: u64) {
     let raw = string.as_bytes(s)
     let n = list.len(raw)
     let mut i = 0u64
@@ -762,20 +1080,18 @@ fn inline(mut out: String, s: String, depth: u64) {
         let b = raw[i]
         if b == b'`' {
             if let Some(end) = closing(raw, i + 1, "`") {
-                text(mut out, string.slice(s, plain, i))
-                string.push(mut out, "<code>")
-                text(mut out, string.slice(s, i + 1, end))
-                string.push(mut out, "</code>")
+                put(mut h, string.slice(s, plain, i))
+                html.code_text(mut h, html.plain, sanitize(string.slice(s, i + 1, end)))
                 i = end + 1
                 plain = i
                 continue
             }
         } else if b == b'*' && depth > 0 && i + 1 < n && raw[i + 1] == b'*' {
             if let Some(end) = closing(raw, i + 2, "**") {
-                text(mut out, string.slice(s, plain, i))
-                string.push(mut out, "<strong>")
-                inline(mut out, string.from(string.slice(s, i + 2, end)), depth - 1)
-                string.push(mut out, "</strong>")
+                put(mut h, string.slice(s, plain, i))
+                html.strong(mut h, html.plain, scoped fn(mut c: html.Writer) {
+                    inline(mut c, string.from(string.slice(s, i + 2, end)), depth - 1)
+                })
                 i = end + 2
                 plain = i
                 continue
@@ -783,10 +1099,10 @@ fn inline(mut out: String, s: String, depth: u64) {
         } else if b == b'*' && depth > 0 && i + 1 < n && raw[i + 1] != b' ' {
             if let Some(end) = closing(raw, i + 1, "*") {
                 if raw[end - 1] != b' ' {
-                    text(mut out, string.slice(s, plain, i))
-                    string.push(mut out, "<em>")
-                    inline(mut out, string.from(string.slice(s, i + 1, end)), depth - 1)
-                    string.push(mut out, "</em>")
+                    put(mut h, string.slice(s, plain, i))
+                    html.em(mut h, html.plain, scoped fn(mut c: html.Writer) {
+                        inline(mut c, string.from(string.slice(s, i + 1, end)), depth - 1)
+                    })
                     i = end + 1
                     plain = i
                     continue
@@ -795,18 +1111,14 @@ fn inline(mut out: String, s: String, depth: u64) {
         }
         i += 1
     }
-    text(mut out, string.slice(s, plain, n))
+    put(mut h, string.slice(s, plain, n))
 }
 
-/// A doc comment with safe inline Markdown: `code`, *em* and **strong**. All
-/// text is escaped by text; only those three fixed elements are added.
-pub fn inline_doc(mut d: Doc, s: String) {
-    inline(mut d.out, s, 2)
+/// A doc comment with safe inline Markdown: `code`, *em* and **strong**.
+pub fn inline_doc(mut h: html.Writer, s: String) {
+    inline(mut h, s, 2)
 }
 
-// Source decoration. One displayed line at a time, LANG-1 to LANG-3: no token
-// spans a newline. The cursor only moves forward; a raw literal's hash runs are
-// counted once each. Classes come from this fixed set and never from source.
 const KEYWORDS: String =
     " fn let mut match if else loop while for in break continue return take copy view type resource scoped region bound pub opaque const where true false bytes "
 
@@ -825,8 +1137,6 @@ fn keyword(word: String) -> bool {
     std.string.contains(KEYWORDS, probe)
 }
 
-// End of a quoted literal opened at start (the quote byte), or None when the
-// line ends first. A backslash always takes the next byte, so escape parity holds.
 fn quoted_end(raw: Bytes, start: u64, quote: u8) -> Option[u64] {
     let mut j = start + 1
     while j < list.len(raw) {
@@ -841,8 +1151,6 @@ fn quoted_end(raw: Bytes, start: u64, quote: u8) -> Option[u64] {
     None
 }
 
-// A raw literal whose hashes start at at: r#"..."# closes at the first quote
-// followed by as many hashes.
 fn raw_end(raw: Bytes, at: u64) -> Option[u64] {
     let mut j = at
     while j < list.len(raw) && raw[j] == b'#' {
@@ -870,7 +1178,6 @@ fn raw_end(raw: Bytes, at: u64) -> Option[u64] {
     None
 }
 
-// A character literal: one scalar or one escape, then a quote.
 fn char_end(line: String, start: u64) -> Option[u64] {
     let raw = string.as_bytes(line)
     let at = start + 1
@@ -908,14 +1215,7 @@ fn number_end(raw: Bytes, start: u64, after_dot: bool) -> u64 {
     }
 }
 
-// The bytes from..to of line, in a token span when class is set, with the parts
-// inside marks (sorted, disjoint byte ranges of line) each in a <mark>.
-fn piece(mut d: Doc, line: String, class: String, from: u64, to: u64, marks: List[(u64, u64)]) {
-    if class != "" {
-        string.push(mut d.out, "<span class=\"")
-        string.push(mut d.out, class)
-        string.push(mut d.out, "\">")
-    }
+fn piece_body(mut h: html.Writer, line: String, from: u64, to: u64, marks: List[(u64, u64)]) {
     let mut at = from
     for (start, end) in marks {
         if end <= at {
@@ -927,30 +1227,37 @@ fn piece(mut d: Doc, line: String, class: String, from: u64, to: u64, marks: Lis
         let s = order.max(start, at)
         let e = order.min(end, to)
         if at < s {
-            text(mut d.out, string.slice(line, at, s))
+            put(mut h, string.slice(line, at, s))
         }
-        string.push(mut d.out, "<mark>")
-        text(mut d.out, string.slice(line, s, e))
-        string.push(mut d.out, "</mark>")
+        html.mark_text(mut h, html.plain, sanitize(string.slice(line, s, e)))
         at = e
     }
     if at < to {
-        text(mut d.out, string.slice(line, at, to))
+        put(mut h, string.slice(line, at, to))
     }
+}
+
+fn piece(mut h: html.Writer, line: String, class: String, from: u64, to: u64, marks: List[(u64,
+    u64)]) {
     if class != "" {
-        string.push(mut d.out, "</span>")
+        html.span(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, class)
+        }, scoped fn(mut c: html.Writer) {
+            piece_body(mut c, line, from, to, marks)
+        })
+    } else {
+        piece_body(mut h, line, from, to, marks)
     }
 }
 
 /// One source line with fixed token classes: k keyword, t type name, s literal
 /// text, n number, c comment, d documentation comment. Anything else is plain text.
-pub fn code_line(mut d: Doc, line: String) {
-    code_line_marked(mut d, line, list.new())
+pub fn code_line(mut h: html.Writer, line: String) {
+    code_line_marked(mut h, line, list.new())
 }
 
-/// code_line with the byte ranges in marks (sorted, disjoint) also marked, as a
-/// search hit's matches are; a match crossing a token boundary is split there.
-pub fn code_line_marked(mut d: Doc, line: String, marks: List[(u64, u64)]) {
+/// code_line with the byte ranges in marks (sorted, disjoint) also marked.
+pub fn code_line_marked(mut h: html.Writer, line: String, marks: List[(u64, u64)]) {
     let raw = string.as_bytes(line)
     let n = list.len(raw)
     let mut i = 0u64
@@ -1026,21 +1333,14 @@ pub fn code_line_marked(mut d: Doc, line: String, marks: List[(u64, u64)]) {
             continue
         }
         if plain < i {
-            piece(mut d, line, "", plain, i, marks)
+            piece(mut h, line, "", plain, i, marks)
         }
-        piece(mut d, line, class, i, end, marks)
+        piece(mut h, line, class, i, end, marks)
         after_dot = false
         i = end
         plain = end
     }
     if plain < n {
-        piece(mut d, line, "", plain, n, marks)
+        piece(mut h, line, "", plain, n, marks)
     }
-}
-
-// An href attribute, its value escaped.
-pub fn href(mut d: Doc, url: String) {
-    mark(mut d, " href=\"")
-    put(mut d, url)
-    mark(mut d, "\"")
 }

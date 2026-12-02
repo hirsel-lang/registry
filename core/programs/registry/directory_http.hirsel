@@ -38,8 +38,8 @@ fn reply_field(fields: List[(String, String)], name: String) -> Option[View[
 }
 
 fn request_deadline(req: std.http.Request, clock: Clock) -> u64 {
-    order.min(std.http.handler_deadline(req), std.clock.deadline_after_ms(host.mono_ns(clock),
-        30000))
+    order.min(std.http.handler_deadline(req),
+        std.clock.deadline_after_ms(host.mono_ns(clock), 30000))
 }
 
 fn send(take r: directory_web.Reply, head: Option[directory_graph.Head]) -> Result[std.http.Outcome,
@@ -76,8 +76,8 @@ fn send_conditional(req: std.http.Request, take r: directory_web.Reply, head: Op
         let mut reply = std.http.response(304, list.new(), false)?
         std.http.header(mut reply, b"content-type", string.into_bytes(take content_type))?
         for (name, value) in fields {
-            std.http.header(mut reply, string.into_bytes(clone(name)), string.into_bytes(clone(
-                value)))?
+            std.http.header(mut reply, string.into_bytes(clone(name)),
+                string.into_bytes(clone(value)))?
         }
         return Ok(Reply(take reply))
     }
@@ -133,6 +133,20 @@ fn accept_fields(req: std.http.Request) -> List[String] {
     take fields
 }
 
+fn is_datastar(req: std.http.Request) -> bool {
+    match std.http.field_at(req, b"datastar-request", 0) {
+        Some(value) => std.http1.equal_ascii(value, b"true"),
+        None => false,
+    }
+}
+
+fn bad_static_query() -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut bad = std.http.response(400, list.new(), false)?
+    std.http.header(mut bad, b"content-type", b"text/plain; charset=utf-8")?
+    std.http.header(mut bad, b"cache-control", b"no-store")?
+    Ok(Reply(take bad))
+}
+
 fn web(req: std.http.Request, scratch: Region, mut responder: std.http.Responder, front: Front) ->
     Result[std.http.Outcome, std.http.HandlerError] waits {
     let path = std.http.path(req)
@@ -140,51 +154,65 @@ fn web(req: std.http.Request, scratch: Region, mut responder: std.http.Responder
         Some(_) => true,
         None => false,
     }
-    if path == string.as_bytes(directory_html.COPY_SCRIPT_PATH) {
+    if path == string.as_bytes(directory_rocket.ROCKET_JS_PATH) {
         if std.http.target(req) != path {
-            let mut bad = std.http.response(400, list.new(), false)?
-            std.http.header(mut bad, b"content-type", b"text/plain; charset=utf-8")?
-            std.http.header(mut bad, b"cache-control", b"no-store")?
-            return Ok(Reply(take bad))
+            return bad_static_query()
         }
-        return send_conditional(req, directory_web.script_reply(authenticated), None)
+        return send_conditional(req, directory_web.module_reply(Runtime, authenticated), None)
+    }
+    if path == string.as_bytes(directory_rocket.REGISTER_JS_PATH) {
+        if std.http.target(req) != path {
+            return bad_static_query()
+        }
+        return send_conditional(req, directory_web.module_reply(Registration, authenticated), None)
     }
     if path == b"/enroll" || path == b"/policy" {
         if std.http.target(req) != path {
-            return send(directory_web.html_reply(directory_web.bad_request(
-                "This page takes no query parameters."), false, false), None)
+            return send(directory_web.html_reply(
+                directory_web.bad_request("This page takes no query parameters."), false, false),
+                None)
         }
         let topic = if path == b"/enroll" {
             "enroll"
         } else {
             "policy"
         }
-        return send_conditional(req, option.unwrap(directory_scope_web.guide_reply(front.site,
-            topic, authenticated)), None)
+        return send_conditional(req,
+            option.unwrap(directory_scope_web.guide_reply(front.site, topic, authenticated)), None)
     }
     let deadline = request_deadline(req, front.clock)
     if let Some(scope) = directory_scope_web.feed_scope(path) {
         return feed(take scope, front, deadline)
     }
+    let sse = is_datastar(req)
     let vary = path == b"/"
-    if vary {
+    if vary && !sse {
         if let Some(text) = directory_web.root(accept_fields(req), front.site.mode) {
             return send(take text, None)
         }
     }
-    let (take html, head) = match directory_web.parse(clone(path), clone(std.http.query(req))) {
-        Ok(page) => directory_service.render_until(front.ctx, take page, front.site, front.clock,
-            deadline),
+    let (take rendered, head) = match directory_web.parse_for(clone(path),
+        clone(std.http.query(req)), sse) {
+        Ok(page) => if sse {
+            directory_service.render_fragment_until(front.ctx, take page, front.site, front.clock,
+                deadline)
+        } else {
+            directory_service.render_until(front.ctx, take page, front.site, front.clock, deadline)
+        },
         Error(refused) => (take refused, None),
     }
-    send(directory_web.html_reply(take html, vary, false), head)
+    if sse {
+        send(directory_web.sse_reply(take rendered), head)
+    } else {
+        send(directory_web.html_reply(take rendered, vary, false), head)
+    }
 }
 
 // A scope's Atom feed: the same data as `/s/SCOPE` and the `scope` tool.
 fn feed(take scope: String, front: Front, deadline: u64) -> Result[std.http.Outcome,
     std.http.HandlerError] waits {
-    let (status, body, kind) = match directory_service.tool_until(front.ctx, Feed(take scope, clone(
-        front.site.origin)), front.clock, deadline) {
+    let (status, body, kind) = match directory_service.tool_until(front.ctx,
+        Feed(take scope, clone(front.site.origin)), front.clock, deadline) {
         Ok(xml) => (200u16, take xml, "application/atom+xml; charset=utf-8"),
         Error(Request(e)) => (404u16, take e, "text/plain; charset=utf-8"),
         Error(e) => (503u16, mcp_hub.message(take e), "text/plain; charset=utf-8"),
@@ -199,8 +227,8 @@ fn feed(take scope: String, front: Front, deadline: u64) -> Result[std.http.Outc
 /// Every route the discovery front serves. The web laws take their page list from it.
 pub fn routes() -> std.router.Router[Front] {
     let mut table: std.router.Builder[Front] = std.router.builder()
-    result.unwrap(std.router.add(mut table, "GET", "/v1/discovery/ready", std.router.raw(
-        readiness)))
+    result.unwrap(
+        std.router.add(mut table, "GET", "/v1/discovery/ready", std.router.raw(readiness)))
     result.unwrap(std.router.add(mut table, "POST", "/v1/discovery/{tool}", std.router.raw(query)))
     result.unwrap(std.router.add(mut table, "GET", "/", std.router.raw(web)))
     result.unwrap(std.router.add(mut table, "GET", "/search", std.router.raw(web)))

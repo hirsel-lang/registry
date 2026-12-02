@@ -282,13 +282,15 @@ def workload(args):
     cacheable.append(f'/e/{first[3]}')
     reads = ['/log/checkpoint', '/status/checkpoint', f'/log/tile/0/000.p/{size}',
              entries, f'/log/heads/{size}',
-             '/assets/favicon.svg', '/.well-known/hirsel-registry.json', '/p/copy.js',
-             '/enroll', '/policy', '/search?q=base', f'/s/{args.host}', f'/s/{args.host}/feed.atom',
+             '/assets/favicon.svg', '/.well-known/hirsel-registry.json', '/p/datastar-rocket.js',
+             '/p/register.js', '/enroll', '/policy', '/search?q=base', f'/s/{args.host}',
+             f'/s/{args.host}/feed.atom',
              f'/p/{args.host}/dependent@1/1.0.0', '/v1/discovery/ready']
     reads.extend(f'/versions/{name}' for name in sorted({row['identity'] for row in releases}))
     if args.extended_cache_rules:
         cacheable.extend(path for path in reads if path.startswith((
-            '/log/', '/versions/', '/assets/', '/.well-known/')) or path in ('/p/copy.js', '/enroll', '/policy'))
+            '/log/', '/versions/', '/assets/', '/.well-known/')) or path in (
+                '/p/datastar-rocket.js', '/p/register.js', '/enroll', '/policy'))
     routes = [{'path': path, 'eligible': path in cacheable} for path in dict.fromkeys(cacheable + reads)]
     routes.append({'path': '/mcp', 'eligible': False, 'rpc': {
         'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',

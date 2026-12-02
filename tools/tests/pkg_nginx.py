@@ -91,7 +91,7 @@ http {
             add_header X-Seen-Cookie "$http_cookie" always;
             return 200 "true";
         }
-        location ~ ^/(?:enroll|policy|p/copy\\.js)$ {
+        location ~ ^/(?:enroll|policy|p/(?:datastar-rocket|register)\\.js)$ {
             add_header Cache-Control "public, max-age=60, must-revalidate" always;
             add_header ETag '"static1"' always;
             add_header X-Seen-Cookie "$http_cookie" always;
@@ -305,7 +305,8 @@ class PkgNginxEdgeTests(unittest.TestCase):
             ('POST', '/s/hirsel.ai'),
             ('POST', '/enroll'),
             ('POST', '/policy'),
-            ('POST', '/p/copy.js'),
+            ('POST', '/p/datastar-rocket.js'),
+            ('POST', '/p/register.js'),
             ('POST', '/log/checkpoint'),
             ('POST', '/status/checkpoint'),
             ('POST', '/v1/discovery/ready'),
@@ -342,7 +343,8 @@ class PkgNginxEdgeTests(unittest.TestCase):
             '/log/heads/1?x=1',
             '/status/heads/1?x=1',
             '/versions/acme.dev/pkg?x=1',
-            '/p/copy.js?v=1',
+            '/p/datastar-rocket.js?v=1',
+            '/p/register.js?v=1',
             '/assets/app.v1.2.js?v=1',
             '/.well-known/hirsel-registry.json?v=1',
             '/enroll?x=1',
@@ -371,12 +373,13 @@ class PkgNginxEdgeTests(unittest.TestCase):
             ('GET', '/', 200),
             ('GET', '/search', 503),
             ('GET', '/search?q=..', 503),
-            ('GET', '/search?tab=code&q=open&page=2&pure=1&authority=Net&depends_on=a&in=b', 503),
+            ('GET', '/search?tab=code&q=open&page=2&pure=1&authority=Net&depends_on=a&in=b&datastar=%7B%7D', 503),
             ('GET', '/p/hirsel.ai/std@1.0.0', 503),
-            ('GET', '/p/hirsel.ai/std@1?api=2&deps=abc', 503),
+            ('GET', '/p/hirsel.ai/std@1?api=2&deps=abc&datastar=%7B%7D', 503),
             ('GET', '/p/hirsel.ai/std@1/src/lib.hirsel?from=1&files=20', 503),
             ('GET', '/p/hirsel.ai/std@1/dependents?after=x', 503),
-            ('GET', '/p/copy.js', 503),
+            ('GET', '/p/datastar-rocket.js', 503),
+            ('GET', '/p/register.js', 503),
             ('GET', '/s/hirsel.ai', 503),
             ('GET', '/s/hirsel.ai/feed.atom', 503),
             ('GET', '/enroll', 503),
@@ -480,7 +483,8 @@ class PkgNginxLiveUpstreamTests(unittest.TestCase):
             '/log/tile/0/000',
             '/status/checkpoint',
             '/versions/acme.dev/pkg',
-            '/p/copy.js',
+            '/p/datastar-rocket.js',
+            '/p/register.js',
             '/enroll',
             '/policy',
         ]

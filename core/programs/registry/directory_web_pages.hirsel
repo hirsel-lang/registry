@@ -1,0 +1,1085 @@
+// Package, source, and dependents pages for directory_web.
+fn api_window_url(identity: String, version: Option[String], n: u64) -> String {
+    let mut url = directory_graph.package_url(identity, version)
+    if n > 1 {
+        add_param(mut url, "api", pending.decimal(n))
+    }
+    string.push(mut url, "#api")
+    take url
+}
+
+fn api_nav(mut h: html.Writer, identity: String, version: Option[String], n: u64,
+    win: directory_api.Window) {
+    if n == 1 && win.next == None {
+        return
+    }
+    html.nav(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "winnav")
+        html.aria(mut a, ARIA_LABEL, "Public API windows")
+    }, scoped fn(mut nav: html.Writer) {
+        html.span(mut nav, html.plain, scoped fn(mut sp: html.Writer) {
+            html.text(mut sp, "Exports ")
+            directory_html.num(mut sp, win.first + 1)
+            html.text(mut sp, "–")
+            directory_html.num(mut sp, win.first + list.len(win.entries))
+            html.text(mut sp, " of ")
+            directory_html.num(mut sp, win.total)
+        })
+        if n > 1 {
+            let prev_url = api_window_url(identity, clone(version), n - 1)
+            html.a_text(mut nav, scoped fn(mut a: html.Attrs) {
+                directory_rocket.pager_href(mut a, "prev", prev_url)
+            }, "← Earlier exports")
+        }
+        if let Some(next) = win.next {
+            let next_url = api_window_url(identity, clone(version), next)
+            html.a_text(mut nav, scoped fn(mut a: html.Attrs) {
+                directory_rocket.pager_href(mut a, "next", next_url)
+            }, "Later exports →")
+        }
+    })
+}
+
+type ExportView {
+    entry: directory_api.Entry,
+    location: Option[directory_index.Location]
+}
+
+fn collect_exports(tx: store.Tx, tables: directory.Tables, content: String,
+    win: directory_api.Window) -> Result[List[ExportView], ()] {
+    let mut out: List[ExportView] = list.new()
+    for export in win.entries {
+        let found = store.fetch(tx, tables.index.symbols,
+            (string.from(content), clone(export.definition))) ?=> |_| ()
+        let loc: Option[directory_index.Location] = match view found {
+            Some(row) => clone(row.hit.location),
+            None => None,
+        }
+        list.push(mut out, ExportView(entry: clone(export), location: take loc))
+    }
+    Ok(take out)
+}
+
+fn public_api(mut h: html.Writer, items: List[ExportView], identity: String, version: Option[
+    String], n: u64, win: directory_api.Window) {
+    html.section(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "block")
+        html.set_id(mut a, directory_html.id_of("api"))
+    }, scoped fn(mut sec: html.Writer) {
+        html.h2(mut sec, html.plain, scoped fn(mut h2: html.Writer) {
+            html.text(mut h2, "Public API ")
+            html.span(mut h2, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "n")
+            }, scoped fn(mut sp: html.Writer) {
+                directory_html.num(mut sp, win.total)
+            })
+        })
+        api_nav(mut sec, identity, clone(version), n, win)
+        let mut idx = 0u64
+        let count = list.len(items)
+        while idx < count {
+            let module = string.from(items[idx].entry.module_path)
+            let mut end = idx + 1
+            while end < count && items[end].entry.module_path == module {
+                end += 1
+            }
+            html.h3_text(mut sec, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "mod")
+            }, directory_html.sanitize(module))
+            html.ul(mut sec, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "api")
+            }, scoped fn(mut ul: html.Writer) {
+                for j in idx .. end {
+                    let ev = view items[j]
+                    let export = view ev.entry
+                    let anchor_id = directory_html.id_of(export.anchor)
+                    let mut hash_href = string.from("#")
+                    string.push(mut hash_href, export.anchor)
+                    html.li(mut ul, scoped fn(mut a: html.Attrs) {
+                        html.set_id(mut a, anchor_id)
+                    }, scoped fn(mut li: html.Writer) {
+                        html.div(mut li, scoped fn(mut a: html.Attrs) {
+                            html.class(mut a, "sym")
+                        }, scoped fn(mut sym: html.Writer) {
+                            let name = directory_sections.symbol_name(export.signature)
+                            let label = if name == "" {
+                                directory_html.sanitize(export.definition)
+                            } else {
+                                directory_html.sanitize(name)
+                            }
+                            html.a_text(mut sym, scoped fn(mut a: html.Attrs) {
+                                html.class(mut a, "name")
+                                html.href(mut a, directory_html.safe_url(hash_href))
+                            }, label)
+                            if let Some(at) = view ev.location {
+                                html.a(mut sym, scoped fn(mut a: html.Attrs) {
+                                    html.class(mut a, "src")
+                                    html.href(mut a, directory_html.safe_url(at.source_url))
+                                }, scoped fn(mut link: html.Writer) {
+                                    directory_html.put(mut link, at.path)
+                                    html.text(mut link, ":")
+                                    directory_html.num(mut link, at.line)
+                                })
+                            }
+                        })
+                        directory_html.signature(mut li, export.signature)
+                        if export.clipped {
+                            html.p(mut li, scoped fn(mut a: html.Attrs) {
+                                html.class(mut a, "hint")
+                            }, scoped fn(mut p: html.Writer) {
+                                html.text(mut p, "Signature shortened here. The ")
+                                html.code_text(mut p, html.plain, "interface")
+                                html.text(mut p, " discovery tool returns it in full.")
+                            })
+                        }
+                        if export.doc != "" {
+                            html.p(mut li, scoped fn(mut a: html.Attrs) {
+                                html.class(mut a, "doc")
+                            }, scoped fn(mut p: html.Writer) {
+                                directory_html.inline_doc(mut p, export.doc)
+                            })
+                        }
+                    })
+                }
+            })
+            idx = end
+        }
+        api_nav(mut sec, identity, version, n, win)
+    })
+}
+
+fn browse_source(mut h: html.Writer, listing: directory_hits.Files, identity: String,
+    version: String) {
+    html.section(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "block")
+        html.set_id(mut a, directory_html.id_of("source"))
+    }, scoped fn(mut sec: html.Writer) {
+        html.h2_text(mut sec, html.plain, "Source")
+        if list.len(listing.entries) == 0 {
+            html.p_text(mut sec, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "hint")
+            }, "No source files are indexed for this version.")
+        } else {
+            let url = src_url(identity, version, listing.entries[0].path, 1, 0)
+            html.p(mut sec, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "links")
+            }, scoped fn(mut p: html.Writer) {
+                html.a_text(mut p, scoped fn(mut a: html.Attrs) {
+                    directory_rocket.live_href(mut a, url)
+                }, "Browse source")
+            })
+        }
+    })
+}
+
+fn ceiling(mut h: html.Writer, edge: directory_graph.Edge, declared: List[String]) {
+    html.span(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "ver")
+    }, scoped fn(mut sp: html.Writer) {
+        if edge.binding.tag == "toolchain" {
+            html.text(mut sp, "Toolchain trust")
+        } else if list.len(declared) == 0 {
+            html.text(mut sp, "Granted ceiling: pure ([])")
+        } else {
+            html.text(mut sp, "Granted ceiling: [")
+            directory_html.put_joined(mut sp, declared, ", ")
+            html.text(mut sp, "]")
+        }
+    })
+}
+
+fn dependency_row(mut h: html.Writer, edge: directory_graph.Edge, declared: List[String]) {
+    let b = view edge.binding
+    html.li(mut h, html.plain, scoped fn(mut li: html.Writer) {
+        html.code_text(mut li, html.plain, directory_html.sanitize(b.alias))
+        html.text(mut li, " ")
+        if let Some(url) = view edge.package_url {
+            html.a_text(mut li, scoped fn(mut a: html.Attrs) {
+                html.href(mut a, directory_html.safe_url(url))
+            }, directory_html.sanitize(b.identity))
+        } else {
+            directory_html.put(mut li, b.identity)
+        }
+        html.text(mut li, " ")
+        html.span(mut li, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "ver")
+        }, scoped fn(mut sp: html.Writer) {
+            directory_html.put(mut sp, b.tag)
+            if let Some(floor) = view b.floor_version {
+                html.text(mut sp, " ")
+                directory_html.put(mut sp, floor)
+            }
+            if let Some(tested) = view edge.tested_version {
+                html.text(mut sp, " · tested ")
+                let gone = match view edge.tested_status {
+                    Some(s) => pending.taken_down(s),
+                    None => false,
+                }
+                match view edge.pinned_url {
+                    Some(url) if !gone => html.a_text(mut sp, scoped fn(mut a: html.Attrs) {
+                        html.href(mut a, directory_html.safe_url(url))
+                    }, directory_html.sanitize(tested)),
+                    _ => directory_html.put(mut sp, tested),
+                }
+                if let Some(status) = view edge.tested_status {
+                    if status != Active {
+                        html.text(mut sp, " (")
+                        directory_html.put(mut sp, pending.lifecycle_tag(status))
+                        html.text(mut sp, ")")
+                    }
+                }
+            } else if let Some(tested) = view b.tested_root {
+                html.text(mut sp, " · tested ")
+                html.code_text(mut sp, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "hash")
+                }, directory_html.sanitize(tested))
+            }
+        })
+        html.text(mut li, " ")
+        ceiling(mut li, edge, declared)
+    })
+}
+
+fn deps_url(identity: String, version: Option[String], cursor: Option[String]) -> String {
+    let mut url = directory_graph.package_url(identity, version)
+    if let Some(c) = view cursor {
+        add_param(mut url, "deps", c)
+    }
+    string.push(mut url, "#deps")
+    take url
+}
+
+fn depends_section(mut h: html.Writer, tx: store.Tx, tables: directory.Tables, content: String,
+    identity: String, version: Option[String], deps: Option[String]) {
+    let args = directory_query.DependenciesArgs(root: string.from(content), after: clone(deps),
+        limit: Some(PAGE_SIZE))
+    let Ok(page) = directory_graph.dependencies(tx, tables, args) else {
+        html.section(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "block")
+            html.set_id(mut a, directory_html.id_of("deps"))
+        }, scoped fn(mut sec: html.Writer) {
+            html.h2_text(mut sec, html.plain, "Depends on")
+            html.p(mut sec, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "hint")
+            }, scoped fn(mut p: html.Writer) {
+                html.text(mut p, "Dependency data for this release is not available yet.")
+                if deps != None {
+                    html.text(mut p, " ")
+                    let first_url = deps_url(identity, clone(version), None)
+                    html.a_text(mut p, scoped fn(mut a: html.Attrs) {
+                        directory_rocket.live_href(mut a, first_url)
+                    }, "First page")
+                }
+            })
+        })
+        return
+    }
+    if page.total == 0 {
+        return
+    }
+    html.section(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "block")
+        html.set_id(mut a, directory_html.id_of("deps"))
+    }, scoped fn(mut sec: html.Writer) {
+        html.h2(mut sec, html.plain, scoped fn(mut h2: html.Writer) {
+            html.text(mut h2, "Depends on ")
+            html.span(mut h2, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "n")
+            }, scoped fn(mut sp: html.Writer) {
+                directory_html.num(mut sp, page.total)
+            })
+        })
+        html.ul(mut sec, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "deps")
+        }, scoped fn(mut ul: html.Writer) {
+            for (edge, declared) in page.bindings {
+                dependency_row(mut ul, edge, declared)
+            }
+        })
+        if deps != None || page.next != None {
+            html.nav(mut sec, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "winnav")
+                html.aria(mut a, ARIA_LABEL, "Dependency pages")
+            }, scoped fn(mut nav: html.Writer) {
+                if deps != None {
+                    let prev_url = deps_url(identity, clone(version), None)
+                    html.a_text(mut nav, scoped fn(mut a: html.Attrs) {
+                        directory_rocket.pager_href(mut a, "prev", prev_url)
+                    }, "← First page")
+                }
+                if page.next != None {
+                    let next_url = deps_url(identity, clone(version), clone(page.next))
+                    html.a_text(mut nav, scoped fn(mut a: html.Attrs) {
+                        directory_rocket.pager_href(mut a, "next", next_url)
+                    }, "Next →")
+                }
+            })
+        }
+    })
+}
+
+fn dependents_url(identity: String) -> String {
+    let mut url = directory_graph.package_url(identity, None)
+    string.push(mut url, "/dependents")
+    take url
+}
+
+fn used_by(mut h: html.Writer, tx: store.Tx, tables: directory.Tables, identity: String,
+    pinned: bool) {
+    let args = directory_query.DependentsArgs(identity: string.from(identity), after: None,
+        limit: Some(USED_BY_SHOWN))
+    let res = directory_graph.dependents(tx, tables, args)
+    html.section(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "block")
+        html.set_id(mut a, directory_html.id_of("used-by"))
+    }, scoped fn(mut sec: html.Writer) {
+        match view res {
+            Error(_) => {
+                html.h2(mut sec, html.plain, scoped fn(mut h2: html.Writer) {
+                    html.text(mut h2, "Used by")
+                    if pinned {
+                        html.text(mut h2, " · all versions of ")
+                        directory_html.put(mut h2, identity)
+                    }
+                })
+                html.p_text(mut sec, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "hint")
+                }, "Dependents are not available yet.")
+            },
+            Ok(page) => {
+                html.h2(mut sec, html.plain, scoped fn(mut h2: html.Writer) {
+                    html.text(mut h2, "Used by")
+                    if pinned {
+                        html.text(mut h2, " · all versions of ")
+                        directory_html.put(mut h2, identity)
+                    }
+                    html.text(mut h2, " ")
+                    html.span(mut h2, scoped fn(mut a: html.Attrs) {
+                        html.class(mut a, "n")
+                    }, scoped fn(mut sp: html.Writer) {
+                        directory_html.num(mut sp, page.total)
+                    })
+                })
+                if list.len(page.dependents) == 0 {
+                    html.p(mut sec, scoped fn(mut a: html.Attrs) {
+                        html.class(mut a, "hint")
+                    }, scoped fn(mut p: html.Writer) {
+                        html.text(mut p, "No active package uses ")
+                        directory_html.put(mut p, identity)
+                        html.text(mut p, ".")
+                    })
+                } else {
+                    html.ul(mut sec, scoped fn(mut a: html.Attrs) {
+                        html.class(mut a, "deps")
+                    }, scoped fn(mut ul: html.Writer) {
+                        for link in page.dependents {
+                            html.li(mut ul, html.plain, scoped fn(mut li: html.Writer) {
+                                html.a_text(mut li, scoped fn(mut a: html.Attrs) {
+                                    html.href(mut a, directory_html.safe_url(link.package_url))
+                                }, directory_html.sanitize(link.identity))
+                                html.text(mut li, " ")
+                                html.span_text(mut li, scoped fn(mut a: html.Attrs) {
+                                    html.class(mut a, "ver")
+                                }, directory_html.sanitize(link.version))
+                            })
+                        }
+                    })
+                    if page.total > USED_BY_SHOWN {
+                        let mut search = string.from("/search")
+                        add_param(mut search, "depends_on", identity)
+                        let all_url = dependents_url(identity)
+                        html.p(mut sec, scoped fn(mut a: html.Attrs) {
+                            html.class(mut a, "links")
+                        }, scoped fn(mut p: html.Writer) {
+                            html.a(mut p, scoped fn(mut a: html.Attrs) {
+                                directory_rocket.live_href(mut a, all_url)
+                            }, scoped fn(mut link: html.Writer) {
+                                html.text(mut link, "View all ")
+                                directory_html.num(mut link, page.total)
+                            })
+                            html.a_text(mut p, scoped fn(mut a: html.Attrs) {
+                                directory_rocket.live_href(mut a, search)
+                            }, "Search packages")
+                        })
+                    }
+                }
+            },
+        }
+    })
+}
+
+fn package_hero_inner(mut div: html.Writer, doc: directory_facts.Document) {
+    let (name, _) = identity_parts(doc.identity)
+    html.p_text(mut div, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "eyebrow")
+    }, directory_html.sanitize(doc.identity))
+    html.h1_text(mut div, html.plain, directory_html.sanitize(leaf(name)))
+    if doc.description != "" {
+        html.p_text(mut div, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "lead")
+        }, directory_html.sanitize(doc.description))
+    }
+}
+
+fn taken_down(site: Site, doc: directory_facts.Document, canonical: String, sse: bool) ->
+    directory_html.Html {
+    directory_html.render_view(sse, 410, doc.identity, "Taken down", site.origin, canonical,
+        site.mode, false, scoped fn(mut h: html.Writer) {
+        html.div(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "hero-doc")
+        }, scoped fn(mut div: html.Writer) {
+            package_hero_inner(mut div, doc)
+        })
+        html.p(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "note alert")
+        }, scoped fn(mut p: html.Writer) {
+            html.strong_text(mut p, html.plain, "Taken down")
+            html.text(mut p, " ")
+            if let TakenDown(reason, message) = view doc.lifecycle {
+                directory_html.put(mut p, reason)
+                html.text(mut p, ". ")
+                directory_html.put(mut p, message)
+            }
+        })
+    })
+}
+
+fn retired_note(mut h: html.Writer, doc: directory_facts.Document) {
+    let Retired(reason, message) = view doc.lifecycle else {
+        return
+    }
+    html.p(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "note")
+    }, scoped fn(mut p: html.Writer) {
+        html.text(mut p, "Retired: ")
+        directory_html.put(mut p, reason)
+        html.text(mut p, ". ")
+        directory_html.put(mut p, message)
+    })
+}
+
+fn choose(rows: List[(String, directory_facts.Document)], version: Option[String]) -> Option[u64] {
+    if let Some(v) = view version {
+        for i in 0u64 .. list.len(rows) {
+            if rows[i].1 .version == v {
+                return Some(i)
+            }
+        }
+        return None
+    }
+    if let Some(i) = directory_selection.latest(rows) {
+        return Some(i)
+    }
+    if list.len(rows) == 0 {
+        return None
+    }
+    let mut top = 0u64
+    for i in 1u64 .. list.len(rows) {
+        if directory_selection.precedence(rows[i].1 .version, rows[top].1 .version) == Greater {
+            top = i
+        }
+    }
+    Some(top)
+}
+
+fn route_block(site: Site) -> String {
+    let mut s = string.from(
+        "user_v1.Config(\n    contexts: [],\n    routes: [Route(\n        prefix: Global,\n        url: ")
+    string.push(mut s,
+        "\(pending.quoted(site.origin)),\n        release_key: \(pending.quoted(site.release_key)),\n        status_key: \(pending.quoted(site.status_key))")
+    string.push(mut s, ",\n        legal_key: \(pending.quoted(site.legal_key)),\n        quorum: ")
+    if site.mode == "witnessed" {
+        string.push(mut s,
+            "Witnessed(first: \(pending.quoted(site.witness_keys[0])), second: \(pending.quoted(site.witness_keys[1])))")
+    } else {
+        string.push(mut s, "Preview")
+    }
+    string.push(mut s, ",\n    )],\n)")
+    take s
+}
+
+fn package(tx: store.Tx, tables: directory.Tables, site: Site, name: String, major: Option[u64],
+    version: Option[String], api: u64, deps: Option[String], sse: bool) -> Result[
+    directory_html.Html, ()] {
+    let identity = match major {
+        Some(m) => {
+            let mut s = string.from(name)
+            string.push(mut s, "@\(m)")
+            take s
+        },
+        None => match highest_major(tx, tables, name)? {
+            Some(s) => take s,
+            None => return Ok(no_package(name, sse)),
+        },
+    }
+    let rows = directory_selection.releases(tx, tables, identity)?
+    let Some(selected) = choose(rows, clone(version)) else {
+        if let Some(v) = view version {
+            if list.len(rows) > 0 {
+                return Ok(no_version(identity, v, sse))
+            }
+        }
+        return Ok(no_package(identity, sse))
+    }
+    let newest = directory_selection.latest(rows)
+    let content_root = view rows[selected].0
+    let doc = view rows[selected].1
+    let mut canonical = directory_graph.package_url(identity, clone(version))
+    if pending.taken_down(doc.lifecycle) {
+        return Ok(taken_down(site, doc, canonical, sse))
+    }
+    if let Error(_) = directory_graph.cursor(deps, "dependencies", content_root) {
+        return Ok(bad_request_view("This dependency page link is not valid.", sse))
+    }
+    let Ok(Some(facts)) = store.fetch(tx, tables.facts, content_root) else {
+        return Error(())
+    }
+    let Ok(win) = directory_api.window(facts, api) else {
+        return Ok(missing_view(sse))
+    }
+    let export_items = collect_exports(tx, tables, content_root, win)?
+    let file_listing = directory_hits.files(tx, tables.index, content_root, 0, None) ?=> |_| ()
+    if api > 1 {
+        add_param(mut canonical, "api", pending.decimal(api))
+    }
+    let (plain_name, _) = identity_parts(doc.identity)
+    let mut title = string.from(plain_name)
+    string.push(mut title, " ")
+    string.push(mut title, doc.version)
+    let pinned: Option[String] = if version == None {
+        None
+    } else {
+        Some(string.from(doc.version))
+    }
+    let mut card_err = false
+    let rendered = directory_html.render_view(sse, 200, title, doc.description, site.origin,
+        canonical, site.mode, false, scoped fn(mut h: html.Writer) {
+        directory_rocket.switcher(mut h, "package", canonical, doc.version, identity)
+        html.div(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "hero-doc")
+        }, scoped fn(mut div: html.Writer) {
+            package_hero_inner(mut div, doc)
+            html.p(mut div, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "facts")
+            }, scoped fn(mut p: html.Writer) {
+                html.span_text(mut p, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "mono")
+                }, directory_html.sanitize(doc.version))
+                html.span_text(mut p, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "dot")
+                    html.toggle(mut a, AriaHidden, true)
+                }, "·")
+                html.text(mut p, "published ")
+                directory_html.date(mut p, doc.published)
+            })
+            html.nav(mut div, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "jump")
+                html.aria(mut a, ARIA_LABEL, "On this page")
+            }, scoped fn(mut nav: html.Writer) {
+                for (href, label) in [("#authority", "Authority"), ("#api", "Public API"), (
+                    "#source", "Source"), ("#deps", "Depends on"), ("#used-by", "Used by"), (
+                    "#versions", "Versions"), ("#release", "Release")] {
+                    html.a_text(mut nav, scoped fn(mut a: html.Attrs) {
+                        html.href(mut a, directory_html.safe_url(href))
+                    }, label)
+                }
+            })
+            package_find(mut div, identity)
+        })
+        if let Some(n) = newest {
+            if n != selected {
+                let latest_url = directory_graph.package_url(identity, None)
+                html.p(mut h, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "note")
+                }, scoped fn(mut p: html.Writer) {
+                    html.text(mut p, "You are viewing ")
+                    directory_html.put(mut p, doc.version)
+                    html.text(mut p, ". The latest is ")
+                    html.a_text(mut p, scoped fn(mut a: html.Attrs) {
+                        directory_rocket.live_href(mut a, latest_url)
+                    }, directory_html.sanitize(rows[n].1 .version))
+                    html.text(mut p, ".")
+                })
+            }
+        }
+        retired_note(mut h, doc)
+        for (id, osv) in doc.advisories {
+            html.p(mut h, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "note alert")
+            }, scoped fn(mut p: html.Writer) {
+                html.strong(mut p, html.plain, scoped fn(mut st: html.Writer) {
+                    html.text(mut st, "Advisory ")
+                    directory_html.put(mut st, id)
+                })
+                html.text(mut p, " ")
+                directory_html.put(mut p, directory_sections.advisory_summary(osv))
+            })
+        }
+        directory_sections.install(mut h, identity, plain_name, pinned, if site.builtin_route {
+            None
+        } else {
+            Some(route_block(site))
+        })
+        if let Error(()) = directory_sections.authority_card(mut h, doc, scoped fn(
+            mut c: html.Writer) -> Result[(), ()] {
+            directory_scope_web.card_notes(mut c, tx, tables, doc)
+        }) {
+            card_err = true
+        }
+        public_api(mut h, export_items, identity, clone(version), api, win)
+        browse_source(mut h, file_listing, identity, doc.version)
+        depends_section(mut h, tx, tables, content_root, identity, clone(version), deps)
+        used_by(mut h, tx, tables, identity, version != None)
+        directory_sections.versions(mut h, rows, selected)
+        html.section(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "block")
+            html.set_id(mut a, directory_html.id_of("release"))
+        }, scoped fn(mut sec: html.Writer) {
+            html.h2_text(mut sec, html.plain, "Release")
+            html.dl(mut sec, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "details")
+            }, scoped fn(mut dl: html.Writer) {
+                html.dt_text(mut dl, html.plain, "Content root")
+                html.dd(mut dl, html.plain, scoped fn(mut dd: html.Writer) {
+                    html.code(mut dd, scoped fn(mut a: html.Attrs) {
+                        html.class(mut a, "hash")
+                    }, scoped fn(mut code: html.Writer) {
+                        html.text(mut code, "sha256:")
+                        directory_html.put(mut code, content_root)
+                    })
+                })
+                if let Some(commit) = view doc.source_commit {
+                    html.dt_text(mut dl, html.plain, "Source commit")
+                    html.dd(mut dl, html.plain, scoped fn(mut dd: html.Writer) {
+                        html.code_text(mut dd, scoped fn(mut a: html.Attrs) {
+                            html.class(mut a, "hash")
+                        }, directory_html.sanitize(commit))
+                    })
+                }
+                html.dt_text(mut dl, html.plain, "Release log")
+                html.dd(mut dl, html.plain, scoped fn(mut dd: html.Writer) {
+                    html.text(mut dd, "entry #")
+                    directory_html.num(mut dd, doc.leaf_index)
+                    html.text(mut dd, " of ")
+                    html.a_text(mut dd, scoped fn(mut a: html.Attrs) {
+                        html.href(mut a, directory_html.safe_url("/log/checkpoint"))
+                    }, "the release log")
+                })
+            })
+        })
+    })
+    if card_err {
+        return Error(())
+    }
+    Ok(take rendered)
+}
+
+fn highest_major(tx: store.Tx, tables: directory.Tables, name: String) -> Result[Option[String],
+    ()] {
+    let mut lo = string.from(name)
+    string.push(mut lo, "@")
+    let mut hi = string.from(name)
+    string.push(mut hi, "A")
+    let Ok(cursor) = store.lookup(tx, tables.identities, Included(take lo), Excluded(
+        take hi)) else {
+        return Error(())
+    }
+    let mut iter = take cursor
+    let mut seen: List[String] = list.new()
+    loop {
+        match store.next_indexed(mut iter) {
+            Ok(Some((_, doc))) => if !list.contains(seen, doc.identity) {
+                list.push(mut seen, clone(doc.identity))
+            },
+            Ok(None) => break,
+            Error(_) => return Error(()),
+        }
+    }
+    let mut best: Option[(u64, bool, u64)] = None
+    for i in 0u64 .. list.len(seen) {
+        let (_, major_text) = identity_parts(seen[i])
+        let Some(major) = tlog.note.parse_size(major_text) else {
+            continue
+        }
+        let live = directory_selection.latest(directory_selection.releases(tx, tables, seen[i])?) !=
+            None
+        best = match best {
+            Some((m, l, j)) if (l && !live) || (l == live && m > major) => Some((m, l, j)),
+            _ => Some((major, live, i)),
+        }
+    }
+    match best {
+        Some((_, _, i)) => Ok(Some(clone(seen[i]))),
+        None => Ok(None),
+    }
+}
+
+fn file_link(mut h: html.Writer, identity: String, version: String, file: directory_source.File,
+    current: String) {
+    let url = src_url(identity, version, file.path, 1, 0)
+    let is_current = file.path == current
+    html.li(mut h, html.plain, scoped fn(mut li: html.Writer) {
+        html.a_text(mut li, scoped fn(mut a: html.Attrs) {
+            directory_rocket.live_href(mut a, url)
+            if is_current {
+                html.aria(mut a, ARIA_CURRENT, "page")
+            }
+        }, directory_html.sanitize(file.path))
+    })
+}
+
+fn files_nav(mut h: html.Writer, listing: directory_hits.Files, identity: String, version: String,
+    path: String, window: u64, first: u64) {
+    html.nav(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "files")
+        html.aria(mut a, ARIA_LABEL, "Files")
+    }, scoped fn(mut nav: html.Writer) {
+        html.h2_text(mut nav, html.plain, "Files")
+        html.ul(mut nav, html.plain, scoped fn(mut ul: html.Writer) {
+            let mut listed = false
+            for e in listing.entries {
+                if e.path == path {
+                    listed = true
+                }
+            }
+            if !listed {
+                if let Some(selected) = view listing.selected {
+                    file_link(mut ul, identity, version, selected, path)
+                }
+            }
+            for e in listing.entries {
+                file_link(mut ul, identity, version, e, path)
+            }
+        })
+        if first > 0 || listing.next != None {
+            html.p(mut nav, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "more")
+            }, scoped fn(mut p: html.Writer) {
+                if first > 0 {
+                    let first_url = src_url(identity, version, path, window, 0)
+                    html.a_text(mut p, scoped fn(mut a: html.Attrs) {
+                        directory_rocket.live_href(mut a, first_url)
+                    }, "First files")
+                }
+                if let Some(next) = listing.next {
+                    let next_url = src_url(identity, version, path, window, next)
+                    html.a_text(mut p, scoped fn(mut a: html.Attrs) {
+                        directory_rocket.live_href(mut a, next_url)
+                    }, "More files")
+                }
+            })
+        }
+    })
+}
+
+fn window_nav(mut h: html.Writer, win: directory_source.SourceWindow, identity: String,
+    version: String, path: String, files: u64) {
+    if win.previous_window == None && win.next_window == None {
+        return
+    }
+    let count = list.len(win.rows)
+    html.nav(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "winnav")
+        html.aria(mut a, ARIA_LABEL, "Line windows")
+    }, scoped fn(mut nav: html.Writer) {
+        html.span(mut nav, html.plain, scoped fn(mut sp: html.Writer) {
+            html.text(mut sp, "Lines ")
+            directory_html.num(mut sp, win.first_line)
+            html.text(mut sp, "–")
+            directory_html.num(mut sp, win.first_line + count - 1)
+            html.text(mut sp, " of ")
+            directory_html.num(mut sp, win.file.lines)
+        })
+        if let Some(prev) = win.previous_window {
+            let prev_url = src_url(identity, version, path, prev, files)
+            html.a_text(mut nav, scoped fn(mut a: html.Attrs) {
+                directory_rocket.pager_href(mut a, "prev", prev_url)
+            }, "← Earlier lines")
+        }
+        if let Some(next) = win.next_window {
+            let next_url = src_url(identity, version, path, next, files)
+            html.a_text(mut nav, scoped fn(mut a: html.Attrs) {
+                directory_rocket.pager_href(mut a, "next", next_url)
+            }, "Later lines →")
+        }
+    })
+}
+
+fn render_source_doc(site: Site, doc: directory_facts.Document, listing: directory_hits.Files,
+    win: directory_source.SourceWindow, identity: String, version: Option[String], path: String,
+    window: u64, first: u64, canonical: String, title: String, decorate: bool, sse: bool) ->
+    directory_html.Html {
+    directory_html.render_view(sse, 200, title, doc.description, site.origin, canonical, site.mode,
+        true, scoped fn(mut h: html.Writer) {
+        directory_rocket.switcher(mut h, "source", canonical, doc.version, path)
+        html.nav(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "crumbs")
+            html.aria(mut a, ARIA_LABEL, "Breadcrumb")
+        }, scoped fn(mut nav: html.Writer) {
+            html.a_text(mut nav, scoped fn(mut a: html.Attrs) {
+                html.href(mut a,
+                    directory_html.safe_url(directory_graph.package_url(identity, None)))
+            }, directory_html.sanitize(identity))
+            html.text(mut nav, " / ")
+            html.a_text(mut nav, scoped fn(mut a: html.Attrs) {
+                html.href(mut a, directory_html.safe_url(
+                    directory_graph.package_url(identity, Some(clone(doc.version)))))
+            }, directory_html.sanitize(doc.version))
+            html.text(mut nav, " / ")
+            html.span_text(mut nav, scoped fn(mut a: html.Attrs) {
+                html.aria(mut a, ARIA_CURRENT, "page")
+            }, directory_html.sanitize(path))
+        })
+        html.h1_text(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "path")
+        }, directory_html.sanitize(path))
+        if version == None {
+            html.p(mut h, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "pin")
+            }, scoped fn(mut p: html.Writer) {
+                html.text(mut p, "This view follows the latest release. ")
+                html.a_text(mut p, scoped fn(mut a: html.Attrs) {
+                    html.href(mut a, directory_html.safe_url(canonical))
+                }, "Pinned link")
+            })
+        }
+        package_find(mut h, identity)
+        retired_note(mut h, doc)
+        html.details(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "drawer")
+        }, scoped fn(mut det: html.Writer) {
+            html.summary_text(mut det, html.plain, "Files")
+            files_nav(mut det, listing, identity, doc.version, path, window, first)
+        })
+        html.div(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "viewer")
+        }, scoped fn(mut viewer: html.Writer) {
+            files_nav(mut viewer, listing, identity, doc.version, path, window, first)
+            html.div(mut viewer, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "pane")
+            }, scoped fn(mut pane: html.Writer) {
+                window_nav(mut pane, win, identity, doc.version, path, first)
+                html.a_text(mut pane, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "skip")
+                    html.href(mut a, directory_html.safe_url("#after-source"))
+                }, "Skip past the source")
+                html.div(mut pane, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "code")
+                    html.role(mut a, REGION_ROLE)
+                    html.aria(mut a, ARIA_LABEL, "Source lines")
+                    html.tabindex(mut a, 0)
+                }, scoped fn(mut code: html.Writer) {
+                    directory_sections.source_lines(mut code, win, decorate)
+                })
+                if !decorate {
+                    html.p_text(mut pane, scoped fn(mut a: html.Attrs) {
+                        html.class(mut a, "hint")
+                    }, "Shown without highlighting to stay within the page size limit.")
+                }
+                html.div(mut pane, scoped fn(mut a: html.Attrs) {
+                    html.set_id(mut a, directory_html.id_of("after-source"))
+                    html.tabindex(mut a, -1)
+                }, html.empty)
+                window_nav(mut pane, win, identity, doc.version, path, first)
+            })
+        })
+    })
+}
+
+fn source(tx: store.Tx, tables: directory.Tables, site: Site, identity: String, version: Option[
+    String], path: String, window: u64, first: u64, sse: bool) -> Result[directory_html.Html, ()] {
+    let rows = directory_selection.releases(tx, tables, identity)?
+    let Some(selected) = choose(rows, clone(version)) else {
+        if let Some(v) = view version {
+            if list.len(rows) > 0 {
+                return Ok(no_version(identity, v, sse))
+            }
+        }
+        return Ok(no_package(identity, sse))
+    }
+    let content = view rows[selected].0
+    let doc = view rows[selected].1
+    if pending.taken_down(doc.lifecycle) {
+        return Ok(taken_down(site, doc, directory_graph.package_url(identity, clone(version)), sse))
+    }
+    let listing = match directory_hits.files(tx, tables.index, content, first,
+        Some(string.from(path))) {
+        Ok(found) => take found,
+        Error(NotFound) => {
+            let probe = directory_hits.files(tx, tables.index, content, 0, None) ?=> |_| ()
+            if list.len(probe.entries) == 0 {
+                return Ok(source_unavailable(sse))
+            }
+            return Ok(no_file(identity, doc.version, path, sse))
+        },
+        Error(_) => return Error(()),
+    }
+    let Some(file) = view listing.selected else {
+        return Error(())
+    }
+    let text = directory_sections.source_text(tx, tables.index, content, file) ?=> |_| ()
+    let win = match directory_source.read_window(clone(file), text, window) {
+        Ok(w) => take w,
+        Error(why) if why == "unknown source window" => return Ok(missing_view(sse)),
+        Error(why) if why == "line count" || why == "line bytes" => return Ok(too_large(sse)),
+        Error(_) => return Ok(source_unavailable(sse)),
+    }
+    let canonical = src_url(identity, doc.version, path, window, 0)
+    let mut title = string.from(path)
+    string.push(mut title, " · ")
+    string.push(mut title, identity)
+    string.push(mut title, " ")
+    string.push(mut title, doc.version)
+    let decorated = render_source_doc(site, doc, listing, win, identity, clone(version), path,
+        window, first, canonical, title, true, sse)
+    if directory_html.byte_len(decorated) <= PAGE_CEILING {
+        return Ok(take decorated)
+    }
+    let plain = render_source_doc(site, doc, listing, win, identity, version, path, window, first,
+        canonical, title, false, sse)
+    if directory_html.byte_len(plain) > PAGE_CEILING {
+        return Ok(too_large(sse))
+    }
+    Ok(take plain)
+}
+
+// Graph pages
+fn dependents_page(tx: store.Tx, tables: directory.Tables, site: Site, identity: String,
+    after: Option[String], sse: bool) -> Result[directory_html.Html, ()] {
+    let rows = directory_selection.releases(tx, tables, identity)?
+    let Some(selected) = choose(rows, None) else {
+        return Ok(no_package(identity, sse))
+    }
+    let doc = view rows[selected].1
+    let canonical = dependents_url(identity)
+    if pending.taken_down(doc.lifecycle) {
+        return Ok(taken_down(site, doc, canonical, sse))
+    }
+    if let Error(_) = directory_graph.cursor(after, "dependents", identity) {
+        return Ok(bad_request_view("This page link is not valid.", sse))
+    }
+    let args = directory_query.DependentsArgs(identity: string.from(identity), after: clone(after),
+        limit: Some(PAGE_SIZE))
+    let page = match directory_graph.dependents(tx, tables, args) {
+        Ok(page) => page,
+        Error(reason) if std.string.ends_with(reason, "restart pagination") => return Ok(
+            bad_request_view(
+            "The registry changed since this page link was made. Start again from the first page.",
+            sse)),
+        Error(_) => return Ok(if sse {
+            unavailable_fragment()
+        } else {
+            unavailable()
+        }),
+    }
+    let mut title = string.from("Packages using ")
+    string.push(mut title, identity)
+    let mut page_url = string.from(canonical)
+    if let Some(a) = view after {
+        add_param(mut page_url, "after", a)
+    }
+    Ok(directory_html.render_view(sse, 200, title, title, site.origin, canonical, site.mode, false,
+        scoped fn(mut h: html.Writer) {
+        directory_rocket.switcher(mut h, "dependents", page_url, "", identity)
+        html.div(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "hero-doc")
+        }, scoped fn(mut div: html.Writer) {
+            html.p(mut div, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "eyebrow")
+            }, scoped fn(mut p: html.Writer) {
+                html.a_text(mut p, scoped fn(mut a: html.Attrs) {
+                    html.href(mut a,
+                        directory_html.safe_url(directory_graph.package_url(identity, None)))
+                }, directory_html.sanitize(identity))
+            })
+            html.h1_text(mut div, html.plain, "Used by")
+            html.p(mut div, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "lead")
+            }, scoped fn(mut p: html.Writer) {
+                directory_html.num(mut p, page.total)
+                html.text(mut p, " active packages using ")
+                directory_html.put(mut p, identity)
+                html.text(mut p, ", across all its versions.")
+            })
+        })
+        if list.len(page.dependents) == 0 {
+            html.p_text(mut h, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "empty")
+            }, "No active package uses it.")
+        } else {
+            html.ul(mut h, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "deps")
+            }, scoped fn(mut ul: html.Writer) {
+                for link in page.dependents {
+                    html.li(mut ul, html.plain, scoped fn(mut li: html.Writer) {
+                        html.a_text(mut li, scoped fn(mut a: html.Attrs) {
+                            html.href(mut a, directory_html.safe_url(link.package_url))
+                        }, directory_html.sanitize(link.identity))
+                        html.text(mut li, " ")
+                        html.span_text(mut li, scoped fn(mut a: html.Attrs) {
+                            html.class(mut a, "ver")
+                        }, directory_html.sanitize(link.version))
+                    })
+                }
+            })
+        }
+        if after != None || page.next != None {
+            html.nav(mut h, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "pager")
+                html.aria(mut a, ARIA_LABEL, "Dependent pages")
+            }, scoped fn(mut nav: html.Writer) {
+                if after != None {
+                    html.a_text(mut nav, scoped fn(mut a: html.Attrs) {
+                        directory_rocket.pager_href(mut a, "prev", canonical)
+                    }, "← First page")
+                }
+                if let Some(next) = view page.next {
+                    let mut url = dependents_url(identity)
+                    add_param(mut url, "after", next)
+                    html.a_text(mut nav, scoped fn(mut a: html.Attrs) {
+                        directory_rocket.pager_href(mut a, "next", url)
+                    }, "Next →")
+                }
+            })
+        }
+    }))
+}
+
+fn answer_with(tx: store.Tx, inputs: (directory.Tables, Page, Site, List[directory_scope.Denial]),
+    sse: bool) -> directory_html.Html {
+    let tables = view inputs.0
+    let site = view inputs.2
+    let rendered = match view inputs.1 {
+        Home => home(tx, tables, site, sse),
+        Search(f) => results(tx, tables, site, f, sse),
+        Package(name, major, version, api, deps) => package(tx, tables, site, name, major,
+            clone(version), api, clone(deps), sse),
+        Source(identity, version, path, window, files) => source(tx, tables, site, identity,
+            clone(version), path, window, files, sse),
+        Dependents(identity, after) => dependents_page(tx, tables, site, identity, clone(after),
+            sse),
+        Scope(name) => directory_scope_web.scope_page(tx, tables, site, name, inputs.3, sse),
+        Guide(topic) => Ok(directory_scope_web.guide_render(site,
+            option.unwrap(directory_scope_web.guide(topic)), sse)),
+    }
+    match take rendered {
+        Ok(html) => take html,
+        Error(_) => if sse {
+            unavailable_fragment()
+        } else {
+            unavailable()
+        },
+    }
+}
+
+/// Renders one full HTML page from a Directory snapshot. It reads no clock and does no I/O.
+pub fn answer(tx: store.Tx, inputs: (directory.Tables, Page, Site, List[directory_scope.Denial])) ->
+    directory_html.Html {
+    answer_with(tx, inputs, false)
+}
+
+/// Renders one Datastar SSE patch fragment from a Directory snapshot.
+pub fn answer_fragment(tx: store.Tx, inputs: (directory.Tables, Page, Site, List[
+    directory_scope.Denial])) -> directory_html.Html {
+    answer_with(tx, inputs, true)
+}

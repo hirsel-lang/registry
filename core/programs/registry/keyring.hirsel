@@ -68,14 +68,20 @@ fn forward(sequencer: Sender[Call], back: Sender[KeyMsg], mut active: Map[String
     let Waiter(submission: take s, deadline, reply: take reply) = take w
     let scope: String = clone(s.intent.scope)
     if map.contains(active, scope) {
-        let _ = channel.try_send(reply, refusal(Unavailable))
+        let _ = channel.try_send(reply, refusal(Busy))
         return
     }
-    if let Ok(()) = channel.try_send(sequencer, Call(query: Submit(take s, take keys,
-        channel.sender(back)), deadline: deadline, reply: channel.sender(reply))) {
-        map.insert(mut active, take scope, true)
-    } else {
-        let _ = channel.try_send(reply, refusal(Unavailable))
+    match channel.try_send(sequencer, Call(query: Submit(take s, take keys, channel.sender(back)),
+        deadline: deadline, reply: channel.sender(reply))) {
+        Ok(()) => {
+            map.insert(mut active, take scope, true)
+        },
+        Error(Full(_)) => {
+            let _ = channel.try_send(reply, refusal(Busy))
+        },
+        Error(Closed(_)) => {
+            let _ = channel.try_send(reply, refusal(Unavailable))
+        },
     }
 }
 

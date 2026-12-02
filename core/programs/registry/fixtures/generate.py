@@ -318,6 +318,20 @@ def publish_fixture():
     )
     ci_publish_meta = wire([json.loads(ci_intent), ci_subject, ci_token, [first_root], []])
 
+    fixed_token = jwt(
+        ci,
+        {
+            "aud": origin,
+            "exp": 1369357200,
+            "iat": 1369353600,
+            "iss": "https://gitlab.com",
+            "project_id": "77",
+            "project_path": "fixtures/replay",
+            "pipeline_source": "push",
+            "ci_config_ref_uri": "gitlab.com/fixtures/replay//.gitlab-ci.yml@refs/heads/main",
+        },
+    )
+
     advise_doc = (
         '{"affected":[{"package":{"ecosystem":"Hirsel","name":"acme.dev/leaf"},'
         '"versions":["1.0.0"]}],"aliases":["CVE-fixture"],"id":"OSV-1",'
@@ -368,6 +382,11 @@ def publish_fixture():
             # The publisher domain's .well-known/hirsel-enroll line (registry.md:226).
             ("SERVICE_ENROLLMENT", proof_line(wire(["hirsel-enroll-v1", origin, scope, enrollment]))),
             ("SERVICE_TOKEN", token),
+            ("FIXED_SERVICE_TOKEN", fixed_token),
+            *[
+                (f"FIXED_ROOT_{i}", library_root(first_c.replace(b"acme.dev", f"ci{i}.test".encode())))
+                for i in range(4)
+            ],
             ("FIRST_META", first_meta),
             ("FIRST_KEY_META", first_key_meta),
             ("CHILD_META", child([["dep", ["Clock", "Net"]]])),

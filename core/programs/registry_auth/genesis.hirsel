@@ -283,19 +283,16 @@ fn holds(strings: List[Bytes], want: Bytes) -> bool {
     false
 }
 
-// Registry §1 DNS (registry.md:221-225): both answers hold the line, or the enrollment refuses
-// when exactly one does; neither leaves the HTTPS channel.
-fn dns_holds(a: List[Bytes], b: List[Bytes], line: String) -> Result[bool, Refusal] {
-    let want = string.into_bytes(clone(line))
-    let in_a = holds(a, want)
-    let in_b = holds(b, want)
-    if in_a && in_b {
-        return Ok(true)
+// Both checked DoH fetches precede any other proof channel.
+fn doh_disagreement(resolvers: List[String], fetches: List[Fetched]) -> Refusal {
+    let mut why = string.from("DoH disagreement")
+    for at in 0u64 .. 2 {
+        let mut hash = string.new()
+        std.hex.encode(mut hash, sha256_raw(fetches[at].body))
+        let host = option.unwrap(genesis_host(resolvers[at]))
+        string.push(mut why, ": \(host) \(hash)")
     }
-    if in_a || in_b {
-        return Error(EnrollmentRefused)
-    }
-    Ok(false)
+    DohDisagreement(take why)
 }
 
 fn until(client: Lookup, deadline_ns: u64) -> Result[u64, Refusal] {
@@ -715,14 +712,20 @@ fn prove(mut client: Lookup, i: Intent, v: Verified, line: String, mut fetches: 
     if let Some(t) = view tenant {
         let declared = declared_string(a)
         if declared != declared_string(b) {
-            return Error(EnrollmentRefused)
+            return Error(doh_disagreement(client.resolvers, fetches))
         }
         if let Some(kind) = declared {
             let site = declared_site(kind, host)?
             return forge_proof(mut client, site, t, v.subject, line, mut fetches, deadline_ns)
         }
     }
-    if dns_holds(a, b, line)? {
+    let want = string.as_bytes(line)
+    let in_a = holds(a, want)
+    let in_b = holds(b, want)
+    if in_a != in_b {
+        return Error(doh_disagreement(client.resolvers, fetches))
+    }
+    if in_a {
         return proved("dns", None, None)
     }
     let Some(document) = genesis_get(mut client, "https://\(host)/.well-known/hirsel-enroll", None,

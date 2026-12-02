@@ -161,10 +161,19 @@ fn upload(req: std.http.Request, r: Region, mut body: std.http.Responder, front:
     let (reply, result_rx): (Sender[static.StaticResponse], Receiver[static.StaticResponse]) =
         channel.new(1)
     let job = Upload(chunks: take rx, deadline: std.http.handler_deadline(req), reply: take reply)
-    if let Error(_) = channel.try_send(front.uploads, take job) {
-        return upload_reply(refusal(Unavailable))
-    }
+    let mut early: Option[submit.Error] = None
     let mut forwarding = true
+    match channel.try_send(front.uploads, take job) {
+        Ok(()) => (),
+        Error(Full(_)) => {
+            early = Some(Busy)
+            forwarding = false
+        },
+        Error(Closed(_)) => {
+            early = Some(Unavailable)
+            forwarding = false
+        },
+    }
     loop {
         let mut chunk: Bytes = list.with_capacity(65536)
         let Ok(n) = std.http.read(mut body, mut chunk) else {
@@ -183,9 +192,12 @@ fn upload(req: std.http.Request, r: Region, mut body: std.http.Responder, front:
     }
     // An empty chunk is EOF. Closing without it refuses an interrupted body.
     let _ = take chunks
-    let response = match channel.receive(result_rx) {
-        Ok(response) => take response,
-        Error(_) => refusal(Unavailable),
+    let response = match early {
+        Some(e) => refusal(e),
+        None => match channel.receive(result_rx) {
+            Ok(response) => take response,
+            Error(_) => refusal(Unavailable),
+        },
     }
     upload_reply(take response)
 }
@@ -229,7 +241,8 @@ fn http_server(take job: Server) -> Result[(), std.http.ServeError] waits {
     cfg.handler_bytes = handler_bytes / policy.http_slots(profile)
     cfg.conns_max = policy.http_slots(profile)
     cfg.http_max = policy.http_slots(profile)
-    let (uploads, jobs): (Sender[Upload], Receiver[Upload]) = channel.new(1)
+    let (uploads, jobs): (Sender[Upload], Receiver[Upload]) = channel.new(policy.http_slots(
+        profile))
     let (keys, inbox): (Sender[KeyMsg], Receiver[KeyMsg]) = channel.new(policy.http_slots(profile))
     let keyring = task.spawn(tasks, bytes keyring_bytes(handler_bytes, list.len(forges)), Keyring(
         forges: take forges, clients: take jwks, clock: clock, tasks: tasks, inbox: take inbox,

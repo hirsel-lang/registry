@@ -902,3 +902,73 @@ fn directory_projection_budget(worker: Compiler, parent: Dir, clock: Clock, rand
     result.unwrap(std.dir.remove_all(parent, name))
     Ok(())
 }
+
+fn dense_projection_content() -> Bytes {
+    let mut archive: Bytes = clone(
+        b"\x05\x00\x04\x04\x0eacme.dev/dense\x01\x00\x00\x00\x09charge-v1\x00\x03")
+    let mut terms = string.new()
+    for i in 0u64 .. 96 {
+        string.push(mut terms, " denseentry")
+        string.push_u64(mut terms, i)
+    }
+    let mut pad = string.from(" ")
+    for _ in 0u64 .. 2200 {
+        string.push(mut pad, "x")
+    }
+    for file in 0u64 .. 3 {
+        let mut source = string.from("/// fixture for dense projection\n")
+        string.push(mut source, "pub fn row\(file)() -> u64 { \(file) }\n")
+        for _ in 0u64 .. 208 {
+            string.push(mut source, "//")
+            string.push(mut source, terms)
+            string.push(mut source, pad)
+            string.push(mut source, "\n")
+        }
+        string.push(mut source, "// tailmarker\(file)\n")
+        fixture_member(mut archive, "part\(file).hirsel", "part\(file)", source)
+    }
+    list.push(mut archive, 0)
+    take archive
+}
+
+@test
+fn dense_source_projection(worker: Compiler, parent: Dir, clock: Clock, random: Random,
+    tasks: Tasks) -> Result[(), String] waits {
+    let content = dense_projection_content()
+    require(list.len(content) > 2097152, "fixture must exceed two MiB")?
+    let release = discovery_publish(worker, content, None, true, false)?
+    let root: String = clone(release.root)
+    let mut fixture = empty_catchup_fixture()
+    add_catchup_release(mut fixture, take release)?
+    let mut name = string.from("registry-dense-source-")
+    string.reserve(mut name, host.TEMP_NAME_SPARE_BYTES)
+    let destination = host.mkdtemp(parent, mut name) ?=> |_| "create dense projection Store"
+    let mut db = store.open(tasks, destination, clock, random, directory.opening(
+        536870912)) ?=> |e| discovery.replay_error(Database(take e))
+    let tables = result.unwrap(store.bind_declaration(mut db, Migrate, directory.schema))
+    let mut history = directory_log.empty()
+    let mut head = 2u64
+    let replayed = replay_catchup(worker, mut db, tables, mut history, fixture, 2, mut head, random,
+        directory.uninterrupted)
+    let checked = scoped fn() -> Result[(), String] waits {
+        assert_serving(db, tables, destination, clock, fixture, 1)?
+        for file in 0u64 .. 3 {
+            let code = read_query(db, tables, "code_search", "{\"query\":\"tailmarker\(file)\"}")?
+            require(std.string.contains(code, "part\(file).hirsel") &&
+                std.string.contains(code, "tailmarker\(file)"), "code vanished after a flush")?
+            let symbol = read_query(db, tables, "symbol_search", "{\"query\":\"row\(file)\"}")?
+            require(std.string.contains(symbol, "part\(file).hirsel") &&
+                std.string.contains(symbol, "row\(file)"), "symbol lost its source location")?
+        }
+        let graph = read_query(db, tables, "dependencies", fixture_args(root))?
+        require(std.string.contains(graph, "acme.dev/dense") &&
+            std.string.contains(graph, root), "dependency graph lost its current root")
+    }
+    let verdict = match take replayed {
+        Error(take reason) => Error(take reason),
+        Ok(()) => checked(),
+    }
+    result.unwrap(store.close(take db))
+    result.unwrap(std.dir.remove_all(parent, name))
+    verdict
+}

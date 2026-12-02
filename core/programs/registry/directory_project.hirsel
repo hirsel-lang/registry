@@ -208,38 +208,55 @@ pub fn load(c: Compiler, profile: policy.Bound, root: String, take compressed: B
     }
 }
 
-type Batch: send {
-    identity: String,
-    root: String,
-    next: u64,
-    rows: List[SourceRow]
-}
+const SOURCE_BATCH_BYTES: u64 = 131072
 
-fn store_rows(mut tx: store.Tx, env: (directory.Tables, Batch)) -> Result[(), store.Error] {
-    let tables = view env.0
-    let batch = view env.1
+fn store_rows(mut tx: store.Tx, tables: directory.Tables, identity: String, root: String,
+    next: u64, rows: List[SourceRow], first: u64, end: u64) -> Result[(), store.Error] {
     let idx = view tables.index
-    for row in batch.rows {
-        match row {
-            FileRow(file) => store.put(mut tx, idx.files, (clone(batch.root), file.ordinal), clone(
-                file))?,
-            BlockRow(ordinal, number, block) => store.put(mut tx, idx.blocks, (clone(batch.root),
-                ordinal, number), clone(block))?,
-            CodeRow(ordinal, line, code) => store.put(mut tx, idx.lines, (clone(batch.root),
-                ordinal, line), clone(code))?,
-            SymbolRow(symbol) => store.put(mut tx, idx.symbols, (clone(batch.root), clone(
-                symbol.hit.definition)), clone(symbol))?,
+    for i in first .. end {
+        match rows[i] {
+            FileRow(file) => store.put(mut tx, idx.files, (clone(root), file.ordinal), file)?,
+            BlockRow(ordinal, number, block) => store.put(mut tx, idx.blocks, (clone(root),
+                ordinal, number), block)?,
+            CodeRow(ordinal, line, code) => store.put(mut tx, idx.lines, (clone(root), ordinal,
+                line), code)?,
+            SymbolRow(symbol) => store.put(mut tx, idx.symbols, (clone(root), clone(
+                symbol.hit.definition)), symbol)?,
         }
     }
-    store.put(mut tx, tables.graph.dirty_identities, clone(batch.identity), batch.next)
+    store.put(mut tx, tables.graph.dirty_identities, clone(identity), next)
 }
 
 fn flush(mut db: store.Db, tables: directory.Tables, identity: String, root: String, next: u64,
-    take rows: List[SourceRow], control: directory.ReplayControl) -> Result[(), String] waits {
-    let batch = Batch(identity: clone(identity), root: clone(root), next: next, rows: take rows)
-    let _ = directory.commit_value(store.run(mut db, Some(50000000), (store.copy_env(tables),
-        take batch), store_rows), "source batch unavailable")?
-    control(Rows)
+    rows: List[SourceRow], control: directory.ReplayControl) -> Result[(), String] waits {
+    let count = list.len(rows)
+    let offset = next - count
+    let mut first = 0u64
+    let mut width = count
+    while first < count {
+        let end = order.min(first + width, count)
+        let result = store.run_draft_scoped(mut db, Some(50000000), scoped fn(
+            mut draft: store.BodyDraft, writes: store.WriteIndexes) -> Result[(), store.Error] {
+            store.apply_body(mut draft, writes, scoped fn(mut tx: store.Tx) -> Result[(),
+                store.Error] {
+                store_rows(mut tx, tables, identity, root, offset + end, rows, first, end)
+            })
+        })
+        let pressured = match view result {
+            Ok(Refused(Allocation(_))) => true,
+            Ok(Aborted(store.Undone(value: Full(Allocation(_)), ..))) => true,
+            Error(Full(Allocation(_))) => true,
+            _ => false,
+        }
+        if pressured && end - first > 1 {
+            width = (end - first) / 2
+            continue
+        }
+        let _ = directory.commit_value(take result, "source batch unavailable")?
+        first = end
+        control(Rows)?
+    }
+    Ok(())
 }
 
 // Source rows are disposable while incomplete. Delete a bounded page before
@@ -372,7 +389,7 @@ fn build_tab(mut db: store.Db, tables: directory.Tables, id: String, root: Strin
             return Error("index row bytes")
         }
         if next >= start {
-            if list.len(rows) >= 120 || size + cost > 1048576 {
+            if list.len(rows) > 0 && (list.len(rows) >= 120 || size + cost > SOURCE_BATCH_BYTES) {
                 let batch = replace(mut rows, list.new())
                 if let Error(e) = flush(mut db, tables, id, root, next, take batch, control) {
                     unavailable = true

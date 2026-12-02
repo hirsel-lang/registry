@@ -174,34 +174,38 @@ pub fn script_reply(authenticated: bool) -> Reply {
     let mut fields: List[(String, String)] = list.new()
     list.push(mut fields, ("content-security-policy", "default-src 'none'"))
     list.push(mut fields, ("x-content-type-options", "nosniff"))
-    let mut cache = string.from("no-store")
     let body = string.from(directory_html.COPY_SCRIPT)
-    if !authenticated {
-        cache = string.from("public, max-age=60, must-revalidate")
-        list.push(mut fields, ("etag", pending.quoted(pending.sha256_hex(string.into_bytes(clone(
-            body))))))
-    }
-    list.push(mut fields, ("cache-control", take cache))
+    cache_headers(mut fields, body, !authenticated)
     Reply(status: 200, content_type: "text/javascript; charset=utf-8", body: take body,
         fields: take fields)
 }
 
-/// Pages rendered from the live snapshot must not be cached.
-pub fn html_reply(take page: directory_html.Html, vary: bool) -> Reply {
+fn cache_headers(mut fields: List[(String, String)], body: String, build_content: bool) {
+    if build_content {
+        list.push(mut fields, ("cache-control", "public, max-age=60, must-revalidate"))
+        list.push(mut fields, ("etag", pending.quoted(pending.sha256_hex(string.into_bytes(clone(
+            body))))))
+    } else {
+        list.push(mut fields, ("cache-control", "no-store"))
+    }
+}
+
+/// Only anonymous, successful build-time guides may be cached.
+pub fn html_reply(take page: directory_html.Html, vary: bool, build_guide: bool) -> Reply {
     let status = directory_html.status(page)
     let mut fields: List[(String, String)] = list.new()
     list.push(mut fields, ("content-security-policy", directory_html.policy(page)))
     list.push(mut fields, ("x-content-type-options", "nosniff"))
     list.push(mut fields, ("referrer-policy", "strict-origin-when-cross-origin"))
-    list.push(mut fields, ("cache-control", "no-store"))
     if status == 503 {
         list.push(mut fields, ("retry-after", "5"))
     }
     if vary {
         list.push(mut fields, ("vary", "Accept"))
     }
-    Reply(status, content_type: "text/html; charset=utf-8", body: directory_html.into_body(
-        take page), fields: take fields)
+    let body = directory_html.into_body(take page)
+    cache_headers(mut fields, body, build_guide && status == 200)
+    Reply(status, content_type: "text/html; charset=utf-8", body: take body, fields: take fields)
 }
 
 // Parsing

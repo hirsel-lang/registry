@@ -1,12 +1,24 @@
 # pkg.hirsel.ai preview
 
-Fly terminates TLS. A single Machine runs the registry writer, the discovery service and nginx. The private Tigris bucket holds both logs and package objects. Machines are stateless: each boot hydrates the discovery projection from a Directory snapshot in a second Tigris bucket. The public config pins the operator keys and selects zero witnesses. The enrollment document authorizes the publisher for `pkg.hirsel.ai`.
+Cloudflare terminates public TLS. An authenticated Cloudflare Tunnel connects to
+cloudflared on the Fly Machine. It forwards `pkg.hirsel.ai` to
+`unix:/run/registry-tunnel/origin.sock`. The origin socket's
+parent directory is accessible to the connector UID and root. nginx uses
+`CF-Connecting-IP` on this listener for visitor limits and strips proxy identity
+headers before forwarding to the loopback services. The Fly app has no public IPs
+or service listeners. The only TCP listener outside loopback is the private Fly
+readiness check on port 8081.
+
+The private Tigris bucket holds both logs and package objects. Each boot hydrates
+the discovery projection from a Directory snapshot in a second Tigris bucket.
+The public config pins the operator keys and selects zero witnesses. The
+enrollment document authorizes the publisher for `pkg.hirsel.ai`.
 
 From the repository root, prepare Buck2 and build `//:hirsel-toolchain` and `//:core-driver-runtime-pic` with `--show-output`. Pass the resulting toolchain directory and runtime archive paths to the build script. Use an empty image directory outside the checkout. The host bundle uses the release installation layout and supplies both services' compiler worker at `/opt/hirsel/hirsel`, beside the registration and all bundled packages.
 
 ```sh
 deploy/pkg/build.sh "$toolchain" "$runtime" "$image_dir"
-(cd "$image_dir" && fly deploy --local-only)
+(cd "$image_dir" && fly deploy --local-only --no-public-ips)
 ```
 
 `config/snapshots.json` names the snapshot bucket (`endpoint`, `aws_region`, `bucket`,
@@ -14,7 +26,11 @@ deploy/pkg/build.sh "$toolchain" "$runtime" "$image_dir"
 `SNAPSHOT_SECRET_ACCESS_KEY`; only `snapshot_length` and `prepare_directory` receive them.
 The key reads, conditionally writes and deletes objects under `directory/` in that bucket.
 
-Deploys are bluegreen. Fly's release command (`start.py release`) runs on a temporary Machine
+Stage the connector credential as the Fly secret `REGISTRY_TUNNEL_TOKEN`. The
+launcher passes it to cloudflared's environment. The remotely managed tunnel
+configuration uses the Unix service above and a final `http_status:404` ingress.
+The proxied package CNAME points to the tunnel. Fly's release command
+(`start.py release`) runs on a temporary Machine
 with the app's secrets and no writer. It sizes and mounts the projection image, then runs
 `prepare_directory` against the still-serving Registry's public signed objects: hydrate the
 current generation's snapshot and replay its tail, or replay from empty when the generation has
@@ -29,12 +45,41 @@ succeeded, and replays whatever the projection lacks.
 Fly checks
 `GET /v1/discovery/ready` through nginx. Discovery reads the writer on loopback during startup,
 verifies the pin's release prefix, and stays unready until its pin reaches the release head it
-verified at boot, so a restarted Machine replays its tail before it serves. A Store that refuses to
-bind its schema leaves discovery unready. Bluegreen covers deploys only.
+verified at boot. A Store that refuses to bind its schema leaves discovery unready.
+When changing ingress, verify a candidate Machine and tunnel while the serving
+Machine continues to take traffic. Promote the verified connector and retire the
+old Machine after the production path serves the same release catalog.
 
 Fly attaches the bucket's `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` secrets. Supply the release and status signers through `REGISTRY_LOG_DER` and `REGISTRY_STATUS_DER` as base64-encoded Ed25519 PKCS#8 DER. The launcher delivers each signer to the writer through a private FIFO. The legal signer stays in operator custody and Fly secrets. Discovery receives a Compiler grant for the `source` tool and reads the writer on loopback.
 
-Frames carry `s-maxage` because `settings.hcfg` sets `host.registry.purge` to the Cloudflare purge-by-URL endpoint of the hirsel.ai zone. Fly writes `settings.hcfg` and the `REGISTRY_PURGE_TOKEN` secret (base64 of a Cache Purge token scoped to that zone) into `/etc/hirsel/registry` through `[[files]]`. Cloudflare evaluates cache rules with method `PURGE` during a single-file purge, so every cache rule covering `/c/` must match `PURGE` as well as `GET` and `HEAD`, or a takedown purge reports success without evicting the frame.
+Frames carry an edge TTL because `settings.hcfg` sets `host.registry.purge` to
+the Cloudflare purge-by-URL endpoint of the hirsel.ai zone. Fly writes
+`settings.hcfg` and the `REGISTRY_PURGE_TOKEN` secret (base64 of a Cache Purge
+token scoped to that zone) into `/etc/hirsel/registry` through `[[files]]`.
+Cloudflare evaluates cache rules with method `PURGE` during a single-file purge.
+The rules match `PURGE` on the same canonical frame key as `GET` and `HEAD`.
+The request guard rejects public PURGE.
+
+## Cloudflare policy
+
+Source the Cloudflare operator environment in a subshell with export enabled.
+Run `cloudflare.py upload-worker`, `cloudflare.py route-worker`,
+`cloudflare.py apply-rules` and `cloudflare.py tiered` after verifying the
+origin. The Worker validates request targets, redirects HTTP to HTTPS and removes
+cookies from anonymous static reads. Cloudflare cache rules leave the HTTPS URL as the cache key
+and apply origin freshness and validators. nginx sends the long TTL for
+positional tiles and frames only to Cloudflare. Other recipients revalidate
+these URLs immediately.
+
+Before re-genesis, run `cloudflare.py hold-genesis` and verify that both log
+families bypass the edge. Then run `cloudflare.py purge-genesis`. Keep the hold
+in place while routing to the new generation. Use a separate Tunnel for the
+candidate generation so a connector for each generation cannot answer for the
+same production origin. After the old origin has drained,
+run `cloudflare.py purge-genesis` again, verify the new signed heads and
+install a package with the intended pins. Run `cloudflare.py resume-genesis`
+to restore caching. Cloudflare cannot recall a year-long tile cached by a
+browser before the origin began requiring revalidation.
 
 Browsers get a read-only view of the Directory. Discovery's JSON listener on port 8113 answers `GET /` with HTML when the `Accept` field names `text/html`, and with the preview text otherwise. It also answers `/search` and `/p/<name>@<major>[/<version>]`. nginx serves `/assets/` from the image: the Inter and Archivo Black fonts (SIL Open Font License 1.1, copied from hirsel-site) and the favicon. If discovery is down, `/` falls back to the preview text.
 
@@ -64,8 +109,8 @@ The writer's compiler worker keeps the packages it has checked as package images
 `/var/cache/registry-check-images` (`host.registry.check.images`), bounded by
 `host.registry.check.image_bytes` (1 GiB). `start.py` creates the directory `0700` for the
 writer UID on the root filesystem, and the compiler supervisor stages and promotes images inside
-it, so every rename stays on one filesystem. Fly bluegreen
-deploys take no volumes and the root filesystem resets at boot, so the cache lasts one Machine
+it, so every rename stays on one filesystem. The root filesystem resets at boot,
+so the cache lasts one Machine
 lifetime: a dependency is checked once per boot. `runner`, `store` and the other toolchain
 libraries need no warm-up, because their images ship in `/opt/hirsel/core-packages/images`.
 

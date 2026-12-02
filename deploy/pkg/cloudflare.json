@@ -1,0 +1,97 @@
+{
+  "schema_version": 1,
+  "cache_rules": [
+    {
+      "ref": "hirsel_default_bypass",
+      "description": "Bypass cache for other Hirsel requests",
+      "expression": "(http.host in {\"hirsel.ai\" \"pkg.hirsel.ai\"})",
+      "action": "set_cache_settings",
+      "action_parameters": {
+        "cache": false,
+        "browser_ttl": {
+          "mode": "respect_origin"
+        }
+      },
+      "enabled": true
+    },
+    {
+      "ref": "hirsel_web_cache",
+      "description": "Cache Hirsel website with origin TTL",
+      "expression": "(http.host eq \"hirsel.ai\" and http.request.method in {\"GET\" \"HEAD\" \"PURGE\"} and not any(http.request.headers.names[*] eq \"authorization\") and not any(http.request.headers[\"cache-control\"][*] contains \"no-cache\"))",
+      "action": "set_cache_settings",
+      "action_parameters": {
+        "cache": true,
+        "edge_ttl": {
+          "mode": "bypass_by_default"
+        },
+        "browser_ttl": {
+          "mode": "respect_origin"
+        },
+        "respect_strong_etags": true,
+        "serve_stale": {
+          "disable_stale_while_updating": true
+        }
+      },
+      "enabled": true
+    },
+    {
+      "ref": "hirsel_pkg_cache",
+      "description": "Cache public Registry objects with origin TTL",
+      "expression": "((http.host eq \"pkg.hirsel.ai\" and ((starts_with(http.request.uri.path, \"/c/\") and ends_with(http.request.uri.path, \".zst\") and len(http.request.uri.path) eq 71) or (starts_with(http.request.uri.path, \"/e/\") and len(http.request.uri.path) eq 67) or starts_with(http.request.uri.path, \"/log/tile/\") or starts_with(http.request.uri.path, \"/status/tile/\") or starts_with(http.request.uri.path, \"/log/heads/\") or starts_with(http.request.uri.path, \"/status/heads/\") or starts_with(http.request.uri.path, \"/versions/\") or starts_with(http.request.uri.path, \"/assets/\") or http.request.uri.path in {\"/log/checkpoint\" \"/p/copy.js\" \"/.well-known/hirsel-registry.json\" \"/enroll\" \"/policy\"})) and http.request.method in {\"GET\" \"HEAD\" \"PURGE\"} and not any(http.request.headers.names[*] eq \"authorization\") and not any(http.request.headers[\"cache-control\"][*] contains \"no-cache\") and http.request.uri.query eq \"\")",
+      "action": "set_cache_settings",
+      "action_parameters": {
+        "cache": true,
+        "edge_ttl": {
+          "mode": "bypass_by_default"
+        },
+        "browser_ttl": {
+          "mode": "respect_origin"
+        },
+        "respect_strong_etags": true,
+        "serve_stale": {
+          "disable_stale_while_updating": true
+        }
+      },
+      "enabled": true
+    }
+  ],
+  "request_guard": {
+    "ref": "hirsel_pkg_raw_target",
+    "description": "Reject rewritten paths, nonstandard ports and unsupported methods on pkg.hirsel.ai",
+    "expression": "(http.host eq \"pkg.hirsel.ai\" and (raw.http.request.uri.path ne http.request.uri.path or not cf.edge.server_port in {80 443} or not http.request.method in {\"GET\" \"HEAD\" \"POST\" \"DELETE\"}))",
+    "action": "block",
+    "enabled": true
+  },
+  "compression": {
+    "ref": "hirsel_pkg_validators",
+    "description": "Preserve Registry static object validators",
+    "expression": "(http.host eq \"pkg.hirsel.ai\" and ((starts_with(http.request.uri.path, \"/c/\") and ends_with(http.request.uri.path, \".zst\") and len(http.request.uri.path) eq 71) or (starts_with(http.request.uri.path, \"/e/\") and len(http.request.uri.path) eq 67) or starts_with(http.request.uri.path, \"/log/tile/\") or starts_with(http.request.uri.path, \"/status/tile/\") or starts_with(http.request.uri.path, \"/log/heads/\") or starts_with(http.request.uri.path, \"/status/heads/\") or starts_with(http.request.uri.path, \"/versions/\") or starts_with(http.request.uri.path, \"/assets/\") or http.request.uri.path in {\"/log/checkpoint\" \"/p/copy.js\" \"/.well-known/hirsel-registry.json\" \"/enroll\" \"/policy\"}))",
+    "action": "compress_response",
+    "action_parameters": {
+      "algorithms": [
+        {
+          "name": "none"
+        }
+      ]
+    },
+    "enabled": true
+  },
+  "smart_tiered_cache": "on",
+  "genesis": {
+    "description": "Before switching the origin to a new log generation, apply the generation hold and purge. Keep it through the switch, purge again, then lift after verifying the new signed heads. The origin requires browser revalidation at reused positional URLs.",
+    "expression": "(http.host eq \"pkg.hirsel.ai\" and (starts_with(http.request.uri.path, \"/log/\") or starts_with(http.request.uri.path, \"/status/\") or starts_with(http.request.uri.path, \"/versions/\") or starts_with(http.request.uri.path, \"/p/\") or starts_with(http.request.uri.path, \"/s/\") or starts_with(http.request.uri.path, \"/v1/\") or http.request.uri.path in {\"/\" \"/search\" \"/mcp\"}))",
+    "purge_prefixes": [
+      "pkg.hirsel.ai/log",
+      "pkg.hirsel.ai/status",
+      "pkg.hirsel.ai/versions",
+      "pkg.hirsel.ai/p",
+      "pkg.hirsel.ai/s",
+      "pkg.hirsel.ai/v1"
+    ],
+    "purge_files": [
+      "https://pkg.hirsel.ai/",
+      "https://pkg.hirsel.ai/search",
+      "https://pkg.hirsel.ai/mcp"
+    ]
+  }
+}

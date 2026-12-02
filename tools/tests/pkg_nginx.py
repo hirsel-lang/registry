@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verify deploy/pkg/nginx.conf syntax and dot-segment misrouting refusal.
 
-Runs `nginx -t` and launches a throwaway nginx container on a free loopback port (the
+Runs `nginx -t` and launches a throwaway nginx container with a Unix origin socket (the
 nginx version the deploy image's Ubuntu 24.04 `nginx-core` ships),
 sending raw HTTP/1.1 request targets (unnormalized by any HTTP client) to verify
 that literal and percent-encoded dot-segments are refused with 400 across every
@@ -12,6 +12,7 @@ from pathlib import Path
 import shutil
 import socket
 import subprocess
+import tempfile
 import time
 import unittest
 
@@ -26,31 +27,44 @@ def free_port():
         return sock.getsockname()[1]
 
 
-def wait_port(port, timeout=10.0):
+def wait_socket(origin, timeout=10.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            raw_status(port, '/')
+            raw_status(origin, '/')
             return
         except (OSError, AssertionError):
             time.sleep(0.05)
-    raise AssertionError(f'nginx did not respond on 127.0.0.1:{port} within {timeout}s')
+    raise AssertionError(f'nginx did not respond on {origin} within {timeout}s')
 
 
-def raw_status(port, target, method='GET', length=None, client_ip=None):
+def raw_status(endpoint, target, method='GET', length=None, client_ip=None,
+               fly_client_ip=None, host='pkg.hirsel.ai'):
     headers = ''
     if length is not None:
         headers += f'Content-Length: {length}\r\n'
     if client_ip is not None:
-        headers += f'Fly-Client-IP: {client_ip}\r\n'
+        headers += f'CF-Connecting-IP: {client_ip}\r\n'
+    if fly_client_ip is not None:
+        headers += f'Fly-Client-IP: {fly_client_ip}\r\n'
     request = (
         f'{method} {target} HTTP/1.1\r\n'
-        'Host: pkg.hirsel.test\r\n'
+        f'Host: {host}\r\n'
         'Connection: close\r\n'
         f'{headers}'
         '\r\n'
     ).encode('ascii')
-    with socket.create_connection(('127.0.0.1', port), timeout=5.0) as sock:
+    if isinstance(endpoint, int):
+        connection = socket.create_connection(('127.0.0.1', endpoint), timeout=5.0)
+    else:
+        connection = socket.socket(socket.AF_UNIX)
+        connection.settimeout(5.0)
+        try:
+            connection.connect(str(endpoint))
+        except OSError:
+            connection.close()
+            raise
+    with connection as sock:
         sock.sendall(request)
         chunks = []
         while True:
@@ -72,18 +86,22 @@ class PkgNginxMisrouteTests(unittest.TestCase):
     def setUpClass(cls):
         # A skipped run checks nothing; a host without docker fails this gate.
         assert shutil.which('docker'), 'docker is required to test deploy/pkg/nginx.conf'
-        cls.port = free_port()
+        directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(directory.cleanup)
+        cls.origin = Path(directory.name) / 'origin.sock'
+        cls.health = free_port()
         cls.container = subprocess.check_output(
             [
                 'docker', 'run', '--rm', '-d',
-                '-p', f'127.0.0.1:{cls.port}:8080',
+                '-p', f'127.0.0.1:{cls.health}:8081',
+                '-v', f'{directory.name}:/run/registry-tunnel',
                 '-v', f'{NGINX_CONF}:/etc/nginx/nginx.conf:ro',
                 NGINX_IMAGE, 'nginx', '-g', 'daemon off;',
             ],
             text=True,
         ).strip()
         try:
-            wait_port(cls.port)
+            wait_socket(cls.origin)
         except Exception:
             subprocess.run(['docker', 'rm', '-f', cls.container], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             raise
@@ -98,7 +116,7 @@ class PkgNginxMisrouteTests(unittest.TestCase):
             [
                 'docker', 'run', '--rm',
                 '-v', f'{NGINX_CONF}:/etc/nginx/nginx.conf:ro',
-                NGINX_IMAGE, 'nginx', '-t', '-c', '/etc/nginx/nginx.conf',
+                NGINX_IMAGE, 'sh', '-ec', 'mkdir -p /run/registry-tunnel; nginx -t',
             ],
             capture_output=True,
             text=True,
@@ -131,7 +149,7 @@ class PkgNginxMisrouteTests(unittest.TestCase):
         ]
         for target in refused_targets:
             with self.subTest(target=target):
-                self.assertEqual(raw_status(self.port, target), 400)
+                self.assertEqual(raw_status(self.origin, target), 400)
 
     def test_allows_legitimate_registry_paths(self):
         allowed_cases = [
@@ -151,21 +169,28 @@ class PkgNginxMisrouteTests(unittest.TestCase):
         ]
         for target, expected in allowed_cases:
             with self.subTest(target=target):
-                self.assertEqual(raw_status(self.port, target), expected)
+                self.assertEqual(raw_status(self.origin, target), expected)
 
     def test_submit_budget_is_per_client_and_discovery_has_its_own_budget(self):
         for _ in range(7):
-            self.assertEqual(raw_status(self.port, '/v1/submit', 'POST', 0, '192.0.2.1'), 502)
-        self.assertEqual(raw_status(self.port, '/v1/submit', 'POST', 0, '192.0.2.1'), 429)
-        self.assertEqual(raw_status(self.port, '/v1/submit', 'POST', 0, '192.0.2.2'), 502)
-        self.assertEqual(raw_status(self.port, '/v1/discovery/ready', client_ip='192.0.2.1'), 503)
+            self.assertEqual(raw_status(self.origin, '/v1/submit', 'POST', 0, '192.0.2.1'), 502)
+        self.assertEqual(raw_status(self.origin, '/v1/submit', 'POST', 0, '192.0.2.1', '192.0.2.3'), 429)
+        self.assertEqual(raw_status(self.origin, '/v1/submit', 'POST', 0, '192.0.2.2'), 502)
+        self.assertEqual(raw_status(self.origin, '/v1/discovery/ready', client_ip='192.0.2.1'), 503)
 
     def test_body_budgets_are_scoped_to_the_route(self):
         for path in ('/search', '/p/example', '/s/example', '/enroll', '/policy', '/mcp', '/v1/discovery/ready'):
             with self.subTest(path=path):
-                self.assertEqual(raw_status(self.port, path, 'POST', 65537), 413)
-        self.assertEqual(raw_status(self.port, '/log/checkpoint', 'POST', 1048577), 413)
-        self.assertEqual(raw_status(self.port, '/v1/submit', 'POST', 513 * 1048576 + 1), 413)
+                self.assertEqual(raw_status(self.origin, path, 'POST', 65537), 413)
+        self.assertEqual(raw_status(self.origin, '/log/checkpoint', 'POST', 1048577), 413)
+        self.assertEqual(raw_status(self.origin, '/v1/submit', 'POST', 513 * 1048576 + 1), 413)
+
+    def test_only_the_unix_socket_serves_registry_routes(self):
+        self.assertEqual(raw_status(self.origin, '/log/checkpoint'), 502)
+        self.assertEqual(raw_status(self.health, '/log/checkpoint', client_ip='192.0.2.3'), 404)
+        self.assertEqual(raw_status(self.health, '/v1/submit', 'POST', 0, '192.0.2.3'), 404)
+        # A connection reaches the readiness upstream even though it is absent in this image.
+        self.assertEqual(raw_status(self.health, '/v1/discovery/ready'), 502)
 
 
 if __name__ == '__main__':

@@ -14,6 +14,7 @@ import projection_volume
 
 WRITER = 11001
 DISCOVERY = 11002
+CLOUDFLARED = 11003
 HIRSEL = "/opt/hirsel/hirsel"
 BASE_ENV = {"PATH": os.defpath, "LANG": "C.UTF-8"}
 CONFIG = Path("/etc/hirsel/registry/discovery.json")
@@ -161,6 +162,15 @@ def compiler_settings():
     return [f"--hirsel-compiler-settings={settings}"] if settings.exists() else []
 
 
+def launch_tunnel():
+    token = os.environ.pop("REGISTRY_TUNNEL_TOKEN")
+    return subprocess.Popen(
+        ["/usr/local/bin/cloudflared", "tunnel", "--no-autoupdate", "run"],
+        env=BASE_ENV | {"TUNNEL_TOKEN": token},
+        user=CLOUDFLARED, group=CLOUDFLARED, extra_groups=[], start_new_session=True,
+    )
+
+
 def release():
     # Fly's release Machine has the app's secrets but no running writer, so the
     # candidate reads the still-serving Registry's public signed objects.
@@ -176,6 +186,7 @@ def main():
     if not CONFIG.exists():
         update_config()
     private_dir(Path("/run/registry-keys"), WRITER)
+    private_dir(Path("/run/registry-tunnel"), CLOUDFLARED)
     private_dir(CHECK_IMAGES, WRITER)
     signer("log", "REGISTRY_LOG_DER")
     signer("status", "REGISTRY_STATUS_DER")
@@ -195,6 +206,14 @@ def main():
         services["discovery"] = launch("discovery", DISCOVERY, compiler)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"discovery unavailable: {error}", file=sys.stderr, flush=True)
+
+    try:
+        services["cloudflared"] = launch_tunnel()
+    except (OSError, KeyError) as error:
+        print(f"cannot start Cloudflare Tunnel: {error}", file=sys.stderr, flush=True)
+        for service in services.values():
+            terminate(service)
+        return 1
 
     return supervise(services)
 
@@ -223,7 +242,7 @@ def supervise(services):
         if name == "discovery":
             print(f"discovery exited with {os.waitstatus_to_exitcode(status)}", file=sys.stderr, flush=True)
             terminate(services.pop(name))
-        elif name in ("writer", "nginx"):
+        elif name in ("writer", "nginx", "cloudflared"):
             break
     print(f"{name} exited with {os.waitstatus_to_exitcode(status)}", file=sys.stderr)
     stop()

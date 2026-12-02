@@ -1,0 +1,88 @@
+const production = 'pkg.hirsel.ai';
+const maxUint64 = (1n << 64n) - 1n;
+
+const frame = /^\/c\/[0-9a-f]{64}\.zst$/;
+const evidence = /^\/e\/[0-9a-f]{64}$/;
+const head = /^\/(?:log|status)\/heads\/(0|[1-9][0-9]{0,19})$/;
+const tile = /^\/(?:log|status)\/tile\/(?:entries|[0-7])\/((?:x[0-9]{3}\/){0,6}[0-9]{3})(?:\.p\/([1-9][0-9]{0,2}))?$/;
+const hint = /^\/versions\/[a-z0-9._-]+(?:\/[a-z0-9._-]+)*$/;
+const asset = /^\/assets\/[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)*$/;
+const staticFiles = new Set([
+  '/log/checkpoint', '/status/checkpoint', '/p/copy.js',
+  '/.well-known/hirsel-registry.json', '/enroll', '/policy',
+]);
+const staticPrefixes = [
+  '/c/', '/e/', '/log/', '/status/', '/versions/', '/assets/', '/.well-known/',
+];
+
+function canonicalStatic(path) {
+  if (staticFiles.has(path) || frame.test(path) || evidence.test(path) || asset.test(path)) {
+    return true;
+  }
+  if (hint.test(path)) return path.length <= '/versions/'.length + 255 && !path.includes('..');
+  const headMatch = path.match(head);
+  if (headMatch) return BigInt(headMatch[1]) <= maxUint64;
+  const tileMatch = path.match(tile);
+  if (!tileMatch) return false;
+  const [, index, width] = tileMatch;
+  if (index.startsWith('x000/') || (width && Number(width) > 255)) return false;
+  return BigInt(index.replace(/[x/]/g, '')) <= maxUint64;
+}
+
+function allowedMethods(path) {
+  if (path === '/mcp') return ['GET', 'POST', 'DELETE'];
+  if (path === '/v1/submit' || /^\/v1\/discovery\/[^/]+$/.test(path) && path !== '/v1/discovery/ready') {
+    return ['POST'];
+  }
+  if (path === '/' || path === '/search' || path === '/v1/discovery/ready' ||
+      ['/p/', '/s/', '/v1/deny/'].some(prefix => path.startsWith(prefix))) {
+    return ['GET', 'HEAD'];
+  }
+  return [];
+}
+
+function refuse(status, message, allow = []) {
+  const headers = { 'Cache-Control': 'no-store' };
+  if (allow.length) headers.Allow = allow.join(', ');
+  return new Response(message, { status, headers });
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const path = url.pathname;
+    const host = url.hostname;
+    if (url.port || (host !== production && host !== env.CANARY_HOST)) {
+      return refuse(421, 'Unknown registry host');
+    }
+    if (/\\|\/\/|%(?:2f|5c|00)/i.test(path)) return refuse(400, 'Noncanonical path');
+
+    const staticRoute = staticFiles.has(path) || staticPrefixes.some(prefix => path.startsWith(prefix));
+    if (staticRoute && (!canonicalStatic(path) || request.url.includes('?'))) {
+      return refuse(400, 'Noncanonical static URL');
+    }
+
+    const methods = staticRoute ? ['GET', 'HEAD'] : allowedMethods(path);
+    if (!methods.length) return refuse(404, 'Unknown registry route');
+    if (!methods.includes(request.method)) return refuse(405, 'Method not allowed', methods);
+    if (host === env.CANARY_HOST && !['GET', 'HEAD'].includes(request.method)) {
+      return refuse(405, 'Read-only canary', ['GET', 'HEAD']);
+    }
+    if (url.protocol === 'http:') {
+      url.protocol = 'https:';
+      return new Response(null, {
+        status: 308, headers: { Location: url.href, 'Cache-Control': 'no-store' },
+      });
+    }
+
+    const headers = new Headers(request.headers);
+    const cacheable = staticRoute && path !== '/status/checkpoint' && !headers.has('Authorization');
+    if (cacheable) headers.delete('Cookie');
+    // Cloudflare derives CF-Connecting-IP from x-real-ip on same-zone subrequests.
+    const visitor = headers.get('CF-Connecting-IP');
+    headers.delete('X-Real-IP');
+    if (visitor) headers.set('X-Real-IP', visitor);
+    return fetch(new Request(request, { headers, redirect: 'manual' }),
+      cacheable ? undefined : { cache: 'no-store' });
+  },
+};

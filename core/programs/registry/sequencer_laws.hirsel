@@ -1,9 +1,19 @@
 @test
 fn witness_configuration() -> Result[(), String] {
     let mut cfg = make_log_config(Release)
-    cfg.witnesses[1].key = result.unwrap(tlog.note.verifier_key(WITNESS_A_VKEY))
+    let Witnessed(take first_pair) = replace(mut cfg.witnesses, Preview) else {
+        return Error("fixture requires two witnesses")
+    }
+    let mut pair = take first_pair
+    pair.1.key = result.unwrap(tlog.note.verifier_key(WITNESS_A_VKEY))
+    cfg.witnesses = Witnessed(take pair)
     require(!checkpoint.valid_config(cfg), "operators must have distinct signing keys")?
-    cfg.witnesses[1].key = result.unwrap(tlog.note.verifier_key(RELEASE_VKEY))
+    let Witnessed(take second_pair) = replace(mut cfg.witnesses, Preview) else {
+        return Error("fixture requires two witnesses")
+    }
+    let mut changed = take second_pair
+    changed.1.key = result.unwrap(tlog.note.verifier_key(RELEASE_VKEY))
+    cfg.witnesses = Witnessed(take changed)
     require(!checkpoint.valid_config(cfg), "a witness cannot share the log signing key")
 }
 
@@ -52,8 +62,8 @@ fn signed_status(root: String, prev: Option[String], change: registry_auth.Statu
         list.push(mut grants, Owner(Ed25519Key(clone(key))))
         let scope = registry_auth.Authority(scope: clone(i.scope), generation: i.generation,
             grants: take grants)
-        result.unwrap(registry_auth.authorize(i.origin, i, Committed(take scope), proof, None, Some(
-            clone(head)), time))
+        result.unwrap(registry_auth.authorize(i.origin, i, Committed(take scope), proof, None,
+            Some(clone(head)), time))
     }
     let mut fields: List[String] = list.new()
     list.push(mut fields, pending.quoted(tag))
@@ -70,23 +80,22 @@ fn signed_status(root: String, prev: Option[String], change: registry_auth.Statu
     list.push(mut fields, clone(admission.auth))
     let mut ev: List[commit.EvidenceInput] = list.new()
     let digest = registry_auth.digest(wire)
-    list.push(mut ev, commit.EvidenceInput(digest: clone(digest), data: clone(string.as_bytes(
-        wire))))
+    list.push(mut ev,
+        commit.EvidenceInput(digest: clone(digest), data: clone(string.as_bytes(wire))))
     let mut status = string.from("[")
     std.string.join(mut status, fields, ",")
     string.push(mut status, "]")
     commit.StatusRequest(scope: clone(i.scope), root: clone(root), previous_event: clone(prev),
         authority: option.unwrap(clone(admission.status_authority)), intent_digest: take digest,
         captured_status_parent: tlog.note.tree_size(cp.head),
-        captured_status_root: tlog.note.tree_root(cp.head), status_entry: string.into_bytes(
-        take status), evidence: take ev)
+        captured_status_root: tlog.note.tree_root(cp.head),
+        status_entry: string.into_bytes(take status), evidence: take ev)
 }
 
 @test
 fn heartbeat_uses_committed_tree(tasks: Tasks, random: Random) -> Result[(), String] waits {
     let mut cfg = make_log_config(Release)
-    cfg.witnesses = list.new()
-    cfg.quorum = 0
+    cfg.witnesses = Preview
     let mut seq = commit.new(policy.defaults(), take cfg, make_log_config(Status),
         "https://pkg.example", fixture_key(true))
     let mut row: Bytes = list.with_capacity(4096)
@@ -116,8 +125,9 @@ fn heartbeat_uses_committed_tree(tasks: Tasks, random: Random) -> Result[(), Str
     let _ = take client
     let _ = finish_bucket(take bucket)
     match take limited {
-        Ok(Ok(head)) => require(tlog.note.tree_root(head.head) == root && tlog.note.tree_size(
-            head.head) == 512, "unchanged heartbeat checkpoint"),
+        Ok(Ok(head)) => require(
+            tlog.note.tree_root(head.head) == root && tlog.note.tree_size(head.head) == 512,
+            "unchanged heartbeat checkpoint"),
         _ => Error("heartbeat exceeded its envelope budget or failed"),
     }
 }
@@ -129,14 +139,14 @@ fn rejected_proposal_is_atomic(tasks: Tasks, random: Random) -> Result[(), Strin
     let mut seq = new_sequencer()
     let mut pair = new_witness_pair(1730000000)
     do_init_pair(mut seq, mut client, mut pair, random)
-    let req = build_publish_req("acme.dev", "acme.dev/sample@1", "1.0.0", "data", 0, Some(
-        subjects_one(SUB_A)), SUB_A, false)
+    let req = build_publish_req("acme.dev", "acme.dev/sample@1", "1.0.0", "data", 0,
+        Some(subjects_one(SUB_A)), SUB_A, false)
     let mut entries: List[Bytes] = list.new()
     let bind: Bytes = option.unwrap(clone(req.scope_bind_entry))
     list.push(mut entries, clone(bind))
     list.push(mut entries, take bind)
-    let proposal = result.unwrap(pending.encode_proposal(RELEASE_ORIGIN, 0, pending.hash_to_hex(
-        tlog.empty_root()), entries))
+    let proposal = result.unwrap(
+        pending.encode_proposal(RELEASE_ORIGIN, 0, pending.hash_to_hex(tlog.empty_root()), entries))
     let (stored, _) = s3.store_no_clobber(mut client, "log/pending/0", take proposal, DEADLINE)
     let _ = result.unwrap(take stored)
     let recovered = commit.recover_pending(mut seq, mut client, Release, random, DEADLINE,
@@ -171,8 +181,8 @@ fn stale_rebind_writes_nothing(tasks: Tasks, random: Random) -> Result[(), Strin
     let mut items: List[commit.EvidenceInput] = list.new()
     list.push(mut items, commit.EvidenceInput(digest: clone(digest), data: clone(b"absent scope")))
     let req = commit.RebindRequest(scope: "acme.dev", old_generation: 1, signer: SUB_A,
-        intent_digest: clone(digest), rebind_entry: make_rebind_entry("acme.dev", 1, subjects_one(
-        SUB_A), 1730000000, SUB_A, digest), evidence: take items)
+        intent_digest: clone(digest), rebind_entry: make_rebind_entry("acme.dev", 1,
+        subjects_one(SUB_A), 1730000000, SUB_A, digest), evidence: take items)
     let outcome = commit.commit_rebind(mut seq, mut client, req, random, DEADLINE, scoped fn() ->
         u64 {
         1730000000
@@ -194,8 +204,8 @@ fn status_admission_binds_evidence_and_key(tasks: Tasks, random: Random) -> Resu
     let mut seq = new_sequencer()
     let mut pair = new_witness_pair(1730000000)
     do_init_pair(mut seq, mut client, mut pair, random)
-    let publish = build_publish_req("acme.dev", "acme.dev/sample@1", "1.0.0", "data", 0, Some(
-        subjects_one(SUB_A)), SUB_A, false)
+    let publish = build_publish_req("acme.dev", "acme.dev/sample@1", "1.0.0", "data", 0,
+        Some(subjects_one(SUB_A)), SUB_A, false)
     let _ = result.unwrap(do_pub(mut seq, mut client, mut pair, publish, None, random))
     let parent = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut client, DEADLINE)))
     let removal = signed_status(publish.root, None, Takedown("dmca", "order"), parent, 1730000000,
@@ -209,8 +219,8 @@ fn status_admission_binds_evidence_and_key(tasks: Tasks, random: Random) -> Resu
     let digest = registry_auth.digest(document)
     let mut advise = signed_status(publish.root, None, Advise("OSV-1", clone(digest)), parent,
         1730000000, random)
-    list.push(mut advise.evidence, commit.EvidenceInput(digest: clone(digest), data: clone(
-        string.as_bytes(document))))
+    list.push(mut advise.evidence,
+        commit.EvidenceInput(digest: clone(digest), data: clone(string.as_bytes(document))))
     require(err_tag(do_status(mut seq, mut client, mut pair, advise, None, random)) == 9,
         "OSV does not cover this release")?
     let _ = take client
@@ -228,8 +238,8 @@ fn original_release_receipt_after_restart(tasks: Tasks, random: Random) -> Resul
     let mut seq = new_sequencer()
     let mut pair = new_witness_pair(1730000000)
     do_init_pair(mut seq, mut client, mut pair, random)
-    let first = build_publish_req("acme.dev", "acme.dev/sample@1", "1.0.0", "first", 0, Some(
-        subjects_one(SUB_A)), SUB_A, false)
+    let first = build_publish_req("acme.dev", "acme.dev/sample@1", "1.0.0", "first", 0,
+        Some(subjects_one(SUB_A)), SUB_A, false)
     let original = result.unwrap(do_pub(mut seq, mut client, mut pair, first, None, random))
     let later = build_publish_req("acme.dev", "acme.dev/sample@1", "1.1.0", "second", 1, None,
         SUB_A, false)
@@ -268,8 +278,8 @@ fn witnesses_stop_at_commit_deadline(tasks: Tasks, random: Random) -> Result[(),
     let mut seq = new_sequencer()
     let mut pair = new_witness_pair(1730000000)
     do_init_pair(mut seq, mut client, mut pair, random)
-    let req = build_publish_req("acme.dev", "acme.dev/sample@1", "1.0.0", "deadline", 0, Some(
-        subjects_one(SUB_A)), SUB_A, false)
+    let req = build_publish_req("acme.dev", "acme.dev/sample@1", "1.0.0", "deadline", 0,
+        Some(subjects_one(SUB_A)), SUB_A, false)
     let clock = bucket.clock
     let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 1000)
     let mut contacted = 0u64
@@ -472,8 +482,8 @@ fn upload_file(fields: String) -> String {
 fn refuses(result: Result[policy.Bound, String], expected: String) -> Result[(), String] {
     match result {
         Ok(_) => Error(diagnostic_for("accepted; expected ", expected)),
-        Error(reason) => require(std.string.find(reason, 0, expected) != None, diagnostic_for(
-            reason, expected)),
+        Error(reason) => require(std.string.find(reason, 0, expected) != None,
+            diagnostic_for(reason, expected)),
     }
 }
 
@@ -503,8 +513,8 @@ fn upload_pair_binds_file_values_then_effective_values() -> Result[(), String] {
         frame_zero)?
     refuses(upload_profile(upload_file("frame_bytes: Some(1), total_bytes: Some(0)"), None),
         total_zero)?
-    refuses(upload_profile(upload_file(
-        "frame_bytes: Some(4294967296), total_bytes: Some(4294967296)"), None),
+    refuses(upload_profile(
+        upload_file("frame_bytes: Some(4294967296), total_bytes: Some(4294967296)"), None),
         "host.registry.upload.frame_bytes exceeds its u32 length prefix")?
     // An explicit zero is refused; the omitted field takes its positive default.
     refuses(upload_profile(upload_file("frame_bytes: Some(0)"), None), frame_zero)?
@@ -514,16 +524,16 @@ fn upload_pair_binds_file_values_then_effective_values() -> Result[(), String] {
     // effective pair decides, and a `--set` total can admit it.
     let frame = "frame_bytes: Some(100000000)"
     refuses(upload_profile(upload_file(frame), None), order)?
-    let raised = upload_profile(upload_file(frame), Some(
-        "host.registry.upload.total_bytes=100000000"))?
+    let raised = upload_profile(upload_file(frame),
+        Some("host.registry.upload.total_bytes=100000000"))?
     require(policy.upload_frame_bytes(raised) == 100000000, "the file frame binds")?
     refuses(upload_profile(upload_file(frame), Some("host.registry.upload.total_bytes=99999999")),
         order)?
     // `--set` values meet the same effective checks.
-    refuses(upload_profile("registry.Settings(host: Host())", Some(
-        "host.registry.upload.frame_bytes=0")), frame_zero)?
-    refuses(upload_profile("registry.Settings(host: Host())", Some(
-        "host.registry.upload.total_bytes=8")), order)?
-    refuses(upload_profile(upload_file("frame_bytes: Some(9)"), Some(
-        "host.registry.upload.frame_bytes=9")), "assigned twice")
+    refuses(upload_profile("registry.Settings(host: Host())",
+        Some("host.registry.upload.frame_bytes=0")), frame_zero)?
+    refuses(upload_profile("registry.Settings(host: Host())",
+        Some("host.registry.upload.total_bytes=8")), order)?
+    refuses(upload_profile(upload_file("frame_bytes: Some(9)"),
+        Some("host.registry.upload.frame_bytes=9")), "assigned twice")
 }

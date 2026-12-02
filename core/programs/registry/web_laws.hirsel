@@ -12,9 +12,7 @@ const WEB_STATUS_KEY: String =
 const WEB_LEGAL_KEY: String = "rwdIgW0t0iNMEmbGMP1ITHVmJQVikWfmpSF89kgMimA="
 
 fn web_site() -> directory_web.Site {
-    directory_web.Site(origin: "https://pkg.hirsel.ai", mode: "preview",
-        release_key: WEB_RELEASE_KEY, status_key: WEB_STATUS_KEY, legal_key: WEB_LEGAL_KEY,
-        witness_keys: list.new(), builtin_route: false)
+    directory_web.Site(trust: install_settings(), builtin_route: false)
 }
 
 // A reference unescaper for the five entities text() writes.
@@ -96,7 +94,7 @@ fn web_root_negotiation() -> Result[(), String] {
     for accept in html {
         let mut fields: List[String] = list.new()
         list.push(mut fields, string.from(accept))
-        if let Some(_) = directory_web.root(fields, "preview") {
+        if let Some(_) = directory_web.root(fields, Preview) {
             return Error(cat2("expected HTML for ", accept))
         }
     }
@@ -107,7 +105,7 @@ fn web_root_negotiation() -> Result[(), String] {
         if accept != "" {
             list.push(mut fields, string.from(accept))
         }
-        let Some(reply) = directory_web.root(fields, "preview") else {
+        let Some(reply) = directory_web.root(fields, Preview) else {
             return Error(cat2("expected the text notice for ", accept))
         }
         require(reply.status == 200 && reply.content_type == "text/plain" && reply.body ==
@@ -661,11 +659,9 @@ fn no_preview(reply: directory_web.Reply, page: String) -> Result[(), String] {
         cat2(page, " still carries a preview disclaimer"))
 }
 
-fn install_settings() -> discovery.Settings {
-    discovery.Settings(projection_bytes: 536870912, origin: "https://pkg.hirsel.ai",
-        release_key: WEB_RELEASE_KEY, status_key: WEB_STATUS_KEY, legal_key: WEB_LEGAL_KEY,
-        mode: "preview", witness_keys: list.new(), allowed_origins: list.new(), mcp_port: 8112,
-        writer_port: None, json_port: 8113)
+fn install_settings() -> deploy_config.TrustSpec {
+    deploy_config.TrustSpec(origin: "https://pkg.hirsel.ai", release_key: WEB_RELEASE_KEY,
+        status_key: WEB_STATUS_KEY, legal_key: WEB_LEGAL_KEY, witness: Preview)
 }
 
 fn check_route_block(status: u16, body: String, pin: String) -> Result[(), String] {
@@ -686,7 +682,7 @@ fn check_install(w: WebDb, config: Dir, net: Net, clock: Clock, tasks: Tasks) ->
         tasks)?
     check_route_block(without_pins, custom, "url: \"https://pkg.hirsel.ai\"")?
     let bundled = mcp.rpc.typed_json(active)
-    result.unwrap(std.file.write(config, "builtin-discovery.json", string.as_bytes(bundled)))
+    result.unwrap(std.file.write(config, "builtin-route.json", string.as_bytes(bundled)))
     let (status, body) = install_get(w, discovery.web_site(active, config), net, clock, tasks)?
     require(status == 200, "the built-in registry package page did not answer 200")?
     require(!std.string.contains(body, "user_v1.Config") && !std.string.contains(body,
@@ -722,9 +718,10 @@ fn check_install(w: WebDb, config: Dir, net: Net, clock: Clock, tasks: Tasks) ->
             net, clock, tasks)?
         check_route_block(rotated_status, rotated_body, "\(field): \"\(key)\"")?
     }
-    other.mode = string.from("witnessed")
-    list.push(mut other.witness_keys, "first.example/witness+11111111+A")
-    list.push(mut other.witness_keys, "second.example/witness+22222222+B")
+    other.witness = Witnessed(deploy_config.WitnessPair(first: deploy_config.WitnessEndpoint(
+        key: "first.example/witness+11111111+A", url: "https://first.example/witness"),
+        second: deploy_config.WitnessEndpoint(key: "second.example/witness+22222222+B",
+        url: "https://second.example/witness")))
     let (witnessed, body_witnessed) = install_get(w, discovery.web_site(other, config), net, clock,
         tasks)?
     check_route_block(witnessed, body_witnessed,

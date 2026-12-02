@@ -17,8 +17,8 @@ DISCOVERY = 11002
 CLOUDFLARED = 11003
 HIRSEL = "/opt/hirsel/hirsel"
 BASE_ENV = {"PATH": os.defpath, "LANG": "C.UTF-8"}
-CONFIG = Path("/etc/hirsel/registry/discovery.json")
-BUILTIN_CONFIG = CONFIG.with_name("builtin-discovery.json")
+CONFIG = Path("/etc/hirsel/registry/registry.json")
+DISCOVERY_RUNTIME = CONFIG.with_name("discovery-runtime.json")
 PROJECTION = Path("/data/projection")
 IMAGE = Path("/var/lib/registry/search.ext4")
 # The writer's host-checked package images (host.registry.check.images). The root
@@ -112,14 +112,11 @@ def compiler_group(name, uid):
     return leaf
 
 
-def update_config(**fields):
-    source = CONFIG if CONFIG.exists() else BUILTIN_CONFIG
-    config = json.loads(source.read_text())
-    config.update(fields)
-    staged = CONFIG.with_suffix(".tmp")
-    staged.write_text(json.dumps(config))
+def write_runtime(projection_bytes, public_reads):
+    staged = DISCOVERY_RUNTIME.with_suffix(".tmp")
+    staged.write_text(json.dumps({"projection_bytes": projection_bytes, "public_reads": public_reads}))
     staged.chmod(0o644)
-    staged.replace(CONFIG)
+    staged.replace(DISCOVERY_RUNTIME)
 
 
 def snapshot_env():
@@ -138,7 +135,7 @@ def wait_for_writer(port):
             time.sleep(0.2)
 
 
-def prepare(compiler):
+def prepare(compiler, *, public_reads):
     """Mount a projection sized for the published snapshot and fill it for this release.
 
     `directory_prepare` hydrates the snapshot and replays its tail, or replays the signed
@@ -153,7 +150,7 @@ def prepare(compiler):
     size = projection_volume.image_bytes(int(out))
     projection_volume.provision(IMAGE, PROJECTION, DISCOVERY, size)
     fs = os.statvfs(PROJECTION)
-    update_config(projection_bytes=fs.f_blocks * fs.f_frsize)
+    write_runtime(fs.f_blocks * fs.f_frsize, public_reads)
     return launch("prepare_directory", DISCOVERY, compiler, snapshot_env()).wait()
 
 
@@ -175,16 +172,13 @@ def release():
     # Fly's release Machine has the app's secrets but no running writer, so the
     # candidate reads the still-serving Registry's public signed objects.
     prepare_controllers()
-    update_config(writer_port=None)
-    status = prepare(compiler_settings())
+    status = prepare(compiler_settings(), public_reads=True)
     print(f"directory_prepare exited with {status}", file=sys.stderr, flush=True)
     return status
 
 
 def main():
     prepare_controllers()
-    if not CONFIG.exists():
-        update_config()
     private_dir(Path("/run/registry-keys"), WRITER)
     private_dir(Path("/run/registry-tunnel"), CLOUDFLARED)
     private_dir(CHECK_IMAGES, WRITER)
@@ -199,7 +193,7 @@ def main():
     }
     try:
         wait_for_writer(json.loads(CONFIG.read_text())["writer_port"])
-        status = prepare(compiler)
+        status = prepare(compiler, public_reads=False)
         if status != 0:
             # Discovery replays whatever the projection lacks.
             print(f"directory_prepare exited with {status}", file=sys.stderr, flush=True)

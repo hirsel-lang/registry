@@ -8,7 +8,7 @@ pub type Trust: send {
     origin: String,
     release_key: tlog.note.VerifierKey,
     status_key: tlog.note.VerifierKey,
-    witnesses: List[tlog.note.VerifierKey]
+    witnesses: checkpoint.WitnessSet[tlog.note.VerifierKey]
 }
 
 pub fn empty() -> History {
@@ -83,21 +83,24 @@ pub fn verified_head(trust: Trust, kind: checkpoint.LogKind, now: u64, take raw:
     let Ok(head) = tlog.note.verify(origin, log_key, wire) else {
         return Error("invalid signed checkpoint")
     }
-    if list.len(trust.witnesses) != 0 && list.len(trust.witnesses) != 2 {
-        return Error("invalid witness quorum")
-    }
-    if list.len(trust.witnesses) == 2 && tlog.note.same_public_key(trust.witnesses[0],
-        trust.witnesses[1]) {
-        return Error("duplicate witness")
-    }
-    for witness in trust.witnesses {
-        if tlog.note.same_public_key(witness, trust.release_key) || tlog.note.same_public_key(
-            witness, trust.status_key) {
-            return Error("witness key is also a log key")
+    if let Witnessed(pair) = trust.witnesses {
+        if tlog.note.same_public_key(pair.0, pair.1) {
+            return Error("duplicate witness")
         }
-        if let Error(_) = tlog.note.attached_cosignature(head, witness, now,
-            trust.witness_fresh_s) {
-            return Error("missing or stale witness signature")
+        for i in 0u64 .. 2 {
+            let witness = if i == 0 {
+                view pair.0
+            } else {
+                view pair.1
+            }
+            if tlog.note.same_public_key(witness, trust.release_key) || tlog.note.same_public_key(
+                witness, trust.status_key) {
+                return Error("witness key is also a log key")
+            }
+            if let Error(_) = tlog.note.attached_cosignature(head, witness, now,
+                trust.witness_fresh_s) {
+                return Error("missing or stale witness signature")
+            }
         }
     }
     Ok(take head)

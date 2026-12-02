@@ -12,9 +12,11 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
+
+
+import registry_config
 
 
 BUCKET = 'divine-glitter-523'
@@ -66,11 +68,8 @@ def grant_set(keys):
 def build(args):
     validate_staging(args)
     script = Path(__file__).with_name('build.sh')
-    with tempfile.NamedTemporaryFile(dir=script.parent, suffix='.sh') as staging:
-        staging.write(script.read_text().replace('pkg.hirsel.ai', args.host).encode())
-        staging.flush()
-        subprocess.run(['sh', staging.name, args.toolchain, args.runtime, args.image],
-                       stdout=sys.stderr, check=True)
+    subprocess.run(['sh', script, args.toolchain, args.runtime, args.image, args.host],
+                   stdout=sys.stderr, check=True)
     configure(args)
 
 
@@ -93,36 +92,35 @@ def configure(args):
     for key in ('log', 'status', 'legal', 'publisher'):
         openssl('genpkey', '-algorithm', 'ED25519', '-out', keys / (key + '.pem'))
     hirsel = args.toolchain / 'hirsel' if args.command == 'build' else args.hirsel
-    owner = json.loads(subprocess.check_output([
+    owner_kind, owner = json.loads(subprocess.check_output([
         hirsel.resolve(), 'registry', 'keygen', keys / 'owner.pem', '--json',
     ]))['subject']
-    publisher = ['ed25519', b64(public_key(keys / 'publisher.pem'))]
-    grants = [['publisher', publisher, None, ['publish']], ['owner', owner]]
-    (keys / 'grants.json').write_bytes(canonical(grants))
+    if owner_kind != 'ml-dsa-65':
+        raise ValueError('expected an ML-DSA-65 owner')
+    publisher = b64(public_key(keys / 'publisher.pem'))
     log = note_key(f'{host}/log', keys / 'log.pem')
     status = note_key(f'{host}/status', keys / 'status.pem')
     legal = b64(public_key(keys / 'legal.pem'))
     origin = f'https://{host}'
     prefix = f'or-qualify-5198/{args.run}/'
     config = image / 'config'
-    registry = json.loads((config / 'registry.json').read_text())
-    if len(registry) != 12:
-        raise ValueError('unexpected registry config version')
-    registry[:4] = [origin, legal, log, status]
-    registry[6][2:] = [BUCKET, prefix + 'registry/']
-    registry[7] = []
-    registry[9] = [f'{host}/*']
-    registry[11] = []
-    (config / 'registry.json').write_bytes(canonical(registry))
-    discovery = json.loads((config / 'discovery.json').read_text())
-    discovery.update(origin=origin, release_key=log, status_key=status, legal_key=legal,
-                     allowed_origins=[origin])
-    (config / 'discovery.json').write_bytes(canonical(discovery))
-    snapshots = json.loads((config / 'snapshots.json').read_text())
-    snapshots.update(bucket=BUCKET, prefix=prefix + 'snapshots/')
-    (config / 'snapshots.json').write_bytes(canonical(snapshots))
-    enrollment = canonical(['hirsel-enroll-v1', origin, host, grant_set(keys)])
-    (config / 'enrollment.json').write_bytes(enrollment)
+    registry = registry_config.read(config)
+    public_host = registry_config.hostname(registry['trust']['origin'])
+    registry['trust'] = dict(origin=origin, release_key=log, status_key=status, legal_key=legal,
+                             witness='Preview')
+    registry['storage'].update(registry_bucket=BUCKET, snapshot_bucket=BUCKET, prefix=prefix)
+    registry['forges'] = []
+    registry['namespaces'] = [f'{host}/*']
+    registry['quota_overrides'] = []
+    registry['additional_origins'] = []
+    registry['enrollment'] = {'Grants': [
+        {'Publisher': {'Ed25519': publisher}},
+        {'Owner': {'MlDsa65': owner}},
+    ]}
+    (config / 'registry.json').write_text(json.dumps(registry, indent=2) + '\n')
+    enrollment = registry_config.write_enrollment(config, registry)
+    (keys / 'grants.json').write_bytes(canonical(registry_config.enrollment_grants(
+        registry['enrollment'])))
     config_path = client / 'hirsel' / 'config.hcfg'
     config_path.parent.mkdir(parents=True, mode=0o700)
     config_path.write_text(
@@ -139,7 +137,7 @@ def configure(args):
                   r'secret_name = "REGISTRY_GITHUB_READ_TOKEN"\n', '\n', text)
     fly.write_text(text)
     nginx = image / 'nginx.conf'
-    text = nginx.read_text().replace('pkg.hirsel.ai', host)
+    text = nginx.read_text().replace(public_host, host)
     access_log = '    access_log off;'
     edge = '    map "$uri|$registry_public_cache" $registry_public_edge_cache {'
     if access_log not in text or edge not in text:

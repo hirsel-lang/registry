@@ -139,8 +139,8 @@ type PurgeSecret {
 }
 
 fn log_config(profile: policy.Bound, kind: checkpoint.LogKind, host: String, key: String,
-    signer: Secret, witnesses: List[checkpoint.WitnessConfig]) -> Result[checkpoint.LogConfig,
-    submit.Error] {
+    signer: Secret, witnesses: checkpoint.WitnessSet[checkpoint.WitnessConfig]) -> Result[
+    checkpoint.LogConfig, submit.Error] {
     let mut origin = string.from(host)
     string.push(mut origin, "/")
     string.push(mut origin, checkpoint.log_prefix(kind))
@@ -149,135 +149,82 @@ fn log_config(profile: policy.Bound, kind: checkpoint.LogKind, host: String, key
     }
     Ok(checkpoint.LogConfig(witness_fresh_s: policy.witness_fresh_s(profile), kind: kind,
         origin: take origin, log_key: take vkey, signing_key: secret.share(signer),
-        witnesses: clone(witnesses), quorum: list.len(witnesses)))
+        witnesses: clone(witnesses)))
 }
 
-fn settings(profile: policy.Bound, raw: String, release: Secret, status_key: Secret, config: Dir) ->
-    Result[Settings, submit.Error] waits {
-    let fs = submit.parts(raw)?
-    if list.len(fs) != 12 {
-        return Error(Invalid)
-    }
-    let origin = submit.text(fs[0u64])?
-    let Some(host) = std.string.strip_prefix(origin, "https://") else {
-        return Error(Invalid)
-    }
-    let mut legal: Bytes = list.new()
-    if !std.base64.decode(mut legal, string.as_bytes(submit.text(fs[1u64])?)) {
-        return Error(Invalid)
-    }
-    if list.len(legal) != 32 {
-        return Error(Invalid)
-    }
-    let mode = submit.text(fs[4u64])?
-    let mut witnesses: List[checkpoint.WitnessConfig] = list.new()
+fn settings(profile: policy.Bound, deploy: deploy_config.RegistryDeploy, release: Secret,
+    status_key: Secret, config: Dir) -> Result[Settings, submit.Error] waits {
+    let trust = view deploy.trust
+    let host = deploy_config.host_name(trust.origin) ?=> |_| Invalid
+    let legal = deploy_config.legal_key(trust) ?=> |_| Invalid
     let mut urls: List[String] = list.new()
-    for w in submit.parts(fs[5u64])? {
-        let row = submit.parts(w)?
-        if list.len(row) != 2 {
-            return Error(Invalid)
-        }
-        let pin = submit.text(row[0u64])?
-        let Ok(key) = tlog.note.verifier_key(pin) else {
-            return Error(Invalid)
-        }
-        let Some((name, _)) = std.string.split_once(pin, "+") else {
-            return Error(Invalid)
-        }
-        let url = submit.text(row[1u64])?
-        if !std.string.starts_with(url, "https://") {
-            return Error(Invalid)
-        }
-        list.push(mut urls, take url)
-        list.push(mut witnesses, checkpoint.WitnessConfig(name: string.from(name), key: take key))
+    let pins = deploy_config.witness_pins(trust.witness) ?=> |_| Invalid
+    let witnesses: checkpoint.WitnessSet[checkpoint.WitnessConfig] = match take pins {
+        Preview => Preview,
+        Witnessed(pair) => {
+            let first = view pair.0
+            let second = view pair.1
+            list.push(mut urls, clone(first.url))
+            list.push(mut urls, clone(second.url))
+            Witnessed((checkpoint.WitnessConfig(name: clone(first.name), key: clone(first.key)),
+                checkpoint.WitnessConfig(name: clone(second.name), key: clone(second.key))))
+        },
     }
-    if !((mode == "preview" && list.len(witnesses) == 0) || (mode == "witnessed" && list.len(
-        witnesses) == 2 && urls[0u64] != urls[1u64])) {
-        return Error(Invalid)
-    }
-    let rc = log_config(profile, Release, host, submit.text(fs[2u64])?, release, witnesses)?
-    let sc = log_config(profile, Status, host, submit.text(fs[3u64])?, status_key, witnesses)?
-    let b = submit.parts(fs[6u64])?
-    if list.len(b) != 4 {
-        return Error(Invalid)
-    }
-    let bucket = s3.Bucket(endpoint: submit.text(b[0u64])?, aws_region: submit.text(b[1u64])?,
-        bucket: submit.text(b[2u64])?, prefix: submit.text(b[3u64])?, style: Virtual)
+    let rc = log_config(profile, Release, host, trust.release_key, release, witnesses)?
+    let sc = log_config(profile, Status, host, trust.status_key, status_key, witnesses)?
     let mut forges: List[registry_auth.Forge] = list.new()
-    for f in submit.parts(fs[7u64])? {
-        // A forge profile row: [kind, issuer, jwks_url, host, api_base, algorithm, max_token_s,
-        // org_credential]. The credential is a filename relative to the configuration directory.
-        // An unset (null) max_token_s is 3600 seconds (registry §1, Fixed audience).
-        let row = submit.parts(f)?
-        if list.len(row) != 8 {
-            return Error(Invalid)
+    for row in deploy.forges {
+        let kind: registry_auth.ForgeKind = match row.kind {
+            "github" => Github,
+            "gitlab" => Gitlab,
+            "forgejo" => Forgejo,
+            _ => return Error(Invalid),
         }
-        let kind_name = submit.text(row[0u64])?
-        let kind: registry_auth.ForgeKind = if kind_name == "github" {
-            Github
-        } else if kind_name == "gitlab" {
-            Gitlab
-        } else if kind_name == "forgejo" {
-            Forgejo
-        } else {
-            return Error(Invalid)
+        let alg = match row.algorithm {
+            "RS256" => std.jwt.allow(Rs256),
+            "EdDSA" => std.jwt.allow(EdDsa),
+            _ => return Error(Invalid),
         }
-        let max_token_s = match submit.optional(row[6u64])? {
-            Some(text) => {
-                let Some(n) = tlog.note.parse_size(text) else {
-                    return Error(Invalid)
-                }
-                n
-            },
-            None => 3600u64,
-        }
-        let algorithm = submit.text(row[5u64])?
-        let alg = if algorithm == "RS256" {
-            std.jwt.allow(Rs256)
-        } else if algorithm == "EdDSA" {
-            std.jwt.allow(EdDsa)
-        } else {
-            return Error(Invalid)
-        }
-        let api = submit.text(row[4u64])?
-        let credential = match submit.optional(row[7u64])? {
+        let credential = match row.org_credential {
             None => None,
             Some(path) => {
                 let mut token: Bytes = list.new()
                 std.file.read_bounded(config, mut token, path, 16384) ?=> |_| Invalid
-                Some(registry_auth.org_credential(api, take token) ?=> |_| Invalid)
+                Some(registry_auth.org_credential(row.api_base, take token) ?=> |_| Invalid)
             },
         }
-        list.push(mut forges, registry_auth.Forge(kind: kind, issuer: submit.text(row[1u64])?,
-            jwks_url: submit.text(row[2u64])?, allow: take alg, host: submit.text(row[3u64])?,
-            api_base: take api, credential: take credential, max_token_s: max_token_s))
+        list.push(mut forges, registry_auth.Forge(kind: kind, issuer: clone(row.issuer),
+            jwks_url: clone(row.jwks_url), allow: take alg, host: clone(row.host),
+            api_base: clone(row.api_base), credential: take credential,
+            max_token_s: match row.max_token_s {
+            Some(n) => n,
+            None => 3600u64
+        }))
     }
-    let Ok(port) = (int.parse(submit.text(fs[8u64])?) : Result[u16, ParseError]) else {
-        return Error(Invalid)
-    }
-    let mut namespaces: List[String] = list.new()
-    for pattern in submit.parts(fs[9u64])? {
-        let value = submit.text(pattern)?
+    for value in deploy.namespaces {
         if value != "*" && !std.string.ends_with(value, "/*") {
             return Error(Invalid)
         }
-        list.push(mut namespaces, take value)
     }
-    if list.len(namespaces) == 0 {
+    if list.len(deploy.namespaces) == 0 {
         return Error(Invalid)
     }
-    // The two DoH resolvers a genesis reads DNS through (registry §1, Channels).
-    let mut resolvers: List[String] = list.new()
-    for r in submit.parts(fs[10u64])? {
-        list.push(mut resolvers, submit.text(r)?)
-    }
+    let resolvers = view deploy.resolvers
     if list.len(resolvers) != 2 || resolvers[0u64] == resolvers[1u64] {
         return Error(Invalid)
     }
-    Ok(Settings(admission: submit.Config(forges: take forges, namespaces: take namespaces,
-        deny: submit.deny_register(), quota_overrides: submit.quota_overrides(fs[11u64])?),
-        bucket: take bucket, seq: commit.new(profile, take rc, take sc, clone(origin), take legal),
-        urls: take urls, port: port, purge: None, resolvers: take resolvers))
+    let mut overrides: Map[String, submit.ScopeQuota] = map.new()
+    for row in deploy.quota_overrides {
+        if !registry_auth.valid_scope(row.scope) || map.contains(overrides, row.scope) {
+            return Error(Invalid)
+        }
+        map.insert(mut overrides, clone(row.scope), clone(row.quota))
+    }
+    Ok(Settings(admission: submit.Config(forges: take forges, namespaces: clone(deploy.namespaces),
+        deny: submit.deny_register(), quota_overrides: take overrides),
+        bucket: deploy_config.bucket(deploy.storage, false),
+        seq: commit.new(profile, take rc, take sc, clone(trust.origin), take legal),
+        urls: take urls, port: deploy.writer_port, purge: None, resolvers: clone(resolvers)))
 }
 
 fn witness(cl: std.http_client.Client, base: String, p: String, b: String, deadline: u64) -> Result[
@@ -312,19 +259,13 @@ fn witness(cl: std.http_client.Client, base: String, p: String, b: String, deadl
 
 fn configuration(argv: Args, err: Stderr, c: Compiler, config: Dir, release_signer: Secret,
     status_signer: Secret) -> Result[Settings, Exit] waits {
-    let invalid = Exit(status: 2)
-    let mut raw = string.new()
-    let Ok(()) = std.file.read_string_bounded(config, mut raw, "registry.json", 1048576) else {
-        return Error(invalid)
-    }
+    let deploy = deploy_config.read(config) ?=> |reason| policy.report(err, reason)
     let values = policy.arguments(argv, 0) ?=> |reason| policy.report(err, reason)
     let (profile, purge) = policy.read_with_purge(config, c, values) ?=> |reason| policy.report(err,
         reason)
     policy.fund_http(profile, HANDLER_BYTES) ?=> |reason| policy.report(err, reason)
-    let Ok(cfg) = settings(profile, raw, release_signer, status_signer, config) else {
-        return Error(invalid)
-    }
-    let mut configured = take cfg
+    let mut configured = settings(profile, deploy, release_signer, status_signer,
+        config) ?=> |_| policy.report(err, "invalid RegistryDeploy writer settings")
     if let Some(p) = purge {
         let mut token: Bytes = list.new()
         std.file.read_bounded(config, mut token, p.credential, 65536) ?=> |_| policy.report(err,

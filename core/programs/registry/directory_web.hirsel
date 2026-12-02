@@ -1,12 +1,7 @@
 // The human-readable view of the Directory. Parsing runs in the HTTP task;
 // answer and answer_fragment are pure functions of the snapshot, the parsed Page and the Site.
 pub type Site: shareable + send {
-    origin: String,
-    mode: String,
-    release_key: String,
-    status_key: String,
-    legal_key: String,
-    witness_keys: List[String],
+    trust: deploy_config.TrustSpec,
     builtin_route: bool
 }
 
@@ -141,8 +136,8 @@ pub const PREVIEW_LABEL: String =
 
 pub const WITNESSED_LABEL: String = "witnessed signed log (quorum 2)"
 
-fn root_text(mode: String) -> String {
-    let mut body = string.from(if mode == "witnessed" {
+fn root_text(witness: deploy_config.WitnessPolicy) -> String {
+    let mut body = string.from(if !deploy_config.preview(witness) {
         WITNESSED_LABEL
     } else {
         PREVIEW_LABEL
@@ -152,7 +147,7 @@ fn root_text(mode: String) -> String {
 }
 
 /// The text answer for GET /, or None when an Accept field selects HTML.
-pub fn root(accept: List[String], mode: String) -> Option[Reply] {
+pub fn root(accept: List[String], witness: deploy_config.WitnessPolicy) -> Option[Reply] {
     for field in accept {
         if negotiate(field) {
             return None
@@ -161,7 +156,8 @@ pub fn root(accept: List[String], mode: String) -> Option[Reply] {
     let mut fields: List[(String, String)] = list.new()
     list.push(mut fields, ("vary", "Accept"))
     list.push(mut fields, ("cache-control", "no-store"))
-    Some(Reply(status: 200, content_type: "text/plain", body: root_text(mode), fields: take fields))
+    Some(Reply(status: 200, content_type: "text/plain", body: root_text(witness),
+        fields: take fields))
 }
 
 /// Vendored Datastar Rocket v1.0.5 runtime and registration modules, served same-origin with
@@ -846,7 +842,7 @@ fn package_find(mut h: html.Writer, identity: String) {
 
 fn refusal_back(status: u16, title: String, lead: String, q: String, url: String, label: String,
     sse: bool) -> directory_html.Html {
-    directory_html.render_view(sse, status, title, lead, "https://pkg.hirsel.ai", "/", "preview",
+    directory_html.render_view(sse, status, title, lead, "https://pkg.hirsel.ai", "/", Preview,
         false, scoped fn(mut h: html.Writer) {
         html.div(mut h, scoped fn(mut a: html.Attrs) {
             html.class(mut a, "hero-doc")
@@ -877,7 +873,7 @@ fn refusal(status: u16, title: String, lead: String, q: String, sse: bool) -> di
 
 fn search_refused(why: String, f: Find, sse: bool) -> directory_html.Html {
     let title = "That search can’t run"
-    directory_html.render_view(sse, 400, title, why, "https://pkg.hirsel.ai", "/", "preview", false,
+    directory_html.render_view(sse, 400, title, why, "https://pkg.hirsel.ai", "/", Preview, false,
         scoped fn(mut h: html.Writer) {
         html.div(mut h, scoped fn(mut a: html.Attrs) {
             html.class(mut a, "hero-doc")
@@ -1107,13 +1103,13 @@ fn home(tx: store.Tx, tables: directory.Tables, site: Site, sse: bool) -> Result
         }
     }
     let f = blank_find("")
-    Ok(directory_html.render_view(sse, 200, TITLE, LEAD, site.origin, "/", site.mode, false,
-        scoped fn(mut h: html.Writer) {
+    Ok(directory_html.render_view(sse, 200, TITLE, LEAD, site.trust.origin, "/", site.trust.witness,
+        false, scoped fn(mut h: html.Writer) {
         directory_rocket.search_state(mut h, "packages", "", false, None, None, None, "/")
         html.div(mut h, scoped fn(mut a: html.Attrs) {
             html.class(mut a, "hero-doc home")
         }, scoped fn(mut hero: html.Writer) {
-            if site.mode != "witnessed" {
+            if deploy_config.preview(site.trust.witness) {
                 html.p_text(mut hero, scoped fn(mut a: html.Attrs) {
                     html.class(mut a, "preview-note")
                 }, "Preview registry · may be reset before launch")
@@ -1202,8 +1198,8 @@ fn render_search_frame(site: Site, f: Find, status: u16, sse: bool, body: scoped
     mut html.Writer)) -> directory_html.Html {
     let (title, heading, lead, url) = search_meta(f)
     let key = tab_key(f.tab)
-    directory_html.render_view(sse, status, title, lead, site.origin, url, site.mode, false,
-        scoped fn(mut h: html.Writer) {
+    directory_html.render_view(sse, status, title, lead, site.trust.origin, url, site.trust.witness,
+        false, scoped fn(mut h: html.Writer) {
         directory_rocket.search_state(mut h, key, f.q, f.pure, f.authority, f.depends_on, f.scope,
             url)
         html.div(mut h, scoped fn(mut a: html.Attrs) {
@@ -1294,7 +1290,7 @@ fn package_results(tx: store.Tx, tables: directory.Tables, site: Site, f: Find, 
     for doc in found.releases {
         let rows = directory_selection.releases(tx, tables, doc.identity)?
         let current = match directory_selection.latest(rows) {
-            Some(i) => Some(string.from(rows[i].1 .version)),
+            Some(i) => Some(string.from(rows[i].1.version)),
             None => None,
         }
         list.push(mut items, (clone(doc), take current))

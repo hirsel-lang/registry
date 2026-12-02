@@ -1,0 +1,179 @@
+pub type WitnessEndpoint: codec + shareable + send {
+    key: String,
+    url: String,
+}
+
+pub type WitnessPair: codec + shareable + send {
+    first: WitnessEndpoint,
+    second: WitnessEndpoint,
+}
+
+pub type WitnessPolicy: codec + shareable + send = Preview | Witnessed(WitnessPair)
+
+pub type TrustSpec: codec + shareable + send {
+    origin: String,
+    release_key: String,
+    status_key: String,
+    legal_key: String,
+    witness: WitnessPolicy,
+}
+
+pub type StorageGeneration: codec {
+    endpoint: String,
+    aws_region: String,
+    prefix: String,
+    registry_bucket: String,
+    snapshot_bucket: String,
+}
+
+pub type ForgeProfile: codec {
+    kind: String,
+    issuer: String,
+    jwks_url: String,
+    host: String,
+    api_base: String,
+    algorithm: String,
+    max_token_s: Option[u64],
+    org_credential: Option[String],
+}
+
+pub type QuotaOverride: codec {
+    scope: String,
+    quota: submit.ScopeQuota,
+}
+
+pub type EnrollmentSubject: codec = Ed25519(String) | MlDsa65(String)
+
+pub type EnrollmentGrant: codec = Owner(EnrollmentSubject) | Publisher(EnrollmentSubject)
+
+pub type Enrollment: codec = KeyList(List[String]) | Grants(List[EnrollmentGrant])
+
+pub type RegistryDeploy: codec {
+    trust: TrustSpec,
+    storage: StorageGeneration,
+    forges: List[ForgeProfile],
+    writer_port: u16,
+    mcp_port: u16,
+    json_port: u16,
+    namespaces: List[String],
+    resolvers: List[String],
+    quota_overrides: List[QuotaOverride],
+    additional_origins: List[String],
+    enrollment: Enrollment,
+}
+
+const CONFIG_BYTES: u64 = 1048576
+
+pub fn read(config: Dir) -> Result[RegistryDeploy, String] waits {
+    let mut raw = string.new()
+    std.file.read_string_bounded(config, mut raw, "registry.json",
+        CONFIG_BYTES) ?=> |_| "cannot read registry.json"
+    let format: std.json.Format[RegistryDeploy] = result.unwrap(std.json.typed())
+    let deploy = std.json.from_string(format, raw,
+        CONFIG_BYTES) ?=> |_| "invalid RegistryDeploy in registry.json"
+    Ok(take deploy)
+}
+
+pub fn host_name(origin: String) -> Result[String, String] {
+    let Ok(uri) = std.uri.parse(origin) else {
+        return Error("invalid registry origin")
+    }
+    let Some(authority) = std.string.strip_prefix(origin, "https://") else {
+        return Error("expected HTTPS registry origin")
+    }
+    if uri.host == None || uri.userinfo != None || uri.query != None || uri.fragment != None ||
+        uri.path.start != uri.path.end {
+        return Error("expected a registry origin")
+    }
+    Ok(string.from(authority))
+}
+
+pub fn preview(witness: WitnessPolicy) -> bool noalloc {
+    match witness {
+        Preview => true,
+        Witnessed(_) => false,
+    }
+}
+
+pub fn same_pins(a: TrustSpec, b: TrustSpec) -> bool {
+    if a.origin != b.origin || a.release_key != b.release_key || a.status_key != b.status_key ||
+        a.legal_key != b.legal_key {
+        return false
+    }
+    match (view a.witness, view b.witness) {
+        (Preview, Preview) => true,
+        (Witnessed(x), Witnessed(y)) => (x.first.key == y.first.key && x.second.key ==
+            y.second.key) || (x.first.key == y.second.key && x.second.key == y.first.key),
+        _ => false,
+    }
+}
+
+pub type WitnessPin: send {
+    name: String,
+    operator: String,
+    key: tlog.note.VerifierKey,
+    url: String,
+}
+
+fn witness_pin(endpoint: WitnessEndpoint) -> Result[WitnessPin, String] {
+    let Ok(key) = tlog.note.witness_verifier_key(endpoint.key) else {
+        return Error("invalid witness verifier")
+    }
+    let Some((name, _)) = std.string.split_once(endpoint.key, "+") else {
+        return Error("invalid witness verifier name")
+    }
+    let mut operator = match std.string.split_once(name, "/") {
+        Some((host, _)) => string.from(host),
+        None => string.from(name),
+    }
+    string.make_ascii_lower(mut operator)
+    let Ok(uri) = std.uri.parse(endpoint.url) else {
+        return Error("invalid witness URL")
+    }
+    if operator == "" || !std.string.starts_with(endpoint.url, "https://") || uri.host == None ||
+        uri.userinfo != None || uri.query != None || uri.fragment != None {
+        return Error("invalid witness endpoint")
+    }
+    Ok(WitnessPin(name: string.from(name), operator: take operator, key: take key,
+        url: clone(endpoint.url)))
+}
+
+pub fn witness_pins(witness: WitnessPolicy) -> Result[checkpoint.WitnessSet[WitnessPin], String] {
+    let Witnessed(pair) = view witness else {
+        return Ok(Preview)
+    }
+    let first = witness_pin(pair.first)?
+    let second = witness_pin(pair.second)?
+    if first.operator == second.operator || first.url == second.url || tlog.note.same_public_key(
+        first.key, second.key) {
+        return Error("duplicate witness")
+    }
+    Ok(Witnessed((take first, take second)))
+}
+
+pub fn legal_key(trust: TrustSpec) -> Result[Bytes, String] {
+    let mut key: Bytes = list.new()
+    if !std.base64.decode(mut key, string.as_bytes(trust.legal_key)) || list.len(key) != 32 {
+        return Error("invalid legal key")
+    }
+    Ok(take key)
+}
+
+pub fn bucket(storage: StorageGeneration, snapshot: bool) -> s3.Bucket {
+    let name: String = if snapshot {
+        clone(storage.snapshot_bucket)
+    } else {
+        clone(storage.registry_bucket)
+    }
+    let mut prefix: String = clone(storage.prefix)
+    // Qualification shares one bucket while keeping the two keyspaces separate.
+    if storage.snapshot_bucket == storage.registry_bucket {
+        string.push(mut prefix, if snapshot {
+            "snapshots/"
+        } else {
+            "registry/"
+        })
+    }
+    s3.Bucket(endpoint: clone(storage.endpoint), aws_region: clone(storage.aws_region),
+        bucket: take name, prefix: take prefix, style: Virtual)
+}

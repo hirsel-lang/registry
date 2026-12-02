@@ -1,90 +1,65 @@
 // Read-only discovery daemon. Both listeners bind loopback. The only network
 // reads upstream are public checkpoints, entry bundles, evidence and frames.
-pub type Settings: codec + send {
+pub type Runtime: codec + send {
     projection_bytes: u64,
-    origin: String,
-    release_key: String,
-    status_key: String,
-    legal_key: String,
-    mode: String,
-    witness_keys: List[String],
+    public_reads: bool,
+}
+
+pub type Settings: send {
+    runtime: Runtime,
+    trust: deploy_config.TrustSpec,
     allowed_origins: List[String],
     mcp_port: u16,
-    writer_port: Option[u16],
-    json_port: u16
+    writer_port: u16,
+    json_port: u16,
 }
 
-// The trust fields the CLI embeds from deploy/pkg/config/discovery.json.
-type BuiltinRoute: codec {
-    origin: String,
-    release_key: String,
-    status_key: String,
-    legal_key: String,
-    mode: String,
-    witness_keys: List[String]
-}
-
-fn uses_builtin_route(cfg: Settings, config: Dir) -> bool waits {
+fn uses_builtin_route(active: deploy_config.TrustSpec, config: Dir) -> bool waits {
     let mut raw = string.new()
-    if let Error(_) = std.file.read_string_bounded(config, mut raw, "builtin-discovery.json",
-        65536) {
+    if let Error(_) = std.file.read_string_bounded(config, mut raw, "builtin-route.json", 65536) {
         return false
     }
-    let format: std.json.Format[BuiltinRoute] = result.unwrap(std.json.interop())
+    let format: std.json.Format[deploy_config.TrustSpec] = result.unwrap(std.json.typed())
     let Ok(pins) = std.json.from_string(format, raw, 65536) else {
         return false
     }
-    if cfg.origin != pins.origin || cfg.release_key != pins.release_key || cfg.status_key !=
-        pins.status_key || cfg.legal_key != pins.legal_key || cfg.mode != pins.mode {
-        return false
-    }
-    cfg.witness_keys == pins.witness_keys || (list.len(cfg.witness_keys) == 2 && list.len(
-        pins.witness_keys) == 2 && cfg.witness_keys[0] == pins.witness_keys[1] &&
-        cfg.witness_keys[1] == pins.witness_keys[0])
+    deploy_config.same_pins(active, pins)
 }
 
-pub fn web_site(cfg: Settings, config: Dir) -> directory_web.Site waits {
-    directory_web.Site(origin: clone(cfg.origin), mode: clone(cfg.mode),
-        release_key: clone(cfg.release_key), status_key: clone(cfg.status_key),
-        legal_key: clone(cfg.legal_key), witness_keys: clone(cfg.witness_keys),
-        builtin_route: uses_builtin_route(cfg, config))
+pub fn web_site(active: deploy_config.TrustSpec, config: Dir) -> directory_web.Site waits {
+    directory_web.Site(trust: clone(active), builtin_route: uses_builtin_route(active, config))
 }
 
-pub fn trust(profile: policy.Bound, cfg: Settings) -> Result[directory_log.Trust, String] {
-    let Ok(uri) = std.uri.parse(cfg.origin) else {
-        return Error("invalid registry origin")
-    }
-    let Some(host) = std.string.strip_prefix(cfg.origin, "https://") else {
-        return Error("expected HTTPS registry origin")
-    }
-    if uri.host == None || uri.userinfo != None || uri.query != None || uri.fragment != None ||
-        uri.path.start != uri.path.end {
-        return Error("expected a registry origin")
-    }
-    if !(cfg.mode == "preview" && list.len(cfg.witness_keys) == 0) && !(cfg.mode == "witnessed" &&
-        list.len(cfg.witness_keys) == 2) {
-        return Error("invalid witness mode")
-    }
+pub fn trust(profile: policy.Bound, cfg: deploy_config.TrustSpec) -> Result[directory_log.Trust,
+    String] {
+    let host = deploy_config.host_name(cfg.origin)?
     let Ok(release) = tlog.note.verifier_key(cfg.release_key) else {
         return Error("invalid release verifier")
     }
     let Ok(status) = tlog.note.verifier_key(cfg.status_key) else {
         return Error("invalid status verifier")
     }
-    let mut legal: Bytes = list.new()
-    if !std.base64.decode(mut legal, string.as_bytes(cfg.legal_key)) || list.len(legal) != 32 {
-        return Error("invalid legal key")
+    let _ = deploy_config.legal_key(cfg)?
+    let pins = deploy_config.witness_pins(cfg.witness)?
+    let witnesses: checkpoint.WitnessSet[tlog.note.VerifierKey] = match pins {
+        Preview => Preview,
+        Witnessed(pair) => {
+            for i in 0u64 .. 2 {
+                let pin = if i == 0 {
+                    view pair.0
+                } else {
+                    view pair.1
+                }
+                if tlog.note.same_public_key(pin.key, release) || tlog.note.same_public_key(pin.key,
+                    status) {
+                    return Error("witness key is also a log key")
+                }
+            }
+            Witnessed((clone(pair.0.key), clone(pair.1.key)))
+        },
     }
-    let mut witnesses: List[tlog.note.VerifierKey] = list.new()
-    for pin in cfg.witness_keys {
-        let Ok(key) = tlog.note.verifier_key(pin) else {
-            return Error("invalid witness verifier")
-        }
-        list.push(mut witnesses, take key)
-    }
-    Ok(directory_log.Trust(witness_fresh_s: policy.witness_fresh_s(profile),
-        origin: string.from(host), release_key: take release, status_key: take status,
-        witnesses: take witnesses))
+    Ok(directory_log.Trust(witness_fresh_s: policy.witness_fresh_s(profile), origin: take host,
+        release_key: take release, status_key: take status, witnesses: take witnesses))
 }
 
 pub fn connection_pool(profile: policy.Bound, n: Net, clock: Clock, tasks: Tasks) -> Result[
@@ -177,32 +152,36 @@ pub fn frame(profile: policy.Bound, cl: std.http_client.Client, origin: String, 
 }
 
 pub fn settings(config: Dir) -> Result[Settings, String] waits {
+    let deploy = deploy_config.read(config)?
+    project_settings(config, deploy)
+}
+
+pub fn project_settings(config: Dir, deploy: deploy_config.RegistryDeploy) -> Result[Settings,
+    String] waits {
     let mut raw = string.new()
-    let Ok(()) = std.file.read_string_bounded(config, mut raw, "discovery.json", 65536) else {
-        return Error("cannot read discovery.json")
-    }
-    let format: std.json.Format[Settings] = result.unwrap(std.json.interop())
-    let Ok(cfg) = std.json.from_string(format, raw, 65536) else {
-        return Error("invalid discovery.json")
-    }
-    Ok(take cfg)
+    std.file.read_string_bounded(config, mut raw, "discovery-runtime.json",
+        65536) ?=> |_| "cannot read discovery-runtime.json"
+    let format: std.json.Format[Runtime] = result.unwrap(std.json.interop())
+    let runtime = std.json.from_string(format, raw, 65536) ?=> |_| "invalid discovery-runtime.json"
+    let mut origins: List[String] = clone(deploy.additional_origins)
+    list.push(mut origins, clone(deploy.trust.origin))
+    Ok(Settings(runtime: take runtime, trust: clone(deploy.trust), allowed_origins: take origins,
+        mcp_port: deploy.mcp_port, writer_port: deploy.writer_port, json_port: deploy.json_port))
 }
 
 pub fn public_origin(profile: policy.Bound, config: Dir) -> Result[String, String] waits {
-    let cfg = settings(config)?
-    let _ = trust(profile, cfg)?
-    Ok(clone(cfg.origin))
+    let deploy = deploy_config.read(config)?
+    let _ = trust(profile, deploy.trust)?
+    Ok(clone(deploy.trust.origin))
 }
 
 pub fn writer_origin(cfg: Settings) -> String {
-    match cfg.writer_port {
-        Some(port) => {
-            let mut local_url = string.from("http://127.0.0.1:")
-            string.push_u64(mut local_url, int.widen(port))
-            take local_url
-        },
-        None => clone(cfg.origin),
+    if cfg.runtime.public_reads {
+        return clone(cfg.trust.origin)
     }
+    let mut local_url = string.from("http://127.0.0.1:")
+    string.push_u64(mut local_url, int.widen(cfg.writer_port))
+    take local_url
 }
 
 const STATUS_TIMEOUT_MS: u64 = 2000
@@ -523,19 +502,17 @@ pub fn main(argv: Args, c: Compiler, n: Net, clock: Clock, tasks: Tasks, random:
     policy.fund_source(profile) ?=> |reason| policy.report(err, reason)
     let down = Exit(status: 1)
     let invalid = Exit(status: 2)
-    let Ok(cfg) = settings(config) else {
+    let cfg = settings(config) ?=> |reason| policy.report(err, reason)
+    let Ok(pins) = trust(profile, cfg.trust) else {
         return Error(invalid)
     }
-    let Ok(pins) = trust(profile, cfg) else {
-        return Error(invalid)
-    }
-    if cfg.mode == "preview" {
+    if deploy_config.preview(cfg.trust.witness) {
         let mut line = string.from("registry discovery: ")
         string.push(mut line, directory_web.PREVIEW_LABEL)
         string.push(mut line, "\n")
         let _ = stderr.write(err, line)
     }
-    let site = web_site(cfg, config)
+    let site = web_site(cfg.trust, config)
     let Ok(pool) = connection_pool(profile, n, clock, tasks) else {
         return Error(down)
     }
@@ -549,9 +526,10 @@ pub fn main(argv: Args, c: Compiler, n: Net, clock: Clock, tasks: Tasks, random:
         channel.new(32)
     let (wake, urgent): (Sender[()], Receiver[()]) = channel.new(1)
     let refresh_job = task.spawn(tasks, bytes 1073741824, RefreshJob(
-        projection_bytes: cfg.projection_bytes, projection, compiler: c, profile, clock, tasks,
-        random, origin: writer_origin(cfg), pins: clone(pins), client: std.http_client.handle(pool),
-        events: channel.sender(to), urgent: take urgent, err), run_refresh)
+        projection_bytes: cfg.runtime.projection_bytes, projection, compiler: c, profile, clock,
+        tasks, random, origin: writer_origin(cfg), pins: clone(pins),
+        client: std.http_client.handle(pool), events: channel.sender(to), urgent: take urgent, err),
+        run_refresh)
     let mcp_job = task.spawn(tasks, bytes 1073741824, ListenerJob(profile, errors: err,
         site: take mcp_site, ctx: directory_service.Ctx(requests: channel.sender(to)), clock, tasks,
         random, origins: clone(cfg.allowed_origins), web: clone(site)), serve_mcp)

@@ -8,6 +8,18 @@ out=$(realpath "$3")
 repo=$(CDPATH='' cd -- "$(dirname "$0")/../.." && pwd)
 driver="$toolchain/hirsel"
 cd "$repo"
+if [ "$#" -gt 3 ]; then
+    set -- --host "$4"
+else
+    set --
+fi
+config=$(python3 deploy/pkg/registry_config.py deploy/pkg "$out" "$@")
+read -r writer_port mcp_port json_port public_host snapshot_host <<EOF
+$config
+EOF
+writer_addr="127.0.0.1/32 $writer_port-$writer_port"
+discovery_listen="Listen 127.0.0.1/32 $mcp_port-$mcp_port;Listen 127.0.0.1/32 $json_port-$json_port"
+public_reads="Connect 0.0.0.0/0 443-443 public;Connect ::/0 443-443 public;Resolve $public_host;Tls $public_host 443-443 System"
 PATH="$repo/tools/buck2/toolchains/llvm-files/bin:$PATH"
 export PATH
 mkdir "$out/toolchain"
@@ -23,16 +35,16 @@ build() {
         --output "$out/$name" "$@"
 }
 build writer main/static_main --grant Random \
-    --grant 'Net=Listen 127.0.0.1/32 8111-8111;Connect 0.0.0.0/0 1-65535 public;Connect ::/0 1-65535 public;Resolve *;Tls * 1-65535 System' \
+    --grant "Net=Listen $writer_addr;Connect 0.0.0.0/0 1-65535 public;Connect ::/0 1-65535 public;Resolve *;Tls * 1-65535 System" \
     --grant 'Env=AWS_ACCESS_KEY_ID' --grant 'Secret:bucket_secret=env:AWS_SECRET_ACCESS_KEY kdf' \
     --grant 'Secret:release_signer=file:/run/registry-keys/log sign(ed25519)' \
     --grant 'Secret:status_signer=file:/run/registry-keys/status sign(ed25519)'
 build discovery discovery/main --dir /data/projection --grant Random \
-    --grant 'Net=Listen 127.0.0.1/32 8112-8113;Connect 127.0.0.1/32 8111-8111;Connect 0.0.0.0/0 443-443 public;Connect ::/0 443-443 public;Resolve pkg.hirsel.ai;Tls pkg.hirsel.ai 443-443 System'
+    --grant "Net=$discovery_listen;Connect $writer_addr;$public_reads"
 build discovery_cli discovery_cli/main --dir /data/projection --grant Stdout \
-    --grant 'Net=Connect 127.0.0.1/32 8111-8111;Connect 0.0.0.0/0 443-443 public;Connect ::/0 443-443 public;Resolve pkg.hirsel.ai;Tls pkg.hirsel.ai 443-443 System'
+    --grant "Net=Connect $writer_addr;$public_reads"
 # The writer's loopback port serves the guest; a release Machine reads the public origin.
-snapshots='Connect 127.0.0.1/32 8111-8111;Connect 0.0.0.0/0 443-443 public;Connect ::/0 443-443 public;Resolve pkg.hirsel.ai;Resolve *.fly.storage.tigris.dev;Tls pkg.hirsel.ai 443-443 System;Tls *.fly.storage.tigris.dev 443-443 System'
+snapshots="Connect $writer_addr;$public_reads;Resolve *.$snapshot_host;Tls *.$snapshot_host 443-443 System"
 build prepare_directory directory_prepare/main --dir /data/projection --grant Random \
     --grant "Net=$snapshots" \
     --grant 'Env=SNAPSHOT_ACCESS_KEY_ID' --grant 'Secret:snapshot_secret=env:SNAPSHOT_SECRET_ACCESS_KEY kdf'
@@ -42,4 +54,4 @@ build prepare_directory directory_prepare/main --dir /data/projection --grant Ra
     --grant "Net=$snapshots" \
     --grant 'Env=SNAPSHOT_ACCESS_KEY_ID' --grant 'Secret:snapshot_secret=env:SNAPSHOT_SECRET_ACCESS_KEY kdf' \
     --output "$out/snapshot_length"
-cp -r deploy/pkg/.dockerignore deploy/pkg/assets deploy/pkg/config deploy/pkg/Dockerfile deploy/pkg/fly.toml deploy/pkg/settings.hcfg deploy/pkg/nginx.conf deploy/pkg/start.py deploy/pkg/projection_volume.py "$out/"
+cp -r deploy/pkg/.dockerignore deploy/pkg/assets deploy/pkg/Dockerfile deploy/pkg/fly.toml deploy/pkg/settings.hcfg deploy/pkg/start.py deploy/pkg/projection_volume.py "$out/"

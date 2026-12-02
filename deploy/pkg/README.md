@@ -21,8 +21,15 @@ deploy/pkg/build.sh "$toolchain" "$runtime" "$image_dir"
 (cd "$image_dir" && fly deploy --local-only --no-public-ips)
 ```
 
-`config/snapshots.json` names the snapshot bucket (`endpoint`, `aws_region`, `bucket`,
-`prefix`). Fly attaches its scoped key as `SNAPSHOT_ACCESS_KEY_ID` and
+`config/registry.json` holds the deployment's trust pins, listener ports, enrollment keys
+and storage generation. The writer and Directory tools read it directly. The image build
+uses `registry_config.py` to project the nginx listeners, the built-in route for the
+Directory's install instructions, and the static enrollment document. The two buckets
+share `storage.prefix`. If both use
+the same physical bucket, the writer and snapshot tool append `registry/` and `snapshots/`
+respectively.
+
+Fly attaches the snapshot bucket's scoped key as `SNAPSHOT_ACCESS_KEY_ID` and
 `SNAPSHOT_SECRET_ACCESS_KEY`; only `snapshot_length` and `prepare_directory` receive them.
 The key reads, conditionally writes and deletes objects under `directory/` in that bucket.
 

@@ -7,14 +7,15 @@ pub type WitnessConfig: send {
     key: tlog.note.VerifierKey,
 }
 
+pub type WitnessSet[T: send]: send = Preview | Witnessed((T, T))
+
 pub type LogConfig: send {
     witness_fresh_s: u64,
     kind: LogKind,
     origin: String,
     log_key: tlog.note.VerifierKey,
     signing_key: Secret,
-    witnesses: List[WitnessConfig],
-    quorum: u64,
+    witnesses: WitnessSet[WitnessConfig],
 }
 
 pub type CurrentCheckpoint: send {
@@ -228,8 +229,8 @@ pub fn materialize_tiles(mut client: s3.Client, kind: LogKind, cand: tlog.Log, o
             return Error(IntegrityFailure)
         }
         let key = tile_key(kind, tile.path)
-        match put_no_clobber_readback(mut client, key, tile.body, order.max(list.len(tile.body),
-            16777728u64), deadline_ns)? {
+        match put_no_clobber_readback(mut client, key, tile.body,
+            order.max(list.len(tile.body), 16777728u64), deadline_ns)? {
             CreatedNew => (),
             ExistedBytes(existing) => {
                 if existing != tile.body {
@@ -267,19 +268,10 @@ pub fn materialize_tiles(mut client: s3.Client, kind: LogKind, cand: tlog.Log, o
 }
 
 pub fn valid_config(cfg: LogConfig) -> bool {
-    if cfg.quorum != list.len(cfg.witnesses) {
-        return false
-    }
-    for i in 0u64 .. list.len(cfg.witnesses) {
-        if tlog.note.same_public_key(cfg.witnesses[i].key, cfg.log_key) {
-            return false
-        }
-        for j in (i + 1) .. list.len(cfg.witnesses) {
-            if cfg.witnesses[i].name == cfg.witnesses[j].name || tlog.note.same_public_key(
-                cfg.witnesses[i].key, cfg.witnesses[j].key) {
-                return false
-            }
-        }
+    if let Witnessed(pair) = cfg.witnesses {
+        return pair.0.name != pair.1.name && !tlog.note.same_public_key(pair.0.key, pair.1.key) &&
+            !tlog.note.same_public_key(pair.0.key, cfg.log_key) && !tlog.note.same_public_key(
+            pair.1.key, cfg.log_key)
     }
     true
 }
@@ -296,13 +288,20 @@ pub fn verify_envelope(cfg: LogConfig, wire: String, now_opt: Option[u64]) -> Re
         Ok(take h) => take h,
         Error(_) => return Error(NoteFailed),
     }
-    for w in cfg.witnesses {
-        let cosig = match now_opt {
-            Some(now) => tlog.note.attached_cosignature(head, w.key, now, cfg.witness_fresh_s),
-            None => tlog.note.historical_cosignature(head, w.key),
-        }
-        if let Error(_) = cosig {
-            return Error(NoteFailed)
+    if let Witnessed(pair) = cfg.witnesses {
+        for i in 0u64 .. 2 {
+            let w = if i == 0 {
+                view pair.0
+            } else {
+                view pair.1
+            }
+            let cosig = match now_opt {
+                Some(now) => tlog.note.attached_cosignature(head, w.key, now, cfg.witness_fresh_s),
+                None => tlog.note.historical_cosignature(head, w.key),
+            }
+            if let Error(_) = cosig {
+                return Error(NoteFailed)
+            }
         }
     }
     Ok(take head)
@@ -347,7 +346,11 @@ pub fn witness_candidate(client: s3.Client, deadline_ns: u64, cfg: LogConfig, lo
     if !valid_config(cfg) {
         return Error(InvalidConfig)
     }
-    while list.len(known_sizes) < list.len(cfg.witnesses) {
+    let count: u64 = match cfg.witnesses {
+        Preview => 0,
+        Witnessed(_) => 2,
+    }
+    while list.len(known_sizes) < count {
         list.push(mut known_sizes, 0)
     }
     let signed = match tlog.note.sign(cfg.origin, size, root, cfg.log_key, cfg.signing_key,
@@ -355,19 +358,27 @@ pub fn witness_candidate(client: s3.Client, deadline_ns: u64, cfg: LogConfig, lo
         Ok(take h) => take h,
         Error(_) => return Error(NoteFailed),
     }
-    let mut envelope = match tlog.note.verify(cfg.origin, cfg.log_key, string.from(
-        tlog.note.envelope(signed))) {
+    let mut envelope = match tlog.note.verify(cfg.origin, cfg.log_key,
+        string.from(tlog.note.envelope(signed))) {
         Ok(take h) => take h,
         Error(_) => return Error(NoteFailed),
     }
-    for i in 0u64 .. list.len(cfg.witnesses) {
+    let Witnessed(pair) = view cfg.witnesses else {
+        return Ok(take envelope)
+    }
+    for i in 0u64 .. 2 {
+        let w = if i == 0 {
+            view pair.0
+        } else {
+            view pair.1
+        }
         let mut attempt: u64 = 0
         let mut cosig_opt: Option[tlog.note.Cosignature] = None
         while attempt < 3 {
             let known = known_sizes[i]
-            match tlog.witness.submit(log, signed, cfg.witnesses[i].key, known, cfg.witness_fresh_s,
-                now_seconds, scoped fn(path: String, body: String) -> Result[
-                tlog.witness.HttpResponse, tlog.witness.Error] waits {
+            match tlog.witness.submit(log, signed, w.key, known, cfg.witness_fresh_s, now_seconds,
+                scoped fn(path: String, body: String) -> Result[tlog.witness.HttpResponse,
+                tlog.witness.Error] waits {
                 if s3.deadline_after_ms(client, 0) >= deadline_ns {
                     return Error(Transport)
                 }
@@ -403,9 +414,17 @@ pub fn witness_candidate(client: s3.Client, deadline_ns: u64, cfg: LogConfig, lo
 
 /// Checks whether an already-witnessed checkpoint still satisfies witness freshness at `now`.
 pub fn cosignatures_fresh(cfg: LogConfig, head: tlog.note.SignedHead, now: u64) -> bool {
-    for w in cfg.witnesses {
-        if let Error(_) = tlog.note.attached_cosignature(head, w.key, now, cfg.witness_fresh_s) {
-            return false
+    if let Witnessed(pair) = cfg.witnesses {
+        for i in 0u64 .. 2 {
+            let w = if i == 0 {
+                view pair.0
+            } else {
+                view pair.1
+            }
+            if let Error(_) = tlog.note.attached_cosignature(head, w.key, now,
+                cfg.witness_fresh_s) {
+                return false
+            }
         }
     }
     true

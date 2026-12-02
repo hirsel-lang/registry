@@ -19,16 +19,27 @@ HTTP/1.1 request targets (unnormalized by any HTTP client) to verify:
 - positional tiles and frames keep CDN-only freshness on Cloudflare-CDN-Cache-Control
 """
 
+import argparse
+import base64
+import contextlib
+import hashlib
+import io
+import json
 from pathlib import Path
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-NGINX_CONF = ROOT / 'deploy/pkg/nginx.conf'
+DEPLOY = ROOT / 'deploy/pkg'
+sys.path.insert(0, str(DEPLOY))
+import qualify
+import registry_config
+
 NGINX_IMAGE = 'nginx:1.24.0-alpine'
 
 STUB_UPSTREAM_CONF = """worker_processes 1;
@@ -38,7 +49,7 @@ events { worker_connections 128; }
 http {
     access_log off;
     server {
-        listen 127.0.0.1:8111;
+        listen 127.0.0.1:@writer_port@;
         location = /status/checkpoint {
             add_header Cache-Control "no-store" always;
             add_header X-Seen-Cookie "$http_cookie" always;
@@ -77,7 +88,7 @@ http {
         }
     }
     server {
-        listen 127.0.0.1:8112;
+        listen 127.0.0.1:@mcp_port@;
         location = /mcp {
             add_header Cache-Control "no-store" always;
             add_header X-Seen-Cookie "$http_cookie" always;
@@ -85,7 +96,7 @@ http {
         }
     }
     server {
-        listen 127.0.0.1:8113;
+        listen 127.0.0.1:@json_port@;
         location = /v1/discovery/ready {
             add_header Cache-Control "no-store" always;
             add_header X-Seen-Cookie "$http_cookie" always;
@@ -183,6 +194,83 @@ def wait_socket(origin, timeout=10.0):
     raise AssertionError(f'nginx did not respond on {origin} within {timeout}s')
 
 
+def rendered_nginx(template):
+    deploy = registry_config.read(DEPLOY / 'config')
+    host = registry_config.hostname(deploy['trust']['origin'])
+    return registry_config.render_nginx(template, deploy, host)
+
+
+class RegistryConfigTest(unittest.TestCase):
+    def test_image_projects_named_host_ports_and_enrollment_keys(self):
+        with tempfile.TemporaryDirectory() as work:
+            source = Path(work) / 'source'
+            image = Path(work) / 'image'
+            (source / 'config').mkdir(parents=True)
+            image.mkdir()
+            shutil.copyfile(DEPLOY / 'nginx.conf', source / 'nginx.conf')
+            deploy = registry_config.read(DEPLOY / 'config')
+            deploy['trust']['origin'] = 'https://registry.fixture'
+            deploy['writer_port'], deploy['mcp_port'], deploy['json_port'] = 9201, 9202, 9203
+            deploy['enrollment'] = {'KeyList': ['fixture-key']}
+            (source / 'config/registry.json').write_text(json.dumps(deploy, indent=2) + '\n')
+            subprocess.run([sys.executable, DEPLOY / 'registry_config.py', source, image],
+                           capture_output=True, check=True)
+            config = image / 'config'
+            self.assertEqual((config / 'enrollment.json').read_bytes(),
+                             b'["hirsel-enroll-v1","https://registry.fixture","registry.fixture",'
+                             b'[["ed25519","fixture-key"]]]')
+            self.assertEqual(json.loads((config / 'builtin-route.json').read_bytes()),
+                             deploy['trust'])
+            nginx = (image / 'nginx.conf').read_text()
+            self.assertIn('server_name registry.fixture;', nginx)
+            for port in (9201, 9202, 9203):
+                self.assertIn(f'proxy_pass http://127.0.0.1:{port};', nginx)
+
+    def test_configure_projects_a_staging_enrollment(self):
+        with tempfile.TemporaryDirectory() as work:
+            base = Path(work)
+            image = base / 'image'
+            config = image / 'config'
+            config.mkdir(parents=True)
+            shutil.copyfile(DEPLOY / 'config/registry.json', config / 'registry.json')
+            deploy = registry_config.read(config)
+            (config / 'builtin-route.json').write_bytes(qualify.canonical(deploy['trust']))
+            for name in ('fly.toml', 'start.py'):
+                shutil.copyfile(DEPLOY / name, image / name)
+            host = 'pkg-staging-config.hirsel.ai'
+            nginx = registry_config.render_nginx((DEPLOY / 'nginx.conf').read_text(), deploy, host)
+            (image / 'nginx.conf').write_text(nginx)
+            owner = base64.b64encode(bytes(1952)).decode()
+            driver = base / 'hirsel'
+            keygen = json.dumps({'subject': ['ml-dsa-65', owner]})
+            driver.write_text(f'#!{sys.executable}\nprint({keygen!r})\n')
+            driver.chmod(0o700)
+            args = argparse.Namespace(image=image, keys=base / 'keys', client=base / 'client',
+                                      host=host, app='hirsel-pkg-stage-config', run='config',
+                                      command='configure', hirsel=driver)
+            with contextlib.redirect_stdout(io.StringIO()) as receipt:
+                qualify.configure(args)
+            staged = registry_config.read(config)
+            self.assertEqual(staged['trust']['origin'], 'https://' + host)
+            self.assertEqual(staged['namespaces'], [host + '/*'])
+            self.assertEqual(staged['storage']['prefix'], 'or-qualify-5198/config/')
+            self.assertEqual(staged['storage']['registry_bucket'], qualify.BUCKET)
+            self.assertEqual(staged['storage']['snapshot_bucket'], qualify.BUCKET)
+            self.assertEqual(json.loads((config / 'builtin-route.json').read_bytes()), deploy['trust'])
+            publisher = qualify.b64(qualify.public_key(args.keys / 'publisher.pem'))
+            grants = [['publisher', ['ed25519', publisher], None, ['publish']],
+                      ['owner', ['ml-dsa-65', owner]]]
+            self.assertEqual(qualify.grant_set(args.keys), grants)
+            self.assertEqual(
+                json.loads((config / 'enrollment.json').read_bytes()),
+                ['hirsel-enroll-v1', 'https://' + host, host, grants],
+            )
+            body = (config / 'enrollment.json').read_bytes()
+            digest = base64.b32encode(hashlib.sha256(body).digest()).decode().rstrip('=').lower()
+            self.assertEqual(json.loads(receipt.getvalue())['enrollment_txt'],
+                             'hirsel-enroll=' + digest)
+
+
 class PkgNginxEdgeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -191,11 +279,13 @@ class PkgNginxEdgeTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         cls.addClassCleanup(directory.cleanup)
         cls.origin = Path(directory.name) / 'origin.sock'
+        cls.nginx = Path(directory.name) / 'nginx.conf'
+        cls.nginx.write_text(rendered_nginx((DEPLOY / 'nginx.conf').read_text()))
         cls.container = subprocess.check_output(
             [
                 'docker', 'run', '--rm', '-d',
                 '-v', f'{directory.name}:/run/registry-tunnel',
-                '-v', f'{NGINX_CONF}:/etc/nginx/nginx.conf:ro',
+                '-v', f'{cls.nginx}:/etc/nginx/nginx.conf:ro',
                 NGINX_IMAGE, 'nginx', '-g', 'daemon off;',
             ],
             text=True,
@@ -215,7 +305,7 @@ class PkgNginxEdgeTests(unittest.TestCase):
         result = subprocess.run(
             [
                 'docker', 'run', '--rm',
-                '-v', f'{NGINX_CONF}:/etc/nginx/nginx.conf:ro',
+                '-v', f'{self.nginx}:/etc/nginx/nginx.conf:ro',
                 NGINX_IMAGE, 'sh', '-ec', 'mkdir -p /run/registry-tunnel; nginx -t',
             ],
             capture_output=True,
@@ -409,14 +499,16 @@ class PkgNginxLiveUpstreamTests(unittest.TestCase):
         assert shutil.which('docker'), 'docker is required to test deploy/pkg/nginx.conf'
         cls.tmpdir = tempfile.TemporaryDirectory()
         stub_path = Path(cls.tmpdir.name) / 'stub.conf'
-        stub_path.write_text(STUB_UPSTREAM_CONF)
+        stub_path.write_text(rendered_nginx(STUB_UPSTREAM_CONF))
+        cls.nginx = Path(cls.tmpdir.name) / 'nginx.conf'
+        cls.nginx.write_text(rendered_nginx((DEPLOY / 'nginx.conf').read_text()))
         cls.sockdir = tempfile.TemporaryDirectory()
         cls.origin = Path(cls.sockdir.name) / 'origin.sock'
         cls.container = subprocess.check_output(
             [
                 'docker', 'run', '--rm', '-d',
                 '-v', f'{cls.sockdir.name}:/run/registry-tunnel',
-                '-v', f'{NGINX_CONF}:/etc/nginx/nginx.conf:ro',
+                '-v', f'{cls.nginx}:/etc/nginx/nginx.conf:ro',
                 NGINX_IMAGE, 'nginx', '-g', 'daemon off;',
             ],
             text=True,

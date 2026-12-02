@@ -1,13 +1,5 @@
 // Boot and release step: hydrate the Directory from its newest snapshot, replay the
 // signed tail, close it, and publish a snapshot when the pointer is behind.
-/// The private bucket that holds Directory snapshots.
-pub type SnapshotBucket: codec {
-    endpoint: String,
-    aws_region: String,
-    bucket: String,
-    prefix: String
-}
-
 pub type Prepared: send {
     start: directory_snapshot.Start,
     release: directory_graph.Head,
@@ -111,19 +103,13 @@ pub fn prepare(profile: policy.Bound, c: Compiler, projection: Dir, projection_b
         published: take published))
 }
 
-fn snapshot_client(n: Net, config: Dir, vars: Env, key: Secret, clock: Clock, tasks: Tasks,
-    random: Random) -> Result[s3.Client, String] waits {
-    let mut raw = string.new()
-    std.file.read_string_bounded(config, mut raw, "snapshots.json",
-        65536) ?=> |_| "cannot read snapshots.json"
-    let format: std.json.Format[SnapshotBucket] = result.unwrap(std.json.interop())
-    let cfg = std.json.from_string(format, raw, 65536) ?=> |_| "invalid snapshots.json"
+fn snapshot_client(n: Net, storage: deploy_config.StorageGeneration, vars: Env, key: Secret,
+    clock: Clock, tasks: Tasks, random: Random) -> Result[s3.Client, String] waits {
+    let bucket = deploy_config.bucket(storage, true)
     let Ok(Some(id)) = env.get(vars, "SNAPSHOT_ACCESS_KEY_ID") else {
         return Error("SNAPSHOT_ACCESS_KEY_ID is unset")
     }
     let credentials = std.cred.from_secret(string.from(id), secret.share(key), "")
-    let bucket = s3.Bucket(endpoint: clone(cfg.endpoint), aws_region: clone(cfg.aws_region),
-        bucket: clone(cfg.bucket), prefix: clone(cfg.prefix), style: Virtual)
     // One lane carries a whole snapshot body.
     let client = s3.start(n, tasks, take bucket, take credentials, None, System, clock, random,
         s3.LaneConfig(requested_lanes: 1, lane_bytes: 1073741824),
@@ -146,12 +132,14 @@ pub fn main(argv: Args, compiler: Compiler, config: Dir, projection: Dir, n: Net
     let values = policy.arguments(argv, 0) ?=> |reason| policy.report(err, reason)
     let run = scoped fn() -> Result[(), String] waits {
         let profile = policy.read(config, compiler, values)?
-        let cfg = discovery.settings(config)?
-        let pins = discovery.trust(profile, cfg)?
+        let deploy = deploy_config.read(config)?
+        let cfg = discovery.project_settings(config, deploy)?
+        let pins = discovery.trust(profile, cfg.trust)?
         let origin = discovery.writer_origin(cfg)
         let pool = discovery.connection_pool(profile, n, clock, tasks)?
-        let mut snapshots = snapshot_client(n, config, vars, snapshot_secret, clock, tasks, random)?
-        let prepared = prepare(profile, compiler, projection, cfg.projection_bytes, pins,
+        let mut snapshots = snapshot_client(n, deploy.storage, vars, snapshot_secret, clock, tasks,
+            random)?
+        let prepared = prepare(profile, compiler, projection, cfg.runtime.projection_bytes, pins,
             mut snapshots, clock, tasks, random, host.wall_ms(clock) / 1000, scoped fn(key: String,
             limit: u64) -> Result[Bytes, String] waits {
             discovery.fetch(std.http_client.handle(pool), origin, key, limit, clock)
@@ -186,7 +174,9 @@ pub fn length(argv: Args, config: Dir, n: Net, clock: Clock, tasks: Tasks, rando
         return Error(Exit(status: 2))
     }
     let run = scoped fn() -> Result[u64, String] waits {
-        let mut snapshots = snapshot_client(n, config, vars, snapshot_secret, clock, tasks, random)?
+        let deploy = deploy_config.read(config)?
+        let mut snapshots = snapshot_client(n, deploy.storage, vars, snapshot_secret, clock, tasks,
+            random)?
         match directory_snapshot.read_pointer(mut snapshots, directory.generation_name())? {
             Some((_, pointer)) => Ok(pointer.length),
             None => Ok(0),

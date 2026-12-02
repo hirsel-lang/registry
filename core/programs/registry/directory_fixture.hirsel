@@ -165,12 +165,12 @@ fn discovery_publish(c: Compiler, content: Bytes, target: Option[String], first:
 }
 
 fn discovery_trust() -> directory_log.Trust {
-    let mut witnesses: List[tlog.note.VerifierKey] = list.new()
-    list.push(mut witnesses, result.unwrap(tlog.note.verifier_key(WITNESS_A_VKEY)))
-    list.push(mut witnesses, result.unwrap(tlog.note.verifier_key(WITNESS_B_VKEY)))
+    let first = result.unwrap(tlog.note.verifier_key(WITNESS_A_VKEY))
+    let second = result.unwrap(tlog.note.verifier_key(WITNESS_B_VKEY))
     directory_log.Trust(witness_fresh_s: 86400, origin: "pkg.example",
         release_key: result.unwrap(tlog.note.verifier_key(RELEASE_VKEY)),
-        status_key: result.unwrap(tlog.note.verifier_key(STATUS_VKEY)), witnesses: take witnesses)
+        status_key: result.unwrap(tlog.note.verifier_key(STATUS_VKEY)), witnesses: Witnessed((
+        take first, take second)))
 }
 
 fn refresh_bucket(tasks: Tasks, worker: Compiler, mut db: store.Db, tables: directory.Tables,
@@ -640,15 +640,26 @@ fn serve_checkpoint(take input: CheckpointServer) waits {
 fn fixture_settings(writer: u16) -> discovery.Settings {
     let mut legal_key = string.new()
     std.base64.encode(mut legal_key, hex_bytes(string.as_bytes(LEGAL_PK)))
-    discovery.Settings(projection_bytes: 536870912, origin: "https://pkg.example",
+    let trust = deploy_config.TrustSpec(origin: "https://pkg.example",
         release_key: string.from(RELEASE_VKEY), status_key: string.from(STATUS_VKEY),
-        legal_key: take legal_key, mode: "preview", witness_keys: list.new(),
-        allowed_origins: list.new(), mcp_port: 0, writer_port: Some(writer), json_port: 0)
+        legal_key: take legal_key, witness: Preview)
+    discovery.Settings(runtime: discovery.Runtime(projection_bytes: 536870912, public_reads: false),
+        trust: take trust, allowed_origins: list.new(), mcp_port: 8112, writer_port: writer,
+        json_port: 8113)
 }
 
 fn fixture_config(config: Dir, writer: u16) -> Result[(), String] waits {
-    std.file.write(config, "discovery.json",
-        string.as_bytes(mcp.rpc.typed_json(fixture_settings(writer)))) ?=> |_| "fixture config write"
+    let cfg = fixture_settings(writer)
+    let storage = deploy_config.StorageGeneration(endpoint: "https://s3.example",
+        aws_region: "auto", prefix: "", registry_bucket: "registry", snapshot_bucket: "snapshots")
+    let deploy = deploy_config.RegistryDeploy(trust: clone(cfg.trust), storage: take storage,
+        forges: list.new(), writer_port: cfg.writer_port, mcp_port: cfg.mcp_port,
+        json_port: cfg.json_port, namespaces: list.new(), resolvers: list.new(),
+        quota_overrides: list.new(), additional_origins: list.new(), enrollment: Grants(list.new()))
+    std.file.write(config, "registry.json", string.as_bytes(mcp.rpc.typed_json(
+        deploy))) ?=> |_| "fixture config write"
+    std.file.write(config, "discovery-runtime.json",
+        string.as_bytes(mcp.rpc.typed_json(cfg.runtime))) ?=> |_| "fixture runtime write"
     Ok(())
 }
 

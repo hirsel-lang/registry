@@ -1,32 +1,57 @@
 @test
 fn discovery_public_preview(parent: Dir) -> Result[(), String] waits {
     let origin = "https://pkg.hirsel.ai"
-    let release_key = "pkg.hirsel.ai/log+68717913+AddamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea"
-    let status_key = "pkg.hirsel.ai/status+419b7d2c+AT1AF8PoQ4lakrcKp00bfrycmCzPLsSWjMDNVfEq9GYM"
-    let mut name = string.from("registry-discovery-preview-")
+    let prefix =
+        "{\n  \"trust\": {\n    \"origin\": \"https://pkg.hirsel.ai\",\n    \"release_key\": \"pkg.hirsel.ai/log+68717913+AddamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea\",\n    \"status_key\": \"pkg.hirsel.ai/status+419b7d2c+AT1AF8PoQ4lakrcKp00bfrycmCzPLsSWjMDNVfEq9GYM\",\n    \"legal_key\": \"rwdIgW0t0iNMEmbGMP1ITHVmJQVikWfmpSF89kgMimA=\",\n    \"witness\": "
+    let suffix =
+        "\n  },\n  \"storage\": {\"endpoint\":\"https://s3.example\",\"aws_region\":\"auto\",\"prefix\":\"run/\",\"registry_bucket\":\"registry\",\"snapshot_bucket\":\"snapshots\"},\n  \"forges\": [], \"namespaces\": [\"*\"],\n  \"resolvers\": [\"https://dns.example/a\",\"https://dns.example/b\"], \"quota_overrides\": [],\n  \"writer_port\": 8111, \"mcp_port\": 8112, \"json_port\": 8113,\n  \"additional_origins\": [], \"enrollment\": {\"Grants\": [{\"Publisher\":{\"Ed25519\":\"publisher\"}},{\"Owner\":{\"MlDsa65\":\"owner\"}}]}\n}\n"
+    let mut name = string.from("registry-deploy-config-")
     string.reserve(mut name, host.TEMP_NAME_SPARE_BYTES)
     let config = result.unwrap(host.mkdtemp(parent, mut name))
-    let mut prefix = string.from("{\"projection_bytes\":536870912,\"origin\":")
-    string.push(mut prefix, pending.quoted(origin))
-    string.push(mut prefix, ",\"release_key\":")
-    string.push(mut prefix, pending.quoted(release_key))
-    string.push(mut prefix, ",\"status_key\":")
-    string.push(mut prefix, pending.quoted(status_key))
-    string.push(mut prefix,
-        ",\"legal_key\":\"rwdIgW0t0iNMEmbGMP1ITHVmJQVikWfmpSF89kgMimA=\",\"mode\":")
-    let suffix = ",\"witness_keys\":[],\"allowed_origins\":[],\"mcp_port\":8080,\"json_port\":8081}"
-    result.unwrap(std.file.write(config, "discovery.json",
-        string.as_bytes(cat3(prefix, "\"preview\"", suffix))))
-    let preview = discovery.public_origin(policy.defaults(), config)
-    result.unwrap(std.file.replace(config, "discovery.json",
-        string.as_bytes(cat3(prefix, "\"witnessed\"", suffix))))
-    let witnessed = discovery.public_origin(policy.defaults(), config)
-    result.unwrap(std.dir.remove_all(parent, name))
-    require(preview? == origin, "preview must keep the public origin")?
-    match witnessed {
-        Error(message) if message == "invalid witness mode" => Ok(()),
-        _ => Error("witnessed discovery must require witnesses"),
+    result.unwrap(std.file.write(config, "registry.json",
+        string.as_bytes(cat3(prefix, "\"Preview\"", suffix))))
+    let checked = scoped fn() -> Result[(), String] waits {
+        require(discovery.public_origin(policy.defaults(), config)? == origin,
+            "formatted RegistryDeploy must keep its public origin")?
+        let first =
+            "{\"key\":\"first.example/witness+e20565f3+BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"url\":\"https://first.example/witness\"}"
+        let second =
+            "{\"key\":\"second.example/witness+df8dc5b7+BAUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUF\",\"url\":\"https://second.example/witness\"}"
+        let same_operator =
+            "{\"key\":\"FIRST.example/other+c32044f9+BAYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYG\",\"url\":\"https://third.example/witness\"}"
+        let same_key =
+            "{\"key\":\"third.example/witness+a7ceda6a+BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"url\":\"https://third.example/witness\"}"
+        let same_url =
+            "{\"key\":\"third.example/witness+2759c8df+BAYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYG\",\"url\":\"https://first.example/witness\"}"
+        let pair = scoped fn(a: String, b: String) -> String {
+            "{\"Witnessed\":{\"first\":\(a),\"second\":\(b)}}"
+        }
+        result.unwrap(std.file.replace(config, "registry.json",
+            string.as_bytes(cat3(prefix, pair(first, second), suffix))))
+        require(discovery.public_origin(policy.defaults(), config)? == origin,
+            "two distinct witnesses must keep the public origin")?
+        let one = "{\"Witnessed\":{\"first\":\(first)}}"
+        let three =
+            "{\"Witnessed\":{\"first\":\(first),\"second\":\(second),\"third\":\(same_key)}}"
+        let invalid: Inline[String, 7] = ["\"Other\"", "{\"Preview\":[\(first)]}", one, three, pair(
+            first, same_operator), pair(first, same_key), pair(first, same_url)]
+        for witness in invalid {
+            result.unwrap(std.file.replace(config, "registry.json",
+                string.as_bytes(cat3(prefix, witness, suffix))))
+            if let Ok(_) = discovery.public_origin(policy.defaults(), config) {
+                return Error("accepted an invalid witness policy")
+            }
+        }
+        result.unwrap(std.file.replace(config, "registry.json",
+            b"[\"https://pkg.hirsel.ai\",\"legal\",\"release\",\"status\",\"preview\",[],[],[],\"8111\",[],[],[]]"))
+        if let Ok(_) = discovery.public_origin(policy.defaults(), config) {
+            return Error("accepted the positional deployment config")
+        }
+        Ok(())
     }
+    let outcome = checked()
+    result.unwrap(std.dir.remove_all(parent, name))
+    take outcome
 }
 
 // A single export may exceed a page, even when the page holds nothing else.
@@ -690,7 +715,7 @@ fn add_catchup_release(mut fixture: CatchupFixture, release: commit.PublishReque
 
 fn empty_catchup_fixture() -> CatchupFixture {
     let mut trust = discovery_trust()
-    trust.witnesses = list.new()
+    trust.witnesses = Preview
     CatchupFixture(log: tlog.empty(), objects: map.new(), roots: list.new(), trust: take trust)
 }
 

@@ -93,9 +93,15 @@ def prepare(args):
     (w / 'document').write_bytes(b'hirsel-enroll=' + digest.encode() + b'\n')
     # Both DoH resolvers are the isolated peer; its empty answers send genesis to HTTPS.
     resolvers = [f'https://{PUBLISHER}/dns-query', f'https://{PUBLISHER}/dns-query-2']
-    (w / 'registry.json').write_bytes(compact([ORIGIN, legal, release, status, 'preview', [],
-        ['https://s3.test:8112', 'us-east-1', 'bucket', ''], [], '8111', [PUBLISHER + '/*'],
-        resolvers, []]))
+    (w / 'registry.json').write_bytes(compact({
+        'trust': {'origin': ORIGIN, 'legal_key': legal, 'release_key': release, 'status_key': status,
+                  'witness': 'Preview'},
+        'storage': {'endpoint': 'https://s3.test:8112', 'aws_region': 'us-east-1', 'prefix': '',
+                    'registry_bucket': 'bucket', 'snapshot_bucket': 'snapshots'},
+        'forges': [], 'writer_port': 8111, 'mcp_port': 8112, 'json_port': 8113,
+        'namespaces': [PUBLISHER + '/*'], 'resolvers': resolvers, 'quota_overrides': [],
+        'additional_origins': [], 'enrollment': {'Grants': [{'Owner': {'Ed25519': b64(public(key(w, 'publisher')))}}]},
+    }))
     (w / 'config/hirsel').mkdir(parents=True)
     (w / 'config/hirsel/config.hcfg').write_text(
         f'user_v1.Config(contexts: [], routes: [Route(prefix: HostPrefix("{PUBLISHER}"), '

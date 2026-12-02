@@ -291,15 +291,20 @@ fn declared_line(text: String) -> Option[String] {
     }
 }
 
-fn declared_string(strings: List[Bytes]) -> Option[String] {
+fn declared_string(strings: List[Bytes]) -> Result[Option[String], Refusal] {
+    let mut declared: Option[String] = None
     for raw in strings {
         if let Ok(text) = string.from_utf8(clone(raw)) {
             if let Some(kind) = std.string.strip_prefix(text, FORGE_DECLARATION) {
-                return Some(string.from(kind))
+                let next = Some(string.from(kind))
+                if declared != None && declared != next {
+                    return Error(EnrollmentRefused)
+                }
+                declared = take next
             }
         }
     }
-    None
+    Ok(take declared)
 }
 
 fn holds(strings: List[Bytes], want: Bytes) -> bool {
@@ -436,7 +441,7 @@ fn content_type(h: std.http_client.ResponseHead) -> Option[Bytes] {
     take found
 }
 
-// The TXT character-strings one resolver answers for `name` through `std.doh` (RFC 8484),
+// The TXT records one resolver answers for `name` through `std.doh` (RFC 8484),
 // archiving the answer message. A failed or malformed answer is unavailable.
 fn doh_strings(client: LookupLane, resolver: String, name: std.dns.Name, mut fetches: List[Fetched],
     deadline_ns: u64) -> Result[List[Bytes], Refusal] waits {
@@ -473,9 +478,11 @@ fn doh_strings(client: LookupLane, resolver: String, name: std.dns.Name, mut fet
     for r in reply.records {
         if r.owner == name {
             if let Txt(parts) = r.data {
+                let mut joined: Bytes = list.new()
                 for part in parts {
-                    list.push(mut strings, clone(part))
+                    list.append(mut joined, part)
                 }
+                list.push(mut strings, take joined)
             }
         }
     }
@@ -735,8 +742,8 @@ fn prove(mut client: LookupLane, i: Intent, v: Verified, line: String, mut fetch
     let a = doh_strings(client, client.resolvers[0u64], name, mut fetches, deadline_ns)?
     let b = doh_strings(client, client.resolvers[1u64], name, mut fetches, deadline_ns)?
     if let Some(t) = view tenant {
-        let declared = declared_string(a)
-        if declared != declared_string(b) {
+        let declared = declared_string(a)?
+        if declared != declared_string(b)? {
             return Error(doh_disagreement(client.resolvers, fetches))
         }
         if let Some(kind) = declared {

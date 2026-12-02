@@ -522,7 +522,7 @@ def auth_fixture():
         )
 
     # Registry §1 claim profile `forgejo`: GitHub's claims under a fixed audience.
-    def forgejo_token(repo_id="321", environment=None):
+    def forgejo_token(repo_id="321", environment=None, null_environment=False):
         claims = {
             "iss": forgejo,
             "aud": origin,
@@ -534,7 +534,7 @@ def auth_fixture():
             "repository": "acme/build",
             "workflow_ref": "acme/build/.forgejo/workflows/publish.yml@refs/heads/main",
         }
-        if environment is not None:
+        if environment is not None or null_environment:
             claims["environment"] = environment
         return jwt(ci, claims)
 
@@ -668,6 +668,7 @@ def auth_fixture():
             ("GITLAB_OTHER_PROJECT", gitlab_token(config_path="mallory/fork")),
             ("GITLAB_LONG", gitlab_token(exp=90 + 3601)),
             ("FORGEJO_JOB", forgejo_token()),
+            ("FORGEJO_NULL_ENVIRONMENT", forgejo_token(null_environment=True)),
             ("FORGEJO_OTHER_REPO", forgejo_token(repo_id="322")),
             ("FORGEJO_IN_RELEASE", forgejo_token(environment="release")),
             ("DOMAIN_SIG", b64(publisher.sign(domain_intent.encode()))),

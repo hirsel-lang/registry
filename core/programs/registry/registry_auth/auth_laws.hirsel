@@ -273,6 +273,9 @@ fn forgejo_claim_profile(tasks: Tasks) -> Result[(), ()] waits {
     let intent = release(SCOPE, 1, ROOT_A, "fixture", None)
     let v = result.unwrap(verify_workload(intent, job, FORGEJO_JOB, p, 100))
     require(v.token_sha256 == Some(digest(FORGEJO_JOB)), "a repo-pinned subject matches")
+    let null_env = result.unwrap(verify_workload(intent, job, FORGEJO_NULL_ENVIRONMENT, p, 100))
+    require(null_env.token_sha256 == Some(digest(FORGEJO_NULL_ENVIRONMENT)),
+        "a null environment is an absent claim")
     require(denied(verify_workload(intent, job, FORGEJO_OTHER_REPO, p, 100)),
         "a token from another repository_id")
     let elsewhere = Workload(string.from(FORGEJO), string.from("322"), string.from(
@@ -657,11 +660,11 @@ type Page: send {
     latency_ns: u64
 }
 
-// One TXT character-string the DoH resolver at HOST answers for NAME.
+// One TXT record the DoH resolver at HOST answers for NAME.
 type TxtRow: send {
     host: String,
     name: String,
-    text: String
+    parts: List[Bytes]
 }
 
 type GenesisServerJob: send {
@@ -690,7 +693,7 @@ fn push_u16(mut out: Bytes, v: u64) {
 }
 
 // An RFC 1035 NOERROR response to the ID-0 query `q`, answering every TXT row of `host` whose
-// owner is the question name, each as one character-string.
+// owner is the question name.
 fn txt_answer(rows: List[TxtRow], host: String, q: Bytes) -> Bytes {
     let mut records: Bytes = list.new()
     let mut count = 0u64
@@ -700,10 +703,8 @@ fn txt_answer(rows: List[TxtRow], host: String, q: Bytes) -> Bytes {
         if row.host != host || list.len(q) < end || list.slice(q, 12, end) != n.wire {
             continue
         }
-        let mut strings: List[Bytes] = list.new()
-        list.push(mut strings, string.into_bytes(clone(row.text)))
         let mut rdata: Bytes = list.new()
-        let _ = result.unwrap(std.dns.encode_rdata(Txt(take strings), mut rdata))
+        let _ = result.unwrap(std.dns.encode_rdata(Txt(clone(row.parts)), mut rdata))
         push_u16(mut records, 49164)
         push_u16(mut records, 16)
         push_u16(mut records, 1)
@@ -806,12 +807,20 @@ fn page(mut pages: List[Page], host: String, path: String, body: String) {
         latency_ns: 0))
 }
 
+fn txt_record(mut rows: List[TxtRow], host: String, name: String, text: String) {
+    let mut parts: List[Bytes] = list.new()
+    let mut at = 0u64
+    while let Some((part, next)) = std.string.next_line(text, at) {
+        list.push(mut parts, clone(string.as_bytes(part)))
+        at = next
+    }
+    list.push(mut rows, TxtRow(host: string.from(host), name: string.from(name), parts: take parts))
+}
+
 fn txt_row(mut rows: List[TxtRow], name: String, text: String, both: bool) {
-    list.push(mut rows, TxtRow(host: string.from("dns-a.example"), name: clone(name), text: clone(
-        text)))
+    txt_record(mut rows, "dns-a.example", name, text)
     if both {
-        list.push(mut rows, TxtRow(host: string.from("dns-b.example"), name: clone(name),
-            text: clone(text)))
+        txt_record(mut rows, "dns-b.example", name, text)
     }
 }
 
@@ -920,10 +929,18 @@ fn close_genesis_fixture(take fixture: GenesisFixture) waits {
 fn genesis_channels(tasks: Tasks) -> Result[(), ()] waits {
     let mut pages: List[Page] = list.new()
     let mut rows: List[TxtRow] = list.new()
-    txt_row(mut rows, "_hirsel.acme.dev", LINE_DNS, true)
+    let tail = option.unwrap(std.string.strip_prefix(LINE_DNS, "hirsel-enroll="))
+    txt_row(mut rows, "_hirsel.acme.dev", "hirsel-\nenroll=\n\(tail)", true)
     txt_row(mut rows, "_hirsel.bad-dns.dev", LINE_DNS_BAD, true)
     txt_row(mut rows, "_hirsel.split.dev", LINE_SPLIT, false)
-    txt_row(mut rows, "_hirsel.git.acme.dev", "hirsel-forge=forgejo", true)
+    txt_record(mut rows, "dns-a.example", "_hirsel.git.acme.dev", "unrelated")
+    txt_row(mut rows, "_hirsel.git.acme.dev", "hirsel-forge=\nforgejo", true)
+    txt_record(mut rows, "dns-b.example", "_hirsel.git.acme.dev", "unrelated")
+    let ambiguous = "_hirsel.ambiguous.dev"
+    txt_record(mut rows, "dns-a.example", ambiguous, "hirsel-forge=forgejo")
+    txt_record(mut rows, "dns-b.example", ambiguous, "hirsel-forge=gitlab")
+    txt_record(mut rows, "dns-a.example", ambiguous, "hirsel-forge=gitlab")
+    txt_record(mut rows, "dns-b.example", ambiguous, "hirsel-forge=forgejo")
     page(mut pages, "web.dev", "/.well-known/hirsel-enroll", "Other text\n\(LINE_WEB)\n")
     page(mut pages, "bad-web.dev", "/.well-known/hirsel-enroll", "\(LINE_WEB_BAD)\n")
     page(mut pages, "old.dev", "/.well-known/hirsel-enroll", OLD_DOCUMENT)
@@ -993,6 +1010,8 @@ fn genesis_channels(tasks: Tasks) -> Result[(), ()] waits {
     proves(mut c, "git.acme.dev/team",
         "[\"forge-org\",null,[\"forgejo\",\"https://git.acme.dev\",\"7\"],",
         "a domain-declared forgejo organization")
+    require(enroll_scope(mut c, "ambiguous.dev/team") == Error(EnrollmentRefused),
+        "conflicting forge declarations refuse regardless of RR order")
     // Self-certifying (registry.md:235-238): no fetch, and the spelling digests the set.
     require(enroll_scope(mut c, SELF_SCOPE) == Ok(string.from(SELF_EVIDENCE)),
         "a self-certifying spelling of its own grant set")

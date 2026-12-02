@@ -471,10 +471,10 @@ fn user_url(s: Site, tenant: String) -> String {
     }
 }
 
-fn signing_url(s: Site, tenant: String) -> Option[String] {
+fn signing_url(s: Site, tenant: String, id: u64) -> Option[String] {
     match s.kind {
         Github => Some("\(s.api_base)/users/\(tenant)/ssh_signing_keys"),
-        Gitlab => Some("\(s.api_base)/api/v4/users/\(tenant)/keys"),
+        Gitlab => Some("\(s.api_base)/api/v4/users/\(id)/keys"),
         Forgejo => None,
     }
 }
@@ -518,9 +518,10 @@ fn forge_proof(client: Lookup, site: Site, tenant: String, signer: Subject, line
             }
             let mut found: Option[Account] = None
             for row in rows {
-                let mut name = string.new()
-                std.string.push_lower(mut name, row.username)
-                if name == tenant {
+                if std.http1.equal_ascii(string.as_bytes(row.username), string.as_bytes(tenant)) {
+                    if let Some(_) = view found {
+                        return Error(EnrollmentRefused)
+                    }
                     found = Some(clone(row))
                 }
             }
@@ -541,7 +542,7 @@ fn forge_proof(client: Lookup, site: Site, tenant: String, signer: Subject, line
     }
     let account = account_wire(site, user.id)
     if key_subject(signer) {
-        if let Some(url) = signing_url(site, tenant) {
+        if let Some(url) = signing_url(site, tenant, user.id) {
             if let Some(listing) = genesis_get(client, url, site.credential, KEY_LIST_BYTES,
                 mut fetches, deadline_ns)? {
                 let Ok(rows) = std.json.decode(listing, read_key_rows) else {
@@ -692,7 +693,7 @@ pub fn fetch_enrollment(mut client: Lookup, i: Intent, v: Verified, deadline_ns:
     let line = proof_line(value)
     let mut fetches: List[Fetched] = list.new()
     let Some(p) = prove(client, i, v, line, mut fetches, deadline_ns)? else {
-        remember_miss(mut client.misses, i.scope, now)
+        remember_miss(mut client.misses, i.scope, host.mono_ns(client.clock))
         return Error(EnrollmentRefused)
     }
     Ok(Enrollment(intent_digest: clone(v.intent_digest), signer: subject_wire(v.subject),

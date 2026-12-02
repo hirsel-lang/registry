@@ -258,7 +258,7 @@ def publish_fixture():
     )
     child_root = library_root(child_c)
 
-    def signed(action, generation, root, body, key, frames, children):
+    def signed(action, generation, root, body, key, frames, children, scope=scope):
         wire_intent = intent(origin, action, scope, generation, root, body)
         signature = base64.b64encode(key.sign(wire_intent.encode())).decode()
         meta = [json.loads(wire_intent), ed25519_subject(key), signature, frames, children]
@@ -382,6 +382,18 @@ def publish_fixture():
             ("LEGAL_PK", legal.public.hex()),
             ("REBIND_META", rebind_meta),
             ("ENROLL_META", enroll(enrollment)),
+            ("GITLAB_ENROLL_META", signed(
+                "enroll", 0, None, grant_set(owner(ed25519_subject(publisher))),
+                publisher, [], [], "gitlab.com/alice",
+            )[0]),
+            ("GITLAB_WRONG_USER_META", signed(
+                "enroll", 0, None, grant_set(owner(ed25519_subject(publisher))),
+                publisher, [], [], "gitlab.com/bob",
+            )[0]),
+            ("GITLAB_SERVICE_KEYS", wire([
+                {"id": 41, "usage_type": "auth_and_signing",
+                 "key": ssh_line("ssh-ed25519", publisher.public, "owner@fixture")},
+            ])),
             # A second enrollment of the same scope, by another key for its own grant set.
             ("ENROLL_OTHER_META", enroll(grant_set(owner(ed25519_subject(rebound))), rebound)),
             ("ENROLL_NO_OWNER_META", enroll([publisher_grant(ed25519_subject(publisher))])),
@@ -524,6 +536,10 @@ def auth_fixture():
     def keys(*lines):
         return wire([{"id": i + 1, "key": k, "title": "fixture"} for i, k in enumerate(lines)])
 
+    def enroll_sig(enroll_scope):
+        body = intent(origin, "enroll", enroll_scope, 0, None, domain_grants)
+        return b64(publisher.sign(body.encode()))
+
     genesis = [
         ("LINE_DNS", line("acme.dev")),
         ("LINE_DNS_BAD", tampered(line("bad-dns.dev"))),
@@ -540,6 +556,20 @@ def auth_fixture():
         ("USER_DAVE", account(46, "bio", "Hello\n" + line("github.com/dave"), "dave")),
         ("USER_EVE", account(47, "bio", tampered(line("github.com/eve")), "eve")),
         ("TEAM_ORG", account(7, "description", line("git.acme.dev/team"), "team")),
+        # GitLab Users API: GET /users?username= returns an array with username and id.
+        ("GITLAB_USERS", wire([
+            {"id": 71, "username": "Alice", "bio": None},
+            {"id": 72, "username": "other", "bio": line("gitlab.com/alice")},
+        ])),
+        ("GITLAB_AMBIGUOUS", wire([
+            {"id": 73, "username": "ambiguous", "bio": None},
+            {"id": 74, "username": "Ambiguous", "bio": line("gitlab.com/ambiguous")},
+        ])),
+        ("GITLAB_OWNER_KEYS", wire([{"id": 75, "usage_type": "signing", "key": owner_line}])),
+        ("GITLAB_ENROLL_SIG", enroll_sig("gitlab.com/alice")),
+        ("GITLAB_AMBIGUOUS_SIG", enroll_sig("gitlab.com/ambiguous")),
+        ("CACHE_LINE", line("cache.example")),
+        ("CACHE_ENROLL_SIG", enroll_sig("cache.example")),
         ("OWNER_SSH", owner_line),
         ("SIGNING_OWNER", keys(owner_line)),
         # An RSA blob carrying the owner's 32 key bytes: a key type that never matches.

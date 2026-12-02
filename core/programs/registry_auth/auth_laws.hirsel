@@ -643,7 +643,9 @@ fn resolver_urls() -> List[String] {
 type Page: send {
     host: String,
     path: String,
-    body: String
+    body: String,
+    since_ns: u64,
+    latency_ns: u64
 }
 
 // One TXT character-string the DoH resolver at HOST answers for NAME.
@@ -713,29 +715,35 @@ fn txt_answer(rows: List[TxtRow], host: String, q: Bytes) -> Bytes {
     take out
 }
 
-fn genesis_reply(pages: List[Page], txt: List[TxtRow], head: String) -> Bytes {
+fn genesis_reply(pages: List[Page], txt: List[TxtRow], head: String, clock: Clock) -> Bytes waits {
     let Some(sp) = std.string.find(head, 4, " ") else {
         return clone(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
     }
     let target = string.from(string.slice(head, 4, sp))
-    let host = header_value(head, "host")
+    let hostname = header_value(head, "host")
     let (kind, body): (String, Bytes) = if let Some(q) = std.string.strip_prefix(target,
         "/dns-query?dns=") {
         let mut query: Bytes = list.new()
         assert(std.base64.decode_url(mut query, string.as_bytes(string.from(q)), false))
-        (string.from("application/dns-message"), txt_answer(txt, host, query))
+        (string.from("application/dns-message"), txt_answer(txt, hostname, query))
     } else {
-        let mut found: Option[Bytes] = None
-        for p in pages {
-            if p.host == host && p.path == target {
-                found = Some(string.into_bytes(clone(p.body)))
+        let mut found: Option[u64] = None
+        let now = host.mono_ns(clock)
+        for i in 0u64 .. list.len(pages) {
+            let p = view pages[i]
+            if p.host == hostname && p.path == target && now >= p.since_ns {
+                found = Some(i)
             }
         }
-        let Some(take data) = take found else {
+        let Some(i) = found else {
             return clone(
                 b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
         }
-        (string.from("text/plain"), take data)
+        let p = view pages[i]
+        if p.latency_ns > 0 {
+            std.clock.sleep_ns(clock, p.latency_ns)
+        }
+        (string.from("text/plain"), string.into_bytes(clone(p.body)))
     }
     let mut msg = string.from("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: ")
     string.push(mut msg, kind)
@@ -775,13 +783,14 @@ fn serve_genesis_fixture(take job: GenesisServerJob) waits {
                 break
             }
         }
-        let reply = genesis_reply(pages, txt, head)
+        let reply = genesis_reply(pages, txt, head, clock)
         let _ = std.http.write_wire(mut writer, reply, b"", clock, LAW_DEADLINE)
     }
 }
 
 fn page(mut pages: List[Page], host: String, path: String, body: String) {
-    list.push(mut pages, Page(host: clone(host), path: clone(path), body: clone(body)))
+    list.push(mut pages, Page(host: clone(host), path: clone(path), body: clone(body), since_ns: 0,
+        latency_ns: 0))
 }
 
 fn txt_row(mut rows: List[TxtRow], name: String, text: String, both: bool) {
@@ -831,6 +840,56 @@ fn refusal_name(e: Refusal) -> String {
     }
 }
 
+type GenesisFixture {
+    clock: Clock,
+    root: Net,
+    server: Task[()],
+    driver: Task[()],
+    timer: Task[()]
+}
+
+fn genesis_fixture(tasks: Tasks, take pages: List[Page], take rows: List[TxtRow], extra_hosts: List[
+    String]) -> GenesisFixture waits {
+    let (world, clock) = std.sim.world.new(4102, 0, 100000)
+    let timer = task.spawn(tasks, bytes 65536, AuthClock(world: take world), drive_auth_clock)
+    let (root, port) = provide.net(bytes 65536)
+    let mut network = std.sim.net.new(std.sim.net.defaults())
+    let ip = V4(8, 8, 8, 8)
+    let mut hosts: List[String] = clone(extra_hosts)
+    list.push(mut hosts, string.from("dns-a.example"))
+    list.push(mut hosts, string.from("dns-b.example"))
+    for p in pages {
+        if !list.contains(hosts, p.host) {
+            list.push(mut hosts, clone(p.host))
+        }
+    }
+    for h in hosts {
+        let mut ips: List[Ip] = list.new()
+        list.push(mut ips, ip)
+        std.sim.net.resolve_as(mut network, clone(h), take ips)
+        std.sim.net.handshake_as(mut network, clone(h), Ok(Handshake(protocol: Some(0), peer: (0, 0,
+            0, 0))))
+    }
+    let driver = task.spawn(tasks, bytes 8388608, AuthNetJob(network: take network, port: take port,
+        clock: clock, tasks, root), drive_auth_net)
+    let (listener, _) = result.unwrap(host.listen(root, Addr(ip: ip, port: 443), 8))
+    let server = task.spawn(tasks, bytes 4194304, GenesisServerJob(site: take listener,
+        clock: clock, pages: take pages, txt: take rows), serve_genesis_fixture)
+    GenesisFixture(clock, root, server: take server, driver: take driver, timer: take timer)
+}
+
+fn close_genesis_fixture(take fixture: GenesisFixture) waits {
+    let GenesisFixture(clock, root, server: take server, driver: take driver, timer: take timer) =
+        take fixture
+    let mut child = take server
+    task.cancel(mut child)
+    let _ = task.join(take child)
+    let _ = take root
+    let _ = task.join(take driver)
+    let _ = take clock
+    let _ = task.join(take timer)
+}
+
 // Registry §1 "Genesis" (registry.md:197-293) end to end on the sim net: each channel the
 // scope's spelling selects accepts the exact proof line of its enrollment value and refuses
 // a line for any other value. Lines, documents and key lines come from the fixture
@@ -862,38 +921,14 @@ fn genesis_channels(tasks: Tasks) -> Result[(), ()] waits {
     page(mut pages, api, "/users/eve", USER_EVE)
     page(mut pages, api, "/users/eve/ssh_signing_keys", SIGNING_OTHER)
     page(mut pages, "git.acme.dev", "/api/v1/orgs/team", TEAM_ORG)
-    let (world, clock) = std.sim.world.new(4102, 0, 100000)
-    let clock_task = task.spawn(tasks, bytes 65536, AuthClock(world: take world), drive_auth_clock)
-    let (root, port) = provide.net(bytes 65536)
-    let mut network = std.sim.net.new(std.sim.net.defaults())
-    let ip = V4(8, 8, 8, 8)
-    // Every host the fixture answers; bad-dns.dev serves no document, so its HTTPS read is 404.
     let mut hosts: List[String] = list.new()
-    list.push(mut hosts, string.from("dns-a.example"))
-    list.push(mut hosts, string.from("dns-b.example"))
     list.push(mut hosts, string.from("bad-dns.dev"))
-    for p in pages {
-        if !list.contains(hosts, p.host) {
-            list.push(mut hosts, clone(p.host))
-        }
-    }
-    for h in hosts {
-        let mut ips: List[Ip] = list.new()
-        list.push(mut ips, ip)
-        std.sim.net.resolve_as(mut network, clone(h), take ips)
-        std.sim.net.handshake_as(mut network, clone(h), Ok(Handshake(protocol: Some(0), peer: (0, 0,
-            0, 0))))
-    }
-    let driver = task.spawn(tasks, bytes 8388608, AuthNetJob(network: take network, port: take port,
-        clock: clock), drive_auth_net)
-    let (listener, _) = result.unwrap(host.listen(root, Addr(ip: ip, port: 443), 8))
-    let mut server = task.spawn(tasks, bytes 4194304, GenesisServerJob(site: take listener,
-        clock: clock, pages: take pages, txt: take rows), serve_genesis_fixture)
+    let fixture = genesis_fixture(tasks, take pages, take rows, hosts)
     let mut forges: List[Forge] = list.new()
     list.push(mut forges, Forge(kind: Github, issuer: string.from(ISSUER),
         jwks_url: "\(ISSUER)/keys", allow: std.jwt.allow(EdDsa), host: "github.com",
         api_base: "https://api.github.com", credential: None, max_token_s: 3600))
-    let mut c = result.unwrap(lookup(root, clock, tasks, resolver_urls(), forges))
+    let mut c = result.unwrap(lookup(fixture.root, fixture.clock, tasks, resolver_urls(), forges))
     // DNS (registry.md:221-225): both resolvers answer the line.
     proves(mut c, "acme.dev", "[\"dns\",null,null,", "the DNS line through both resolvers")
     refuses(mut c, "bad-dns.dev", "a DNS line for another enrollment value")
@@ -929,11 +964,81 @@ fn genesis_channels(tasks: Tasks) -> Result[(), ()] waits {
         "a self-certifying spelling of its own grant set")
     refuses(mut c, SELF_SCOPE_BAD, "a self-certifying spelling of another grant set")
     let _ = take c
-    task.cancel(mut server)
-    let _ = task.join(take server)
-    let _ = take root
-    let _ = task.join(take driver)
-    let _ = take clock
-    let _ = task.join(take clock_task)
+    close_genesis_fixture(take fixture)
+    Ok(())
+}
+
+fn signed_enroll(mut client: Lookup, scope: String, signature: String) -> Result[Enrollment,
+    Refusal] waits {
+    let i = enroll_of(scope, owner_only())
+    let v = verify_key(i, owner_key(), decode_fixture(signature))?
+    fetch_enrollment(mut client, i, v, LAW_DEADLINE)
+}
+
+// Registry §1 forge profiles and key lists (registry.md:261-267). Only the unique matching
+// username may supply the account ID and signing list.
+@test
+fn gitlab_genesis_username_lookup(tasks: Tasks) -> Result[(), ()] waits {
+    let mut pages: List[Page] = list.new()
+    page(mut pages, "gitlab.com", "/api/v4/users?username=alice", GITLAB_USERS)
+    page(mut pages, "gitlab.com", "/api/v4/users/71/keys", GITLAB_OWNER_KEYS)
+    page(mut pages, "gitlab.com", "/api/v4/users?username=ambiguous", GITLAB_AMBIGUOUS)
+    let fixture = genesis_fixture(tasks, take pages, list.new(), list.new())
+    let mut rows: List[Forge] = list.new()
+    list.push(mut rows, Forge(kind: Gitlab, issuer: string.from(GITLAB), jwks_url: "\(GITLAB)/keys",
+        allow: std.jwt.allow(EdDsa), host: "gitlab.com", api_base: "https://gitlab.com",
+        credential: None, max_token_s: 3600))
+    let mut c = result.unwrap(lookup(fixture.root, fixture.clock, tasks, resolver_urls(), rows))
+    match signed_enroll(mut c, "gitlab.com/ambiguous", GITLAB_AMBIGUOUS_SIG) {
+        Error(EnrollmentRefused) => (),
+        _ => fail("GitLab must refuse two records matching the same username"),
+    }
+    match signed_enroll(mut c, "gitlab.com/alice", GITLAB_ENROLL_SIG) {
+        Ok(e) => require(std.string.starts_with(e.evidence,
+            "[\"forge-keys\",\"signing\",[\"gitlab\",\"https://gitlab.com\",\"71\"],"),
+            "GitLab must use the matching username's numeric signing list"),
+        Error(e) => fail("GitLab username lookup: \(refusal_name(e))"),
+    }
+    let _ = take c
+    close_genesis_fixture(take fixture)
+    Ok(())
+}
+
+// Registry §1 fetches (registry.md:277-282). Use the same signed intent before and after the
+// miss expires. A separate lookup proves the network already serves the line during the TTL.
+@test
+fn genesis_negative_cache_ttl(tasks: Tasks) -> Result[(), ()] waits {
+    let scope = "cache.example"
+    let path = "/.well-known/hirsel-enroll"
+    let mut pages: List[Page] = list.new()
+    list.push(mut pages, Page(host: clone(scope), path: clone(path), body: "proof not present",
+        since_ns: 0, latency_ns: 1000000000))
+    list.push(mut pages, Page(host: clone(scope), path: clone(path), body: string.from(CACHE_LINE),
+        since_ns: 2000000000, latency_ns: 0))
+    let fixture = genesis_fixture(tasks, take pages, list.new(), list.new())
+    let clock = fixture.clock
+    let mut c = result.unwrap(lookup(fixture.root, clock, tasks, resolver_urls(), list.new()))
+    match signed_enroll(mut c, scope, CACHE_ENROLL_SIG) {
+        Error(EnrollmentRefused) => (),
+        _ => fail("the first document has no proof line"),
+    }
+    let missed_at = host.mono_ns(clock)
+    require(missed_at >= 1000000000, "the first miss included the simulated response delay")
+    host.sleep_until(clock, missed_at + 599500000000)
+    let mut fresh = result.unwrap(lookup(fixture.root, clock, tasks, resolver_urls(), list.new()))
+    let hit = result.unwrap(signed_enroll(mut fresh, scope, CACHE_ENROLL_SIG))
+    require(std.string.starts_with(hit.evidence, "[\"https\",null,null,"),
+        "the simulated server already serves the HTTPS proof")
+    let _ = take fresh
+    match signed_enroll(mut c, scope, CACHE_ENROLL_SIG) {
+        Error(EnrollmentRefused) => (),
+        _ => fail("a miss must stay cached until ten minutes after the response"),
+    }
+    host.sleep_until(clock, missed_at + 600000000000)
+    let accepted = result.unwrap(signed_enroll(mut c, scope, CACHE_ENROLL_SIG))
+    require(std.string.starts_with(accepted.evidence, "[\"https\",null,null,"),
+        "the same lookup sees the HTTPS proof at expiry")
+    let _ = take c
+    close_genesis_fixture(take fixture)
     Ok(())
 }

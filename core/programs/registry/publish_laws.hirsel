@@ -79,6 +79,7 @@ fn namespaces() -> List[String] {
     let mut values: List[String] = list.new()
     list.push(mut values, "acme.dev/*")
     list.push(mut values, "github.com/example/*")
+    list.push(mut values, "gitlab.com/*")
     take values
 }
 
@@ -203,6 +204,12 @@ fn document_reply(head: String) -> Bytes {
         (string.from("application/json"), string.into_bytes(string.from(SERVICE_JWKS)))
     } else if std.string.starts_with(head, "GET /.well-known/hirsel-enroll ") {
         (string.from("text/plain"), string.into_bytes("\(SERVICE_ENROLLMENT)\n"))
+    } else if std.string.starts_with(head, "GET /api/v4/groups/") {
+        return clone(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+    } else if std.string.starts_with(head, "GET /api/v4/users?username=") {
+        (string.from("application/json"), clone(b"[{\"id\":40,\"username\":\"alice\"}]"))
+    } else if std.string.starts_with(head, "GET /api/v4/users/40/keys ") {
+        (string.from("application/json"), string.into_bytes(string.from(GITLAB_SERVICE_KEYS)))
     } else if let Some(answer) = empty_answer(head) {
         (string.from("application/dns-message"), clone(answer))
     } else {
@@ -257,11 +264,14 @@ fn document_network(tasks: Tasks, clock: Clock) -> (Net, Task[()], Task[()]) wai
     let mut ips: List[Ip] = list.new()
     list.push(mut ips, ip)
     std.sim.net.resolve_as(mut network, "acme.dev", clone(ips))
-    std.sim.net.resolve_as(mut network, "issuer.example", take ips)
+    std.sim.net.resolve_as(mut network, "issuer.example", clone(ips))
+    std.sim.net.resolve_as(mut network, "gitlab.com", take ips)
     std.sim.net.handshake_as(mut network, "acme.dev", Ok(Handshake(protocol: Some(0), peer: (0, 0,
         0, 0))))
     std.sim.net.handshake_as(mut network, "issuer.example", Ok(Handshake(protocol: Some(0), peer: (
         0, 0, 0, 0))))
+    std.sim.net.handshake_as(mut network, "gitlab.com", Ok(Handshake(protocol: Some(0), peer: (0, 0,
+        0, 0))))
     let driver = task.spawn(tasks, bytes 8388608, DocumentNetwork(network: take network,
         port: take port, clock: clock, tasks, root), drive_documents)
     let (listener, _) = result.unwrap(host.listen(root, Addr(ip: ip, port: 443), 8))
@@ -1061,20 +1071,21 @@ fn serve_counting_documents(take docs: CountingDocuments) waits {
     }
 }
 
-type OidcOrigin: send {
+type ForgeOrigin: send {
     site: Listener,
     endpoint: std.sim.s3.Endpoint,
     net: Net,
     clock: Clock,
     c: Compiler,
     tasks: Tasks,
-    random: Random
+    random: Random,
+    forges: List[registry_auth.Forge]
 }
 
-fn serve_oidc_origin(take job: OidcOrigin) waits {
+fn serve_forge_origin(take job: ForgeOrigin) waits {
     let (budget_log, _) = provide.stderr(bytes 0, None)
-    let OidcOrigin(site: take site, endpoint: take endpoint, net: network, clock, c, tasks,
-        random) = take job
+    let ForgeOrigin(site: take site, endpoint: take endpoint, net: network, clock, c, tasks, random,
+        forges: take forges) = take job
     let mut client = connect_client(endpoint, tasks, clock, 3394)
     let mut seq = service_sequencer()
     let mut input = policy.empty()
@@ -1083,15 +1094,7 @@ fn serve_oidc_origin(take job: OidcOrigin) waits {
     seq.profile = result.unwrap(policy.resolve(input))
     let mut w = new_witness_pair(1369353600)
     do_init_pair(mut seq, mut client, mut w, random)
-    let lookup = result.unwrap(registry_auth.lookup(network, clock, tasks, resolvers(), list.new()))
-    let mut forges: List[registry_auth.Forge] = list.new()
-    list.push(mut forges, registry_auth.Forge(kind: Github, issuer: "https://issuer.example",
-        jwks_url: "https://issuer.example/jwks", allow: std.jwt.allow(EdDsa), host: "github.com",
-        api_base: "https://api.github.com", credential: None, max_token_s: 3600))
-    list.push(mut forges, registry_auth.Forge(kind: Github, issuer: "https://stalled.example",
-        jwks_url: "https://stalled.example/stalled-jwks", allow: std.jwt.allow(EdDsa),
-        host: "github.com", api_base: "https://api.github.com", credential: None,
-        max_token_s: 3600))
+    let lookup = result.unwrap(registry_auth.lookup(network, clock, tasks, resolvers(), forges))
     let cfg = submit.Config(forges: take forges, namespaces: namespaces())
     let _ = main.serve(take site, mut seq, mut client, cfg, take lookup, scoped fn(
         request: compiler.CheckLibrary) -> Result[compiler.CheckedLibrary, compiler.Refusal] waits {
@@ -1100,6 +1103,18 @@ fn serve_oidc_origin(take job: OidcOrigin) waits {
         p: String, b: String) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] {
         post_pair(mut w, k, i, p, b, random)
     })
+}
+
+fn oidc_forges() -> List[registry_auth.Forge] {
+    let mut forges: List[registry_auth.Forge] = list.new()
+    list.push(mut forges, registry_auth.Forge(kind: Github, issuer: "https://issuer.example",
+        jwks_url: "https://issuer.example/jwks", allow: std.jwt.allow(EdDsa), host: "github.com",
+        api_base: "https://api.github.com", credential: None, max_token_s: 3600))
+    list.push(mut forges, registry_auth.Forge(kind: Github, issuer: "https://stalled.example",
+        jwks_url: "https://stalled.example/stalled-jwks", allow: std.jwt.allow(EdDsa),
+        host: "github.com", api_base: "https://api.github.com", credential: None,
+        max_token_s: 3600))
+    take forges
 }
 
 type PostJob: send {
@@ -1120,6 +1135,48 @@ fn run_post(take job: PostJob) -> Result[u16, String] waits {
         return Error("POST failed")
     }
     Ok(std.http_client.status(resp))
+}
+
+// Registry §1 genesis (registry.md:216, 240-250, 264-267). A signed submit may bind the
+// matching GitLab user. The same key cannot bind a different username returned by the API.
+@test
+fn gitlab_genesis_submit(c: Compiler, tasks: Tasks, random: Random) -> Result[(), String] waits {
+    let bucket = start_bucket(tasks, 3403, list.new())
+    let (root, link, docs) = document_network(tasks, bucket.clock)
+    let clock = bucket.clock
+    let (site, _) = result.unwrap(host.listen(root, std.net.localhost(3404), 8))
+    let mut forges: List[registry_auth.Forge] = list.new()
+    list.push(mut forges, registry_auth.Forge(kind: Gitlab, issuer: "https://gitlab.com",
+        jwks_url: "https://gitlab.com/oauth/discovery/keys", allow: std.jwt.allow(Rs256),
+        host: "gitlab.com", api_base: "https://gitlab.com", credential: None, max_token_s: 3600))
+    let mut server = task.spawn(tasks, bytes 100663296, ForgeOrigin(site: take site,
+        endpoint: clone(bucket.endpoint), net: root, clock, c, tasks, random, forges: take forges),
+        serve_forge_origin)
+    let pool = result.unwrap(std.http_client.pool(root, clock, tasks, System,
+        std.http_client.limits(1048576)))
+    let url = "http://127.0.0.1:3404/v1/submit"
+    let refused = run_post(PostJob(client: std.http_client.handle(pool), url: string.from(url),
+        body: packet(GITLAB_WRONG_USER_META, list.new()), deadline: DEADLINE))
+    let enrolled = run_post(PostJob(client: std.http_client.handle(pool), url: string.from(url),
+        body: packet(GITLAB_ENROLL_META, list.new()), deadline: DEADLINE))
+    task.cancel(mut server)
+    let _ = task.join(take server)
+    let _ = take pool
+    let mut documents = take docs
+    task.cancel(mut documents)
+    let _ = task.join(take documents)
+    let _ = take root
+    let _ = task.join(take link)
+    let report = finish_bucket(take bucket)
+    require(refused == Ok(403), "GitLab lookup of a different username must refuse enrollment")?
+    require(enrolled == Ok(200), "GitLab matching key must enroll through /v1/submit")?
+    if let Some(_) = map.get(report.objects, "s/gitlab.com/bob") {
+        return Error("the refused username reserved a scope")
+    }
+    let Some(_) = map.get(report.objects, "s/gitlab.com/alice") else {
+        return Error("the proven username did not reserve a scope")
+    }
+    Ok(())
 }
 
 @test
@@ -1150,9 +1207,9 @@ fn oidc_jwks_cache_and_stalled_issuer_get(c: Compiler, tasks: Tasks, random: Ran
         clock: bucket.clock, jwks_hits: take jwks_tx, stalled_in: Some(take stalled_tx),
         release_stall: Some(take release_rx)), serve_counting_documents)
     let (site, _) = result.unwrap(host.listen(root, std.net.localhost(3392), 8))
-    let mut serving = task.spawn(tasks, bytes 100663296, OidcOrigin(site: take site,
+    let mut serving = task.spawn(tasks, bytes 100663296, ForgeOrigin(site: take site,
         endpoint: clone(bucket.endpoint), net: root, clock: bucket.clock, c: c, tasks: tasks,
-        random: random), serve_oidc_origin)
+        random: random, forges: oidc_forges()), serve_forge_origin)
     let pool = result.unwrap(std.http_client.pool(root, bucket.clock, tasks, System,
         std.http_client.limits(1048576)))
     let http_cl = std.http_client.handle(pool)

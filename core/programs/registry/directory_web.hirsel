@@ -75,22 +75,8 @@ fn split(s: String, sep: u8) -> List[String] {
     take parts
 }
 
-fn trim(s: String) -> String {
-    let data = string.as_bytes(s)
-    let mut lo = 0u64
-    let mut hi = list.len(data)
-    while lo < hi && (data[lo] == b' ' || data[lo] == b'\t') {
-        lo += 1
-    }
-    while hi > lo && (data[hi - 1] == b' ' || data[hi - 1] == b'\t') {
-        hi -= 1
-    }
-    string.from(string.slice(s, lo, hi))
-}
-
 // RFC 9110 §12.4.2 qvalue: "0" ["." 0*3DIGIT] / "1" ["." 0*3("0")].
-fn positive_q(v: String) -> bool {
-    let data = string.as_bytes(v)
+fn positive_q(data: Bytes) -> bool noalloc {
     let n = list.len(data)
     if n == 0 || n > 5 || (data[0] != b'0' && data[0] != b'1') {
         return false
@@ -112,20 +98,22 @@ fn positive_q(v: String) -> bool {
 }
 
 fn selects_html(range: String) -> bool {
-    let parts = split(range, b';')
-    let mut media = trim(parts[0])
-    string.make_ascii_lower(mut media)
-    if media != "text/html" && media != "application/xhtml+xml" {
+    let Some((kind, next)) = std.string.next_split(range, 0, ";") else {
         return false
     }
-    for i in 1u64 .. list.len(parts) {
-        let setting = trim(parts[i])
-        if let Some(value) = std.string.strip_prefix(setting, "q=") {
-            return positive_q(trim(value))
+    let media = std.http1.trim_ows(string.as_bytes(kind))
+    if !std.http1.equal_ascii(media, b"text/html") && !std.http1.equal_ascii(media,
+        b"application/xhtml+xml") {
+        return false
+    }
+    let mut at = next
+    while let Some((parameter, after)) = std.string.next_split(range, at, ";") {
+        let setting = std.http1.trim_ows(string.as_bytes(parameter))
+        let n = list.len(setting)
+        if n >= 2 && std.http1.equal_ascii(list.slice(setting, 0, 2), b"q=") {
+            return positive_q(std.http1.trim_ows(list.slice(setting, 2, n)))
         }
-        if let Some(value) = std.string.strip_prefix(setting, "Q=") {
-            return positive_q(trim(value))
-        }
+        at = after
     }
     true
 }
@@ -133,10 +121,12 @@ fn selects_html(range: String) -> bool {
 /// True iff one Accept field names text/html or application/xhtml+xml with a
 /// q absent or above zero. */* alone keeps the text answer.
 pub fn negotiate(accept: String) -> bool {
-    for item in split(accept, b',') {
+    let mut at = 0u64
+    while let Some((item, next)) = std.string.next_split(accept, at, ",") {
         if selects_html(item) {
             return true
         }
+        at = next
     }
     false
 }
@@ -309,10 +299,10 @@ fn draft(query: Bytes) -> Find {
 }
 
 fn blank(q: String) -> bool {
-    trim(q) == ""
+    list.len(std.http1.trim_ows(string.as_bytes(q))) == 0
 }
 
-fn tab_of(value: Option[String]) -> Option[Tab] {
+fn tab_of(value: Option[String]) -> Option[Tab] noalloc {
     let Some(v) = view value else {
         return Some(Packages)
     }

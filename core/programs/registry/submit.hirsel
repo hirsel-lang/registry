@@ -559,7 +559,7 @@ fn recheck_denials(mut client: std.object.Client, deny: Latest[DenySnapshot], s:
     }
 }
 
-pub fn auth_error(e: registry_auth.Refusal) -> Error {
+pub fn auth_error(e: registry_auth.Refusal) -> Error noalloc {
     match e {
         InvalidIntent => Invalid,
         InvalidGrants => Invalid,
@@ -579,7 +579,7 @@ pub fn auth_error(e: registry_auth.Refusal) -> Error {
 // The configured forge a workload subject names: none for a key subject, `authority` for an
 // issuer no forge names and `unavailable` for an issuer two forges name.
 pub fn forge_of(forges: List[registry_auth.Forge], signer: registry_auth.Subject) -> Result[Option[
-    u64], Error] {
+    u64], Error] noalloc {
     let Workload(issuer, _, _, _) = view signer else {
         return Ok(None)
     }
@@ -741,7 +741,7 @@ fn enroll(mut seq: commit.Sequencer, mut client: std.object.Client, s: Submissio
     }, no_hook))
 }
 
-fn parent_check(parent: u64, captured: u64) -> Result[(), commit.Error] {
+fn parent_check(parent: u64, captured: u64) -> Result[(), commit.Error] noalloc {
     if parent != captured {
         return Error(NeedsReadmission)
     }
@@ -845,13 +845,13 @@ fn no_hook(point: commit.StepPoint) -> Result[(), commit.Error] {
 
 // A scope bound by another enrollment is at another generation; a taken-down root keeps its
 // label from binding, and a status chain ended by a takedown has no successor.
-pub fn commit_error(e: commit.Error) -> Error {
-    match e {
+pub fn commit_error(take e: commit.Error) -> Error noalloc {
+    match take e {
         NeedsReadmission => Readmit,
         Unauthorized => Authority,
         Role => Role,
         TokenReused => TokenReused,
-        Denied(reason) => Denied(clone(reason)),
+        Denied(take reason) => Denied(take reason),
         StaleGeneration => StaleGeneration,
         EnrollmentConflict => StaleGeneration,
         LabelConflict => LabelConflict,
@@ -864,10 +864,10 @@ pub fn commit_error(e: commit.Error) -> Error {
     }
 }
 
-fn outcome(take r: Result[commit.Receipt, commit.Error]) -> Result[commit.Receipt, Error] {
+fn outcome(take r: Result[commit.Receipt, commit.Error]) -> Result[commit.Receipt, Error] noalloc {
     match take r {
         Ok(rec) => Ok(take rec),
-        Error(e) => Error(commit_error(e)),
+        Error(take e) => Error(commit_error(take e)),
     }
 }
 
@@ -1086,7 +1086,8 @@ pub fn apply(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: 
         let digest = registry_auth.digest(intent_wire)
         if let Some(receipt) = repeat(seq, s.intent, s.subject, digest, rp.wire, sp.wire) {
             if let ChangeStatus(root, _, Takedown(_, _)) = view s.intent.action {
-                commit.finish_takedown(mut seq, mut client, root, deadline) ?=> |e| commit_error(e)
+                commit.finish_takedown(mut seq, mut client, root, deadline) ?=> |e| commit_error(
+                    take e)
             }
             return Ok(take receipt)
         }

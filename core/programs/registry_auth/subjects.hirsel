@@ -119,18 +119,6 @@ pub fn shared_profile(p: Profile) -> Profile {
     Profile(forge: shared_forge(p.forge), keys: clone(p.keys))
 }
 
-// Whether the profile has a key for the token: false only when the token's header names
-// a kid the set does not hold (std.jwt `NoKey`). Every other fault is left to
-// `verify_workload`, which refuses it.
-pub fn names_key(p: Profile, token: String) -> bool {
-    let rules = std.jwt.Rules(allow: clone(p.forge.allow), now_secs: 0, leeway_secs: 0, iss: None,
-        aud: None, require_exp: false)
-    match std.jwt.verify_jwt_public(token, rules, p.keys) {
-        Error(NoKey) => false,
-        _ => true,
-    }
-}
-
 type WorkflowClaims {
     owner: String,
     owner_id: String,
@@ -275,8 +263,10 @@ pub fn verify_workload(i: Intent, requested: Subject, token: String, p: Profile,
     }
     let rules = std.jwt.Rules(allow: clone(p.forge.allow), now_secs: now, leeway_secs: 0, iss: Some(
         clone(issuer)), aud: Some(take aud), require_exp: true)
-    let Ok(jwt) = std.jwt.verify_jwt_public(token, rules, p.keys) else {
-        return Error(Unauthorized)
+    let jwt = match std.jwt.verify_jwt_public(token, rules, p.keys) {
+        Ok(take verified) => take verified,
+        Error(NoKey) => return Error(Unavailable),
+        Error(_) => return Error(Unauthorized),
     }
     let Some(iat) = jwt.claims.iat else {
         return Error(Unauthorized)

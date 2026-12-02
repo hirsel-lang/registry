@@ -1,11 +1,8 @@
-// Registry §1 workload keys, held off the sequencer loop. The sequencer verifies a workload
-// token against the profile its submission carries and never fetches one. The keyring holds
-// one profile per configured forge for KEY_TTL_NS and fetches it in a child task, at most one
-// fetch in flight per forge; submissions for a forge wait on that fetch, up to KEY_WAITERS.
-// A token whose kid the held keys lack refetches them early at most once per KID_REFETCH_NS.
+// Registry §1 workload keys. Each configured issuer refreshes on a timer.
+// The sequencer verifies a token against a cached profile and never fetches keys.
 const KEY_TTL_NS: u64 = 600000000000
 
-const KID_REFETCH_NS: u64 = 60000000000
+const KEY_REFRESH_NS: u64 = KEY_TTL_NS / 2
 
 const KEY_FETCH_MS: u64 = 10000
 
@@ -82,25 +79,15 @@ fn forward(sequencer: Sender[Call], back: Sender[KeyMsg], mut active: Map[String
     }
 }
 
-// The held keys for this token: none when they lack its kid, which the sequencer refuses as
-// `unavailable` (registry §1).
-fn keys_for(held: Option[registry_auth.Profile], token: String) -> Option[registry_auth.Profile] {
-    match held {
-        Some(p) if registry_auth.names_key(p, token) => Some(registry_auth.shared_profile(p)),
-        _ => None,
-    }
-}
-
-// Whether the held keys serve this token now: fresh, and either naming its kid or fetched
-// too recently to refetch for an unknown one.
-fn usable(held: Option[registry_auth.Profile], fetched: u64, token: String, now: u64) -> bool {
-    let Some(p) = view held else {
-        return false
-    }
+fn current_profile(held: Option[registry_auth.Profile], fetched: u64, now: u64) -> Option[
+    registry_auth.Profile] {
     if now < fetched || now - fetched >= KEY_TTL_NS {
-        return false
+        return None
     }
-    now - fetched < KID_REFETCH_NS || registry_auth.names_key(p, token)
+    match held {
+        Some(p) => Some(registry_auth.shared_profile(p)),
+        None => None,
+    }
 }
 
 fn run_keyring(take k: Keyring) waits {
@@ -126,7 +113,24 @@ fn run_keyring(take k: Keyring) waits {
         index += 1
     }
     let mut active: Map[String, bool] = map.new()
-    while let Ok(take msg) = channel.receive(inbox) {
+    let mut refresh_at = host.mono_ns(clock)
+    loop {
+        let now = host.mono_ns(clock)
+        if now >= refresh_at {
+            for at in 0u64 .. list.len(requests) {
+                if !fetching[at] {
+                    if let Ok(()) = channel.try_send(requests[at], ()) {
+                        let _ = list.set(mut fetching, at, true)
+                    }
+                }
+            }
+            refresh_at = int.saturating_add(now, KEY_REFRESH_NS)
+        }
+        let msg = match channel.receive_until(inbox, At(clock, refresh_at)) {
+            Ok(take incoming) => take incoming,
+            Error(Closed) => break,
+            Error(Empty) => continue,
+        }
         match take msg {
             Want(take w) => {
                 let at = match submit.forge_of(forges, w.submission.subject) {
@@ -140,22 +144,18 @@ fn run_keyring(take k: Keyring) waits {
                         continue
                     },
                 }
-                if usable(held[at], fetched[at], w.submission.proof, host.mono_ns(clock)) {
-                    let keys = keys_for(held[at], w.submission.proof)
-                    forward(sequencer, back, mut active, take w, take keys)
+                let keys = current_profile(held[at], fetched[at], host.mono_ns(clock))
+                if let Some(take profile) = take keys {
+                    forward(sequencer, back, mut active, take w, Some(take profile))
                     continue
                 }
-                if list.len(waiting[at]) >= KEY_WAITERS {
+                if !fetching[at] || list.len(waiting[at]) >= KEY_WAITERS {
                     let _ = channel.try_send(w.reply, refusal(Unavailable))
                     continue
                 }
                 let mut queue = list.set(mut waiting, at, list.new())
                 list.push(mut queue, take w)
                 let _ = list.set(mut waiting, at, take queue)
-                if !fetching[at] {
-                    let _ = list.set(mut fetching, at, true)
-                    let _ = channel.try_send(requests[at], ())
-                }
             },
             Fetched(at, take result) => {
                 let _ = list.set(mut fetching, at, false)
@@ -165,7 +165,7 @@ fn run_keyring(take k: Keyring) waits {
                         let _ = list.set(mut fetched, at, host.mono_ns(clock))
                         let _ = list.set(mut held, at, Some(take p))
                         for take w in take queue {
-                            let keys = keys_for(held[at], w.submission.proof)
+                            let keys = current_profile(held[at], fetched[at], host.mono_ns(clock))
                             forward(sequencer, back, mut active, take w, take keys)
                         }
                     },

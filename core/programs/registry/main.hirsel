@@ -93,13 +93,14 @@ fn exact(rx: Receiver[Bytes], mut buf: Buffer, n: u64) -> Result[Bytes, submit.E
     Ok(take out)
 }
 
-fn streamed(profile: policy.Bound, origin: String, namespaces: List[String], take rx: Receiver[
-    Bytes]) -> Result[submit.Submission, submit.Error] waits {
+fn streamed(profile: policy.Bound, origin: String, namespaces: List[String], deny: submit.Deny,
+    take rx: Receiver[Bytes]) -> Result[submit.Submission, submit.Error] waits {
     let mut buf = Buffer(data: list.new(), at: 0)
     let mut remaining = policy.max_body(profile)
     let s = submit.read_submission(profile, scoped fn(s: submit.Submission) -> Result[(),
         submit.Error] {
-        submit.check_namespace(origin, namespaces, s)
+        submit.check_namespace(origin, namespaces, s)?
+        submit.check_denials(deny, s)
     }, scoped fn(cap: submit.Cap) -> Result[Bytes, submit.Error] waits {
         if remaining < 4 {
             return Error(TooLarge("host.registry.max_body", policy.max_body(profile)))
@@ -139,14 +140,10 @@ fn decode_uploads(take decoder: Decoder) waits {
         jobs: take jobs, keys: take keys) = take decoder
     while let Ok(job) = channel.receive(jobs) {
         let Upload(chunks: take rx, deadline, reply: take reply) = take job
-        match streamed(profile, origin, namespaces, take rx) {
+        match streamed(profile, origin, namespaces, deny, take rx) {
             Ok(s) => {
-                if let Error(e) = submit.check_denials(deny, s) {
-                    let _ = channel.try_send(reply, refusal(e))
-                } else {
-                    let _ = channel.send(keys, Want(Waiter(submission: take s, deadline: deadline,
-                        reply: take reply)))
-                }
+                let _ = channel.send(keys, Want(Waiter(submission: take s, deadline: deadline,
+                    reply: take reply)))
             },
             Error(e) => {
                 let _ = channel.try_send(reply, refusal(e))
@@ -165,13 +162,18 @@ fn upload(req: std.http.Request, r: Region, mut body: std.http.Responder, front:
     if let Error(_) = channel.try_send(front.uploads, take job) {
         return upload_reply(refusal(Unavailable))
     }
+    let mut forwarding = true
     loop {
         let mut chunk: Bytes = list.with_capacity(65536)
         let Ok(n) = std.http.read(mut body, mut chunk) else {
             break
         }
-        if let Error(_) = channel.send(chunks, take chunk) {
-            break
+        if forwarding {
+            if let Error(_) = channel.send(chunks, take chunk) {
+                // Finish receiving under the HTTP body budget so a client that sends the
+                // entire request before reading can receive the refusal.
+                forwarding = false
+            }
         }
         if n == 0 {
             break
@@ -602,7 +604,12 @@ pub fn serve(take site: Listener, mut seq: commit.Sequencer, mut client: std.obj
     let (tx, rx): (Sender[Call], Receiver[Call]) = channel.new(policy.http_slots(profile))
     let mut forges: List[registry_auth.Forge] = list.new()
     let mut jwks: List[std.http_client.Client] = list.new()
+    let mut issuers: Map[String, bool] = map.new()
     for f in cfg.forges {
+        if map.contains(issuers, f.issuer) {
+            return Error(down)
+        }
+        map.insert(mut issuers, clone(f.issuer), true)
         list.push(mut forges, registry_auth.shared_forge(f))
         list.push(mut jwks, registry_auth.keys_client(lookup))
     }

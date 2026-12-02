@@ -792,6 +792,10 @@ fn http_namespace_refusal(c: Compiler, tasks: Tasks, random: Random) -> Result[(
         list.new()))?
     require(foreign_code == 403 && coded_body(take foreign_body) == Some("authority"),
         "wrong origin must refuse before reading frames or verifying the signature")?
+    let (with_frame, framed_body) = exchange(client, "POST", "/v1/submit", packet(foreign_meta,
+        blob(FIRST_C)))?
+    require(with_frame == 403 && coded_body(take framed_body) == Some("authority"),
+        "a complete upload for the wrong origin must receive the same refusal")?
     let (next, worker_refusal) = exchange(client, "POST", "/v1/submit", packet(FIRST_KEY_META, blob(
         FIRST_C)))?
     require(next == 413 && worker_refusal ==
@@ -1138,6 +1142,10 @@ fn serve_counting_documents(take docs: CountingDocuments) waits {
                 break
             }
         }
+        if std.string.starts_with(head, "GET /jwks ") || std.string.starts_with(head,
+            "GET /stalled-jwks ") {
+            let _ = channel.try_send(jwks_hits, clone(head))
+        }
         if !stalled && std.string.starts_with(head, "GET /stalled-jwks ") {
             stalled = true
             if let Some(ch) = view stall_notify {
@@ -1146,10 +1154,6 @@ fn serve_counting_documents(take docs: CountingDocuments) waits {
             if let Some(waiter) = view stall_wait {
                 let _ = channel.receive_until(waiter, At(clock, DEADLINE))
             }
-        }
-        if std.string.starts_with(head, "GET /jwks ") || std.string.starts_with(head,
-            "GET /stalled-jwks ") {
-            let _ = channel.try_send(jwks_hits, clone(head))
         }
         let _ = std.http.write_wire(mut writer, document_reply(head), b"", clock, DEADLINE)
     }
@@ -1264,6 +1268,7 @@ fn gitlab_genesis_submit(c: Compiler, tasks: Tasks, random: Random) -> Result[()
     Ok(())
 }
 
+// Registry §1 (registry.md:162-168). Per-issuer refresh starts without a submit.
 @test
 fn oidc_jwks_cache_and_stalled_issuer_get(c: Compiler, tasks: Tasks, random: Random) -> Result[(),
     String] waits {
@@ -1275,7 +1280,10 @@ fn oidc_jwks_cache_and_stalled_issuer_get(c: Compiler, tasks: Tasks, random: Ran
     list.push(mut ips, ip)
     std.sim.net.resolve_as(mut network, "acme.dev", clone(ips))
     std.sim.net.resolve_as(mut network, "issuer.example", clone(ips))
-    std.sim.net.resolve_as(mut network, "stalled.example", take ips)
+    let stalled_ip = V4(8, 8, 4, 4)
+    let mut stalled_ips: List[Ip] = list.new()
+    list.push(mut stalled_ips, stalled_ip)
+    std.sim.net.resolve_as(mut network, "stalled.example", take stalled_ips)
     std.sim.net.handshake_as(mut network, "acme.dev", Ok(Handshake(protocol: Some(0), peer: (0, 0,
         0, 0))))
     std.sim.net.handshake_as(mut network, "issuer.example", Ok(Handshake(protocol: Some(0), peer: (
@@ -1285,12 +1293,16 @@ fn oidc_jwks_cache_and_stalled_issuer_get(c: Compiler, tasks: Tasks, random: Ran
     let driver = task.spawn(tasks, bytes 8388608, DocumentNetwork(network: take network,
         port: take port, clock: bucket.clock, tasks, root), drive_documents)
     let (doc_listener, _) = result.unwrap(host.listen(root, Addr(ip: ip, port: 443), 8))
+    let (stall_listener, _) = result.unwrap(host.listen(root, Addr(ip: stalled_ip, port: 443), 8))
     let (jwks_tx, jwks_rx): (Sender[String], Receiver[String]) = channel.new(64)
     let (stalled_tx, stalled_rx): (Sender[()], Receiver[()]) = channel.new(1)
     let (release_tx, release_rx): (Sender[()], Receiver[()]) = channel.new(1)
     let mut doc_server = task.spawn(tasks, bytes 1048576, CountingDocuments(site: take doc_listener,
-        clock: bucket.clock, jwks_hits: take jwks_tx, stalled_in: Some(take stalled_tx),
-        release_stall: Some(take release_rx)), serve_counting_documents)
+        clock: bucket.clock, jwks_hits: channel.sender(jwks_tx), stalled_in: None,
+        release_stall: None), serve_counting_documents)
+    let mut stalled_docs = task.spawn(tasks, bytes 1048576, CountingDocuments(
+        site: take stall_listener, clock: bucket.clock, jwks_hits: take jwks_tx, stalled_in: Some(
+        take stalled_tx), release_stall: Some(take release_rx)), serve_counting_documents)
     let (site, _) = result.unwrap(host.listen(root, std.net.localhost(3392), 8))
     let mut serving = task.spawn(tasks, bytes 100663296, ForgeOrigin(site: take site,
         endpoint: clone(bucket.endpoint), net: root, clock: bucket.clock, c: c, tasks: tasks,
@@ -1298,12 +1310,33 @@ fn oidc_jwks_cache_and_stalled_issuer_get(c: Compiler, tasks: Tasks, random: Ran
     let pool = result.unwrap(std.http_client.pool(root, bucket.clock, tasks, System,
         std.http_client.limits(1048576)))
     let http_cl = std.http_client.handle(pool)
-    // 1. N=5 OIDC submits for https://issuer.example cause exactly 1 JWKS fetch.
+    let startup_deadline = std.clock.deadline_after_ms(host.mono_ns(bucket.clock), 5000)
+    let mut healthy = 0u64
+    let mut stalled = 0u64
+    for _ in 0u64 .. 2 {
+        let Ok(hit) = channel.receive_until(jwks_rx, At(bucket.clock, startup_deadline)) else {
+            return Error("the configured issuer did not fetch its pinned keys before submissions")
+        }
+        if std.string.starts_with(hit, "GET /jwks ") {
+            healthy += 1
+        } else if std.string.starts_with(hit, "GET /stalled-jwks ") {
+            stalled += 1
+        }
+    }
+    require(healthy == 1 && stalled == 1, "one startup fetch per configured issuer")?
+    let Ok(()) = channel.receive_until(stalled_rx, At(bucket.clock, startup_deadline)) else {
+        return Error("the stalled fixture never held the response")
+    }
     let mut bad_oidc = string.new()
     std.string.push_replaced(mut bad_oidc, FIRST_META, SERVICE_TOKEN, "bad.jwt.token")
+    let mut unknown_kid = string.new()
+    std.string.push_replaced(mut unknown_kid, FIRST_META, "eyJhbGciOiJFZERTQSIsImtpZCI6ImNpIn0",
+        "eyJhbGciOiJFZERTQSIsImtpZCI6Im90aGVyIn0")
     for i in 0u64 .. 5 {
         let body = if i == 0 {
             packet(FIRST_META, blob(FIRST_C))
+        } else if i == 4 {
+            packet(unknown_kid, blob(FIRST_C))
         } else {
             packet(bad_oidc, blob(FIRST_C))
         }
@@ -1320,23 +1353,19 @@ fn oidc_jwks_cache_and_stalled_issuer_get(c: Compiler, tasks: Tasks, random: Ran
         let code = std.http_client.status(resp)
         if i == 0 {
             require(code == 200, "first OIDC submit must succeed")?
+        } else if i == 4 {
+            require(code == 503, "an unknown kid must return 503")?
         } else {
             require(code == 403, "invalid OIDC submit must return 403")?
         }
     }
-    let mut issuer_fetches = 0u64
-    while let Ok(_) = channel.try_receive(jwks_rx) {
-        issuer_fetches += 1
-    }
-    // 2. A stalled issuer does not delay a concurrent Get(path).
+    // A stalled issuer does not delay a concurrent Get(path).
     let mut stalled_meta = string.new()
     std.string.push_replaced(mut stalled_meta, bad_oidc, "https://issuer.example",
         "https://stalled.example")
     let stalled_post = task.spawn(tasks, bytes 2097152, PostJob(client: std.http_client.handle(
         pool), url: "http://127.0.0.1:3392/v1/submit", body: packet(stalled_meta, blob(FIRST_C)),
         deadline: DEADLINE), run_post)
-    let stalled = channel.receive_until(stalled_rx, At(bucket.clock, std.clock.deadline_after_ms(
-        host.mono_ns(bucket.clock), 5000)))
     let get_req = std.http_client.Fetch(method: "GET", url: "http://127.0.0.1:3392/log/checkpoint",
         headers: list.new(), body: list.new())
     let mut get_out: Bytes = list.new()
@@ -1349,13 +1378,13 @@ fn oidc_jwks_cache_and_stalled_issuer_get(c: Compiler, tasks: Tasks, random: Ran
     let _ = take pool
     task.cancel(mut doc_server)
     let _ = task.join(take doc_server)
+    task.cancel(mut stalled_docs)
+    let _ = task.join(take stalled_docs)
     let _ = take root
     let _ = task.join(take driver)
     let _ = finish_bucket(take bucket)
-    require(issuer_fetches == 1, cat2("expected 1 JWKS fetch for 5 OIDC submits, got ",
-        pending.decimal(issuer_fetches)))?
-    let Ok(_) = stalled else {
-        return Error("the stalled issuer's JWKS was never requested")
+    if let Ok(_) = channel.try_receive(jwks_rx) {
+        return Error("the submissions caused an extra JWKS GET")
     }
     let Ok(get_head) = get_result else {
         return Error("stalled OIDC issuer delayed concurrent Get(path)")

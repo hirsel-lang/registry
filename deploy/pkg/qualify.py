@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+from collections import Counter
 import hashlib
 import http.client
 import json
@@ -22,6 +23,8 @@ ROOT = re.compile(r'[0-9a-f]{64}')
 RUN = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')
 RAY = re.compile(r'([0-9a-f]+)-([A-Z]{3})')
 EVIDENCE_TTL_SECONDS = 60
+WARM_MIN_READS = 1000
+MIN_POPS = 3
 MCP_VERSION = '2026-07-28'
 LOG_FORMAT = r'''    log_format qualify escape=json '{"ray":"$http_cf_ray","id":"$http_x_hirsel_qualification_id","status":$status,"bytes":$body_bytes_sent}';
     map $http_x_hirsel_qualification_id $qualification_request {
@@ -390,6 +393,7 @@ def summarize(args):
     passed = {'cold', 'warm', 'expiry'} <= phases and not (
         orphaned or unmatched or refusals or failures or origin_missing_ray
     )
+    cold_keys = {(row['path'], row['pop']) for row in edge if row['phase'] == 'cold'}
     for phase in [*sorted(phases), 'total']:
         phase_rows = edge if phase == 'total' else [row for row in edge if row['phase'] == phase]
         for population, selected in (
@@ -401,16 +405,27 @@ def summarize(args):
             reached_requests = [row for row in origin if row['id'] in ids]
             per_1000 = len(reached_requests) * 1000 / len(ids) if ids else None
             pops = sorted({row['pop'] for row in selected if row['pop']})
-            print(json.dumps({
+            summary = {
                 'phase': phase, 'population': population, 'pops': pops,
                 'reads': len(selected), 'edge_refusals': len(selected) - len(ids),
                 'origin_reads': len(reached_requests), 'origin_reads_per_1000': per_1000,
                 'offload_pct': 100 * (1 - len(reached) / len(ids)) if ids else None,
                 'response_bytes': sum(row['bytes'] for row in selected),
                 'origin_bytes': sum(row['bytes'] for row in reached_requests),
-            }))
-            passed &= len(pops) >= 3 and per_1000 is not None and per_1000 <= 1
-    return 0 if edge and passed else 1
+            }
+            if population == 'cacheable_objects' and phase in ('cold', 'warm', 'expiry'):
+                passed &= len(pops) >= MIN_POPS
+            if phase == 'warm' and population == 'cacheable_objects':
+                origin_edge = [by_id[row['id']] for row in reached_requests]
+                summary.update(
+                    origin_reads_by_cache=dict(Counter(row['cache'] or 'unknown' for row in origin_edge)),
+                    origin_reads_on_new_pop=sum((row['path'], row['pop']) not in cold_keys for row in origin_edge),
+                    min_reads=WARM_MIN_READS,
+                    target_met=len(ids) >= WARM_MIN_READS and len(reached_requests) * 1000 <= len(ids),
+                )
+                passed &= summary['target_met']
+            print(json.dumps(summary))
+    return 0 if passed else 1
 
 
 def main():

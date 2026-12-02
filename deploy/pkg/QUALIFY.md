@@ -34,14 +34,17 @@ After the staging origin serves the populated generation, redeploy with the defa
 
 ## Offload and withdrawal
 
-Generate a workload from the published catalog. Add `--extended-cache-rules` only when the staging hostname uses the expanded allowlist. Run the same workload from at least three Cloudflare PoPs in each phase. Record the actual PoPs from `CF-Ray`. Start the cold phase with a fresh cache, sample the warm phase, and measure after the staging evidence object's 60-second TTL expires. The builder applies that TTL only to evidence so the withdrawal probe can still check the default frame TTL. Include the MCP search in the all-read population.
+Generate a workload from the published catalog. Add `--extended-cache-rules` only when the staging hostname uses the expanded allowlist. Run the same mix from independent egresses and confirm at least three actual Cloudflare PoPs from `CF-Ray` for cacheable requests in each phase. Start the cold phase after purging the eligible staging URLs. Prime the same URLs on the measurement egresses under a separate run ID that does not start with the measurement run ID. Then collect enough warm rounds for at least 1,000 cacheable requests. Leave any new PoP, miss or revalidation in the measured sample. Record the request rate and egresses, since the five-second checkpoint, historical-head and version-hint TTLs can expire between visits. Start expiry at least 60 seconds after the last evidence fetch. The builder applies that TTL only to evidence so the withdrawal probe can check the default frame TTL.
 
 ```sh
 python3 deploy/pkg/qualify.py workload "$catalog" --host "$host" --extended-cache-rules > "$routes"
 python3 deploy/pkg/qualify.py probe "$routes" --host "$host" --run "$run" --phase cold > cold-fra.jsonl
+python3 deploy/pkg/qualify.py probe "$routes" --host "$host" --run "$run" --phase warm --rounds "$rounds" > warm-fra.jsonl
 ```
 
 Copy staging nginx's `/var/log/nginx/qualification.jsonl` before every replacement and concatenate the origin logs. Summarize them with the client captures. Origin reads per 1,000 counts origin transactions, including revalidation and retries. Request offload counts client requests with no origin counterpart. Both rates exclude separately reported edge refusals. Bytes count HTTP response bodies on each side.
+
+The 99.9% gate requires at most one origin transaction per 1,000 warm cacheable reads and a sample of at least 1,000. The warm row also reports those transactions by cache status and counts those whose URL and PoP pair was absent from the cold capture. Cold, expiry, all-read and aggregate rates describe the workload without a 99.9% target. The all-read population includes MCP search and other routes that require a fresh origin response.
 
 ```sh
 python3 deploy/pkg/qualify.py summarize "$origin_log" "$edge_logs"/*.jsonl --run "$run"

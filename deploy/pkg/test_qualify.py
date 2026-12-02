@@ -10,6 +10,21 @@ QUALIFY = Path(__file__).with_name('qualify.py')
 
 
 class OffloadTest(unittest.TestCase):
+    def run_summarize(self, origin, edge_files, run='offload-test'):
+        with tempfile.TemporaryDirectory() as directory:
+            origin_path = Path(directory) / 'origin.jsonl'
+            origin_path.write_text(''.join(json.dumps(row) + '\n' for row in origin))
+            edge_paths = []
+            for idx, edge_rows in enumerate(edge_files):
+                path = Path(directory) / f'edge-{idx}.jsonl'
+                path.write_text(''.join(json.dumps(row) + '\n' for row in edge_rows))
+                edge_paths.append(path)
+            result = subprocess.run(
+                [sys.executable, QUALIFY, 'summarize', origin_path, *edge_paths, '--run', run],
+                check=False, capture_output=True, text=True,
+            )
+        return result.returncode, [json.loads(line) for line in result.stdout.splitlines()]
+
     def summarize(self, warm_reads, warm_origin_reads):
         run = 'offload-test'
         edge, origin = [], []
@@ -26,13 +41,120 @@ class OffloadTest(unittest.TestCase):
                     origin.append(dict(id=row['id'], ray=ray, bytes=50))
                 edge.append(dict(row, id=row['id'] + '-dynamic', path='/mcp', eligible=False, cache='DYNAMIC'))
                 origin.append(dict(id=row['id'] + '-dynamic', ray=ray, bytes=50))
-        with tempfile.TemporaryDirectory() as directory:
-            paths = [Path(directory) / filename for filename in ('origin.jsonl', 'edge.jsonl')]
-            for path, rows in zip(paths, (origin, edge)):
-                path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
-            result = subprocess.run([sys.executable, QUALIFY, 'summarize', *paths, '--run', run],
-                                    check=False, capture_output=True, text=True)
-        return result.returncode, [json.loads(line) for line in result.stdout.splitlines()]
+        return self.run_summarize(origin, [edge], run=run)
+
+    def make_5222_capture(
+        self,
+        *,
+        immutable_warm_origin=0,
+        immutable_warm_cache='REVALIDATED',
+        immutable_warm_origin_status=304,
+        short_5s_revals_per_route=None,
+        short_60s_revals_per_route=None,
+        short_miss=False,
+        short_full_200=False,
+    ):
+        """Synthesize a 3-PoP capture matching the 5222 staging workload (1,080 warm cacheable reads)."""
+        run = 'r5222-test'
+        pops = (('FRA', 29.67), ('LHR', 34.66), ('SJC', 62.38))
+        short_5s_revals = short_5s_revals_per_route or {'FRA': 5, 'LHR': 6, 'SJC': 10}
+        short_60s_revals = short_60s_revals_per_route or {'FRA': 0, 'LHR': 0, 'SJC': 1}
+        immutable_routes = [
+            (f'/c/{i:064x}.zst', 'public, max-age=0, must-revalidate', 120) for i in range(5)
+        ] + [
+            ('/log/tile/0/000.p/6', 'public, max-age=0, must-revalidate', 200),
+            ('/log/tile/entries/000.p/6', 'public, max-age=0, must-revalidate', 300),
+        ]
+        short_60s_routes = [
+            (f'/e/{"a" * 64}', 'public, max-age=31536000, immutable', 180),
+            ('/assets/favicon.svg', 'public, max-age=60, must-revalidate', 400),
+            ('/.well-known/hirsel-registry.json', 'public, max-age=60, must-revalidate', 140),
+            ('/p/datastar-rocket.js', 'public, max-age=60, must-revalidate', 70000),
+            ('/p/register.js', 'public, max-age=60, must-revalidate', 1450),
+            ('/enroll', 'public, max-age=60, must-revalidate', 2500),
+            ('/policy', 'public, max-age=60, must-revalidate', 2500),
+        ]
+        short_5s_routes = [
+            ('/log/checkpoint', 'public, max-age=5, must-revalidate', 170),
+            ('/log/heads/6', 'public, max-age=5, must-revalidate', 90),
+            ('/versions/pkg-staging-r.hirsel.ai/base', 'public, max-age=5, must-revalidate', 120),
+            ('/versions/pkg-staging-r.hirsel.ai/dependent', 'public, max-age=5, must-revalidate', 120),
+            ('/versions/pkg-staging-r.hirsel.ai/repeat', 'public, max-age=5, must-revalidate', 120),
+            ('/versions/pkg-staging-r.hirsel.ai/withdraw', 'public, max-age=5, must-revalidate', 120),
+        ]
+        all_cacheable = immutable_routes + short_60s_routes + short_5s_routes
+        origin = []
+        edge_files = []
+        seq = 0
+
+        def add_row(bucket, phase, path, cc, size, pop, cache, *, eligible=True,
+                    hit_origin=False, origin_status=200, origin_bytes=None, seconds=0.0):
+            nonlocal seq
+            seq += 1
+            req_id = f'{run}-{seq:06d}'
+            ray = f'{seq:016x}-{pop}'
+            bucket.append({
+                'id': req_id, 'phase': phase, 'path': path, 'status': 200,
+                'eligible': eligible, 'bytes': size, 'ray': ray, 'pop': pop,
+                'cache': cache, 'cache_control': cc, 'cdn_cache_control': None,
+                'mitigated': None, 'rpc_failed': False, 'seconds': seconds,
+            })
+            if hit_origin:
+                origin.append({
+                    'id': req_id, 'ray': ray, 'status': origin_status,
+                    'bytes': size if origin_bytes is None else origin_bytes,
+                })
+
+        for pop, window_s in pops:
+            bucket = []
+            # Cold (1 round)
+            for path, cc, size in all_cacheable:
+                add_row(bucket, 'cold', path, cc, size, pop, 'MISS', hit_origin=True, origin_status=200)
+            # Warm (18 rounds = 360 eligible reads per PoP, 1,080 total)
+            rounds = 18
+            per_req_sec = round(window_s / (rounds * (len(all_cacheable) + 1)), 6)
+            imm_hits_left = immutable_warm_origin if pop == 'FRA' else 0
+            short_miss_done = False
+            short_200_done = False
+            for rnd in range(rounds):
+                for path, cc, size in immutable_routes:
+                    if imm_hits_left > 0:
+                        imm_hits_left -= 1
+                        add_row(bucket, 'warm', path, cc, size, pop, immutable_warm_cache,
+                                hit_origin=True, origin_status=immutable_warm_origin_status,
+                                origin_bytes=size if immutable_warm_origin_status == 200 else 0,
+                                seconds=per_req_sec)
+                    else:
+                        add_row(bucket, 'warm', path, cc, size, pop, 'HIT', seconds=per_req_sec)
+                for path, cc, size in short_60s_routes:
+                    if rnd < short_60s_revals[pop]:
+                        add_row(bucket, 'warm', path, cc, size, pop, 'REVALIDATED',
+                                hit_origin=True, origin_status=304, origin_bytes=0, seconds=per_req_sec)
+                    else:
+                        add_row(bucket, 'warm', path, cc, size, pop, 'HIT', seconds=per_req_sec)
+                for path, cc, size in short_5s_routes:
+                    if rnd < short_5s_revals[pop]:
+                        if short_miss and pop == 'FRA' and not short_miss_done:
+                            short_miss_done = True
+                            add_row(bucket, 'warm', path, cc, size, pop, 'MISS',
+                                    hit_origin=True, origin_status=200, origin_bytes=size, seconds=per_req_sec)
+                        elif short_full_200 and pop == 'FRA' and not short_200_done:
+                            short_200_done = True
+                            add_row(bucket, 'warm', path, cc, size, pop, 'REVALIDATED',
+                                    hit_origin=True, origin_status=200, origin_bytes=size, seconds=per_req_sec)
+                        else:
+                            add_row(bucket, 'warm', path, cc, size, pop, 'REVALIDATED',
+                                    hit_origin=True, origin_status=304, origin_bytes=0, seconds=per_req_sec)
+                    else:
+                        add_row(bucket, 'warm', path, cc, size, pop, 'HIT', seconds=per_req_sec)
+                add_row(bucket, 'warm', '/mcp', 'no-store', 500, pop, 'DYNAMIC',
+                        eligible=False, hit_origin=True, origin_status=200, seconds=per_req_sec)
+            # Expiry (1 round)
+            for path, cc, size in all_cacheable:
+                add_row(bucket, 'expiry', path, cc, size, pop, 'REVALIDATED',
+                        hit_origin=True, origin_status=304, origin_bytes=0)
+            edge_files.append(bucket)
+        return self.run_summarize(origin, edge_files, run=run)
 
     def test_warm_target_counts_revalidation_and_keeps_cold_and_dynamic_traffic_visible(self):
         code, records = self.summarize(warm_reads=1000, warm_origin_reads=1)
@@ -48,6 +170,47 @@ class OffloadTest(unittest.TestCase):
             with self.subTest(reads=reads, origin_reads=origin_reads):
                 code, _ = self.summarize(warm_reads=reads, warm_origin_reads=origin_reads)
                 self.assertEqual(code, 1)
+
+    def test_5222_ttl_aware_scenario_passes_with_bounded_short_ttl_revalidations(self):
+        code, records = self.make_5222_capture()
+        self.assertEqual(code, 0)
+        rows = {(row['phase'], row['population']): row for row in records if 'phase' in row}
+        warm = rows['warm', 'cacheable_objects']
+        self.assertTrue(warm['target_met'])
+        self.assertEqual(warm['reads'], 1080)
+        self.assertEqual(warm['origin_bytes'], 0)
+        self.assertEqual(warm['byte_offload_pct'], 100.0)
+        self.assertEqual(warm['immutable']['reads'], 378)
+        self.assertEqual(warm['immutable']['origin_reads'], 0)
+        self.assertEqual(warm['immutable']['offload_pct'], 100.0)
+        self.assertTrue(warm['immutable']['target_met'])
+        self.assertEqual(warm['short_ttl']['reads'], 702)
+        self.assertEqual(warm['short_ttl']['misses'], 0)
+        self.assertEqual(warm['short_ttl']['full_origin_reads'], 0)
+        self.assertEqual(warm['short_ttl']['byte_offload_pct'], 100.0)
+        self.assertEqual(warm['short_ttl']['over_budget'], [])
+        self.assertTrue(warm['short_ttl']['target_met'])
+
+    def test_ttl_aware_gate_rejects_real_regressions(self):
+        cases = [
+            ('short_ttl_cache_miss', dict(short_miss=True)),
+            ('short_ttl_full_200_origin_read', dict(short_full_200=True)),
+            ('immutable_origin_hit_above_1_per_1000', dict(immutable_warm_origin=1)),
+            ('immutable_cache_miss', dict(immutable_warm_origin=1, immutable_warm_cache='MISS',
+                                          immutable_warm_origin_status=200)),
+            ('excessive_short_ttl_revalidations', dict(
+                short_5s_revals_per_route={'FRA': 7, 'LHR': 6, 'SJC': 10},
+            )),
+            ('excessive_60s_revalidations', dict(
+                short_60s_revals_per_route={'FRA': 2, 'LHR': 0, 'SJC': 1},
+            )),
+        ]
+        for name, kwargs in cases:
+            with self.subTest(case=name):
+                code, records = self.make_5222_capture(**kwargs)
+                self.assertEqual(code, 1)
+                rows = {(row['phase'], row['population']): row for row in records if 'phase' in row}
+                self.assertFalse(rows['warm', 'cacheable_objects']['target_met'])
 
 
 if __name__ == '__main__':

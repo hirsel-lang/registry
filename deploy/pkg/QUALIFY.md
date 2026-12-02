@@ -44,7 +44,12 @@ python3 deploy/pkg/qualify.py probe "$routes" --host "$host" --run "$run" --phas
 
 Copy staging nginx's `/var/log/nginx/qualification.jsonl` before every replacement and concatenate the origin logs. Summarize them with the client captures. Origin reads per 1,000 counts origin transactions, including revalidation and retries. Request offload counts client requests with no origin counterpart. Both rates exclude separately reported edge refusals. Bytes count HTTP response bodies on each side.
 
-The 99.9% gate requires at most one origin transaction per 1,000 warm cacheable reads and a sample of at least 1,000. The warm row also reports those transactions by cache status and counts those whose URL and PoP pair was absent from the cold capture. Cold, expiry, all-read and aggregate rates describe the workload without a 99.9% target. The all-read population includes MCP search and other routes that require a fresh origin response.
+The Arm-3 warm gate requires a sample of at least 1,000 warm cacheable reads across at least three PoPs, and evaluates immutable/long-TTL routes separately from short-TTL routes:
+
+- **Immutable / long-TTL routes** (`/c/*.zst`, `/log/tile/*`, `/status/tile/*`, and any cacheable route without a bounded short TTL): at least `99.9%` warm request offload (`<= 1.00` origin transaction per `1,000` warm reads), `0` cache misses, and `0` full-body `200` origin fetches.
+- **Short-TTL routes** (`max-age=5` checkpoints, historical heads, and version hints; `max-age=60` assets, static pages, and enrollment metadata; and staging's 60-second `/e/*` evidence TTL): `0` cache misses, `100%` byte offload (`0` full-body `200` origin fetches and `0` origin response bytes on warm reads), and per-`(path, PoP)` conditional `304 REVALIDATED` counts bounded by the theoretical TTL revalidation budget `min(reads, floor(window_s / ttl_s) + 1)` for that PoP's warm measurement window.
+
+The warm row also reports those transactions by cache status and counts those whose URL and PoP pair was absent from the cold capture. Cold, expiry, all-read and aggregate rates describe the workload without a 99.9% target. The all-read population includes MCP search and other routes that require a fresh origin response.
 
 ```sh
 python3 deploy/pkg/qualify.py summarize "$origin_log" "$edge_logs"/*.jsonl --run "$run"

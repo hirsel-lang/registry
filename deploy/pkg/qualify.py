@@ -7,6 +7,7 @@ from collections import Counter
 import hashlib
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -25,6 +26,10 @@ ROOT = re.compile(r'[0-9a-f]{64}')
 RUN = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')
 RAY = re.compile(r'([0-9a-f]+)-([A-Z]{3})')
 EVIDENCE_TTL_SECONDS = 60
+MIN_SHORT_TTL_SECONDS = 5
+LONG_TTL_SECONDS = 3600
+EVIDENCE_PATH = re.compile(r'/e/[0-9a-f]{64}')
+IMMUTABLE_PATH = re.compile(r'/c/[0-9a-f]{64}\.zst|/(?:log|status)/tile/.+')
 WARM_MIN_READS = 1000
 MIN_POPS = 3
 MCP_VERSION = '2026-07-28'
@@ -348,6 +353,7 @@ def probe(args):
                 'mitigated': received.get('cf-mitigated'),
                 'rpc_failed': rpc_failed,
                 'transport_error': transport_error,
+                'ts': round(time.time(), 4),
                 'seconds': round(time.monotonic() - started, 4),
             }), flush=True)
 
@@ -356,8 +362,60 @@ def rows(path):
     return [json.loads(row) for row in path.read_text().splitlines() if row.strip()]
 
 
+def parse_ttl(header):
+    if not header:
+        return None
+    for directive in ('s-maxage', 'max-age'):
+        match = re.search(rf'(?:^|,\s*){directive}=(\d+)\b', header, re.IGNORECASE)
+        if match:
+            return int(match[1])
+    return None
+
+
+def edge_short_ttl(row):
+    """Return a cacheable route's bounded short edge TTL in seconds, or None for immutable/long-TTL."""
+    path = row['path']
+    if IMMUTABLE_PATH.fullmatch(path):
+        return None
+    if EVIDENCE_PATH.fullmatch(path):
+        return EVIDENCE_TTL_SECONDS
+    ttl = parse_ttl(row.get('cdn_cache_control'))
+    if ttl is None:
+        ttl = parse_ttl(row.get('cache_control'))
+    if ttl is not None and MIN_SHORT_TTL_SECONDS <= ttl < LONG_TTL_SECONDS:
+        return ttl
+    return None
+
+
+def pop_warm_windows(edge_files):
+    """Compute each PoP's warm-phase elapsed window in seconds from timestamps or request durations."""
+    by_pop_ts = {}
+    by_file_pop_secs = {}
+    for file_idx, file_rows in enumerate(edge_files):
+        for row in file_rows:
+            if row['phase'] != 'warm' or not row['pop']:
+                continue
+            pop = row['pop']
+            if row.get('ts') is not None:
+                by_pop_ts.setdefault(pop, []).append(float(row['ts']))
+            by_file_pop_secs[(file_idx, pop)] = (
+                by_file_pop_secs.get((file_idx, pop), 0.0) + float(row.get('seconds') or 0.0)
+            )
+    windows = {}
+    for pop in sorted({p for _, p in by_file_pop_secs} | set(by_pop_ts)):
+        if pop in by_pop_ts and len(by_pop_ts[pop]) >= 2:
+            windows[pop] = round(max(by_pop_ts[pop]) - min(by_pop_ts[pop]), 4)
+        else:
+            windows[pop] = round(
+                max((secs for (_, p), secs in by_file_pop_secs.items() if p == pop), default=0.0),
+                4,
+            )
+    return windows
+
+
 def summarize(args):
-    edge = [row for file in args.edge for row in rows(file)]
+    edge_files = [rows(file) for file in args.edge]
+    edge = [row for file_rows in edge_files for row in file_rows]
     by_id = {row['id']: row for row in edge}
     if len(by_id) != len(edge):
         raise ValueError('duplicate client request IDs')
@@ -394,6 +452,7 @@ def summarize(args):
         orphaned or unmatched or refusals or failures or origin_missing_ray
     )
     cold_keys = {(row['path'], row['pop']) for row in edge if row['phase'] == 'cold'}
+    warm_windows = pop_warm_windows(edge_files)
     for phase in [*sorted(phases), 'total']:
         phase_rows = edge if phase == 'total' else [row for row in edge if row['phase'] == phase]
         for population, selected in (
@@ -405,23 +464,110 @@ def summarize(args):
             reached_requests = [row for row in origin if row['id'] in ids]
             per_1000 = len(reached_requests) * 1000 / len(ids) if ids else None
             pops = sorted({row['pop'] for row in selected if row['pop']})
+            response_bytes = sum(row['bytes'] for row in selected)
+            origin_bytes = sum(row['bytes'] for row in reached_requests)
             summary = {
                 'phase': phase, 'population': population, 'pops': pops,
                 'reads': len(selected), 'edge_refusals': len(selected) - len(ids),
                 'origin_reads': len(reached_requests), 'origin_reads_per_1000': per_1000,
                 'offload_pct': 100 * (1 - len(reached) / len(ids)) if ids else None,
-                'response_bytes': sum(row['bytes'] for row in selected),
-                'origin_bytes': sum(row['bytes'] for row in reached_requests),
+                'response_bytes': response_bytes,
+                'origin_bytes': origin_bytes,
             }
             if population == 'cacheable_objects' and phase in ('cold', 'warm', 'expiry'):
                 passed &= len(pops) >= MIN_POPS
             if phase == 'warm' and population == 'cacheable_objects':
                 origin_edge = [by_id[row['id']] for row in reached_requests]
+                eligible_rows = [row for row in selected if row['id'] in ids]
+                immutable_rows, short_rows = [], []
+                short_ttls = {}
+                for row in eligible_rows:
+                    ttl = edge_short_ttl(row)
+                    if ttl is None:
+                        immutable_rows.append(row)
+                    else:
+                        short_rows.append(row)
+                        key = (row['path'], row['pop'])
+                        short_ttls[key] = min(short_ttls.get(key, ttl), ttl)
+                immutable_ids = {row['id'] for row in immutable_rows}
+                short_ids = {row['id'] for row in short_rows}
+                immutable_origin = [row for row in reached_requests if row['id'] in immutable_ids]
+                short_origin = [row for row in reached_requests if row['id'] in short_ids]
+                immutable_misses = sum(by_id[row['id']]['cache'] != 'REVALIDATED'
+                                       for row in immutable_origin)
+                immutable_full_reads = sum(row.get('status') == 200 for row in immutable_origin)
+                immutable_target_met = (
+                    bool(immutable_ids)
+                    and len(immutable_origin) * 1000 <= len(immutable_ids)
+                    and immutable_misses == 0
+                    and immutable_full_reads == 0
+                )
+                short_misses = sum(by_id[row['id']]['cache'] != 'REVALIDATED'
+                                   for row in short_origin)
+                short_full_reads = sum(row.get('status') == 200 or row['bytes'] > 0
+                                       for row in short_origin)
+                short_response_bytes = sum(row['bytes'] for row in short_rows)
+                short_origin_bytes = sum(row['bytes'] for row in short_origin)
+                short_reads_by_key = Counter((row['path'], row['pop']) for row in short_rows)
+                short_origin_by_key = Counter(
+                    (by_id[row['id']]['path'], by_id[row['id']]['pop']) for row in short_origin
+                )
+                short_budget_total = 0
+                short_over_budget = []
+                for (path, pop), count in sorted(short_reads_by_key.items()):
+                    ttl = short_ttls[path, pop]
+                    window_s = warm_windows.get(pop, 0.0)
+                    budget = min(count, math.floor(window_s / ttl) + 1)
+                    short_budget_total += budget
+                    actual = short_origin_by_key.get((path, pop), 0)
+                    if actual > budget:
+                        short_over_budget.append({
+                            'path': path, 'pop': pop, 'ttl_seconds': ttl,
+                            'window_seconds': window_s, 'revalidations': actual, 'budget': budget,
+                        })
+                short_target_met = (
+                    short_misses == 0
+                    and short_full_reads == 0
+                    and short_origin_bytes == 0
+                    and not short_over_budget
+                )
                 summary.update(
-                    origin_reads_by_cache=dict(Counter(row['cache'] or 'unknown' for row in origin_edge)),
-                    origin_reads_on_new_pop=sum((row['path'], row['pop']) not in cold_keys for row in origin_edge),
+                    byte_offload_pct=(100 * (1 - origin_bytes / response_bytes)
+                                      if response_bytes else 100.0),
+                    origin_reads_by_cache=dict(Counter(row['cache'] or 'unknown'
+                                                       for row in origin_edge)),
+                    origin_reads_on_new_pop=sum((row['path'], row['pop']) not in cold_keys
+                                                for row in origin_edge),
                     min_reads=WARM_MIN_READS,
-                    target_met=len(ids) >= WARM_MIN_READS and len(reached_requests) * 1000 <= len(ids),
+                    immutable={
+                        'reads': len(immutable_ids),
+                        'origin_reads': len(immutable_origin),
+                        'origin_reads_per_1000': (len(immutable_origin) * 1000 / len(immutable_ids)
+                                                  if immutable_ids else None),
+                        'offload_pct': (100 * (1 - len(immutable_origin) / len(immutable_ids))
+                                        if immutable_ids else None),
+                        'misses': immutable_misses,
+                        'full_origin_reads': immutable_full_reads,
+                        'origin_bytes': sum(row['bytes'] for row in immutable_origin),
+                        'target_met': immutable_target_met,
+                    },
+                    short_ttl={
+                        'reads': len(short_ids),
+                        'origin_reads': len(short_origin),
+                        'revalidations': len(short_origin) - short_misses,
+                        'revalidation_budget': short_budget_total,
+                        'misses': short_misses,
+                        'full_origin_reads': short_full_reads,
+                        'response_bytes': short_response_bytes,
+                        'origin_bytes': short_origin_bytes,
+                        'byte_offload_pct': (100 * (1 - short_origin_bytes / short_response_bytes)
+                                             if short_response_bytes else 100.0),
+                        'pop_windows_s': warm_windows,
+                        'over_budget': short_over_budget,
+                        'target_met': short_target_met,
+                    },
+                    target_met=(len(ids) >= WARM_MIN_READS
+                                and immutable_target_met and short_target_met),
                 )
                 passed &= summary['target_met']
             print(json.dumps(summary))

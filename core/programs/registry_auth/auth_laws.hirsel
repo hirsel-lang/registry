@@ -18,13 +18,15 @@ fn drive_auth_clock(take job: AuthClock) waits {
 type AuthNetJob: send {
     network: std.sim.net.Network,
     port: Served[NetOp],
-    clock: Clock
+    clock: Clock,
+    tasks: Tasks,
+    root: Net
 }
 
 fn drive_auth_net(take job: AuthNetJob) waits {
-    let AuthNetJob(network: take network, port: take port, clock) = take job
+    let AuthNetJob(network: take network, port: take port, clock, tasks, root) = take job
     let mut plan = std.sim.world.plan(4101)
-    let _ = std.sim.net.serve(network, mut plan, clock, take port)
+    let _ = std.sim.net.serve(tasks, root, network, mut plan, clock, take port)
 }
 
 type JwksServerJob: send {
@@ -85,7 +87,7 @@ fn fixture_profile(tasks: Tasks, kind: ForgeKind, issuer: String, document: Stri
     std.sim.net.handshake_as(mut network, take host_name, Ok(Handshake(protocol: Some(0), peer: (0,
         0, 0, 0))))
     let driver = task.spawn(tasks, bytes 8388608, AuthNetJob(network: take network, port: take port,
-        clock: clock), drive_auth_net)
+        clock: clock, tasks, root), drive_auth_net)
     let (listener, _) = result.unwrap(host.listen(root, Addr(ip: ip, port: 443), 8))
     let mut server = task.spawn(tasks, bytes 1048576, JwksServerJob(site: take listener,
         clock: clock, document: clone(document)), serve_jwks_fixture)

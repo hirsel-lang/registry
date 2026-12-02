@@ -151,13 +151,15 @@ type Documents: send {
 type DocumentNetwork: send {
     network: std.sim.net.Network,
     port: Served[NetOp],
-    clock: Clock
+    clock: Clock,
+    tasks: Tasks,
+    root: Net
 }
 
 fn drive_documents(take link: DocumentNetwork) waits {
-    let DocumentNetwork(network: take network, port: take port, clock) = take link
+    let DocumentNetwork(network: take network, port: take port, clock, tasks, root) = take link
     let mut plan = std.sim.world.plan(3366)
-    let _ = std.sim.net.serve(network, mut plan, clock, take port)
+    let _ = std.sim.net.serve(tasks, root, network, mut plan, clock, take port)
 }
 
 fn serve_documents(take docs: Documents) waits {
@@ -217,7 +219,7 @@ fn document_network(tasks: Tasks, clock: Clock) -> (Net, Task[()], Task[()]) wai
     std.sim.net.handshake_as(mut network, "issuer.example", Ok(Handshake(protocol: Some(0), peer: (
         0, 0, 0, 0))))
     let driver = task.spawn(tasks, bytes 8388608, DocumentNetwork(network: take network,
-        port: take port, clock: clock), drive_documents)
+        port: take port, clock: clock, tasks, root), drive_documents)
     let (listener, _) = result.unwrap(host.listen(root, Addr(ip: ip, port: 443), 8))
     let server = task.spawn(tasks, bytes 1048576, Documents(site: take listener, clock: clock),
         serve_documents)
@@ -1105,7 +1107,7 @@ fn oidc_jwks_cache_and_stalled_issuer_get(c: Compiler, tasks: Tasks, random: Ran
     std.sim.net.handshake_as(mut network, "stalled.example", Ok(Handshake(protocol: Some(0), peer: (
         0, 0, 0, 0))))
     let driver = task.spawn(tasks, bytes 8388608, DocumentNetwork(network: take network,
-        port: take port, clock: bucket.clock), drive_documents)
+        port: take port, clock: bucket.clock, tasks, root), drive_documents)
     let (doc_listener, _) = result.unwrap(host.listen(root, Addr(ip: ip, port: 443), 8))
     let (jwks_tx, jwks_rx): (Sender[String], Receiver[String]) = channel.new(64)
     let (stalled_tx, stalled_rx): (Sender[()], Receiver[()]) = channel.new(1)

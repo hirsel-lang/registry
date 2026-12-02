@@ -107,12 +107,6 @@ http {
 """
 
 
-def free_port():
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(('127.0.0.1', 0))
-        return sock.getsockname()[1]
-
-
 def raw_response(endpoint, target, method='GET', length=None, client_ip=None,
                  fly_client_ip=None, host='pkg.hirsel.ai', extra_headers=None, body=b''):
     headers = ''
@@ -134,28 +128,24 @@ def raw_response(endpoint, target, method='GET', length=None, client_ip=None,
         f'{headers}'
         '\r\n'
     ).encode('ascii') + body
-    if isinstance(endpoint, int):
-        connection = socket.create_connection(('127.0.0.1', endpoint), timeout=5.0)
+    if isinstance(endpoint, str):
+        # The health listener runs outside Buck2's test network namespace.
+        raw = subprocess.run(
+            ['docker', 'exec', '-i', endpoint, 'nc', '-w', '5', '127.0.0.1', '8081'],
+            input=request, capture_output=True, check=True, timeout=5.0,
+        ).stdout
     else:
-        connection = socket.socket(socket.AF_UNIX)
-        connection.settimeout(5.0)
-        try:
-            connection.connect(str(endpoint))
-        except OSError:
-            connection.close()
-            raise
-    with connection as sock:
-        sock.sendall(request)
-        chunks = []
-        stop_at_headers = length is not None and length > len(body)
-        while True:
-            data = sock.recv(4096)
-            if not data:
-                break
-            chunks.append(data)
-            if stop_at_headers and b'\r\n\r\n' in b''.join(chunks):
-                break
-    raw = b''.join(chunks)
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(5.0)
+            sock.connect(str(endpoint))
+            sock.sendall(request)
+            chunks = []
+            stop_at_headers = length is not None and length > len(body)
+            while data := sock.recv(4096):
+                chunks.append(data)
+                if stop_at_headers and b'\r\n\r\n' in b''.join(chunks):
+                    break
+        raw = b''.join(chunks)
     if b'\r\n\r\n' in raw:
         head_bytes, resp_body = raw.split(b'\r\n\r\n', 1)
     else:
@@ -201,11 +191,9 @@ class PkgNginxEdgeTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         cls.addClassCleanup(directory.cleanup)
         cls.origin = Path(directory.name) / 'origin.sock'
-        cls.health = free_port()
         cls.container = subprocess.check_output(
             [
                 'docker', 'run', '--rm', '-d',
-                '-p', f'127.0.0.1:{cls.health}:8081',
                 '-v', f'{directory.name}:/run/registry-tunnel',
                 '-v', f'{NGINX_CONF}:/etc/nginx/nginx.conf:ro',
                 NGINX_IMAGE, 'nginx', '-g', 'daemon off;',
@@ -237,12 +225,12 @@ class PkgNginxEdgeTests(unittest.TestCase):
 
     def test_only_the_unix_socket_serves_registry_routes(self):
         self.assertEqual(raw_status(self.origin, '/log/checkpoint'), 502)
-        self.assertEqual(raw_status(self.health, '/log/checkpoint', client_ip='192.0.2.3'), 404)
-        self.assertEqual(raw_status(self.health, '/v1/submit', 'POST', 0, '192.0.2.3'), 404)
-        self.assertEqual(raw_status(self.health, '/v1/discovery/ready?x=1'), 400)
-        self.assertEqual(raw_status(self.health, '/v1/discovery/ready', method='POST', length=0), 405)
+        self.assertEqual(raw_status(self.container, '/log/checkpoint', client_ip='192.0.2.3'), 404)
+        self.assertEqual(raw_status(self.container, '/v1/submit', 'POST', 0, '192.0.2.3'), 404)
+        self.assertEqual(raw_status(self.container, '/v1/discovery/ready?x=1'), 400)
+        self.assertEqual(raw_status(self.container, '/v1/discovery/ready', method='POST', length=0), 405)
         # A connection reaches the readiness upstream even though it is absent in this image.
-        self.assertEqual(raw_status(self.health, '/v1/discovery/ready'), 502)
+        self.assertEqual(raw_status(self.container, '/v1/discovery/ready'), 502)
 
     def test_refuses_unknown_hosts_on_tunnel_socket(self):
         for bad_host in ('evil.example', 'hirsel-pkg.fly.dev', 'pkg.hirsel.test', '1.2.3.4'):
@@ -424,11 +412,9 @@ class PkgNginxLiveUpstreamTests(unittest.TestCase):
         stub_path.write_text(STUB_UPSTREAM_CONF)
         cls.sockdir = tempfile.TemporaryDirectory()
         cls.origin = Path(cls.sockdir.name) / 'origin.sock'
-        cls.health = free_port()
         cls.container = subprocess.check_output(
             [
                 'docker', 'run', '--rm', '-d',
-                '-p', f'127.0.0.1:{cls.health}:8081',
                 '-v', f'{cls.sockdir.name}:/run/registry-tunnel',
                 '-v', f'{NGINX_CONF}:/etc/nginx/nginx.conf:ro',
                 NGINX_IMAGE, 'nginx', '-g', 'daemon off;',
@@ -499,7 +485,7 @@ class PkgNginxLiveUpstreamTests(unittest.TestCase):
 
         # Health port also strips Cookie and keeps no-store.
         status, hdrs, _ = raw_response(
-            self.health, '/v1/discovery/ready',
+            self.container, '/v1/discovery/ready',
             extra_headers={'Cookie': 'session=secret'},
         )
         self.assertEqual(status, 200)

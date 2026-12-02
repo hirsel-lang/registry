@@ -13,7 +13,8 @@ fn serve_discovery(take job: DiscoveryListener) -> Result[(), std.http.ServeErro
         random) = take job
     let mut origins: List[String] = list.new()
     list.push(mut origins, "http://registry.test")
-    mcp_hub.serve(take site, requests, clock, budget_log, tasks, random, origins, Some(take stop))
+    mcp_hub.serve(policy.defaults(), take site, requests, clock, budget_log, tasks, random, origins,
+        Some(take stop))
 }
 
 type DiscoveryReader: send {
@@ -242,7 +243,8 @@ fn serve_test_json(take job: DiscoveryListener) -> Result[(), std.http.ServeErro
     let (budget_log, _) = provide.stderr(bytes 0, None)
     let DiscoveryListener(site: take site, requests: take requests, stop: take stop, clock, tasks,
         ..) = take job
-    directory_http.serve(take site, requests, clock, budget_log, tasks, web_site(), Some(take stop))
+    directory_http.serve(policy.defaults(), take site, requests, clock, budget_log, tasks,
+        web_site(), Some(take stop))
 }
 
 fn check_json_queries(n: Net, clock: Clock, tasks: Tasks, address: Addr, roots: SampleRoots,
@@ -446,28 +448,45 @@ fn web_route_partition() -> Result[(), String] {
 
 type DenyDispatch: send {
     calls: Receiver[directory_service.Call],
-    client: std.http_client.Client,
+    clients: List[std.http_client.Client],
+    clock: Clock,
     writer_clock: Clock,
     cfg: discovery.Settings,
+    tasks: Tasks,
+    status: discovery.Status,
 }
 
-fn deny_dispatch(take job: DenyDispatch) waits {
-    let DenyDispatch(calls: take calls, client: take client, writer_clock, cfg: take cfg) = take job
-    discovery.dispatch(take calls, writer_clock, policy.defaults(), scoped fn(_root: String) ->
-        Result[Bytes, String] {
+fn deny_answers(take job: (discovery.Lane, std.http_client.Client, Clock, String,
+    discovery.Status)) waits {
+    let (take lane, take client, clock, take origin, take status) = take job
+    discovery.answers(take lane, policy.defaults(), scoped fn(_root: String) -> Result[Bytes,
+        String] {
         fail("scope view fetched a frame")
     }, fixture_extract, scoped fn(scope: String) -> Result[List[directory_scope.Denial],
         String] waits {
-        discovery.deny_rows(client, discovery.writer_origin(cfg), scope, writer_clock)
-    }, scoped fn() -> Result[directory_graph.Head, String] waits {
-        discovery.fresh_status(client, cfg, discovery_trust(), writer_clock)
+        discovery.deny_rows(client, origin, scope, clock)
+    }, scoped fn(deadline: u64) -> Result[directory_graph.Head, String] waits {
+        discovery.current_status(status, deadline)
     }, scoped fn() {})
+}
+
+fn deny_dispatch(take job: DenyDispatch) waits {
+    let DenyDispatch(calls: take calls, clients: take clients, clock, writer_clock, cfg: take cfg,
+        tasks, status: take status) = take job
+    let mut handles = take clients
+    discovery.dispatch(take calls, clock, list.len(handles), scoped fn(take lane: discovery.Lane) ->
+        Task[()] {
+        task.spawn(tasks, bytes 50331648, (take lane, option.unwrap(list.pop(mut handles)),
+            writer_clock, discovery.writer_origin(cfg), discovery.status_handle(status)),
+            deny_answers)
+    })
 }
 
 type DenyViews {
     http_base: String,
     mcp_address: Addr,
     dispatcher: Task[()],
+    verifier: Option[Task[()]],
     http: Task[Result[(), std.http.ServeError]],
     mcp: Task[Result[(), std.http.ServeError]],
     stop_http: Sender[u64],
@@ -478,16 +497,23 @@ fn deny_views(w: WebDb, cfg: discovery.Settings, upstream: std.http_client.Pool,
     writer_clock: Clock, n: Net, clock: Clock, tasks: Tasks, random: Random) -> DenyViews waits {
     let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
         channel.new(8)
-    let dispatcher = task.spawn(tasks, bytes 67108864, DenyDispatch(calls: take from,
-        client: std.http_client.handle(upstream), writer_clock, cfg: clone(cfg)), deny_dispatch)
-    result.unwrap(channel.send(to, Projection(directory_service.Ready(reader: result.unwrap(
-        store.reader(w.db, 0)), snapshot: store.snapshot(w.db), tables: store.copy_env(w.tables),
-        head: directory_graph.empty_head()))))
-    start_discovery_views(take to, take dispatcher, n, clock, tasks, random)
+    let slots = 2u64
+    let (status, verifier) = discovery.start_status(slots, tasks, writer_clock,
+        std.http_client.handle(upstream), clone(cfg), discovery_trust())
+    let mut clients: List[std.http_client.Client] = list.new()
+    for _ in 0u64 .. slots {
+        list.push(mut clients, std.http_client.handle(upstream))
+    }
+    let dispatcher = task.spawn(tasks, bytes 117440512, DenyDispatch(calls: take from,
+        clients: take clients, clock, writer_clock, cfg: clone(cfg), tasks, status: take status),
+        deny_dispatch)
+    result.unwrap(channel.send(to, Projection(web_projection(w, slots))))
+    start_discovery_views(take to, take dispatcher, Some(take verifier), n, clock, tasks, random)
 }
 
-fn start_discovery_views(take to: Sender[directory_service.Call], take dispatcher: Task[()], n: Net,
-    clock: Clock, tasks: Tasks, random: Random) -> DenyViews waits {
+fn start_discovery_views(take to: Sender[directory_service.Call], take dispatcher: Task[()],
+    take verifier: Option[Task[()]], n: Net, clock: Clock, tasks: Tasks, random: Random) ->
+    DenyViews waits {
     let (http_site, http_addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
     let (mcp_site, mcp_addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
     let (stop_http, http_stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
@@ -498,7 +524,8 @@ fn start_discovery_views(take to: Sender[directory_service.Call], take dispatche
     let mcp = task.spawn(tasks, bytes 805306368, DiscoveryListener(site: take mcp_site,
         requests: take to, stop: take mcp_stopping, clock, tasks, random), serve_discovery)
     DenyViews(http_base: loopback(http_addr), mcp_address: mcp_addr, dispatcher: take dispatcher,
-        http: take http, mcp: take mcp, stop_http: take stop_http, stop_mcp: take stop_mcp)
+        verifier: take verifier, http: take http, mcp: take mcp, stop_http: take stop_http,
+        stop_mcp: take stop_mcp)
 }
 
 fn loopback(address: Addr) -> String {
@@ -506,13 +533,16 @@ fn loopback(address: Addr) -> String {
 }
 
 fn close_deny_views(take views: DenyViews) waits {
-    let DenyViews(dispatcher: take dispatcher, http: take http, mcp: take mcp,
-        stop_http: take stop_http, stop_mcp: take stop_mcp, ..) = take views
+    let DenyViews(dispatcher: take dispatcher, verifier: take verifier, http: take http,
+        mcp: take mcp, stop_http: take stop_http, stop_mcp: take stop_mcp, ..) = take views
     let _ = channel.try_send(stop_http, 1)
     let _ = channel.try_send(stop_mcp, 1)
     result.unwrap(result.unwrap(task.join(take http)))
     result.unwrap(result.unwrap(task.join(take mcp)))
     result.unwrap(task.join(take dispatcher))
+    if let Some(take status) = take verifier {
+        result.unwrap(task.join(take status))
+    }
 }
 
 fn deny_view_reasons(raw: String) -> Result[List[String], String] {
@@ -574,10 +604,7 @@ fn dispatch_skips_expired_calls(parent: Dir, clock: Clock, random: Random, tasks
     let w = web_db(parent, clock, random, tasks, list.new())
     let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
         channel.new(8)
-    let reader = result.unwrap(store.reader(w.db, 0))
-    result.unwrap(channel.send(to, Projection(directory_service.Ready(reader: take reader,
-        snapshot: store.snapshot(w.db), tables: store.copy_env(w.tables),
-        head: directory_graph.empty_head()))))
+    result.unwrap(channel.send(to, Projection(web_projection(w, 1))))
     let (exp_tx, exp_rx): (Sender[directory_service.Response], Receiver[
         directory_service.Response]) = channel.new(1)
     result.unwrap(channel.send(to, Call(request: Readiness, deadline: 0u64, reply: take exp_tx)))
@@ -587,14 +614,25 @@ fn dispatch_skips_expired_calls(parent: Dir, clock: Clock, random: Random, tasks
     result.unwrap(channel.send(to, Call(request: Readiness, deadline: live_deadline,
         reply: take live_tx)))
     result.unwrap(channel.send(to, ClosedListener))
+    let (observed, checks): (Sender[()], Receiver[()]) = channel.new(2)
+    discovery.dispatch(take from, clock, 1, scoped fn(take lane: discovery.Lane) -> Task[()] {
+        task.spawn(tasks, bytes 50331648, (take lane, channel.sender(observed)), fn(take job: (
+            discovery.Lane, Sender[()])) waits {
+            let (take worker, take calls) = take job
+            discovery.answers(take worker, policy.defaults(), scoped fn(_root: String) -> Result[
+                Bytes, String] {
+                Error("unexpected frame read")
+            }, fixture_extract, no_deny_rows, scoped fn(_deadline: u64) -> Result[
+                directory_graph.Head, String] {
+                result.unwrap(channel.try_send(calls, ()))
+                Ok(directory_graph.empty_head())
+            }, scoped fn() {})
+        })
+    })
     let mut fence_calls = 0u64
-    discovery.dispatch(take from, clock, policy.defaults(), scoped fn(_root: String) -> Result[
-        Bytes, String] {
-        Error("unexpected frame read")
-    }, fixture_extract, no_deny_rows, scoped fn() -> Result[directory_graph.Head, String] {
+    while let Ok(()) = channel.try_receive(checks) {
         fence_calls += 1
-        Ok(directory_graph.empty_head())
-    }, scoped fn() {})
+    }
     let expired_result = channel.try_receive(exp_rx)
     let live_result = channel.try_receive(live_rx)
     web_close(parent, take w)
@@ -628,7 +666,7 @@ fn web_conditional_guides_and_script_http(parent: Dir, net: Net, clock: Clock, r
     let (listener, addr) = result.unwrap(host.listen(net, std.net.localhost(0), 8))
     let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
         channel.new(8)
-    let worker = task.spawn(tasks, bytes 67108864, (take from, clock), readiness_dispatch)
+    let worker = task.spawn(tasks, bytes 67108864, (take from, clock, tasks), readiness_dispatch)
     let (stop, stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
     let server = task.spawn(tasks, bytes 67108864, (take listener, channel.sender(to),
         take stopping, clock, tasks, web_site()), serve_install)
@@ -669,10 +707,7 @@ fn web_conditional_guides_and_script_http(parent: Dir, net: Net, clock: Clock, r
             require(bs == 400 && bcc == "no-store", cat2("stray query accepted for ", bad))?
         }
         // Publish a live projection and verify live Directory routes stay strictly no-store.
-        let reader = result.unwrap(store.reader(w.db, 0))
-        result.unwrap(channel.send(to, Projection(directory_service.Ready(reader: take reader,
-            snapshot: store.snapshot(w.db), tables: store.copy_env(w.tables),
-            head: directory_graph.empty_head()))))
+        result.unwrap(channel.send(to, Projection(web_projection(w, 1))))
         let mut html_accept: List[(String, String)] = list.new()
         list.push(mut html_accept, ("Accept", "text/html"))
         let (rs, rcc, ret, _, _) = http_get_headers(client, base, "/", html_accept, deadline)?
@@ -726,25 +761,19 @@ fn replay_subject_scopes(mut db: store.Db, tables: directory.Tables,
     Ok(())
 }
 
-fn subject_scope_dispatch(take input: (Receiver[directory_service.Call], Clock)) waits {
-    let (take from, clock) = take input
-    discovery.dispatch(take from, clock, policy.defaults(), scoped fn(_root: String) -> Result[
-        Bytes, String] {
-        Error("scope lookup requested a release frame")
-    }, fixture_extract, no_deny_rows, scoped fn() -> Result[directory_graph.Head, String] {
-        Ok(directory_graph.empty_head())
-    }, scoped fn() {})
-}
-
 fn subject_scope_pin(calls: Sender[directory_service.Call], w: WebDb,
-    history: directory_log.History) -> String waits {
+    history: directory_log.History, first: bool) -> String waits {
     let snapshot = option.unwrap(directory.serving(w.db))
     let size = tlog.size(history.logs.release)
     let hash = pending.hash_to_hex(option.unwrap(tlog.root_at(history.logs.release, size)))
     let reader = result.unwrap(store.reader(w.db, 0))
     let head = result.unwrap(directory_service.release_head(reader, snapshot, w.tables))
-    result.unwrap(channel.send(calls, Projection(directory_service.Ready(reader: take reader,
-        snapshot, tables: store.copy_env(w.tables), head: take head))))
+    let mut readers: List[store.Reader] = list.new()
+    if first {
+        list.push(mut readers, take reader)
+    }
+    result.unwrap(channel.send(calls, Projection(directory_service.Ready(readers: take readers,
+        pin: directory_service.Pin(snapshot, tables: store.copy_env(w.tables), head: take head)))))
     "\(size) \(hash)"
 }
 
@@ -824,7 +853,7 @@ fn check_subject_scopes(mut w: WebDb, calls: Sender[directory_service.Call], vie
     let own_grants = subjects_one(SUB_A)
     subject_scope_bind(mut history, mut evidence, "a.dev", own_grants, SUB_A)
     replay_subject_scopes(mut w.db, w.tables, mut history, evidence)?
-    let stamp = subject_scope_pin(calls, w, history)
+    let stamp = subject_scope_pin(calls, w, history, true)
     let pool = result.unwrap(std.http_client.pool(n, clock, tasks, System, std.http_client.limits(
         1048576)))
     let client = std.http_client.handle(pool)
@@ -856,7 +885,7 @@ fn check_subject_scopes(mut w: WebDb, calls: Sender[directory_service.Call], vie
         own_grants, 1730000001, SUB_A, intent)))
     replay_subject_scopes(mut w.db, w.tables, mut history, evidence)?
     let changed = subject_scope_http(client, views.http_base, clock, args, 200, subject_scope_pin(
-        calls, w, history))?
+        calls, w, history, false))?
     require(changed ==
         "{\"fingerprint\":\"\(SUBJECT_SCOPE_KEY)\",\"scopes\":[{\"scope\":\"a.dev\",\"role\":\"owner\",\"bind_leaf_index\":123}]}",
         "rebind kept a revoked grant or failed to update the retained grant's leaf index")?
@@ -871,8 +900,9 @@ fn directory_subject_scopes(parent: Dir, n: Net, clock: Clock, random: Random, t
     let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
         channel.new(8)
     let calls = channel.sender(to)
-    let dispatcher = task.spawn(tasks, bytes 67108864, (take from, clock), subject_scope_dispatch)
-    let views = start_discovery_views(take to, take dispatcher, n, clock, tasks, random)
+    let dispatcher = task.spawn(tasks, bytes 67108864, (take from, clock, tasks),
+        readiness_dispatch)
+    let views = start_discovery_views(take to, take dispatcher, None, n, clock, tasks, random)
     let checked = check_subject_scopes(mut w, calls, views, n, clock, tasks)
     let _ = channel.try_send(calls, ClosedListener)
     let _ = take calls

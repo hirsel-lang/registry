@@ -108,11 +108,12 @@ fn fetch_optional(cl: std.http_client.Client, origin: String, key: String, limit
     string.push(mut url, key)
     let req = std.http_client.Fetch(method: "GET", url: take url, headers: list.new(),
         body: list.new())
-    let Ok(response) = std.http_client.fetch(cl, req, std.clock.deadline_after_ms(host.mono_ns(
-        clock), 30000)) else {
-        return Error("registry read unavailable")
+    let mut r = match std.http_client.fetch(cl, req, std.clock.deadline_after_ms(host.mono_ns(
+        clock), 30000)) {
+        Ok(take response) => take response,
+        Error(Http(TooLarge)) => return Error("registry object exceeds byte limit"),
+        Error(_) => return Error("registry read unavailable"),
     }
-    let mut r = take response
     match std.http_client.status(std.http_client.fetch_head(r)) {
         404 => return Ok(None),
         200 => (),
@@ -121,10 +122,13 @@ fn fetch_optional(cl: std.http_client.Client, origin: String, key: String, limit
     let mut data: Bytes = list.new()
     loop {
         if list.len(data) == list.capacity(data) {
-            list.reserve(mut data, order.min(65536u64, limit - list.len(data) + 1))
+            list.try_reserve(mut data, order.min(65536u64, limit - list.len(data) +
+                1)) ?=> |_| "registry object exceeds the reader budget"
         }
-        let Ok(n) = std.http_client.fetch_read(mut r, mut data) else {
-            return Error("registry body unavailable")
+        let n = match std.http_client.fetch_read(mut r, mut data) {
+            Ok(count) => count,
+            Error(Http(TooLarge)) => return Error("registry object exceeds byte limit"),
+            Error(_) => return Error("registry body unavailable"),
         }
         if list.len(data) > limit {
             return Error("registry object exceeds byte limit")
@@ -199,6 +203,8 @@ pub fn writer_origin(cfg: Settings) -> String {
     }
 }
 
+const STATUS_TIMEOUT_MS: u64 = 2000
+
 pub fn fresh_status(cl: std.http_client.Client, cfg: Settings, pins: directory_log.Trust,
     clock: Clock) -> Result[directory_graph.Head, String] waits {
     let mut url = writer_origin(cfg)
@@ -209,7 +215,7 @@ pub fn fresh_status(cl: std.http_client.Client, cfg: Settings, pins: directory_l
     let request = std.http_client.Fetch(method: "GET", url: take url, headers: take headers,
         body: list.new())
     let mut response = std.http_client.fetch(cl, request, std.clock.deadline_after_ms(host.mono_ns(
-        clock), 2000)) ?=> |_| "status checkpoint unavailable"
+        clock), STATUS_TIMEOUT_MS)) ?=> |_| "status checkpoint unavailable"
     {
         let head = std.http_client.fetch_head(response)
         if std.http_client.status(head) != 200 {
@@ -315,6 +321,7 @@ pub fn compiler_source(c: Compiler, content: Bytes, path: String, limit: u64) ->
 }
 
 type ListenerJob: send {
+    profile: policy.Bound,
     errors: Stderr,
     site: Listener,
     ctx: directory_service.Ctx,
@@ -326,19 +333,19 @@ type ListenerJob: send {
 }
 
 fn serve_mcp(take job: ListenerJob) -> Result[(), std.http.ServeError] waits {
-    let ListenerJob(errors, site: take site, ctx: take ctx, clock, tasks, random,
+    let ListenerJob(profile, errors, site: take site, ctx: take ctx, clock, tasks, random,
         origins: take origins, ..) = take job
-    let result = mcp_hub.serve(take site, channel.sender(ctx.requests), clock, errors, tasks,
-        random, origins, None)
+    let result = mcp_hub.serve(profile, take site, channel.sender(ctx.requests), clock, errors,
+        tasks, random, origins, None)
     let _ = channel.send(ctx.requests, ClosedListener)
     take result
 }
 
 fn serve_json(take job: ListenerJob) -> Result[(), std.http.ServeError] waits {
-    let ListenerJob(errors, site: take site, ctx: take ctx, clock, tasks, web: take web, ..) =
-        take job
-    let result = directory_http.serve(take site, channel.sender(ctx.requests), clock, errors, tasks,
-        take web, None)
+    let ListenerJob(profile, errors, site: take site, ctx: take ctx, clock, tasks, web: take web,
+        ..) = take job
+    let result = directory_http.serve(profile, take site, channel.sender(ctx.requests), clock,
+        errors, tasks, take web, None)
     let _ = channel.send(ctx.requests, ClosedListener)
     take result
 }
@@ -362,8 +369,9 @@ type RefreshJob: send {
 /// Offers the serving pin once its release head is on the verified log and has reached floor,
 /// the signed release size this process first verified. A restarted Machine stays unready
 /// until it has replayed the tail it was missing.
-pub fn announce(events: Sender[directory_service.Call], db: store.Db, tables: directory.Tables,
-    verified: tlog.Log, floor: u64, mut sent: Option[u64]) -> Result[(), String] waits {
+pub fn announce(slots: u64, events: Sender[directory_service.Call], db: store.Db,
+    tables: directory.Tables, verified: tlog.Log, floor: u64, mut sent: Option[u64]) -> Result[(),
+    String] waits {
     let Some(snapshot) = directory.serving(db) else {
         return Ok(())
     }
@@ -385,9 +393,17 @@ pub fn announce(events: Sender[directory_service.Call], db: store.Db, tables: di
     if pending.hash_to_hex(prefix) != head.hash {
         return Ok(())
     }
-    channel.send(events, Projection(directory_service.Ready(reader: take reader,
-        snapshot: take snapshot, tables: store.copy_env(tables),
-        head: take head))) ?=> |_| "dispatcher closed"
+    let mut readers: List[store.Reader] = list.new()
+    if sent == None {
+        list.push(mut readers, take reader)
+        for _ in 1u64 .. slots {
+            list.push(mut readers, store.reader(db, 0) ?=> |e| directory.store_error(take e,
+                "cannot open projection reader"))
+        }
+    }
+    channel.send(events, Projection(directory_service.Ready(readers: take readers,
+        pin: directory_service.Pin(snapshot: take snapshot, tables: store.copy_env(tables),
+        head: take head)))) ?=> |_| "dispatcher closed"
     sent = Some(version)
     Ok(())
 }
@@ -455,7 +471,8 @@ fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
                 }
                 floor = Some(boot)
                 if sent == None {
-                    announce(job.events, db, tables, history.logs.release, boot, mut sent)?
+                    announce(policy.discovery_readers(job.profile), job.events, db, tables,
+                        history.logs.release, boot, mut sent)?
                 }
                 if pending_work {
                     match project(job.profile, job.compiler, mut db, tables, mut history, job.pins,
@@ -468,7 +485,8 @@ fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
                     }) {
                         Ok(()) => {
                             pending_work = false
-                            announce(job.events, db, tables, history.logs.release, boot, mut sent)?
+                            announce(policy.discovery_readers(job.profile), job.events, db, tables,
+                                history.logs.release, boot, mut sent)?
                         },
                         Error(e) => if !superseded {
                             let _ = stderr.write(job.err, e)
@@ -530,23 +548,22 @@ pub fn main(argv: Args, c: Compiler, n: Net, clock: Clock, tasks: Tasks, random:
         projection_bytes: cfg.projection_bytes, projection, compiler: c, profile, clock, tasks,
         random, origin: writer_origin(cfg), pins: clone(pins), client: std.http_client.handle(pool),
         events: channel.sender(to), urgent: take urgent, err), run_refresh)
-    let mcp_job = task.spawn(tasks, bytes 1073741824, ListenerJob(errors: err, site: take mcp_site,
-        ctx: directory_service.Ctx(requests: channel.sender(to)), clock, tasks, random,
-        origins: clone(cfg.allowed_origins), web: clone(site)), serve_mcp)
-    let json_job = task.spawn(tasks, bytes 1073741824, ListenerJob(errors: err,
+    let mcp_job = task.spawn(tasks, bytes 1073741824, ListenerJob(profile, errors: err,
+        site: take mcp_site, ctx: directory_service.Ctx(requests: channel.sender(to)), clock, tasks,
+        random, origins: clone(cfg.allowed_origins), web: clone(site)), serve_mcp)
+    let json_job = task.spawn(tasks, bytes 1073741824, ListenerJob(profile, errors: err,
         site: take json_site, ctx: directory_service.Ctx(requests: take to), clock, tasks, random,
         origins: list.new(), web: take site), serve_json)
-    dispatch(take from, clock, profile, scoped fn(root: String) -> Result[Bytes, String] waits {
-        frame(profile, std.http_client.handle(pool), writer_origin(cfg), root, clock)
-    }, scoped fn(content: Bytes, path: String, limit: u64) -> Result[String, mcp_hub.Error] waits {
-        compiler_source(c, content, path, limit)
-    }, scoped fn(scope: String) -> Result[List[directory_scope.Denial], String] waits {
-        deny_rows(std.http_client.handle(pool), writer_origin(cfg), scope, clock)
-    }, scoped fn() -> Result[directory_graph.Head, String] waits {
-        fresh_status(std.http_client.handle(pool), cfg, pins, clock)
-    }, scoped fn() {
-        let _ = channel.try_send(wake, ())
+    let slots = policy.discovery_readers(profile)
+    let (heads, verifier) = start_status(slots, tasks, clock, std.http_client.handle(pool), clone(
+        cfg), take pins)
+    dispatch(take from, clock, slots, scoped fn(take lane: Lane) -> Task[()] {
+        task.spawn(tasks, bytes policy.DISCOVERY_READER_BYTES, AnswerWorker(lane: take lane,
+            profile, compiler: c, origin: writer_origin(cfg), clock, client: std.http_client.handle(
+            pool), heads: status_handle(heads), wake: channel.sender(wake)), serve_answers)
     })
+    let _ = take heads
+    let _ = task.join(take verifier)
     let _ = take wake
     let _ = std.task.cancel_join(take mcp_job)
     let _ = std.task.cancel_join(take json_job)
@@ -554,36 +571,200 @@ pub fn main(argv: Args, c: Compiler, n: Net, clock: Clock, tasks: Tasks, random:
     Error(down)
 }
 
-pub fn dispatch(take from: Receiver[directory_service.Call], clock: Clock, profile: policy.Bound,
-    frame_read: scoped fn(String) -> Result[Bytes, String] waits, extract: mcp_hub.SourceExtractor,
-    denials: directory_service.DenialReader, current_status: directory_service.FreshHead,
-    refresh_needed: scoped fn()) waits {
-    let mut active: Option[directory_service.Ready] = None
+pub type HeadResult = Result[directory_graph.Head, String]
+
+type HeadCheck: send {
+    deadline: u64,
+    reply: Sender[HeadResult]
+}
+
+pub opaque type Status: send {
+    requests: Sender[HeadCheck],
+    clock: Clock
+}
+
+pub fn start_status(slots: u64, tasks: Tasks, clock: Clock, take client: std.http_client.Client,
+    take cfg: Settings, take pins: directory_log.Trust) -> (Status, Task[()]) {
+    let (to, checks): (Sender[HeadCheck], Receiver[HeadCheck]) = channel.new(slots)
+    let verifier = task.spawn(tasks, bytes 16777216, StatusWorker(inbox: take checks,
+        client: take client, cfg: take cfg, pins: take pins, clock), verify_status)
+    (Status(requests: take to, clock), take verifier)
+}
+
+pub fn status_handle(heads: Status) -> Status {
+    Status(requests: channel.sender(heads.requests), clock: heads.clock)
+}
+
+pub fn current_status(heads: Status, deadline: u64) -> HeadResult waits {
+    let now = host.mono_ns(heads.clock)
+    if now >= deadline {
+        return Error("status checkpoint timed out")
+    }
+    let due = order.min(deadline, std.clock.deadline_after_ms(now, STATUS_TIMEOUT_MS))
+    let (to, from): (Sender[HeadResult], Receiver[HeadResult]) = channel.new(1)
+    channel.try_send(heads.requests, HeadCheck(deadline: due,
+        reply: take to)) ?=> |_| "status checkpoint busy"
+    let observed = channel.receive_until(from, At(heads.clock,
+        due)) ?=> |_| "status checkpoint unavailable"
+    if host.mono_ns(heads.clock) >= due {
+        return Error("status checkpoint timed out")
+    }
+    take observed
+}
+
+type StatusWorker: send {
+    inbox: Receiver[HeadCheck],
+    client: std.http_client.Client,
+    cfg: Settings,
+    pins: directory_log.Trust,
+    clock: Clock
+}
+
+// One fetcher serves all callers. Its bounded inbox holds requests while the writer is busy.
+// Failures expire too. An unsuccessful refresh cannot fall back to an old verified head.
+fn verify_status(take job: StatusWorker) waits {
+    let mut expires = 0u64
+    let mut cached: HeadResult = Error("status checkpoint unavailable")
+    while let Ok(check) = channel.receive(job.inbox) {
+        let now = host.mono_ns(job.clock)
+        if now >= check.deadline {
+            continue
+        }
+        if now >= expires {
+            let refreshed = bound bytes 8388608 {
+                fresh_status(job.client, job.cfg, job.pins, job.clock)
+            }
+            cached = match take refreshed {
+                Ok(value) => take value,
+                Error(_) => Error("status checkpoint exceeded read budget"),
+            }
+            expires = std.clock.deadline_after_ms(host.mono_ns(job.clock),
+                policy.DISCOVERY_STATUS_CACHE_MS)
+        }
+        if host.mono_ns(job.clock) < check.deadline {
+            let _ = channel.try_send(check.reply, clone(cached))
+        }
+    }
+}
+
+type Work: send {
+    pin: Arc[directory_service.Pin],
+    request: directory_service.Request,
+    deadline: u64,
+    reply: Sender[directory_service.Response]
+}
+
+pub opaque type Lane: send {
+    reader: store.Reader,
+    clock: Clock,
+    inbox: Receiver[Work],
+    available: Sender[u64],
+    index: u64
+}
+
+type AnswerWorker: send {
+    lane: Lane,
+    profile: policy.Bound,
+    compiler: Compiler,
+    origin: String,
+    clock: Clock,
+    client: std.http_client.Client,
+    heads: Status,
+    wake: Sender[()]
+}
+
+fn serve_answers(take job: AnswerWorker) waits {
+    let AnswerWorker(lane: take lane, profile, compiler, origin: take origin, clock,
+        client: take client, heads: take heads, wake: take wake) = take job
+    answers(take lane, profile, scoped fn(root: String) -> Result[Bytes, String] waits {
+        frame(profile, client, origin, root, clock)
+    }, scoped fn(content: Bytes, path: String, limit: u64) -> Result[String, mcp_hub.Error] waits {
+        compiler_source(compiler, content, path, limit)
+    }, scoped fn(scope: String) -> Result[List[directory_scope.Denial], String] waits {
+        deny_rows(client, origin, scope, clock)
+    }, scoped fn(deadline: u64) -> HeadResult waits {
+        current_status(heads, deadline)
+    }, scoped fn() {
+        let _ = channel.try_send(wake, ())
+    })
+}
+
+pub fn answers(take lane: Lane, profile: policy.Bound, frame_read: scoped fn(String) -> Result[
+    Bytes, String] waits, extract: mcp_hub.SourceExtractor, denials: directory_service.DenialReader,
+    fresh: scoped fn(u64) -> HeadResult waits, refresh_needed: scoped fn()) waits {
+    while let Ok(job) = channel.receive(lane.inbox) {
+        if host.mono_ns(lane.clock) >= job.deadline {
+            let _ = channel.try_send(lane.available, lane.index)
+            continue
+        }
+        let pin = view job.pin
+        let prepared = directory_service.answer(profile, lane.reader, pin.snapshot, pin.tables,
+            job.request, frame_read, extract, denials)
+        let answer = directory_service.fenced(lane.reader, pin.snapshot, pin.tables, take prepared,
+            scoped fn() -> HeadResult waits {
+            fresh(job.deadline)
+        }, refresh_needed)
+        let response = directory_service.Response(answer: take answer, head: Some(clone(pin.head)))
+        let _ = channel.try_send(lane.available, lane.index)
+        if host.mono_ns(lane.clock) < job.deadline {
+            let _ = channel.try_send(job.reply, take response)
+        }
+    }
+}
+
+pub fn dispatch(take from: Receiver[directory_service.Call], clock: Clock, slots: u64,
+    spawn: scoped fn(take Lane) -> Task[()]) waits {
+    let (available, idle): (Sender[u64], Receiver[u64]) = channel.new(slots)
+    let mut workers: List[Task[()]] = list.new()
+    let mut queues: List[Sender[Work]] = list.new()
+    let mut active: Option[Arc[directory_service.Pin]] = None
     while let Ok(msg) = channel.receive(from) {
         match take msg {
             ClosedListener => break,
-            Projection(viewpoint) => {
-                active = Some(take viewpoint)
+            Projection(directory_service.Ready(readers: take readers, pin: take pin)) => {
+                for take reader in readers {
+                    let index = list.len(queues)
+                    if index == slots {
+                        break
+                    }
+                    let (to, inbox): (Sender[Work], Receiver[Work]) = channel.new(1)
+                    list.push(mut workers, spawn(Lane(reader: take reader, clock, inbox: take inbox,
+                        available: channel.sender(available), index)))
+                    list.push(mut queues, take to)
+                    result.unwrap(channel.try_send(available, index))
+                }
+                active = Some(arc.new(take pin))
             },
             Call(request: take request, deadline, reply: take reply) => {
                 if host.mono_ns(clock) >= deadline {
                     continue
                 }
-                let value = if let Some(v) = view active {
-                    let prepared = directory_service.answer(profile, v.reader, v.snapshot, v.tables,
-                        request, frame_read, extract, denials)
-                    let answer = directory_service.fenced(v.reader, v.snapshot, v.tables,
-                        take prepared, current_status, refresh_needed)
-                    directory_service.Response(answer: take answer, head: Some(clone(v.head)))
-                } else {
-                    let answer: directory_service.Answer = match request {
-                        Page(..) => View(directory_web.catching_up()),
-                        _ => Data(Error(Temporary("directory replay unavailable"))),
+                if let Some(pin) = view active {
+                    if let Ok(index) = channel.try_receive(idle) {
+                        let _ = channel.try_send(queues[index], Work(pin: arc.share(pin),
+                            request: take request, deadline, reply: take reply))
+                        continue
                     }
-                    directory_service.Response(answer: take answer, head: None)
                 }
-                let _ = channel.try_send(reply, take value)
+                let answer: directory_service.Answer = match request {
+                    Page(..) => View(if let Some(_) = view active {
+                        directory_web.unavailable()
+                    } else {
+                        directory_web.catching_up()
+                    }),
+                    _ => Data(Error(Temporary(if let Some(_) = view active {
+                        "directory busy"
+                    } else {
+                        "directory replay unavailable"
+                    }))),
+                }
+                let _ = channel.try_send(reply, directory_service.Response(answer: take answer,
+                    head: None))
             },
         }
+    }
+    let _ = take queues
+    for take worker in workers {
+        let _ = task.join(take worker)
     }
 }

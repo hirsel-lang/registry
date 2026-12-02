@@ -22,9 +22,16 @@ pub fn source(profile: policy.Bound, root: String, path: String, frame: scoped f
         return Error(Request("invalid source root or path"))
     }
     let data = result.map_err(frame(root), request_error)?
-    let Ok(content) = pending.verified_content(profile, data, root, policy.upload_frame_bytes(
-        profile), policy.check_raw_bytes(profile)) else {
-        return Error(Request("invalid package frame"))
+    let decoded = isolate(scoped fn() -> Result[Bytes, pending.PendingError] {
+        pending.verified_content(profile, data, root, policy.upload_frame_bytes(profile),
+            policy.check_raw_bytes(profile))
+    })
+    let content = match take decoded {
+        Ok(Ok(Ok(take raw))) => take raw,
+        Ok(Ok(Error(FrameTooLarge))) => return Error(Request(
+            "package frame exceeds the byte limit")),
+        Ok(Ok(Error(_))) => return Error(Request("invalid package frame")),
+        _ => return Error(Temporary("package frame exceeds the reader budget")),
     }
     let _ = take data
     let file = extract(content, path, policy.mcp_source_bytes(profile))?
@@ -191,9 +198,10 @@ fn catalog() -> List[mcp.server.Tool[DirectoryCaller]] {
     take tools
 }
 
-pub fn serve(take listener: Listener, requests: Sender[directory_service.Call], clock: Clock,
-    errors: Stderr, tasks: Tasks, random: Random, origins: List[String], take stop: Option[Receiver[
-    u64]]) -> Result[(), std.http.ServeError] waits {
+pub fn serve(profile: policy.Bound, take listener: Listener, requests: Sender[
+    directory_service.Call], clock: Clock, errors: Stderr, tasks: Tasks, random: Random,
+    origins: List[String], take stop: Option[Receiver[u64]]) -> Result[(),
+    std.http.ServeError] waits {
     let mut listeners: List[Listener] = list.new()
     list.push(mut listeners, take listener)
     let (take registry, _sessions) = result.unwrap(mcp.sessions.start(tasks, clock, random, 128,
@@ -205,16 +213,12 @@ pub fn serve(take listener: Listener, requests: Sender[directory_service.Call], 
         std.router.builder()
     result.unwrap(mcp.server.mount(mut routes, "/mcp", policy.MCP_REQUEST_BYTES, 67108864,
         mcp.server.handle))
-    let mut config = std.http.defaults()
+    let mut config = policy.discovery_http(profile)
     // Registry tools finish before the response headers, using the event allowance in the handler.
     config.handler_bytes += policy.MCP_EVENT_BYTES
-    config.streams_max = 4
+    config.streams_max = policy.discovery_streams(profile)
     config.heartbeat_ms = 1000
     config.lease = result.unwrap(std.stream.lease(30000))
-    config.sockets_max = 16
-    config.conns_max = 16
-    config.http_max = 16
-    config.ip_sockets_max = 16
     let tools = match mcp.server.fixed(policy.MCP_EVENT_BYTES, config.handler_bytes, catalog) {
         Ok(take mounted) => take mounted,
         Error(e) => return Error(Capacity(e)),

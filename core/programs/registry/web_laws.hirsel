@@ -309,12 +309,22 @@ fn page_get(db: store.Db, tables: directory.Tables, take site: directory_web.Sit
     directory_web.html_reply(take html, false, false)
 }
 
+fn web_projection(w: WebDb, slots: u64) -> directory_service.Ready waits {
+    let mut readers: List[store.Reader] = list.new()
+    for _ in 0u64 .. slots {
+        list.push(mut readers, result.unwrap(store.reader(w.db, 0)))
+    }
+    directory_service.Ready(readers: take readers, pin: directory_service.Pin(
+        snapshot: store.snapshot(w.db), tables: store.copy_env(w.tables),
+        head: directory_graph.empty_head()))
+}
+
 fn serve_install(take job: (Listener, Sender[directory_service.Call], Receiver[u64], Clock, Tasks,
     directory_web.Site)) -> Result[(), std.http.ServeError] waits {
     let (take listener, take requests, take stop, clock, tasks, take site) = take job
     let (budget_log, _) = provide.stderr(bytes 0, None)
-    directory_http.serve(take listener, take requests, clock, budget_log, tasks, take site, Some(
-        take stop))
+    directory_http.serve(policy.defaults(), take listener, take requests, clock, budget_log, tasks,
+        take site, Some(take stop))
 }
 
 fn install_get(w: WebDb, take site: directory_web.Site, net: Net, clock: Clock, tasks: Tasks) ->
@@ -322,11 +332,8 @@ fn install_get(w: WebDb, take site: directory_web.Site, net: Net, clock: Clock, 
     let (listener, addr) = result.unwrap(host.listen(net, std.net.localhost(0), 8))
     let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
         channel.new(8)
-    let worker = task.spawn(tasks, bytes 67108864, (take from, clock), readiness_dispatch)
-    let reader = result.unwrap(store.reader(w.db, 0))
-    result.unwrap(channel.send(to, Projection(directory_service.Ready(reader: take reader,
-        snapshot: store.snapshot(w.db), tables: store.copy_env(w.tables),
-        head: directory_graph.empty_head()))))
+    let worker = task.spawn(tasks, bytes 67108864, (take from, clock, tasks), readiness_dispatch)
+    result.unwrap(channel.send(to, Projection(web_projection(w, 1))))
     let (stop, stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
     let server = task.spawn(tasks, bytes 67108864, (take listener, channel.sender(to),
         take stopping, clock, tasks, take site), serve_install)

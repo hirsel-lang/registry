@@ -40,6 +40,7 @@ pub type ReleaseFields: send {
     generation: u64,
     compiler_id: String,
     facts_digest: String,
+    compressed_bytes: u64,
     auth: AuthFields,
 }
 
@@ -502,7 +503,7 @@ pub fn decode_release_entry(raw: Bytes) -> Result[ReleaseEntry, PendingError] {
         return Ok(ScopeRebind(take scope, old_gen, take grants_json, take grants, time, take auth))
     }
     if tag == "release" {
-        if list.len(items) != 12 {
+        if list.len(items) != 13 {
             return Error(Malformed)
         }
         let identity = decode_json_string(items[1])?
@@ -515,7 +516,11 @@ pub fn decode_release_entry(raw: Bytes) -> Result[ReleaseEntry, PendingError] {
         let generation = decode_json_u64_string(items[8])?
         let compiler_id = decode_json_string(items[9])?
         let facts_digest = decode_json_string(items[10])?
-        let auth = decode_auth(items[11])?
+        let compressed_bytes = decode_json_u64_string(items[11])?
+        let auth = decode_auth(items[12])?
+        if compressed_bytes == 0 {
+            return Error(Malformed)
+        }
         if !registry_auth.hirsel_core(min_hirsel) {
             return Error(Malformed)
         }
@@ -525,7 +530,8 @@ pub fn decode_release_entry(raw: Bytes) -> Result[ReleaseEntry, PendingError] {
         return Ok(Release(ReleaseFields(identity: take identity, version: take version,
             min_hirsel: take min_hirsel, root: take root, description: take description,
             source_commit: take source_commit, time: time, generation: generation,
-            compiler_id: take compiler_id, facts_digest: take facts_digest, auth: take auth)))
+            compiler_id: take compiler_id, facts_digest: take facts_digest, compressed_bytes,
+            auth: take auth)))
     }
     Error(Malformed)
 }
@@ -715,12 +721,27 @@ pub type Fold: send {
     // The sequencer ends each publication batch with exactly one release, so a release's first
     // covering head has size leaf_index + 1, even after a cold replay.
     versions: Map[String, String],
+    release_usage: Map[String, List[(u64, u64)]],
+    genesis_usage: Map[String, List[u64]],
+    genesis_times: List[u64],
 }
 
 pub fn empty_fold() -> Fold {
     Fold(scopes: map.new(), labels: map.new(), roots: map.new(), release_intents: map.new(),
         binds: map.new(), statuses: map.new(), status_intents: map.new(), tokens: map.new(),
-        versions: map.new())
+        versions: map.new(), release_usage: map.new(), genesis_usage: map.new(),
+        genesis_times: list.new())
+}
+
+fn record_usage[V](mut table: Map[String, List[V]], key: String, take values: List[V]) {
+    let mut rows = match map.remove(mut table, key) {
+        Some(take previous) => take previous,
+        None => list.new(),
+    }
+    for take row in take values {
+        list.push(mut rows, take row)
+    }
+    map.insert(mut table, clone(key), take rows)
 }
 
 fn note_token(mut delta: Fold, auth: AuthFields) {
@@ -745,10 +766,14 @@ pub fn fold_release(mut delta: Fold, scopes: Map[String, ScopeRecord], labels: M
     ReleaseRecord], index: u64, head_size: u64, raw: Bytes) -> Result[(), PendingError] {
     let entry = decode_release_entry(raw)?
     match take entry {
-        ScopeBind(scope, grants_json, grants, _, _, auth) => {
+        ScopeBind(scope, grants_json, grants, _, time, auth) => {
             if scope_generation(delta, scopes, scope) != 0 {
                 return Error(Malformed)
             }
+            let mut times: List[u64] = list.new()
+            list.push(mut times, time)
+            record_usage(mut delta.genesis_usage, auth.subject, take times)
+            list.push(mut delta.genesis_times, time)
             map.insert(mut delta.binds, string.from(scope), (index, head_size))
             map.insert(mut delta.scopes, string.from(scope), ScopeRecord(generation: 1,
                 grants_json: take grants_json, grants: take grants))
@@ -781,6 +806,9 @@ pub fn fold_release(mut delta: Fold, scopes: Map[String, ScopeRecord], labels: M
                 map.contains(labels, lkey) || map.contains(delta.labels, lkey) {
                 return Error(Malformed)
             }
+            let mut usage: List[(u64, u64)] = list.new()
+            list.push(mut usage, (f.time, f.compressed_bytes))
+            record_usage(mut delta.release_usage, scope, take usage)
             let rec = ReleaseRecord(identity: string.from(f.identity), version: string.from(
                 f.version), root: string.from(f.root), scope: take scope, leaf_index: index,
                 head_size: head_size)
@@ -870,7 +898,16 @@ pub fn fold_status(mut delta: Fold, statuses: Map[String, RootStatus], index: u6
 pub fn apply_fold(mut folded: Fold, take delta: Fold) {
     let Fold(scopes: take scopes, labels: take labels, roots: take roots,
         release_intents: take releases, binds: take binds, statuses: take statuses,
-        status_intents: take events, tokens: take tokens, versions: take versions) = take delta
+        status_intents: take events, tokens: take tokens, versions: take versions,
+        release_usage: take release_usage, genesis_usage: take genesis_usage,
+        genesis_times: take times) = take delta
+    for take (scope, rows) in take release_usage {
+        record_usage(mut folded.release_usage, scope, take rows)
+    }
+    for take (signer, rows) in take genesis_usage {
+        record_usage(mut folded.genesis_usage, signer, take rows)
+    }
+    list.append(mut folded.genesis_times, times)
     for take (k, v) in take binds {
         map.insert(mut folded.binds, take k, take v)
     }

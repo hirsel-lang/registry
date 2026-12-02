@@ -393,13 +393,16 @@ fn make_rebind_entry(scope: String, old_gen: u64, subjects_json: String, time: u
 }
 
 fn make_release_entry(identity: String, version: String, root: String, gen: u64,
-    facts_digest: String, time: u64, signer: String, intent_digest: String) -> Bytes {
+    facts_digest: String, compressed_bytes: u64, time: u64, signer: String,
+    intent_digest: String) -> Bytes {
     let p1 = cat3("[\"release\",", pending.quoted(identity), cat3(",", pending.quoted(version),
         cat3(",\"0.4.4\",", pending.quoted(root), ",\"fixture\",null,")))
     let p2 = cat3(pending.quoted(pending.decimal(time)), ",", cat3(pending.quoted(pending.decimal(
         gen)), ",\"0000000000000000000000000000000000000000000000000000000000000001\",",
         pending.quoted(facts_digest)))
-    string.into_bytes(cat3(p1, p2, cat3(",", make_auth_json(signer, intent_digest), "]")))
+    let size_wire = pending.quoted(pending.decimal(compressed_bytes))
+    let auth = make_auth_json(signer, intent_digest)
+    string.into_bytes("\(p1)\(p2),\(size_wire),\(auth)]")
 }
 
 fn build_publish_req(scope: String, identity: String, version: String, payload_text: String,
@@ -443,8 +446,8 @@ fn build_publish_bytes(scope: String, identity: String, version: String, raw: By
     } else {
         gen
     }
-    let rel_entry = make_release_entry(identity, version, root, rel_gen, facts_digest, 1730000000,
-        signer, intent_digest)
+    let rel_entry = make_release_entry(identity, version, root, rel_gen, facts_digest, list.len(
+        compressed), 1730000000, signer, intent_digest)
     let mut frames: List[commit.FrameInput] = list.new()
     list.push(mut frames, commit.FrameInput(root: string.from(root), compressed: take compressed))
     let mut evs: List[commit.EvidenceInput] = list.new()
@@ -508,7 +511,7 @@ fn do_pub(mut seq: commit.Sequencer, mut c: std.object.Client, mut w: WitnessPai
     }, scoped fn(i: u64, p: String, b: String) -> Result[tlog.witness.HttpResponse,
         tlog.witness.Error] {
         post_pair(mut w, Release, i, p, b, random)
-    }, scoped fn(_n: u64) -> Result[(), commit.Error] {
+    }, scoped fn(_n: u64, _bind_changed: bool) -> Result[(), commit.Error] {
         Ok(())
     }, scoped fn(pt: commit.StepPoint) -> Result[(), commit.Error] {
         if stop_at == Some(pt) {
@@ -656,7 +659,8 @@ fn case_step_deaths_and_helpers(tasks: Tasks, random: Random) -> Result[(), Stri
     }
     let mut wrong: commit.PublishRequest = clone(req0)
     wrong.release_entry = make_release_entry(wrong.identity, wrong.version, wrong.root, 0,
-        wrong.evidence[0].digest, 1730000000, SUB_A, wrong.intent_digest)
+        wrong.evidence[0].digest, commit.compressed_bytes(wrong.frames), 1730000000, SUB_A,
+        wrong.intent_digest)
     if let Error(InvalidInput) = do_pub(mut seq, mut c, mut w, take wrong, Some(AfterAdmit),
         random) {
         ()
@@ -920,7 +924,7 @@ fn do_pub_rpc(mut seq: commit.Sequencer, mut c: std.object.Client, w_tx: Sender[
     }, scoped fn(i: u64, p: String, b: String) -> Result[tlog.witness.HttpResponse,
         tlog.witness.Error] waits {
         rpc_witness(w_tx, Release, i, p, b)
-    }, scoped fn(_n: u64) -> Result[(), commit.Error] {
+    }, scoped fn(_n: u64, _bind_changed: bool) -> Result[(), commit.Error] {
         Ok(())
     }, scoped fn(pt: commit.StepPoint) -> Result[(), commit.Error] {
         if stop_at == Some(pt) {

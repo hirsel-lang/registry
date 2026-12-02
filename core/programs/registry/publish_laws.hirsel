@@ -381,7 +381,7 @@ fn publish_lifecycle(c: Compiler, tasks: Tasks, random: Random) -> Result[(), St
         jwks_url: "https://issuer.example/jwks", allow: std.jwt.allow(EdDsa), host: "github.com",
         api_base: "https://api.github.com", credential: None, max_token_s: 3600))
     let cfg = submit.Config(forges: take forges, namespaces: namespaces(),
-        deny: submit.no_denials())
+        deny: submit.no_denials(), quota_overrides: map.new())
     let mut seq = service_sequencer()
     let mut client = connect_client(bucket.endpoint, tasks, bucket.clock, 3369)
     let mut w = new_witness_pair(1369353600)
@@ -568,7 +568,7 @@ fn enroll_then_ci_publish(c: Compiler, tasks: Tasks, random: Random) -> Result[(
         jwks_url: "https://issuer.example/jwks", allow: std.jwt.allow(EdDsa), host: "github.com",
         api_base: "https://api.github.com", credential: None, max_token_s: 3600))
     let cfg = submit.Config(forges: take forges, namespaces: namespaces(),
-        deny: submit.no_denials())
+        deny: submit.no_denials(), quota_overrides: map.new())
     let mut seq = service_sequencer()
     let mut client = connect_client(bucket.endpoint, tasks, bucket.clock, 3385)
     let mut w = new_witness_pair(1369353600)
@@ -655,12 +655,13 @@ type Origin: send {
     tasks: Tasks,
     random: Random,
     queue: Option[CompileGate],
+    quota_seed: u64,
 }
 
 fn test_origin(take job: Origin) waits {
     let (budget_log, _) = provide.stderr(bytes 0, None)
     let Origin(site: take site, endpoint: take endpoint, net: network, clock, c, tasks, random,
-        queue: take queue) = take job
+        queue: take queue, quota_seed) = take job
     let mut client = connect_client(endpoint, tasks, clock, 3370)
     let mut seq = service_sequencer()
     let mut input = policy.empty()
@@ -678,14 +679,37 @@ fn test_origin(take job: Origin) waits {
             let _ = result.unwrap(do_pub(mut seq, mut client, mut w, take seed, None, random))
         }
     }
+    if quota_seed != 0 {
+        let grants = "[[\"owner\",\(SUB_A)]]"
+        for n in 0u64 .. quota_seed {
+            let mut release = build_publish_req("acme.dev", "acme.dev/seed\(n)@1", "1.0.0", "seed",
+                if n == 0 {
+                0u64
+            } else {
+                1u64
+            }, if n == 0 {
+                Some(clone(grants))
+            } else {
+                None
+            }, SUB_A, false)
+            let row = result.unwrap(string.from_utf8(clone(release.release_entry)))
+            let mut dated = string.new()
+            std.string.push_replaced(mut dated, row, "\"1730000000\"", "\"1369353600\"")
+            release.release_entry = string.into_bytes(take dated)
+            let _ = result.unwrap(do_pub(mut seq, mut client, mut w, take release, None, random))
+        }
+    }
     let mut lookup = result.unwrap(registry_auth.lookup(network, clock, tasks, resolvers(),
         list.new()))
     let cfg = submit.Config(forges: list.new(), namespaces: namespaces(), deny: result.unwrap(
-        main.load_denials(mut client, DEADLINE)))
+        main.load_denials(mut client, DEADLINE)), quota_overrides: map.new())
     let mut checks = 0u64
     let worker: admit.CheckLibrary = scoped fn(request: compiler.CheckLibrary) -> Result[
         compiler.CheckedLibrary, compiler.Refusal] waits {
         checks += 1
+        if quota_seed != 0 {
+            return compiler.check_library(c, request)
+        }
         if let Some(gate) = view queue {
             let _ = channel.send(gate.reached, clone(request.root))
             if checks == 1 {
@@ -754,7 +778,7 @@ fn http_namespace_refusal(c: Compiler, tasks: Tasks, random: Random) -> Result[(
     let (site, _) = result.unwrap(host.listen(network, std.net.localhost(3370), 8))
     let mut serving = task.spawn(tasks, bytes 100663296, Origin(site: take site, endpoint: clone(
         bucket.endpoint), net: network, clock: bucket.clock, c: c, tasks: tasks, random: random,
-        queue: None), test_origin)
+        queue: None, quota_seed: 0), test_origin)
     let pool = result.unwrap(std.http_client.pool(network, bucket.clock, tasks, System,
         std.http_client.limits(1048576)))
     let client = std.http_client.handle(pool)
@@ -793,7 +817,7 @@ fn http_first_key(c: Compiler, tasks: Tasks, random: Random) -> Result[(), Strin
     let (site, _) = result.unwrap(host.listen(network, std.net.localhost(3370), 8))
     let mut serving = task.spawn(tasks, bytes 100663296, Origin(site: take site, endpoint: clone(
         bucket.endpoint), net: network, clock: bucket.clock, c: c, tasks: tasks, random: random,
-        queue: None), test_origin)
+        queue: None, quota_seed: 0), test_origin)
     let pool = result.unwrap(std.http_client.pool(network, bucket.clock, tasks, System,
         std.http_client.limits(1048576)))
     let client = std.http_client.handle(pool)
@@ -986,7 +1010,7 @@ fn do_enroll_rpc(mut seq: commit.Sequencer, mut c: std.object.Client, w_tx: Send
     }, scoped fn(i: u64, p: String, b: String) -> Result[tlog.witness.HttpResponse,
         tlog.witness.Error] waits {
         rpc_witness(w_tx, Release, i, p, b)
-    }, scoped fn(_n: u64) -> Result[(), commit.Error] {
+    }, scoped fn(_n: u64, _bind_changed: bool) -> Result[(), commit.Error] {
         Ok(())
     }, scoped fn(_pt: commit.StepPoint) -> Result[(), commit.Error] {
         Ok(())
@@ -1156,7 +1180,7 @@ fn serve_forge_origin(take job: ForgeOrigin) waits {
     do_init_pair(mut seq, mut client, mut w, random)
     let lookup = result.unwrap(registry_auth.lookup(network, clock, tasks, resolvers(), forges))
     let cfg = submit.Config(forges: take forges, namespaces: namespaces(),
-        deny: submit.no_denials())
+        deny: submit.no_denials(), quota_overrides: map.new())
     let _ = main.serve(take site, mut seq, mut client, cfg, take lookup, scoped fn(
         request: compiler.CheckLibrary) -> Result[compiler.CheckedLibrary, compiler.Refusal] waits {
         compiler.check_library(c, request)
@@ -1351,7 +1375,7 @@ fn http_denial(c: Compiler, tasks: Tasks, random: Random) -> Result[(), String] 
     let (site, _) = result.unwrap(host.listen(network, std.net.localhost(3370), 8))
     let mut serving = task.spawn(tasks, bytes 100663296, Origin(site: take site, endpoint: clone(
         bucket.endpoint), net: network, clock: bucket.clock, c: c, tasks: tasks, random: random,
-        queue: None), test_origin)
+        queue: None, quota_seed: 0), test_origin)
     let pool = result.unwrap(std.http_client.pool(network, bucket.clock, tasks, System,
         std.http_client.limits(1048576)))
     let client = std.http_client.handle(pool)
@@ -1388,8 +1412,9 @@ type CompileGate: send {
     release: Receiver[()]
 }
 
-fn queued_packet(scope: String, root: String, compressed: String, random: Random) -> Bytes {
-    let identity = "\(scope)/candidate@1"
+fn queued_packet(scope: String, name: String, root: String, compressed: String, random: Random) ->
+    Bytes {
+    let identity = "\(scope)/\(name)@1"
     let intent = registry_auth.Intent(origin: "https://pkg.example", scope: clone(scope),
         generation: 1, action: Publish(registry_auth.Publication(root: clone(root), identity,
         version: "1.0.0", min_hirsel: "0.4.4", description: "queue law", source_commit: None,
@@ -1413,13 +1438,14 @@ fn http_fair_compile(c: Compiler, tasks: Tasks, random: Random) -> Result[(), St
     let (release, latch): (Sender[()], Receiver[()]) = channel.new(1)
     let mut serving = task.spawn(tasks, bytes 100663296, Origin(site: take site, endpoint: clone(
         bucket.endpoint), net: network, clock: bucket.clock, c: c, tasks: tasks, random: random,
-        queue: Some(CompileGate(reached: take seen, release: take latch))), test_origin)
+        queue: Some(CompileGate(reached: take seen, release: take latch)), quota_seed: 0),
+        test_origin)
     let pool = result.unwrap(std.http_client.pool(network, bucket.clock, tasks, System,
         std.http_client.limits(1048576)))
     let client = std.http_client.handle(pool)
     let url = "http://127.0.0.1:3370/v1/submit"
-    let a = queued_packet("acme.dev", FIRST_ROOT, FIRST_C, random)
-    let b = queued_packet("github.com/example", CHILD_ROOT, CHILD_C, random)
+    let a = queued_packet("acme.dev", "candidate", FIRST_ROOT, FIRST_C, random)
+    let b = queued_packet("github.com/example", "candidate", CHILD_ROOT, CHILD_C, random)
     let first = task.spawn(tasks, bytes 2097152, PostJob(client: std.http_client.handle(pool),
         url: clone(url), body: clone(a), deadline: DEADLINE), run_post)
     // registry.md:361-362. Hold the first real compile callback while flooding
@@ -1457,5 +1483,57 @@ fn http_fair_compile(c: Compiler, tasks: Tasks, random: Random) -> Result[(), St
     let _ = take network
     let _ = task.join(take link)
     let _ = finish_bucket(take bucket)
+    Ok(())
+}
+
+@test
+fn http_log_quota(c: Compiler, tasks: Tasks, random: Random) -> Result[(), String] waits {
+    let bucket = start_bucket(tasks, 3375, list.new())
+    let (network, link, docs) = document_network(tasks, bucket.clock)
+    let (site, _) = result.unwrap(host.listen(network, std.net.localhost(3370), 8))
+    let mut serving = task.spawn(tasks, bytes 100663296, Origin(site: take site, endpoint: clone(
+        bucket.endpoint), net: network, clock: bucket.clock, c: c, tasks: tasks, random: random,
+        queue: None, quota_seed: 49), test_origin)
+    let pool = result.unwrap(std.http_client.pool(network, bucket.clock, tasks, System,
+        std.http_client.limits(1048576)))
+    let client = std.http_client.handle(pool)
+    // registry.md:345-362. The fiftieth release fits. The fifty-first is
+    // refused, with the budget and limit, before another reservation.
+    let first = queued_packet("acme.dev", "leaf", FIRST_ROOT, FIRST_C, random)
+    let (code, _) = exchange(client, "POST", "/v1/submit", take first)?
+    require(code == 200, "release 50 fits")?
+    let (bundle_code, encoded) = exchange(client, "GET", "/log/tile/entries/000.p/51", list.new())?
+    require(bundle_code == 200, "read the committed log bundle")?
+    let entries = result.unwrap(pending.decode_entry_bundle(encoded, 51))
+    let mut releases = 0u64
+    for raw in entries {
+        let wire = result.unwrap(string.from_utf8(clone(raw)))
+        let row = result.unwrap(submit.parts(wire))
+        if row[0u64] == "\"release\"" {
+            let identity = result.unwrap(submit.text(row[1u64]))
+            if std.string.starts_with(identity, "acme.dev/") {
+                releases += 1
+            }
+        }
+    }
+    require(releases == 50, "the release log reaches the configured count")?
+    let denied = queued_packet("acme.dev", "consumer", CHILD_ROOT, CHILD_C, random)
+    let (denial_code, body) = exchange(client, "POST", "/v1/submit", take denied)?
+    require(denial_code == 429 && body == b"[\"quota\",\"releases\",\"50\"]",
+        "release 51 exceeds the derived limit")?
+    task.cancel(mut serving)
+    let _ = task.join(take serving)
+    let _ = take client
+    let _ = take pool
+    let mut documents = take docs
+    task.cancel(mut documents)
+    let _ = task.join(take documents)
+    let _ = take network
+    let _ = task.join(take link)
+    let report = finish_bucket(take bucket)
+    for row in report.requests {
+        require(row.method != "PUT" || row.key != "l/acme.dev/consumer@1/1.0.0",
+            "quota refusal wrote no label reservation")?
+    }
     Ok(())
 }

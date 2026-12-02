@@ -15,6 +15,7 @@ pub opaque type Bound: shareable + cross + send {
     check_cpu_seconds: u64,
     check_memory_bytes: u64,
     check_output_bytes: u64,
+    quota: QuotaLimits,
 }
 
 pub fn zstd_window_bytes(p: Bound) -> u64 {
@@ -81,10 +82,35 @@ pub fn check_output_bytes(p: Bound) -> u64 {
     p.check_output_bytes
 }
 
+pub type QuotaLimits: shareable + send {
+    releases: u64,
+    bytes_day: u64,
+    bytes_total: u64,
+    frame: u64,
+    scopes_subject: u64,
+    scopes_global: u64,
+}
+
+fn default_quota(value: Option[u64], default: u64) -> u64 {
+    match value {
+        Some(n) => n,
+        None => default,
+    }
+}
+
+pub fn quota_for(p: Bound, self_certified: bool) -> QuotaLimits {
+    let q = p.quota
+    if !self_certified {
+        return q
+    }
+    QuotaLimits(releases: q.releases / 2, bytes_day: q.bytes_day / 2, bytes_total: q.bytes_total /
+        2, frame: q.frame / 2, scopes_subject: q.scopes_subject, scopes_global: q.scopes_global)
+}
+
 pub fn empty() -> Registry {
     Registry(zstd_window_bytes: None, witness_fresh_s: None, cache_immutable_s: None, purge: None,
         checkpoint_cache_s: None, mcp_source_bytes: None, http_slots: None, max_body: None,
-        upload: None, check: None)
+        upload: None, quota: None, check: None)
 }
 
 pub fn defaults() -> Bound {
@@ -98,7 +124,10 @@ pub fn defaults() -> Bound {
         check_history_bytes: DEFAULT_CHECK_HISTORY_BYTES,
         check_cpu_seconds: DEFAULT_CHECK_CPU_SECONDS,
         check_memory_bytes: DEFAULT_CHECK_MEMORY_BYTES,
-        check_output_bytes: DEFAULT_CHECK_OUTPUT_BYTES)
+        check_output_bytes: DEFAULT_CHECK_OUTPUT_BYTES, quota: QuotaLimits(
+        releases: DEFAULT_RELEASES_PER_DAY, bytes_day: DEFAULT_BYTES_PER_DAY,
+        bytes_total: DEFAULT_BYTES_TOTAL, frame: DEFAULT_SCOPE_FRAME,
+        scopes_subject: DEFAULT_SCOPES_PER_SUBJECT, scopes_global: DEFAULT_SCOPES_GLOBAL))
 }
 
 // The MCP request carries the id and source path within REQUEST_BYTES. JSON
@@ -147,6 +176,13 @@ pub fn resolve(s: Registry) -> Result[Bound, String] {
         if let Some(v) = section.total_bytes {
             p.upload_total_bytes = v
         }
+    }
+    if let Some(q) = s.quota {
+        p.quota = QuotaLimits(releases: default_quota(q.releases, p.quota.releases),
+            bytes_day: default_quota(q.bytes_day, p.quota.bytes_day), bytes_total: default_quota(
+            q.bytes_total, p.quota.bytes_total), frame: default_quota(q.frame, p.quota.frame),
+            scopes_subject: default_quota(q.scopes_subject, p.quota.scopes_subject),
+            scopes_global: default_quota(q.scopes_global, p.quota.scopes_global))
     }
     if let Some(section) = s.check {
         if let Some(v) = section.raw_bytes {

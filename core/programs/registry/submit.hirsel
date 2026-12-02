@@ -19,6 +19,7 @@ pub type Error =
     | OwnerMustBeKey
     | CheckFailed
     | TooLarge(String, u64)
+    | Quota(String, u64)
     | MinHirsel(String, String)
     | Unavailable
     | Internal
@@ -44,6 +45,8 @@ pub fn refusal(e: Error) -> (u16, Bytes) {
         NoOwner => coded(422, "no-owner", "the grant set holds no owner"),
         OwnerMustBeKey => coded(422, "owner-must-be-key", "the grant set holds no key owner"),
         CheckFailed => coded(422, "check-failed", "the package check rejected the release"),
+        Quota(budget, limit) => (429, string.into_bytes(
+            "[\"quota\",\(pending.quoted(budget)),\(pending.quoted(pending.decimal(limit)))]")),
         TooLarge(key, limit) => (413, string.into_bytes(
             "[\"too-large\",\(pending.quoted(key)),\(pending.quoted(pending.decimal(limit)))]")),
         MinHirsel(required, running) => (422, string.into_bytes(
@@ -335,6 +338,60 @@ pub type Config: send {
     forges: List[registry_auth.Forge],
     namespaces: List[String],
     deny: Deny,
+    quota_overrides: Map[String, ScopeQuota],
+}
+
+pub type ScopeQuota: send {
+    releases: Option[u64],
+    bytes_day: Option[u64],
+    bytes_total: Option[u64],
+    frame: Option[u64],
+}
+
+fn quota_value(raw: String) -> Result[Option[u64], Error] {
+    if raw == "null" {
+        return Ok(None)
+    }
+    Ok(Some(decimal(raw)?))
+}
+
+pub fn quota_overrides(raw: String) -> Result[Map[String, ScopeQuota], Error] {
+    let mut overrides: Map[String, ScopeQuota] = map.new()
+    for entry in parts(raw)? {
+        let row = parts(entry)?
+        if list.len(row) != 5 {
+            return Error(Invalid)
+        }
+        let scope = text(row[0u64])?
+        if !registry_auth.valid_scope(scope) || map.contains(overrides, scope) {
+            return Error(Invalid)
+        }
+        map.insert(mut overrides, take scope, ScopeQuota(releases: quota_value(row[1u64])?,
+            bytes_day: quota_value(row[2u64])?, bytes_total: quota_value(row[3u64])?,
+            frame: quota_value(row[4u64])?))
+    }
+    Ok(take overrides)
+}
+
+fn scope_quota(p: policy.Bound, overrides: Map[String, ScopeQuota], scope: String) ->
+    policy.QuotaLimits {
+    let mut q = policy.quota_for(p, std.string.starts_with(scope,
+        "\(registry_auth.SELF_CERTIFYING)/"))
+    if let Some(row) = map.get(overrides, scope) {
+        if let Some(n) = row.releases {
+            q.releases = n
+        }
+        if let Some(n) = row.bytes_day {
+            q.bytes_day = n
+        }
+        if let Some(n) = row.bytes_total {
+            q.bytes_total = n
+        }
+        if let Some(n) = row.frame {
+            q.frame = n
+        }
+    }
+    q
 }
 
 pub type Deny: send {
@@ -587,7 +644,10 @@ fn enroll(mut seq: commit.Sequencer, mut client: std.object.Client, i: registry_
         scoped fn(index: u64, path: String, body: String) -> Result[tlog.witness.HttpResponse,
         tlog.witness.Error] waits {
         post(Release, index, path, body)
-    }, scoped fn(n: u64) -> Result[(), commit.Error] {
+    }, scoped fn(n: u64, bind_changed: bool) -> Result[(), commit.Error] {
+        if bind_changed {
+            return Error(NeedsReadmission)
+        }
         parent_check(n, captured)
     }, no_hook))
 }
@@ -665,6 +725,7 @@ fn publish(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: st
     list.push(mut fields, pending.quoted(pending.decimal(order.max(s.intent.generation, 1u64))))
     list.push(mut fields, pending.quoted(checked.compiler_id))
     list.push(mut fields, pending.quoted(checked.facts_digest))
+    list.push(mut fields, pending.quoted(pending.decimal(commit.compressed_bytes(s.frames))))
     list.push(mut fields, clone(a.auth))
     let req = commit.PublishRequest(scope: clone(s.intent.scope), identity: clone(p.identity),
         version: clone(p.version), root: clone(p.root), generation: s.intent.generation,
@@ -678,7 +739,10 @@ fn publish(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: st
         scoped fn(i: u64, path: String, body: String) -> Result[tlog.witness.HttpResponse,
         tlog.witness.Error] waits {
         post(Release, i, path, body)
-    }, scoped fn(n: u64) -> Result[(), commit.Error] {
+    }, scoped fn(n: u64, bind_changed: bool) -> Result[(), commit.Error] {
+        if bind_changed {
+            return Error(NeedsReadmission)
+        }
         parent_check(n, captured)?
         authorize_now()
     }, no_hook))
@@ -841,6 +905,96 @@ fn repeat(seq: commit.Sequencer, i: registry_auth.Intent, signer: registry_auth.
         root: take root, checkpoint_wire: take wire))
 }
 
+fn within_window(time: u64, now: u64, window: u64) -> bool {
+    time <= now && now - time <= window
+}
+
+fn genesis_budget(times: List[u64], now: u64, window: u64, limit: u64) -> bool {
+    let mut remaining = limit
+    for at in times {
+        if within_window(at, now, window) {
+            if remaining == 0 {
+                return false
+            }
+            remaining -= 1
+        }
+    }
+    remaining != 0
+}
+
+fn check_genesis_quota(seq: commit.Sequencer, signer: String, q: policy.QuotaLimits, now: u64) ->
+    Result[(), Error] {
+    if !genesis_budget(seq.folded.genesis_times, now, 3600, q.scopes_global) {
+        return Error(Quota("scopes-global", q.scopes_global))
+    }
+    let fits = match map.get(seq.folded.genesis_usage, signer) {
+        Some(times) => genesis_budget(times, now, 86400, q.scopes_subject),
+        None => q.scopes_subject != 0,
+    }
+    if !fits {
+        return Error(Quota("scopes-subject", q.scopes_subject))
+    }
+    Ok(())
+}
+
+fn check_release_quota(seq: commit.Sequencer, scope: String, compressed_bytes: u64,
+    q: policy.QuotaLimits, now: u64) -> Result[(), Error] {
+    if compressed_bytes > q.bytes_day {
+        return Error(Quota("bytes-day", q.bytes_day))
+    }
+    if compressed_bytes > q.bytes_total {
+        return Error(Quota("bytes-total", q.bytes_total))
+    }
+    let mut releases = q.releases
+    let mut day = q.bytes_day - compressed_bytes
+    let mut total = q.bytes_total - compressed_bytes
+    if let Some(rows) = map.get(seq.folded.release_usage, scope) {
+        for (at, size) in rows {
+            if within_window(at, now, 86400) {
+                if releases == 0 {
+                    return Error(Quota("releases", q.releases))
+                }
+                releases -= 1
+                if size > day {
+                    return Error(Quota("bytes-day", q.bytes_day))
+                }
+                day -= size
+            }
+            if size > total {
+                return Error(Quota("bytes-total", q.bytes_total))
+            }
+            total -= size
+        }
+    }
+    if releases == 0 {
+        return Error(Quota("releases", q.releases))
+    }
+    Ok(())
+}
+
+fn check_quotas(seq: commit.Sequencer, s: Submission, saved: Option[Bytes],
+    state: registry_auth.ScopeState, q: policy.QuotaLimits, now: u64) -> Result[(), Error] {
+    match s.intent.action {
+        Publish(_) => check_release_quota(seq, s.intent.scope, commit.compressed_bytes(s.frames), q,
+            now)?,
+        Enroll(_) => (),
+        _ => return Ok(()),
+    }
+    match state {
+        Unclaimed => check_genesis_quota(seq, registry_auth.subject_wire(s.subject), q, now),
+        Reserved(_) => {
+            let Some(bind) = view saved else {
+                return Error(Unavailable)
+            }
+            let Ok(ScopeBind(_, _, _, _, _, auth)) = pending.decode_release_entry(bind) else {
+                return Error(Unavailable)
+            }
+            check_genesis_quota(seq, auth.subject, q, now)
+        },
+        Committed(_) => Ok(()),
+    }
+}
+
 pub fn apply(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: std.object.Client,
     cfg: Config, s: Submission, keys: Option[registry_auth.Profile],
     mut lookup: registry_auth.Lookup, clock: Clock, random: Random, deadline: u64, post: scoped fn(
@@ -877,8 +1031,18 @@ pub fn apply(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: 
             return Ok(take receipt)
         }
         let (state, saved) = scope_state(seq, mut client, s.intent, deadline)?
+        let q = scope_quota(seq.profile, cfg.quota_overrides, s.intent.scope)
         let mut doc: Option[registry_auth.Enrollment] = None
         if let Unclaimed = state {
+            registry_auth.check_genesis(s.intent, v, now_seconds()) ?=> |e| auth_error(e)
+            if let Some(token) = registry_auth.fixed_audience_digest(v) {
+                if let Some(prior) = map.get(seq.folded.tokens, token) {
+                    if prior != digest {
+                        return Error(TokenReused)
+                    }
+                }
+            }
+            check_quotas(seq, s, saved, state, q, now_seconds())?
             doc = match registry_auth.fetch_enrollment(mut lookup, s.intent, v, deadline) {
                 Ok(enrollment) => Some(take enrollment),
                 Error(e) => return Error(auth_error(e)),
@@ -925,6 +1089,14 @@ pub fn apply(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: 
         // Registry §1: a token already spent on another intent refuses at admission, before
         // any check or compile; the commit checks again at step 3.
         token_unspent(seq, a, digest)?
+        if let Unclaimed = state {} else {
+            check_quotas(seq, s, saved, state, q, now_seconds())?
+        }
+        for frame in s.frames {
+            if list.len(frame.compressed) > q.frame {
+                return Error(Quota("frame", q.frame))
+            }
+        }
         let result = match s.intent.action {
             Publish(p) => publish(worker, mut seq, mut client, cfg, s, p, a, saved, scoped fn() ->
                 Result[(), commit.Error] {

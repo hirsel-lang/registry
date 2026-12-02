@@ -96,7 +96,7 @@ def prepare(args):
     resolvers = [f'https://{PUBLISHER}/dns-query', f'https://{PUBLISHER}/dns-query-2']
     (w / 'registry.json').write_bytes(compact([ORIGIN, legal, release, status, 'preview', [],
         ['https://s3.test:8112', 'us-east-1', 'bucket', ''], [], '8111', [PUBLISHER + '/*'],
-        resolvers]))
+        resolvers, []]))
     (w / 'config/hirsel').mkdir(parents=True)
     (w / 'config/hirsel/config.hcfg').write_text(
         f'user_v1.Config(contexts: [], routes: [Route(prefix: HostPrefix("{PUBLISHER}"), '

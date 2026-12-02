@@ -46,6 +46,14 @@ pub type EvidenceInput: send {
     data: Bytes,
 }
 
+pub fn compressed_bytes(frames: List[FrameInput]) -> u64 {
+    let mut amount = 0u64
+    for frame in frames {
+        amount = int.saturating_add(amount, list.len(frame.compressed))
+    }
+    amount
+}
+
 pub type PublishRequest: send {
     scope: String,
     identity: String,
@@ -682,8 +690,8 @@ fn check_bind_included(seq: Sequencer, scope: String, checkpoint_wire: String) -
 pub fn commit_enroll_with_hook(mut seq: Sequencer, mut client: std.object.Client,
     req: EnrollRequest, random: Random, deadline_ns: u64, now_seconds: scoped fn() -> u64,
     post_witness: scoped fn(u64, String, String) -> Result[tlog.witness.HttpResponse,
-    tlog.witness.Error] waits, recheck: scoped fn(u64) -> Result[(), Error], on_step: scoped fn(
-    StepPoint) -> Result[(), Error]) -> Result[Receipt, Error] waits {
+    tlog.witness.Error] waits, recheck: scoped fn(u64, bool) -> Result[(), Error],
+    on_step: scoped fn(StepPoint) -> Result[(), Error]) -> Result[Receipt, Error] waits {
     validate_evidence(req.scope_bind_evidence)?
     let Some(initial_parent) = sync_release(mut seq, mut client, deadline_ns)? else {
         return Error(IntegrityFailure)
@@ -696,6 +704,7 @@ pub fn commit_enroll_with_hook(mut seq: Sequencer, mut client: std.object.Client
     }
     bind_admits(req.scope, req.signer, Enrolling, req.scope_bind_entry)?
     token_free(seq, req.token_sha256, req.intent_digest)?
+    recheck(tlog.note.tree_size(initial_parent.head), false)?
     on_step(AfterAdmit)?
     let saved = reserve_scope(mut client, req.scope, req.signer, Enrolling, req.scope_bind_entry,
         req.scope_bind_evidence, deadline_ns, on_step)?
@@ -709,7 +718,7 @@ pub fn commit_enroll_with_hook(mut seq: Sequencer, mut client: std.object.Client
         if let Some(take receipt) = check_bind_included(seq, req.scope, parent.wire) {
             return Ok(take receipt)
         }
-        recheck(tlog.note.tree_size(parent.head))?
+        recheck(tlog.note.tree_size(parent.head), saved != req.scope_bind_entry)?
         token_free(seq, req.token_sha256, req.intent_digest)?
         let mut my_batch: List[Bytes] = list.with_capacity(1)
         list.push(mut my_batch, clone(saved))
@@ -727,8 +736,8 @@ pub fn commit_enroll_with_hook(mut seq: Sequencer, mut client: std.object.Client
 pub fn commit_publish_with_hook(mut seq: Sequencer, mut client: std.object.Client,
     req: PublishRequest, random: Random, deadline_ns: u64, now_seconds: scoped fn() -> u64,
     post_witness: scoped fn(u64, String, String) -> Result[tlog.witness.HttpResponse,
-    tlog.witness.Error] waits, recheck: scoped fn(u64) -> Result[(), Error], on_step: scoped fn(
-    StepPoint) -> Result[(), Error]) -> Result[Receipt, Error] waits {
+    tlog.witness.Error] waits, recheck: scoped fn(u64, bool) -> Result[(), Error],
+    on_step: scoped fn(StepPoint) -> Result[(), Error]) -> Result[Receipt, Error] waits {
     let Ok(Release(rel_fields)) = pending.decode_release_entry(req.release_entry) else {
         return Error(InvalidInput)
     }
@@ -736,7 +745,7 @@ pub fn commit_publish_with_hook(mut seq: Sequencer, mut client: std.object.Clien
     if rel_fields.generation != expected_gen || rel_fields.identity != req.identity ||
         rel_fields.version != req.version || rel_fields.root != req.root ||
         rel_fields.auth.subject != req.signer || rel_fields.auth.intent_digest !=
-        req.intent_digest {
+        req.intent_digest || rel_fields.compressed_bytes != compressed_bytes(req.frames) {
         return Error(InvalidInput)
     }
     if registry_auth.scope_of_identity(req.identity) != Some(string.from(req.scope)) {
@@ -788,6 +797,7 @@ pub fn commit_publish_with_hook(mut seq: Sequencer, mut client: std.object.Clien
         bind_admits(req.scope, req.signer, need, sb)?
     }
     token_free(seq, rel_fields.auth.token_sha256, rel_fields.auth.intent_digest)?
+    recheck(tlog.note.tree_size(initial_parent.head), false)?
     on_step(AfterAdmit)?
     let mut saved_scope_bind: Option[Bytes] = None
     if req.generation == 0 {
@@ -796,6 +806,10 @@ pub fn commit_publish_with_hook(mut seq: Sequencer, mut client: std.object.Clien
         }
         saved_scope_bind = Some(reserve_scope(mut client, req.scope, req.signer, need, sb_bytes,
             req.scope_bind_evidence, deadline_ns, on_step)?)
+    }
+    let bind_changed = saved_scope_bind != req.scope_bind_entry
+    if bind_changed {
+        recheck(tlog.note.tree_size(initial_parent.head), true)?
     }
     let lkey = prefix_key("l/", pending.label_key_str(req.identity, req.version))
     let p_bytes = pending.label_reservation(req.root, req.intent_digest)
@@ -848,7 +862,7 @@ pub fn commit_publish_with_hook(mut seq: Sequencer, mut client: std.object.Clien
             req.intent_digest, parent.wire)? {
             return Ok(take receipt)
         }
-        recheck(tlog.note.tree_size(parent.head))?
+        recheck(tlog.note.tree_size(parent.head), bind_changed)?
         // Step 3: single use is decided against the exact parent this batch extends, so of
         // two submissions racing with one token at one parent at most one commits.
         token_free(seq, rel_fields.auth.token_sha256, rel_fields.auth.intent_digest)?
@@ -890,7 +904,7 @@ pub fn commit_publish(mut seq: Sequencer, mut client: std.object.Client, req: Pu
     String, String) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[
     Receipt, Error] waits {
     commit_publish_with_hook(mut seq, mut client, req, random, deadline_ns, now_seconds,
-        post_witness, scoped fn(_n: u64) -> Result[(), Error] {
+        post_witness, scoped fn(_n: u64, _bind_changed: bool) -> Result[(), Error] {
         Ok(())
     }, scoped fn(_pt: StepPoint) -> Result[(), Error] {
         Ok(())

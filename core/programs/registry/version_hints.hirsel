@@ -1,38 +1,16 @@
-// The sequencer ends each publication batch with exactly one release. Its first
-// covering head therefore has size leaf_index + 1, even after a cold replay.
-fn hints(log: tlog.Log, only: Option[String]) -> Result[Map[String, String], commit.Error] {
+// The `/versions` rows come from `seq.folded.versions`, kept as each release is folded, so a
+// refresh never rescans the log.
+fn hints(versions: Map[String, String], only: Option[String]) -> Map[String, String] {
     let mut result: Map[String, String] = map.new()
-    for index in 0u64 .. tlog.size(log) {
-        let Some(raw) = tlog.entry_at(log, index) else {
-            return Error(IntegrityFailure)
-        }
-        let Ok(entry) = pending.decode_release_entry(raw) else {
-            return Error(IntegrityFailure)
-        }
-        if let Release(release) = take entry {
-            let Some((name, _)) = std.string.split_once(release.identity, "@") else {
-                return Error(IntegrityFailure)
-            }
-            if let Some(requested) = view only {
-                if requested != name {
-                    continue
-                }
-            }
-            let mut rows = match map.remove(mut result, name) {
-                None => string.from("["),
-                Some(take prior) => {
-                    let mut out = take prior
-                    string.push(mut out, ",")
-                    take out
-                },
-            }
-            let version = pending.quoted(release.version)
-            let min_hirsel = pending.quoted(release.min_hirsel)
-            string.push(mut rows, "[\(version),\(min_hirsel),\"\(index)\",\"\(index + 1)\"]")
-            map.insert(mut result, string.from(name), take rows)
-        }
+    match view only {
+        Some(name) => if let Some(rows) = map.get(versions, name) {
+            map.insert(mut result, string.from(name), string.from(rows))
+        },
+        None => for (name, rows) in versions {
+            map.insert(mut result, string.from(name), string.from(rows))
+        },
     }
-    Ok(take result)
+    take result
 }
 
 fn refresh(mut seq: commit.Sequencer, mut client: std.object.Client, only: Option[String],
@@ -42,12 +20,13 @@ fn refresh(mut seq: commit.Sequencer, mut client: std.object.Client, only: Optio
             return Error(IntegrityFailure)
         }
         let size = tlog.note.tree_size(head.head)
-        let rows = hints(seq.logs.release.log, only)?
+        let rows = hints(seq.folded.versions, only)
         let mut raced = false
         for (name, prefix) in rows {
             let mut key = string.from("versions/")
             string.push(mut key, name)
-            let mut body = string.from(prefix)
+            let mut body = string.from("[")
+            string.push(mut body, prefix)
             string.push(mut body, "]")
             let pre: std.object.Precondition = match checkpoint.fetch_object(mut client, key, 16384,
                 16777216, deadline) {

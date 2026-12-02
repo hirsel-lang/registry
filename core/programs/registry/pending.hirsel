@@ -711,11 +711,16 @@ pub type Fold: send {
     // Registry §1 fixed-audience tokens: each token digest in a release-log `auth`, and the
     // first intent digest it authorized.
     tokens: Map[String, String],
+    // Each package name's `/versions` rows in log order, comma-joined, without the brackets.
+    // The sequencer ends each publication batch with exactly one release, so a release's first
+    // covering head has size leaf_index + 1, even after a cold replay.
+    versions: Map[String, String],
 }
 
 pub fn empty_fold() -> Fold {
     Fold(scopes: map.new(), labels: map.new(), roots: map.new(), release_intents: map.new(),
-        binds: map.new(), statuses: map.new(), status_intents: map.new(), tokens: map.new())
+        binds: map.new(), statuses: map.new(), status_intents: map.new(), tokens: map.new(),
+        versions: map.new())
 }
 
 fn note_token(mut delta: Fold, auth: AuthFields) {
@@ -768,6 +773,9 @@ pub fn fold_release(mut delta: Fold, scopes: Map[String, ScopeRecord], labels: M
             let Some(scope) = registry_auth.scope_of_identity(f.identity) else {
                 return Error(Malformed)
             }
+            let Some((name, _)) = std.string.split_once(f.identity, "@") else {
+                return Error(Malformed)
+            }
             let lkey = label_key_str(f.identity, f.version)
             if f.generation == 0 || scope_generation(delta, scopes, scope) != f.generation ||
                 map.contains(labels, lkey) || map.contains(delta.labels, lkey) {
@@ -780,6 +788,18 @@ pub fn fold_release(mut delta: Fold, scopes: Map[String, ScopeRecord], labels: M
             if !map.contains(delta.roots, f.root) {
                 map.insert(mut delta.roots, string.from(f.root), take rec)
             }
+            let mut rows = match map.remove(mut delta.versions, name) {
+                None => string.new(),
+                Some(take prior) => {
+                    let mut out = take prior
+                    string.push(mut out, ",")
+                    take out
+                },
+            }
+            let version = quoted(f.version)
+            let min_hirsel = quoted(f.min_hirsel)
+            string.push(mut rows, "[\(version),\(min_hirsel),\"\(index)\",\"\(index + 1)\"]")
+            map.insert(mut delta.versions, string.from(name), take rows)
             note_token(mut delta, f.auth)
             map.insert(mut delta.release_intents, string.from(f.auth.intent_digest), (index,
                 head_size, Some(string.from(f.root))))
@@ -850,7 +870,7 @@ pub fn fold_status(mut delta: Fold, statuses: Map[String, RootStatus], index: u6
 pub fn apply_fold(mut folded: Fold, take delta: Fold) {
     let Fold(scopes: take scopes, labels: take labels, roots: take roots,
         release_intents: take releases, binds: take binds, statuses: take statuses,
-        status_intents: take events, tokens: take tokens) = take delta
+        status_intents: take events, tokens: take tokens, versions: take versions) = take delta
     for take (k, v) in take binds {
         map.insert(mut folded.binds, take k, take v)
     }
@@ -889,5 +909,17 @@ pub fn apply_fold(mut folded: Fold, take delta: Fold) {
         if !map.contains(folded.tokens, k) {
             map.insert(mut folded.tokens, take k, take v)
         }
+    }
+    for take (k, added) in take versions {
+        let rows = match map.remove(mut folded.versions, k) {
+            None => take added,
+            Some(take prior) => {
+                let mut out = take prior
+                string.push(mut out, ",")
+                string.push(mut out, added)
+                take out
+            },
+        }
+        map.insert(mut folded.versions, take k, take rows)
     }
 }

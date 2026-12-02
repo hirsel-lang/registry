@@ -1,3 +1,56 @@
+// Registry S17-F2: one Publish refreshes its name's hints from an index kept as the log grows,
+// so the work does not grow with the number of earlier releases of other names.
+const HINT_STEPS: u64 = 150000
+
+fn hint_refresh_fits(tasks: Tasks, random: Random, port: u64, earlier: u64) -> Result[bool,
+    String] waits {
+    let bucket = start_bucket(tasks, port, list.new())
+    let mut w = new_witness_pair(1730000000)
+    let mut c = connect_client(bucket.endpoint, tasks, bucket.clock, port + 1)
+    let mut seq = new_sequencer()
+    do_init_pair(mut seq, mut c, mut w, random)
+    let _ = result.unwrap(do_pub(mut seq, mut c, mut w, build_publish_req("acme.dev",
+        "acme.dev/bulk@1", "1.0.0", "b0", 0, Some(subjects_one(SUB_A)), SUB_A, false), None,
+        random))
+    for i in 1u64 .. earlier {
+        let _ = result.unwrap(do_pub(mut seq, mut c, mut w, build_publish_req("acme.dev",
+            "acme.dev/bulk@1", "1.0.\(i)", "b\(i)", 1, None, SUB_A, false), None, random))
+    }
+    let _ = result.unwrap(do_pub(mut seq, mut c, mut w, build_publish_req("acme.dev",
+        "acme.dev/item@1", "1.0.0", "item", 1, None, SUB_A, false), None, random))
+    let owned = (take seq, take c)
+    let probe = bound steps HINT_STEPS {
+        let (s0, client0) = take owned
+        let mut s = take s0
+        let mut client = take client0
+        let refreshed = version_hints.update(mut s, mut client, "acme.dev/item@1", DEADLINE)
+        (take refreshed, take s, take client)
+    }
+    let Ok((refreshed, s1, c1)) = take probe else {
+        let _ = finish_bucket(take bucket)
+        return Ok(false)
+    }
+    if let Error(_) = refreshed {
+        return Error("version hint refresh failed")
+    }
+    let mut s = take s1
+    let mut client = take c1
+    let reply = static.serve_get(mut s, mut client, "/versions/acme.dev/item", DEADLINE)
+    let _ = take client
+    let _ = finish_bucket(take bucket)
+    let want = "[[\"1.0.0\",\"0.4.4\",\"\(earlier + 1)\",\"\(earlier + 2)\"]]"
+    require(reply.status == 200 && reply.body == string.as_bytes(want),
+        "version hints lost the item's first covering head")?
+    Ok(true)
+}
+
+@test
+fn version_hints_do_not_rescan_the_log(tasks: Tasks, random: Random) -> Result[(), String] waits {
+    require(hint_refresh_fits(tasks, random, 3398, 4)?, "hint refresh exceeded its bound at N=4")?
+    require(hint_refresh_fits(tasks, random, 3400, 128)?,
+        "hint refresh work grew with log size: N=128 exceeded the N=4 bound")
+}
+
 // A later checkpoint must not change the first covering batch of an earlier release.
 @test
 fn cold_version_hints(tasks: Tasks, random: Random) -> Result[(), String] waits {

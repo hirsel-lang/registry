@@ -287,10 +287,11 @@ pub const METADATA_BYTES: u64 = 1048576
 
 pub const OSV_BYTES: u64 = 1048576
 
-pub fn read_submission(profile: policy.Bound, read_chunk: scoped fn(Cap) -> Result[Bytes,
-    Error] waits) -> Result[Submission, Error] waits {
+pub fn read_submission(profile: policy.Bound, inspect: scoped fn(Submission) -> Result[(), Error],
+    read_chunk: scoped fn(Cap) -> Result[Bytes, Error] waits) -> Result[Submission, Error] waits {
     let (base, roots) = metadata(profile, read_chunk(Cap(key: string.from(
         "registry.submit.metadata_bytes"), limit: METADATA_BYTES, max: METADATA_BYTES))?)?
+    inspect(base)?
     let mut s = take base
     let mut total = 0u64
     for root in roots {
@@ -317,7 +318,9 @@ pub fn read_submission(profile: policy.Bound, read_chunk: scoped fn(Cap) -> Resu
 
 pub fn decode(profile: policy.Bound, body: Bytes) -> Result[Submission, Error] waits {
     let mut at = 0u64
-    let s = read_submission(profile, scoped fn(cap: Cap) -> Result[Bytes, Error] {
+    let s = read_submission(profile, scoped fn(s: Submission) -> Result[(), Error] {
+        Ok(())
+    }, scoped fn(cap: Cap) -> Result[Bytes, Error] {
         chunk(body, mut at, cap)
     })?
     if at != list.len(body) {
@@ -329,6 +332,14 @@ pub fn decode(profile: policy.Bound, body: Bytes) -> Result[Submission, Error] w
 pub type Config: send {
     forges: List[registry_auth.Forge],
     namespaces: List[String],
+}
+
+pub fn check_namespace(origin: String, namespaces: List[String], s: Submission) -> Result[(),
+    Error] {
+    if origin != s.intent.origin || !admit.owns(namespaces, s.intent.scope) {
+        return Error(Authority)
+    }
+    Ok(())
 }
 
 pub fn auth_error(e: registry_auth.Refusal) -> Error {
@@ -760,9 +771,7 @@ pub fn apply(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: 
     mut lookup: registry_auth.Lookup, clock: Clock, random: Random, deadline: u64, post: scoped fn(
     checkpoint.LogKind, u64, String, String) -> Result[tlog.witness.HttpResponse,
     tlog.witness.Error] waits) -> Result[commit.Receipt, Error] waits {
-    if !admit.owns(cfg.namespaces, s.intent.scope) || seq.registry_origin != s.intent.origin {
-        return Error(Authority)
-    }
+    check_namespace(seq.registry_origin, cfg.namespaces, s)?
     let now_seconds: scoped fn() -> u64 = fn() -> u64 {
         host.wall_ms(clock) / 1000
     }
@@ -770,6 +779,7 @@ pub fn apply(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: 
         if host.mono_ns(clock) >= deadline {
             return Error(Unavailable)
         }
+        let v = verify(s, keys, now_seconds())?
         // Status admission captures its parent before reading release authority.
         let Ok(Some(sp)) = commit.sync_status(mut seq, mut client, deadline) else {
             return Error(Unavailable)
@@ -778,8 +788,6 @@ pub fn apply(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: 
             return Error(Unavailable)
         }
         let captured = tlog.note.tree_size(rp.head)
-        let now = now_seconds()
-        let v = verify(s, keys, now)?
         let Ok(intent_wire) = registry_auth.intent_wire(s.intent) else {
             return Error(Invalid)
         }

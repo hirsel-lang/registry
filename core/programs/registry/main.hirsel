@@ -91,12 +91,14 @@ fn exact(rx: Receiver[Bytes], mut buf: Buffer, n: u64) -> Result[Bytes, submit.E
     Ok(take out)
 }
 
-fn streamed(profile: policy.Bound, take rx: Receiver[Bytes]) -> Result[submit.Submission,
-    submit.Error] waits {
+fn streamed(profile: policy.Bound, origin: String, namespaces: List[String], take rx: Receiver[
+    Bytes]) -> Result[submit.Submission, submit.Error] waits {
     let mut buf = Buffer(data: list.new(), at: 0)
     let mut remaining = policy.max_body(profile)
-    let s = submit.read_submission(profile, scoped fn(cap: submit.Cap) -> Result[Bytes,
-        submit.Error] waits {
+    let s = submit.read_submission(profile, scoped fn(s: submit.Submission) -> Result[(),
+        submit.Error] {
+        submit.check_namespace(origin, namespaces, s)
+    }, scoped fn(cap: submit.Cap) -> Result[Bytes, submit.Error] waits {
         if remaining < 4 {
             return Error(TooLarge("host.registry.max_body", policy.max_body(profile)))
         }
@@ -121,6 +123,8 @@ fn streamed(profile: policy.Bound, take rx: Receiver[Bytes]) -> Result[submit.Su
 
 type Decoder: send {
     profile: policy.Bound,
+    origin: String,
+    namespaces: List[String],
     jobs: Receiver[Upload],
     keys: Sender[KeyMsg]
 }
@@ -128,10 +132,11 @@ type Decoder: send {
 // A decoded submission goes to the keyring with its handler's reply port; the handler
 // hears from the keyring or the sequencer.
 fn decode_uploads(take decoder: Decoder) waits {
-    let Decoder(profile, jobs: take jobs, keys: take keys) = take decoder
+    let Decoder(profile, origin: take origin, namespaces: take namespaces, jobs: take jobs,
+        keys: take keys) = take decoder
     while let Ok(job) = channel.receive(jobs) {
         let Upload(chunks: take rx, deadline, reply: take reply) = take job
-        match streamed(profile, take rx) {
+        match streamed(profile, origin, namespaces, take rx) {
             Ok(s) => {
                 let _ = channel.send(keys, Want(Waiter(submission: take s, deadline: deadline,
                     reply: take reply)))
@@ -182,13 +187,16 @@ type Server: send {
     tx: Sender[Call],
     handler_bytes: u64,
     errors: Stderr,
+    origin: String,
+    namespaces: List[String],
     forges: List[registry_auth.Forge],
     jwks: List[std.http_client.Client]
 }
 
 fn http_server(take job: Server) -> Result[(), std.http.ServeError] waits {
     let Server(profile, listener: take site, clock, tasks, tx: take tx, handler_bytes, errors,
-        forges: take forges, jwks: take jwks) = take job
+        origin: take origin, namespaces: take namespaces, forges: take forges, jwks: take jwks) =
+        take job
     let mut sites: List[Listener] = list.new()
     list.push(mut sites, take site)
     let mut routes: std.router.Builder[Front] = std.router.builder()
@@ -204,8 +212,8 @@ fn http_server(take job: Server) -> Result[(), std.http.ServeError] waits {
     let keyring = task.spawn(tasks, bytes keyring_bytes(handler_bytes, list.len(forges)), Keyring(
         forges: take forges, clients: take jwks, clock: clock, tasks: tasks, inbox: take inbox,
         back: channel.sender(keys), sequencer: channel.sender(tx)), run_keyring)
-    let decoder = task.spawn(tasks, bytes handler_bytes, Decoder(profile, jobs: take jobs,
-        keys: take keys), decode_uploads)
+    let decoder = task.spawn(tasks, bytes handler_bytes, Decoder(profile, origin: take origin,
+        namespaces: take namespaces, jobs: take jobs, keys: take keys), decode_uploads)
     let result = std.http.serve_with_factory(take sites, clock, tasks, errors, take cfg,
         result.unwrap(std.router.build(take routes)), 256, scoped fn() -> Front {
         Front(tx: channel.sender(tx), uploads: channel.sender(uploads))
@@ -551,8 +559,8 @@ pub fn serve(take site: Listener, mut seq: commit.Sequencer, mut client: std.obj
     }
     let http = task.spawn(tasks, bytes (2 * handler_bytes + keyring_bytes(handler_bytes, list.len(
         forges)) + 16777216), Server(profile, listener: take site, clock: clock, tasks: tasks,
-        tx: take tx, handler_bytes: handler_bytes, errors: err, forges: take forges,
-        jwks: take jwks), http_server)
+        tx: take tx, handler_bytes: handler_bytes, errors: err, origin: clone(seq.registry_origin),
+        namespaces: clone(cfg.namespaces), forges: take forges, jwks: take jwks), http_server)
     let mut next_refresh = host.mono_ns(clock)
     loop {
         if host.mono_ns(clock) >= next_refresh {

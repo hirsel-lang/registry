@@ -702,7 +702,7 @@ fn exchange(cl: std.http_client.Client, method: String, path: String, take data:
         headers: list.new(), body: take payload)
     let mut out: Bytes = list.new()
     let Ok(response) = std.http_client.fetch_all(cl, mut out, req, DEADLINE) else {
-        return Error("HTTP exchange failed")
+        return Error("HTTP exchange failed for \(method) \(path)")
     }
     Ok((std.http_client.status(response), take out))
 }
@@ -725,6 +725,45 @@ fn coded_body(take body: Bytes) -> Option[String] {
         return None
     }
     Some(take code)
+}
+
+@test
+fn http_namespace_refusal(c: Compiler, tasks: Tasks, random: Random) -> Result[(), String] waits {
+    let bucket = start_bucket(tasks, 3370, list.new())
+    let (network, link, docs) = document_network(tasks, bucket.clock)
+    let (site, _) = result.unwrap(host.listen(network, std.net.localhost(3370), 8))
+    let mut serving = task.spawn(tasks, bytes 100663296, Origin(site: take site, endpoint: clone(
+        bucket.endpoint), net: network, clock: bucket.clock, c: c, tasks: tasks, random: random),
+        test_origin)
+    let pool = result.unwrap(std.http_client.pool(network, bucket.clock, tasks, System,
+        std.http_client.limits(1048576)))
+    let client = std.http_client.handle(pool)
+    // registry.md:330-343. No frame follows this valid metadata, and the changed
+    // origin invalidates its signature. The origin refusal must precede both reads
+    // and verification.
+    let mut foreign_meta = string.new()
+    std.string.push_replaced(mut foreign_meta, FIRST_KEY_META, "https://pkg.example",
+        "https://pkg.elsewhere")
+    let (foreign_code, foreign_body) = exchange(client, "POST", "/v1/submit", packet(foreign_meta,
+        list.new()))?
+    require(foreign_code == 403 && coded_body(take foreign_body) == Some("authority"),
+        "wrong origin must refuse before reading frames or verifying the signature")?
+    let (next, worker_refusal) = exchange(client, "POST", "/v1/submit", packet(FIRST_KEY_META, blob(
+        FIRST_C)))?
+    require(next == 413 && worker_refusal ==
+        b"[\"too-large\",\"host.registry.check.cpu_seconds\",\"20\"]",
+        "the accepted request takes the first compile call")?
+    task.cancel(mut serving)
+    let _ = task.join(take serving)
+    let _ = take client
+    let _ = take pool
+    let mut documents = take docs
+    task.cancel(mut documents)
+    let _ = task.join(take documents)
+    let _ = take network
+    let _ = task.join(take link)
+    let _ = finish_bucket(take bucket)
+    Ok(())
 }
 
 @test

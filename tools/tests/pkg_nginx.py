@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Verify deploy/pkg/nginx.conf syntax and dot-segment misrouting refusal.
+
+Runs `nginx -t` and launches a throwaway nginx container on a free loopback port (the
+nginx version the deploy image's Ubuntu 24.04 `nginx-core` ships),
+sending raw HTTP/1.1 request targets (unnormalized by any HTTP client) to verify
+that literal and percent-encoded dot-segments are refused with 400 across every
+location while legitimate registry routes still reach their configured handlers.
+"""
+
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+NGINX_CONF = ROOT / 'deploy/pkg/nginx.conf'
+NGINX_IMAGE = 'nginx:1.24.0-alpine'
+
+
+def free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+
+def wait_port(port, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            raw_status(port, '/')
+            return
+        except (OSError, AssertionError):
+            time.sleep(0.05)
+    raise AssertionError(f'nginx did not respond on 127.0.0.1:{port} within {timeout}s')
+
+
+def raw_status(port, target):
+    request = (
+        f'GET {target} HTTP/1.1\r\n'
+        'Host: pkg.hirsel.test\r\n'
+        'Connection: close\r\n'
+        '\r\n'
+    ).encode('ascii')
+    with socket.create_connection(('127.0.0.1', port), timeout=5.0) as sock:
+        sock.sendall(request)
+        chunks = []
+        while True:
+            data = sock.recv(4096)
+            if not data:
+                break
+            chunks.append(data)
+            if b'\r\n' in data:
+                break
+    status_line = b''.join(chunks).split(b'\r\n', 1)[0].decode('latin1')
+    parts = status_line.split(' ', 2)
+    if len(parts) < 2 or not parts[1].isdigit():
+        raise AssertionError(f'unexpected status line for {target!r}: {status_line!r}')
+    return int(parts[1])
+
+
+class PkgNginxMisrouteTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # A skipped run checks nothing; a host without docker fails this gate.
+        assert shutil.which('docker'), 'docker is required to test deploy/pkg/nginx.conf'
+        cls.port = free_port()
+        cls.container = subprocess.check_output(
+            [
+                'docker', 'run', '--rm', '-d',
+                '-p', f'127.0.0.1:{cls.port}:8080',
+                '-v', f'{NGINX_CONF}:/etc/nginx/nginx.conf:ro',
+                NGINX_IMAGE, 'nginx', '-g', 'daemon off;',
+            ],
+            text=True,
+        ).strip()
+        try:
+            wait_port(cls.port)
+        except Exception:
+            subprocess.run(['docker', 'rm', '-f', cls.container], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        if getattr(cls, 'container', None):
+            subprocess.run(['docker', 'rm', '-f', cls.container], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def test_nginx_config_syntax_is_valid(self):
+        result = subprocess.run(
+            [
+                'docker', 'run', '--rm',
+                '-v', f'{NGINX_CONF}:/etc/nginx/nginx.conf:ro',
+                NGINX_IMAGE, 'nginx', '-t', '-c', '/etc/nginx/nginx.conf',
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_refuses_dot_segment_and_encoded_misroutes(self):
+        refused_targets = [
+            '/p/../v1/submit',
+            '/v1/../p/x',
+            '/search/../p/x',
+            '/v1/discovery/../v1/submit',
+            '/x/../mcp',
+            '/x/../search',
+            '/assets/../p/x',
+            '/.well-known/../p/x',
+            '/./search',
+            '/search/.',
+            '/search/..',
+            '/search/..?q=1',
+            '/search/%2e%2e/p/x',
+            '/search/%2E%2E/p/x',
+            '/search/.%2e/p/x',
+            '/search/%2e./p/x',
+            '/search/%2e/p/x',
+            '/%2e%2e/mcp',
+            '/v1/discovery/%2e%2e/v1/submit',
+            '/search%2f..%2fp/x',
+            '/search%2F%2e%2e%2Fp/x',
+        ]
+        for target in refused_targets:
+            with self.subTest(target=target):
+                self.assertEqual(raw_status(self.port, target), 400)
+
+    def test_allows_legitimate_registry_paths(self):
+        allowed_cases = [
+            ('/', 200),
+            ('/search', 503),
+            ('/search?q=..', 503),
+            ('/p/hirsel.ai/std@1.0.0', 503),
+            ('/mcp', 503),
+            ('/v1/discovery/packages', 503),
+            ('/v1/submit', 502),
+            ('/.well-known/hirsel-registry.json', 404),
+            ('/assets/app.v1.2.js', 404),
+        ]
+        for target, expected in allowed_cases:
+            with self.subTest(target=target):
+                self.assertEqual(raw_status(self.port, target), expected)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -133,22 +133,24 @@ pub fn schema(mut decl: store.Declare) -> Result[Tables, store.Error] {
         (std.codec.of() : std.codec.Codec[directory_scope.Scope]))?
     let mut scope_counts = store.declare_table(mut decl, "scope_counts", std.codec.key_string(),
         (std.codec.of() : std.codec.Codec[directory_scope.Dependents]))?
-    let skeletons = store.index(mut decl, mut scope_counts, "skeleton", Many, code.describe(
-        directory_scope.skeleton_key), (std.codec.key_of() : std.codec.Key[(String, u64)]))?
+    let skeletons = store.index(mut decl, mut scope_counts, "skeleton", Many,
+        code.describe(directory_scope.skeleton_key), (std.codec.key_of() : std.codec.Key[(String,
+        u64)]))?
     let ready = store.declare_cell(mut decl, "complete", (std.codec.of() : std.codec.Codec[bool]))?
     let (edges, edge_count) = counted(mut decl, "edges", code.describe(edge_group))?
     let (used_by, used_count) = counted(mut decl, "used_by", code.describe(dependent_group))?
-    Ok(Tables(graph: directory_graph_index.declare(mut decl)?, index: directory_index.declare(
-        mut decl)?, edges: take edges, edge_count: take edge_count, used_by: take used_by,
-        used_count: take used_count, docs: store.finish(mut decl, take docs)?, facts: store.finish(
-        mut decl, take facts)?, text_index: take text_index, identities: take identities,
-        dependents: take dependents, recent: take recent, scope_releases: directory_index.table(
-        mut decl, "scope_releases")?, versions: directory_index.table(mut decl,
-        "version_precedence")?, scope_members: directory_index.table(mut decl, "scope_members")?,
+    Ok(Tables(graph: directory_graph_index.declare(mut decl)?,
+        index: directory_index.declare(mut decl)?, edges: take edges, edge_count: take edge_count,
+        used_by: take used_by, used_count: take used_count, docs: store.finish(mut decl,
+        take docs)?, facts: store.finish(mut decl, take facts)?, text_index: take text_index,
+        identities: take identities, dependents: take dependents, recent: take recent,
+        scope_releases: directory_index.table(mut decl, "scope_releases")?,
+        versions: directory_index.table(mut decl, "version_precedence")?,
+        scope_members: directory_index.table(mut decl, "scope_members")?,
         scope_counts: store.finish(mut decl, take scope_counts)?, browse: take browse,
-        scopes: store.finish(mut decl, take scopes)?, subject_scopes: directory_index.table(
-        mut decl, "subject_scopes")?, skeletons: take skeletons, ready: take ready,
-        heads: store.finish(mut decl, take heads)?))
+        scopes: store.finish(mut decl, take scopes)?,
+        subject_scopes: directory_index.table(mut decl, "subject_scopes")?,
+        skeletons: take skeletons, ready: take ready, heads: store.finish(mut decl, take heads)?))
 }
 
 // Replay can yield at durable boundaries when a response discovers a newer status head.
@@ -212,8 +214,8 @@ fn update_subject_scopes(mut tx: store.Tx, tables: Tables, scope: String, leaf: 
     }
     for grant in previous {
         if !map.contains(roles, grant.fingerprint) {
-            let _ = store.delete(mut tx, tables.subject_scopes, (clone(grant.fingerprint), clone(
-                scope)))?
+            let _ = store.delete(mut tx, tables.subject_scopes,
+                (clone(grant.fingerprint), clone(scope)))?
         }
     }
     for grant in grants {
@@ -228,8 +230,8 @@ fn update_subject_scopes(mut tx: store.Tx, tables: Tables, scope: String, leaf: 
 fn record_scope_release(mut tx: store.Tx, tables: Tables, root: String,
     doc: directory_facts.Document) -> Result[(), store.Error] {
     store.put(mut tx, tables.scope_releases, (clone(doc.scope), doc.leaf_index),
-        directory_scope.ReleaseRow(root: clone(root), identity: clone(doc.identity), version: clone(
-        doc.version), published: doc.published, reached: clone(doc.reached),
+        directory_scope.ReleaseRow(root: clone(root), identity: clone(doc.identity),
+        version: clone(doc.version), published: doc.published, reached: clone(doc.reached),
         status: pending.lifecycle_tag(doc.lifecycle)))
 }
 
@@ -238,8 +240,8 @@ pub fn record_release(mut tx: store.Tx, tables: Tables, root: String,
     record_scope_release(mut tx, tables, root, doc)?
     let parsed = registry_auth.semver.parse(doc.version) ?=> |_| MigrationFault
     let key = registry_auth.semver.precedence_key(parsed)
-    store.put(mut tx, tables.versions, (clone(doc.identity), take key), directory_scope.Version(
-        version: clone(doc.version), reached: clone(doc.reached)))?
+    store.put(mut tx, tables.versions, (clone(doc.identity), take key),
+        directory_scope.Version(version: clone(doc.version), reached: clone(doc.reached)))?
     if store.fetch(tx, tables.scope_members, doc.identity)? == None {
         let total = store.totals(tx, tables.used_count, doc.identity)?
         store.put(mut tx, tables.scope_members, clone(doc.identity), total.count)?
@@ -380,7 +382,7 @@ fn commit_metadata(mut db: store.Db, tables: Tables, log: tlog.Log, kind: checkp
 fn ingest(mut db: store.Db, tables: Tables, reader: store.Reader, history: directory_log.History,
     origin: String, evidence: scoped fn(String, u64) -> Result[Bytes, String] waits,
     control: ReplayControl) -> Result[(), Error] waits {
-    let kinds: Inline[checkpoint.LogKind, 2] =[Release, Status]
+    let kinds: Inline[checkpoint.LogKind, 2] = [Release, Status]
     for kind in kinds {
         let log = commit.selected(history.logs, kind)
         let mut at = 0u64
@@ -419,14 +421,14 @@ fn ingest(mut db: store.Db, tables: Tables, reader: store.Reader, history: direc
                             origin) ?=> |e| Input(take e)
                         Published(clone(row.root), take doc, take facts)
                     },
-                    ScopeBind(scope, _, grants, enroll_digest, time, _) => {
+                    ScopeBind(scope, grants, enroll_digest, time, _) => {
                         let enrollment = evidence(enroll_digest, 67108864) ?=> |e| Input(take e)
                         let proof = directory_scope.proof(enrollment, scope) ?=> |e| Input(take e)
                         Bound(directory_scope.Scope(name: take scope, generation: 1, enrolled: time,
-                            enrolled_leaf: at, proof: take proof, grants: directory_scope.holders(
-                            grants)))
+                            enrolled_leaf: at, proof: take proof,
+                            grants: directory_scope.holders(grants)))
                     },
-                    ScopeRebind(scope, old_gen, _, grants, _, _) => Rebound(take scope, old_gen + 1,
+                    ScopeRebind(scope, old_gen, grants, _, _) => Rebound(take scope, old_gen + 1,
                         at, directory_scope.holders(grants)),
                 }
             }

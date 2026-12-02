@@ -4,11 +4,11 @@ fn rate_limited(status: u16, exhausted: bool, retry_after: bool) -> bool {
 
 fn request_headers(credential: Option[Secret]) -> List[std.http_client.Header] {
     let mut headers: List[std.http_client.Header] = list.new()
-    list.push(mut headers, std.http_client.Header(name: "User-Agent", value: Public(
-        b"Hirsel-registry")))
+    list.push(mut headers,
+        std.http_client.Header(name: "User-Agent", value: Public(b"Hirsel-registry")))
     if let Some(token) = credential {
-        list.push(mut headers, std.http_client.Header(name: "Authorization", value: Protected(
-            b"Bearer ", secret.share(token))))
+        list.push(mut headers, std.http_client.Header(name: "Authorization",
+            value: Protected(b"Bearer ", secret.share(token))))
     }
     take headers
 }
@@ -37,8 +37,8 @@ fn fetch_document(cl: std.http_client.Client, url: String, credential: Option[Se
         return Error(EnrollmentRefused)
     }
     let mut body: Bytes = list.new()
-    let req = std.http_client.Fetch(method: "GET", url: clone(url), headers: request_headers(
-        credential), body: list.new())
+    let req = std.http_client.Fetch(method: "GET", url: clone(url),
+        headers: request_headers(credential), body: list.new())
     match std.http_client.fetch_all(cl, mut body, req, deadline_ns) {
         Ok(h) if std.http_client.status(h) == 200 => match string.from_utf8(take body) {
             Ok(take text) => Ok(take text),
@@ -49,14 +49,14 @@ fn fetch_document(cl: std.http_client.Client, url: String, credential: Option[Se
     }
 }
 
-// Inputs from the committed release log and write-once reservation at the exact scope.
+// The grant set and generation committed for one scope.
 pub type Authority: shareable + send {
     scope: String,
     generation: u64,
     grants: List[Grant]
 }
 
-pub type ScopeState: send = Unclaimed | Reserved(Authority) | Committed(Authority)
+pub type ScopeState: send = Unclaimed | Committed(Authority)
 
 pub opaque type Enrollment: send {
     intent_digest: String,
@@ -233,14 +233,6 @@ pub fn authorize(origin: String, i: Intent, state: ScopeState, v: Verified, enro
             evidence = Some(clone(doc.evidence))
             next = Some(Authority(scope: clone(i.scope), generation: 1, grants: take set))
         },
-        Reserved(a) => {
-            let set = initial(i)?
-            check_authority(a, i, v, None)?
-            if grant_set(set)? != grant_set(a.grants)? {
-                return Error(EnrollmentRefused)
-            }
-            next = Some(Authority(scope: clone(a.scope), generation: 1, grants: clone(a.grants)))
-        },
         Committed(a) => {
             check_authority(a, i, v, head)?
             if a.generation == 0 {
@@ -266,8 +258,9 @@ pub fn authorize(origin: String, i: Intent, state: ScopeState, v: Verified, enro
         },
     }
     let status_authority = match i.action {
-        ChangeStatus(_, _, _) => Some(StatusAuthority(principal: Scope(i.generation, subject_wire(
-            v.subject)), intent_digest: clone(v.intent_digest), auth: auth_row(v))),
+        ChangeStatus(_, _, _) => Some(StatusAuthority(
+            principal: Scope(i.generation, subject_wire(v.subject)),
+            intent_digest: clone(v.intent_digest), auth: auth_row(v))),
         _ => None,
     }
     Ok(Admission(status_authority: take status_authority, intent: take wire, auth: auth_row(v),

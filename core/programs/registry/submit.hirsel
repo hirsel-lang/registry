@@ -279,8 +279,8 @@ pub fn metadata(profile: policy.Bound, take data: Bytes) -> Result[(Submission, 
         if list.len(child) != 4 {
             return Error(Invalid)
         }
-        list.push(mut children, admit.Child(identity: text(child[0u64])?, version: text(
-            child[1u64])?, root: text(child[2u64])?, index: decimal(child[3u64])?))
+        list.push(mut children, admit.Child(identity: text(child[0u64])?,
+            version: text(child[1u64])?, root: text(child[2u64])?, index: decimal(child[3u64])?))
     }
     Ok((Submission(intent: take i, subject: take signer, proof: text(row[2u64])?,
         frames: list.new(), children: take children, osv: None), take names))
@@ -300,8 +300,8 @@ pub const OSV_BYTES: u64 = 1048576
 
 pub fn read_metadata(profile: policy.Bound, read_chunk: scoped fn(Cap) -> Result[Bytes,
     Error] waits) -> Result[(Submission, List[String]), Error] waits {
-    metadata(profile, read_chunk(Cap(key: "registry.submit.metadata_bytes", limit: METADATA_BYTES,
-        max: METADATA_BYTES))?)
+    metadata(profile, read_chunk(
+        Cap(key: "registry.submit.metadata_bytes", limit: METADATA_BYTES, max: METADATA_BYTES))?)
 }
 
 pub fn read_frames(profile: policy.Bound, take base: Submission, roots: List[String],
@@ -324,8 +324,8 @@ pub fn read_frames(profile: policy.Bound, take base: Submission, roots: List[Str
         list.push(mut s.frames, commit.FrameInput(root: clone(root), compressed: take frame))
     }
     if let ChangeStatus(_, _, Advise(_, _)) = s.intent.action {
-        s.osv = Some(read_chunk(Cap(key: string.from("registry.submit.osv_bytes"), limit: OSV_BYTES,
-            max: OSV_BYTES))?)
+        s.osv = Some(read_chunk(
+            Cap(key: string.from("registry.submit.osv_bytes"), limit: OSV_BYTES, max: OSV_BYTES))?)
     }
     Ok(take s)
 }
@@ -497,8 +497,8 @@ fn install_denials(live: Latest[DenySnapshot], current: Arc[DenySnapshot], etag:
     if !s3.strong_match(etag, tag) {
         return Error(Invalid)
     }
-    latest.publish(live, arc.new(DenySnapshot(version, digest: take digest, etag: Some(etag),
-        rules: take rules)))
+    latest.publish(live,
+        arc.new(DenySnapshot(version, digest: take digest, etag: Some(etag), rules: take rules)))
     Ok(())
 }
 
@@ -542,29 +542,22 @@ pub fn check_denials(deny: Latest[DenySnapshot], s: Submission) -> Result[(), Er
         if let Some(reason) = map.get(snapshot.rules.scopes, s.intent.scope) {
             return Error(Denied(clone(reason)))
         }
-        if let Some(reason) = map.get(snapshot.rules.subjects, registry_auth.subject_wire(
-            s.subject)) {
+        if let Some(reason) = map.get(snapshot.rules.subjects,
+            registry_auth.subject_wire(s.subject)) {
             return Error(Denied(clone(reason)))
         }
     }
     Ok(())
 }
 
-fn recheck_denials(mut client: s3.Client, deny: Latest[DenySnapshot], expected: Option[u64],
-    s: Submission, deadline: u64) -> Result[(), commit.Error] waits {
+fn recheck_denials(mut client: s3.Client, deny: Latest[DenySnapshot], s: Submission,
+    deadline: u64) -> Result[(), commit.Error] waits {
     let until = order.min(deadline, s3.deadline_after_ms(client, 1000))
     let _ = refresh_denials(mut client, deny, false, until)
     match check_denials(deny, s) {
         Error(Denied(reason)) => Error(Denied(take reason)),
         Error(_) => Error(IntegrityFailure),
-        Ok(()) => {
-            if let Some(version) = expected {
-                if latest.read(deny).version != version {
-                    return Error(NeedsReadmission)
-                }
-            }
-            Ok(())
-        },
+        Ok(()) => Ok(()),
     }
 }
 
@@ -633,28 +626,12 @@ pub fn verify(s: Submission, keys: Option[registry_auth.Profile], now: u64) -> R
     }
 }
 
-fn scope_state(seq: commit.Sequencer, mut client: s3.Client, i: registry_auth.Intent,
-    deadline: u64) -> Result[(registry_auth.ScopeState, Option[Bytes]), Error] waits {
-    if let Some(r) = commit.scope_state(seq, i.scope) {
-        return Ok((Committed(registry_auth.Authority(scope: clone(i.scope),
-            generation: r.generation, grants: clone(r.grants))), None))
+fn scope_state(seq: commit.Sequencer, i: registry_auth.Intent) -> registry_auth.ScopeState {
+    if let Some(r) = map.get(seq.folded.scopes, i.scope) {
+        return Committed(registry_auth.Authority(scope: clone(i.scope), generation: r.generation,
+            grants: clone(r.grants)))
     }
-    let mut key = string.from("s/")
-    string.push(mut key, i.scope)
-    match checkpoint.fetch_object(mut client, key, 4096, pending.MAX_ENTRY_BYTES, deadline) {
-        Error(NotFound) => Ok((Unclaimed, None)),
-        Ok((_, data)) => {
-            let Ok(ScopeBind(scope, _, set, _, _, _)) = pending.decode_release_entry(data) else {
-                return Error(Unavailable)
-            }
-            if scope != i.scope {
-                return Error(Unavailable)
-            }
-            Ok((Reserved(registry_auth.Authority(scope: clone(i.scope), generation: 0,
-                grants: clone(set))), Some(take data)))
-        },
-        Error(_) => Error(Unavailable),
-    }
+    Unclaimed
 }
 
 fn public_sidecar(mut list_out: List[commit.EvidenceInput], take data: Bytes) -> String {
@@ -703,13 +680,11 @@ fn token_unspent(seq: commit.Sequencer, token: Option[String], digest: String) -
     Ok(())
 }
 
-// The scope-bind a genesis intent commits (registry.md:134): the one it proposes, with its
-// evidence pushed to `evidence`, when it found the scope unclaimed, else the reservation it
-// read. An `enroll` and a `publish` carrying enrollment build the same entry here.
+// An authorized genesis intent writes its exact scope bind and proof to the release log.
 fn scope_bind(mut evidence: List[commit.EvidenceInput], scope: String, a: registry_auth.Admission,
-    saved: Option[Bytes], when: String) -> Result[Option[Bytes], Error] {
+    when: String) -> Result[Option[Bytes], Error] {
     let Some(doc) = view a.enrollment_evidence else {
-        return Ok(clone(saved))
+        return Ok(None)
     }
     let Some(next) = view a.next_authority else {
         return Error(Unavailable)
@@ -729,15 +704,15 @@ fn scope_bind(mut evidence: List[commit.EvidenceInput], scope: String, a: regist
     Ok(Some(log_entry(b)?))
 }
 
-fn enroll(mut seq: commit.Sequencer, mut client: s3.Client, s: Submission, deny: Latest[
-    DenySnapshot], expected_deny: Option[u64], a: registry_auth.Admission, saved: Option[Bytes],
-    captured: u64, random: Random, deadline: u64, now_seconds: scoped fn() -> u64, post: scoped fn(
-    checkpoint.LogKind, u64, String, String, u64) -> Result[tlog.witness.HttpResponse,
-    tlog.witness.Error] waits) -> Result[commit.Receipt, Error] waits {
+fn enroll(mut seq: commit.Sequencer, mut client: s3.Client, s: Submission,
+    a: registry_auth.Admission, recheck: commit.ReleaseRecheck, random: Random, deadline: u64,
+    now_seconds: scoped fn() -> u64, post: scoped fn(checkpoint.LogKind, u64, String, String,
+    u64) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[commit.Receipt,
+    Error] waits {
     let i = view s.intent
     let mut evidence: List[commit.EvidenceInput] = list.new()
-    let Some(bind) = scope_bind(mut evidence, i.scope, a, saved, pending.quoted(pending.decimal(
-        now_seconds())))? else {
+    let Some(bind) = scope_bind(mut evidence, i.scope, a,
+        pending.quoted(pending.decimal(now_seconds())))? else {
         return Error(EnrollmentRefused)
     }
     let req = commit.EnrollRequest(scope: clone(i.scope), signer: auth_subject(a)?,
@@ -747,21 +722,7 @@ fn enroll(mut seq: commit.Sequencer, mut client: s3.Client, s: Submission, deny:
         scoped fn(index: u64, path: String, body: String, by: u64) -> Result[
         tlog.witness.HttpResponse, tlog.witness.Error] waits {
         post(Release, index, path, body, by)
-    }, scoped fn(mut store: s3.Client, n: u64, bind_changed: bool) -> Result[(),
-        commit.Error] waits {
-        recheck_denials(mut store, deny, expected_deny, s, deadline)?
-        if bind_changed {
-            return Error(NeedsReadmission)
-        }
-        parent_check(n, captured)
-    }, no_hook))
-}
-
-fn parent_check(parent: u64, captured: u64) -> Result[(), commit.Error] noalloc {
-    if parent != captured {
-        return Error(NeedsReadmission)
-    }
-    Ok(())
+    }, recheck, no_hook))
 }
 
 pub opaque type Checked: send {
@@ -773,21 +734,21 @@ pub opaque type Checked: send {
 fn check_result(profile: policy.Bound, take checked: Result[compiler.CheckedLibrary,
     admit.Error]) -> Result[Checked, Error] {
     match take checked {
-        Ok(value) => Ok(Checked(facts_digest: clone(value.facts_digest), facts_bytes: clone(
-            value.facts_bytes), compiler_id: clone(value.compiler_id))),
+        Ok(value) => Ok(Checked(facts_digest: clone(value.facts_digest),
+            facts_bytes: clone(value.facts_bytes), compiler_id: clone(value.compiler_id))),
         Error(TooLarge(key, limit)) => return Error(TooLarge(key, limit)),
         // The writer admits raw, total and package counts before the worker; its remaining
         // input cap is the verified history.
-        Error(Worker(Limit(Input))) => return Error(TooLarge("host.registry.check.history_bytes",
-            policy.check_history_bytes(profile))),
-        Error(Worker(Limit(Cpu))) => return Error(TooLarge("host.registry.check.cpu_seconds",
-            policy.check_cpu_seconds(profile))),
-        Error(Worker(Limit(Memory))) => return Error(TooLarge("host.registry.check.memory_bytes",
-            policy.check_memory_bytes(profile))),
-        Error(Worker(Limit(Output))) => return Error(TooLarge("host.registry.check.output_bytes",
-            policy.check_output_bytes(profile))),
-        Error(Worker(Minimum(required, running))) => return Error(MinHirsel(take required,
-            take running)),
+        Error(Worker(Limit(Input))) => return Error(
+            TooLarge("host.registry.check.history_bytes", policy.check_history_bytes(profile))),
+        Error(Worker(Limit(Cpu))) => return Error(
+            TooLarge("host.registry.check.cpu_seconds", policy.check_cpu_seconds(profile))),
+        Error(Worker(Limit(Memory))) => return Error(
+            TooLarge("host.registry.check.memory_bytes", policy.check_memory_bytes(profile))),
+        Error(Worker(Limit(Output))) => return Error(
+            TooLarge("host.registry.check.output_bytes", policy.check_output_bytes(profile))),
+        Error(Worker(Minimum(required, running))) => return Error(
+            MinHirsel(take required, take running)),
         Error(Worker(Rejected(_))) => return Error(CheckFailed),
         Error(Worker(Unsupported(_))) => return Error(CheckFailed),
         Error(Invalid) => return Error(Invalid),
@@ -805,41 +766,30 @@ pub fn compile(worker: admit.CheckLibrary, objects: s3.Opener, profile: policy.B
         s.children, deadline))
 }
 
-fn check_label(mut client: s3.Client, p: registry_auth.Publication, digest: String,
-    deadline: u64) -> Result[(), Error] waits {
-    let mut label = string.from("l/")
-    string.push(mut label, pending.label_key_str(p.identity, p.version))
-    match checkpoint.fetch_object(mut client, label, 4096, 128, deadline) {
-        Ok((_, root)) => {
-            if root != pending.label_reservation(p.root, digest) {
-                return Error(LabelConflict)
-            }
-        },
-        Error(NotFound) => (),
-        Error(_) => return Error(Unavailable),
+fn check_label(seq: commit.Sequencer, p: registry_auth.Publication) -> Result[(), Error] {
+    if map.contains(seq.folded.labels, pending.label_key_str(p.identity, p.version)) {
+        return Error(LabelConflict)
     }
     Ok(())
 }
 
-fn publish(checked: Checked, mut seq: commit.Sequencer, mut client: s3.Client, deny: Latest[
-    DenySnapshot], expected_deny: Option[u64], s: Submission, p: registry_auth.Publication,
-    a: registry_auth.Admission, saved: Option[Bytes], authorize_now: scoped fn() -> Result[(),
-    commit.Error], captured: u64, random: Random, deadline: u64, now_seconds: scoped fn() -> u64,
-    post: scoped fn(checkpoint.LogKind, u64, String, String, u64) -> Result[
-    tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[commit.Receipt, Error] waits {
+fn publish(checked: Checked, mut seq: commit.Sequencer, mut client: s3.Client, s: Submission,
+    p: registry_auth.Publication, a: registry_auth.Admission, recheck: commit.ReleaseRecheck,
+    random: Random, deadline: u64, now_seconds: scoped fn() -> u64, post: scoped fn(
+    checkpoint.LogKind, u64, String, String, u64) -> Result[tlog.witness.HttpResponse,
+    tlog.witness.Error] waits) -> Result[commit.Receipt, Error] waits {
     for frame in s.frames {
         if let Some(_) = commit.lookup_takedown(seq, frame.root) {
             return Error(LabelConflict)
         }
     }
-    check_label(mut client, p, registry_auth.digest(a.intent), deadline)?
     let mut evidence: List[commit.EvidenceInput] = list.new()
     let digest = public_sidecar(mut evidence, string.into_bytes(clone(a.intent)))
-    list.push(mut evidence, commit.EvidenceInput(digest: clone(checked.facts_digest), data: clone(
-        checked.facts_bytes)))
+    list.push(mut evidence,
+        commit.EvidenceInput(digest: clone(checked.facts_digest), data: clone(checked.facts_bytes)))
     let when = pending.quoted(pending.decimal(now_seconds()))
     let mut scope_evidence: List[commit.EvidenceInput] = list.new()
-    let bind = scope_bind(mut scope_evidence, s.intent.scope, a, saved, when)?
+    let bind = scope_bind(mut scope_evidence, s.intent.scope, a, when)?
     let mut fields: List[String] = list.new()
     list.push(mut fields, pending.quoted("release"))
     list.push(mut fields, pending.quoted(p.identity))
@@ -860,11 +810,8 @@ fn publish(checked: Checked, mut seq: commit.Sequencer, mut client: s3.Client, d
     let req = commit.PublishRequest(scope: clone(s.intent.scope), identity: clone(p.identity),
         version: clone(p.version), root: clone(p.root), generation: s.intent.generation,
         signer: auth_subject(a)?, intent_digest: take digest, scope_bind_entry: take bind,
-        scope_bind_evidence: take scope_evidence, release_entry: log_entry(fields)?, frames: clone(
-        s.frames), evidence: take evidence)
-    if let Error(_) = authorize_now() {
-        return Error(Authority)
-    }
+        scope_bind_evidence: take scope_evidence, release_entry: log_entry(fields)?,
+        frames: clone(s.frames), evidence: take evidence)
     let mut hints: List[String] = list.new()
     for hint in s.children {
         list.push(mut hints, clone(hint.root))
@@ -873,15 +820,7 @@ fn publish(checked: Checked, mut seq: commit.Sequencer, mut client: s3.Client, d
         now_seconds, scoped fn(i: u64, path: String, body: String, by: u64) -> Result[
         tlog.witness.HttpResponse, tlog.witness.Error] waits {
         post(Release, i, path, body, by)
-    }, scoped fn(mut store: s3.Client, n: u64, bind_changed: bool) -> Result[(),
-        commit.Error] waits {
-        recheck_denials(mut store, deny, expected_deny, s, deadline)?
-        if bind_changed {
-            return Error(NeedsReadmission)
-        }
-        parent_check(n, captured)?
-        authorize_now()
-    }, no_hook))
+    }, recheck, no_hook))
 }
 
 fn no_hook(point: commit.StepPoint) -> Result[(), commit.Error] {
@@ -897,6 +836,7 @@ pub fn commit_error(take e: commit.Error) -> Error noalloc {
         Role => Role,
         TokenReused => TokenReused,
         Denied(take reason) => Denied(take reason),
+        Quota(take budget, limit) => Quota(take budget, limit),
         StaleGeneration => StaleGeneration,
         EnrollmentConflict => StaleGeneration,
         LabelConflict => LabelConflict,
@@ -917,10 +857,9 @@ fn outcome(take r: Result[commit.Receipt, commit.Error]) -> Result[commit.Receip
 }
 
 fn rebind(mut seq: commit.Sequencer, mut client: s3.Client, i: registry_auth.Intent,
-    a: registry_auth.Admission, captured: u64, random: Random, deadline: u64,
-    now_seconds: scoped fn() -> u64, post: scoped fn(checkpoint.LogKind, u64, String, String,
-    u64) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[commit.Receipt,
-    Error] waits {
+    a: registry_auth.Admission, random: Random, deadline: u64, now_seconds: scoped fn() -> u64,
+    post: scoped fn(checkpoint.LogKind, u64, String, String, u64) -> Result[
+    tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[commit.Receipt, Error] waits {
     let Some(next) = view a.next_authority else {
         return Error(Unavailable)
     }
@@ -943,8 +882,8 @@ fn rebind(mut seq: commit.Sequencer, mut client: s3.Client, i: registry_auth.Int
         scoped fn(index: u64, path: String, body: String, by: u64) -> Result[
         tlog.witness.HttpResponse, tlog.witness.Error] waits {
         post(Release, index, path, body, by)
-    }, scoped fn(n: u64) -> Result[(), commit.Error] {
-        parent_check(n, captured)
+    }, scoped fn() -> Result[(), commit.Error] {
+        Ok(())
     }, no_hook))
 }
 
@@ -980,8 +919,8 @@ fn change_status(mut seq: commit.Sequencer, mut client: s3.Client, i: registry_a
     let Some(authority) = view a.status_authority else {
         return Error(Authority)
     }
-    let req = commit.StatusRequest(scope: clone(i.scope), root: clone(root), previous_event: clone(
-        prev), authority: clone(authority), intent_digest: take digest,
+    let req = commit.StatusRequest(scope: clone(i.scope), root: clone(root),
+        previous_event: clone(prev), authority: clone(authority), intent_digest: take digest,
         captured_status_parent: tlog.note.tree_size(parent.head),
         captured_status_root: tlog.note.tree_root(parent.head), status_entry: log_entry(fields)?,
         evidence: take evidence)
@@ -998,8 +937,8 @@ fn repeat(seq: commit.Sequencer, i: registry_auth.Intent, signer: registry_auth.
     let (index, first_head, root, origin, wire, raw): (u64, u64, Option[String], String, String,
         Bytes) = match i.action {
         ChangeStatus(r, prev, _) => {
-            let Some((idx, size, _)) = map.get(seq.folded.status_intents, pending.status_intent_key(
-                digest, prev)) else {
+            let Some((idx, size, _)) = map.get(seq.folded.status_intents,
+                pending.status_intent_key(digest, prev)) else {
                 return None
             }
             let Some(entry) = tlog.entry_at(seq.logs.status.log, idx) else {
@@ -1109,9 +1048,8 @@ pub fn check_upload_quota(p: Plan, s: Submission) -> Result[(), Error] {
     Ok(())
 }
 
-fn check_quotas(mut usage: quota.State, s: Submission, saved: Option[Bytes],
-    state: registry_auth.ScopeState, q: policy.QuotaLimits, now: u64) -> Result[Option[ReleaseRoom],
-    Error] {
+fn check_quotas(mut usage: quota.State, s: Submission, q: policy.QuotaLimits, now: u64) -> Result[
+    Option[ReleaseRoom], Error] {
     let scope = view s.intent.scope
     let room = match s.intent.action {
         Publish(_) => {
@@ -1122,29 +1060,15 @@ fn check_quotas(mut usage: quota.State, s: Submission, saved: Option[Bytes],
         Enroll(_) => None,
         _ => return Ok(None),
     }
-    match state {
-        Unclaimed => check_genesis_quota(mut usage, scope, registry_auth.subject_wire(s.subject), q,
-            now)?,
-        Reserved(_) => {
-            let Some(bind) = view saved else {
-                return Error(Unavailable)
-            }
-            let Ok(ScopeBind(_, _, _, _, _, auth)) = pending.decode_release_entry(bind) else {
-                return Error(Unavailable)
-            }
-            check_genesis_quota(mut usage, scope, auth.subject, q, now)?
-        },
-        Committed(_) => (),
+    if s.intent.generation == 0 {
+        check_genesis_quota(mut usage, scope, registry_auth.subject_wire(s.subject), q, now)?
     }
     Ok(take room)
 }
 
 pub opaque type Plan: send {
     repeated: bool,
-    deny_version: u64,
-    release: checkpoint.CurrentCheckpoint,
     state: registry_auth.ScopeState,
-    saved: Option[Bytes],
     room: Option[ReleaseRoom],
 }
 
@@ -1186,11 +1110,10 @@ pub fn plan(mut seq: commit.Sequencer, mut client: s3.Client, cfg: Config, s: Su
     let wire = registry_auth.intent_wire(s.intent) ?=> |e| auth_error(take e)
     let digest = registry_auth.digest(wire)
     if let Some(_) = repeat(seq, s.intent, s.subject, digest, release.wire, status.wire) {
-        return Ok(Plan(repeated: true, deny_version: latest.read(cfg.deny).version,
-            release: take release, state: Unclaimed, saved: None, room: None))
+        return Ok(Plan(repeated: true, state: Unclaimed, room: None))
     }
     token_unspent(seq, registry_auth.fixed_audience_digest(v), digest)?
-    let (state, saved) = scope_state(seq, mut client, s.intent, deadline)?
+    let state = scope_state(seq, s.intent)
     let q = scope_quota(seq.profile, cfg.quota_overrides, s.intent.scope)
     for root in roots {
         if commit.lookup_takedown(seq, root) != None {
@@ -1203,9 +1126,9 @@ pub fn plan(mut seq: commit.Sequencer, mut client: s3.Client, cfg: Config, s: Su
         let _ = registry_auth.authorize(s.intent.origin, s.intent, state, v, None, None,
             now) ?=> |e| auth_error(take e)
     }
-    let room = check_quotas(mut seq.folded.quota, s, saved, state, q, now)?
+    let room = check_quotas(mut seq.folded.quota, s, q, now)?
     if let Publish(p) = view s.intent.action {
-        check_label(mut client, p, digest, deadline)?
+        check_label(seq, p)?
         if !checkpoint.cosignatures_fresh(seq.logs.release.cfg, release.head, now) {
             return Error(Unavailable)
         }
@@ -1217,8 +1140,7 @@ pub fn plan(mut seq: commit.Sequencer, mut client: s3.Client, cfg: Config, s: Su
             }
         }
     }
-    Ok(Plan(repeated: false, deny_version: latest.read(cfg.deny).version, release: take release,
-        state: take state, saved: take saved, room: take room))
+    Ok(Plan(repeated: false, state: take state, room: take room))
 }
 
 pub type Prepared: send {
@@ -1279,7 +1201,6 @@ fn apply_verified(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut cli
         let Ok(Some(rp)) = commit.sync_release(mut seq, mut client, deadline) else {
             return Error(Unavailable)
         }
-        let captured = tlog.note.tree_size(rp.head)
         let Ok(intent_wire) = registry_auth.intent_wire(s.intent) else {
             return Error(Invalid)
         }
@@ -1295,20 +1216,12 @@ fn apply_verified(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut cli
             return Ok(take receipt)
         }
         token_unspent(seq, registry_auth.fixed_audience_digest(v), digest)?
-        let (state, saved) = scope_state(seq, mut client, s.intent, deadline)?
-        if let Some(work) = view prepared {
-            if work.plan.deny_version != latest.read(cfg.deny).version || tlog.note.tree_size(
-                work.plan.release.head) != captured || tlog.note.tree_root(
-                work.plan.release.head) != tlog.note.tree_root(rp.head) || work.plan.saved !=
-                saved {
-                return Error(Readmit)
-            }
-        }
+        let state = scope_state(seq, s.intent)
         let q = scope_quota(seq.profile, cfg.quota_overrides, s.intent.scope)
         let mut doc: Option[registry_auth.Enrollment] = None
         if let Unclaimed = state {
             registry_auth.check_genesis(s.intent, v, now_seconds()) ?=> |e| auth_error(take e)
-            let _ = check_quotas(mut seq.folded.quota, s, saved, state, q, now_seconds())?
+            let _ = check_quotas(mut seq.folded.quota, s, q, now_seconds())?
             doc = if let Some(work) = view prepared {
                 clone(work.enrollment)
             } else {
@@ -1329,8 +1242,8 @@ fn apply_verified(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut cli
             if prev != last {
                 return Error(Predecessor)
             }
-            head = Some(registry_auth.StatusHead(scope: clone(record.scope), identity: clone(
-                record.identity), root: clone(root), previous_event: take last))
+            head = Some(registry_auth.StatusHead(scope: clone(record.scope),
+                identity: clone(record.identity), root: clone(root), previous_event: take last))
             rel = Some(take record)
             legal = match op {
                 Takedown(_, _) => true,
@@ -1357,16 +1270,25 @@ fn apply_verified(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut cli
         // any check or compile; the commit checks again at step 3.
         token_unspent(seq, auth_token(a)?, digest)?
         if let Unclaimed = state {} else {
-            let _ = check_quotas(mut seq.folded.quota, s, saved, state, q, now_seconds())?
+            let _ = check_quotas(mut seq.folded.quota, s, q, now_seconds())?
         }
         for frame in s.frames {
             if list.len(frame.compressed) > q.frame {
                 return Error(Quota("frame", q.frame))
             }
         }
-        let expected_deny = match view prepared {
-            Some(work) => Some(work.plan.deny_version),
-            None => None,
+        let recheck: commit.ReleaseRecheck = scoped fn(mut store: s3.Client,
+            mut usage: quota.State) -> Result[(), commit.Error] waits {
+            recheck_denials(mut store, cfg.deny, s, deadline)?
+            let now = now_seconds()
+            if !registry_auth.proof_current(v, now) {
+                return Error(Unauthorized)
+            }
+            match check_quotas(mut usage, s, q, now) {
+                Ok(_) => Ok(()),
+                Error(Quota(take budget, limit)) => Error(Quota(take budget, limit)),
+                Error(_) => Error(IntegrityFailure),
+            }
         }
         let result = match s.intent.action {
             Publish(p) => {
@@ -1381,23 +1303,17 @@ fn apply_verified(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut cli
                     }
                     clone(value)
                 } else {
-                    check_label(mut client, p, digest, deadline)?
+                    check_label(seq, p)?
                     check_result(seq.profile, admit.check(worker, mut seq, mut client, p, s.frames,
                         s.children, cfg.namespaces, now_seconds(), deadline))?
                 }
-                publish(compiled, mut seq, mut client, cfg.deny, expected_deny, s, p, a, saved,
-                    scoped fn() -> Result[(), commit.Error] {
-                    match registry_auth.authorize(s.intent.origin, s.intent, state, v, doc, None,
-                        now_seconds()) {
-                        Ok(_) => Ok(()),
-                        Error(_) => Error(Unauthorized),
-                    }
-                }, captured, random, deadline, now_seconds, post)
+                publish(compiled, mut seq, mut client, s, p, a, recheck, random, deadline,
+                    now_seconds, post)
             },
-            Enroll(_) => enroll(mut seq, mut client, s, cfg.deny, expected_deny, a, saved, captured,
-                random, deadline, now_seconds, post),
-            Rebind(_) => rebind(mut seq, mut client, s.intent, a, captured, random, deadline,
-                now_seconds, post),
+            Enroll(_) => enroll(mut seq, mut client, s, a, recheck, random, deadline, now_seconds,
+                post),
+            Rebind(_) => rebind(mut seq, mut client, s.intent, a, random, deadline, now_seconds,
+                post),
             ChangeStatus(_, _, _) => change_status(mut seq, mut client, s.intent, s.osv, a, sp,
                 option.unwrap(take rel), random, deadline, now_seconds, post),
         }

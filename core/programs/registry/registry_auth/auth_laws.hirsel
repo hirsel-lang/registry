@@ -47,8 +47,8 @@ fn serve_jwks_fixture(take job: JwksServerJob) waits {
         let mut writer = take tx
         let mut input: Bytes = list.with_capacity(16384)
         loop {
-            let Ok(n) = host.recv_bounded(mut reader, mut input, 16384 - list.len(input), At(clock,
-                LAW_DEADLINE)) else {
+            let Ok(n) = host.recv_bounded(mut reader, mut input, 16384 - list.len(input),
+                At(clock, LAW_DEADLINE)) else {
                 return
             }
             if n == 0 {
@@ -86,11 +86,13 @@ fn fixture_profile(tasks: Tasks, kind: ForgeKind, issuer: String, document: Stri
     std.sim.net.resolve_as(mut network, clone(host_name), take ips)
     std.sim.net.handshake_as(mut network, take host_name, Ok(Handshake(protocol: Some(0), peer: (0,
         0, 0, 0))))
-    let driver = task.spawn(tasks, bytes 8388608, AuthNetJob(network: take network, port: take port,
-        clock: clock, tasks, root), drive_auth_net)
+    let driver = task.spawn(tasks, bytes 8388608,
+        AuthNetJob(network: take network, port: take port, clock: clock, tasks, root),
+        drive_auth_net)
     let (listener, _) = result.unwrap(host.listen(root, Addr(ip: ip, port: 443), 8))
-    let mut server = task.spawn(tasks, bytes 1048576, JwksServerJob(site: take listener,
-        clock: clock, document: clone(document)), serve_jwks_fixture)
+    let mut server = task.spawn(tasks, bytes 1048576,
+        JwksServerJob(site: take listener, clock: clock, document: clone(document)),
+        serve_jwks_fixture)
     let client = result.unwrap(lookup(root, clock, tasks, resolver_urls(), list.new()))
     let f = Forge(kind: kind, issuer: clone(issuer), jwks_url: "\(issuer)/keys",
         allow: std.jwt.allow(EdDsa), host: "github.com", api_base: "https://api.github.com",
@@ -167,8 +169,8 @@ fn bind_org(p: Profile) -> Authority {
     other.signer = subject_wire(owner_key())
     require(denied(authorize(ORIGIN, first, Unclaimed, v, Some(take other), None, 100)),
         "an enrollment proven for another signer")
-    let admit = result.unwrap(authorize(ORIGIN, first, Unclaimed, v, Some(enrollment_for(v)), None,
-        100))
+    let admit = result.unwrap(
+        authorize(ORIGIN, first, Unclaimed, v, Some(enrollment_for(v)), None, 100))
     // These are the complete bytes for the immutable sidecars and the public auth log field.
     // Compare against independent wire fixtures, including ordinary SHA-256 of the whole compact token.
     require(admit.intent == FIRST_INTENT && admit.auth == FIRST_ROW,
@@ -213,8 +215,8 @@ fn oidc_authority(tasks: Tasks) waits {
     require(denied(verify_workload(intent, ci_subject(), RENAME, p, 200)), "expiry boundary")
     require(denied(verify_workload(intent, ci_subject(), RENAME, p, 89)),
         "iat no later than admission")
-    let gated = Workload(string.from(ISSUER), string.from("123"), string.from(
-        ".github/workflows/publish.yml"), Some(string.from("release")))
+    let gated = Workload(string.from(ISSUER), string.from("123"),
+        string.from(".github/workflows/publish.yml"), Some(string.from("release")))
     let _ = result.unwrap(verify_workload(intent, gated, IN_RELEASE, p, 100))
     require(denied(verify_workload(intent, gated, IN_STAGING, p, 100)),
         "an environment subject refuses another environment")
@@ -236,8 +238,8 @@ fn gitlab_fixed_audience(tasks: Tasks) -> Result[(), ()] waits {
     require(v.token_sha256 == Some(digest(GITLAB_JOB)),
         "the auth row names the token, so the release log can refuse its second intent")
     let retire = Intent(origin: string.from(ORIGIN), scope: string.from(SCOPE), generation: 1,
-        action: ChangeStatus(string.from(ROOT_A), None, Retire(string.from("security"), string.from(
-        "broken"))))
+        action: ChangeStatus(string.from(ROOT_A), None,
+        Retire(string.from("security"), string.from("broken"))))
     require(denied(verify_workload(retire, job, GITLAB_JOB, p, 100)),
         "a fixed-audience token never authorizes a status action")
     let mut next: List[Grant] = list.new()
@@ -268,8 +270,8 @@ fn gitlab_fixed_audience(tasks: Tasks) -> Result[(), ()] waits {
 @test
 fn forgejo_claim_profile(tasks: Tasks) -> Result[(), ()] waits {
     let p = fixture_profile(tasks, Forgejo, FORGEJO, JWKS)
-    let job = Workload(string.from(FORGEJO), string.from("321"), string.from(
-        ".forgejo/workflows/publish.yml"), None)
+    let job = Workload(string.from(FORGEJO), string.from("321"),
+        string.from(".forgejo/workflows/publish.yml"), None)
     let intent = release(SCOPE, 1, ROOT_A, "fixture", None)
     let v = result.unwrap(verify_workload(intent, job, FORGEJO_JOB, p, 100))
     require(v.token_sha256 == Some(digest(FORGEJO_JOB)), "a repo-pinned subject matches")
@@ -278,18 +280,18 @@ fn forgejo_claim_profile(tasks: Tasks) -> Result[(), ()] waits {
         "a null environment is an absent claim")
     require(denied(verify_workload(intent, job, FORGEJO_OTHER_REPO, p, 100)),
         "a token from another repository_id")
-    let elsewhere = Workload(string.from(FORGEJO), string.from("322"), string.from(
-        ".forgejo/workflows/publish.yml"), None)
+    let elsewhere = Workload(string.from(FORGEJO), string.from("322"),
+        string.from(".forgejo/workflows/publish.yml"), None)
     require(denied(verify_workload(intent, elsewhere, FORGEJO_JOB, p, 100)),
         "a subject pinned to another repository_id")
-    let staged = Workload(string.from(FORGEJO), string.from("321"), string.from(
-        ".forgejo/workflows/publish.yml"), Some(string.from("release")))
+    let staged = Workload(string.from(FORGEJO), string.from("321"),
+        string.from(".forgejo/workflows/publish.yml"), Some(string.from("release")))
     require(denied(verify_workload(intent, staged, FORGEJO_IN_RELEASE, p, 100)),
         "a subject that names an environment")
     let _ = result.unwrap(verify_workload(intent, job, FORGEJO_IN_RELEASE, p, 100))
     let retire = Intent(origin: string.from(ORIGIN), scope: string.from(SCOPE), generation: 1,
-        action: ChangeStatus(string.from(ROOT_A), None, Retire(string.from("security"), string.from(
-        "broken"))))
+        action: ChangeStatus(string.from(ROOT_A), None,
+        Retire(string.from("security"), string.from("broken"))))
     require(denied(verify_workload(retire, job, FORGEJO_JOB, p, 100)),
         "a fixed-audience token never authorizes a status action")
     Ok(())
@@ -304,18 +306,13 @@ fn key_authority() {
     require(denied(authorize(ORIGIN, first, Unclaimed, v, None, None, 100)),
         "first-use signature still needs domain endorsement")
     let doc = enrollment_for(v)
-    let mut reserved: List[Grant] = list.new()
-    list.push(mut reserved, Owner(filled_key(9)))
-    let prior = Authority(scope: string.from(DOMAIN), generation: 0, grants: take reserved)
-    require(denied(authorize(ORIGIN, first, Reserved(take prior), v, None, None, 100)),
-        "a new well-known key cannot replace a reservation")
     let accepted = result.unwrap(authorize(ORIGIN, first, Unclaimed, v, Some(take doc), None, 100))
     let current: Authority = option.unwrap(clone(accepted.next_authority))
     require(denied(authorize(ORIGIN, first, Committed(clone(current)), v, None, None, 100)),
         "a committed domain cannot be enrolled again")
     let status = Intent(origin: string.from(ORIGIN), scope: string.from(DOMAIN), generation: 1,
-        action: ChangeStatus(string.from(ROOT_A), None, Retire(string.from("security"), string.from(
-        "broken"))))
+        action: ChangeStatus(string.from(ROOT_A), None,
+        Retire(string.from("security"), string.from("broken"))))
     let proof = result.unwrap(verify_key(status, Ed25519Key(take key), decode_fixture(STATUS_SIG)))
     let mut head = StatusHead(scope: string.from(DOMAIN), identity: "acme.dev/pkg@1",
         root: string.from(ROOT_A), previous_event: None)
@@ -408,8 +405,8 @@ fn status_of(change: Status) -> Intent {
 }
 
 fn head_of(name: String) -> Option[StatusHead] {
-    Some(StatusHead(scope: string.from(DOMAIN), identity: "\(DOMAIN)/\(name)@1", root: string.from(
-        ROOT_A), previous_event: None))
+    Some(StatusHead(scope: string.from(DOMAIN), identity: "\(DOMAIN)/\(name)@1",
+        root: string.from(ROOT_A), previous_event: None))
 }
 
 // Registry §1 role table and rule 3 (registry.md:90-109): a publisher grant authorizes nothing
@@ -428,8 +425,8 @@ fn publisher_grant_stays_in_its_row() -> Result[(), ()] {
     list.push(mut grants, Publisher(clone(every), None, false))
     list.push(mut grants, Publisher(clone(base), only("base"), true))
     list.push(mut grants, Publisher(clone(quiet), only("base"), false))
-    let state = Committed(Authority(scope: string.from(DOMAIN), generation: 1, grants: clone(
-        grants)))
+    let state = Committed(
+        Authority(scope: string.from(DOMAIN), generation: 1, grants: clone(grants)))
     let mut next: List[Grant] = list.new()
     list.push(mut next, Owner(clone(owner)))
     let rebind = Intent(origin: string.from(ORIGIN), scope: string.from(DOMAIN), generation: 1,
@@ -449,8 +446,8 @@ fn publisher_grant_stays_in_its_row() -> Result[(), ()] {
         require(answer(reinstate, state, p, head_of("base")) == Some(Role),
             "a publisher never reinstates")
     }
-    require(answer(rebind, state, owner, None) == None && answer(retire, state, owner, head_of(
-        "base")) == None && answer(reinstate, state, owner, head_of("base")) == None,
+    require(answer(rebind, state, owner, None) == None && answer(retire, state, owner,
+        head_of("base")) == None && answer(reinstate, state, owner, head_of("base")) == None,
         "an owner rebinds, retires and reinstates")
     let in_base = named(DOMAIN, "base", 1, ROOT_A, "fixture", None)
     let in_other = named(DOMAIN, "other", 1, ROOT_A, "fixture", None)
@@ -501,8 +498,8 @@ const CI_JOB: String =
     "[\"oidc\",\"https://token.actions.example\",\"123\",\".github/workflows/publish.yml\",null]"
 
 fn enroll_of(scope: String, take set: List[Grant]) -> Intent {
-    Intent(origin: string.from(ORIGIN), scope: clone(scope), generation: 0, action: Enroll(
-        take set))
+    Intent(origin: string.from(ORIGIN), scope: clone(scope), generation: 0,
+        action: Enroll(take set))
 }
 
 fn proven(i: Intent, signer: Subject) -> Verified {
@@ -528,25 +525,17 @@ fn enroll_binds_a_scope_alone(tasks: Tasks) -> Result[(), ()] waits {
         "a token for the publish carrying this enrollment does not sign the enroll")
     require(denied(authorize(ORIGIN, enroll, Unclaimed, v, None, None, 100)),
         "an enroll without its channel's proof")
-    let admit = result.unwrap(authorize(ORIGIN, enroll, Unclaimed, v, Some(enrollment_for(v)), None,
-        100))
+    let admit = result.unwrap(
+        authorize(ORIGIN, enroll, Unclaimed, v, Some(enrollment_for(v)), None, 100))
     let first = release(SCOPE, 0, ROOT_A, "fixture", Some(org_grants()))
     require(enrollment_value(enroll) == enrollment_value(first),
         "an enroll proves the same line as a publish carrying the same enrollment")
     let enrolled: Authority = option.unwrap(clone(admit.next_authority))
     require(enrolled.generation == 1 && grant_set(enrolled.grants) == grant_set(org_grants()),
         "the bind commits the enrolled set at generation one")
-    require(denied(genesis(enroll, proven(enroll, filled_key(9)))) && !denied(genesis(enroll,
-        proven(enroll, owner_key()))), "only a member of the initial set signs an enroll")
-    // Registry §1 "Reservation" (registry.md:296-297): a reserved scope takes only its set.
-    let held = Authority(scope: string.from(SCOPE), generation: 0, grants: org_grants())
-    require(answer(enroll, Reserved(clone(held)), owner_key(), None) == None,
-        "a member finishes the reservation of its own set")
-    let mut alone: List[Grant] = list.new()
-    list.push(mut alone, Owner(owner_key()))
-    let narrower = enroll_of(SCOPE, take alone)
-    require(answer(narrower, Reserved(take held), owner_key(), None) != None,
-        "an enroll of another grant set against a reservation")
+    require(denied(genesis(enroll, proven(enroll, filled_key(9)))) && !denied(
+        genesis(enroll, proven(enroll, owner_key()))),
+        "only a member of the initial set signs an enroll")
     require(answer(enroll, Committed(clone(enrolled)), owner_key(), None) != None,
         "an enroll of a bound scope")
     // The publisher grant releases into the bound scope, and never into an unbound one.
@@ -589,8 +578,8 @@ fn grant_sets_keep_a_key_owner() -> Result[(), ()] {
     let third = subject_wire(filled_key(3))
     require(third == KEY_THREE && standing(set, third, AdviseIn(string.from("base"))) == Allowed &&
         standing(set, third, PublishIn(string.from("other"))) == Outside && standing(set, CI_JOB,
-        PublishIn(string.from("other"))) == Allowed && standing(set, CI_JOB, AdviseIn(string.from(
-        "other"))) == Outside && standing(set, KEY_ONE, Rebinding) == Allowed,
+        PublishIn(string.from("other"))) == Allowed && standing(set, CI_JOB,
+        AdviseIn(string.from("other"))) == Outside && standing(set, KEY_ONE, Rebinding) == Allowed,
         "a parsed grant carries its subject, packages and actions")
     Ok(())
 }
@@ -599,8 +588,9 @@ fn grant_sets_keep_a_key_owner() -> Result[(), ()] {
 fn advisory_evidence() -> Result[(), ()] {
     let doc =
         "{\"affected\":[{\"package\":{\"ecosystem\":\"Hirsel\",\"name\":\"acme.dev/pkg\"},\"versions\":[\"1.2.3\"]}],\"id\":\"OSV-1\",\"modified\":\"2024-01-01T00:00:00Z\"}"
-    require(result.unwrap(advisory(string.as_bytes(doc), "OSV-1", digest(doc), "acme.dev/pkg@1",
-        "1.2.3")) == false, "listed release is covered")
+    require(result.unwrap(
+        advisory(string.as_bytes(doc), "OSV-1", digest(doc), "acme.dev/pkg@1", "1.2.3")) == false,
+        "listed release is covered")
     require(denied(advisory(string.as_bytes(doc), "OSV-1", digest(doc), "acme.dev/pkg@1", "1.2.4")),
         "unlisted release is outside the advisory")
     Ok(())
@@ -782,8 +772,8 @@ fn serve_genesis_fixture(take job: GenesisServerJob) waits {
         let mut input: Bytes = list.with_capacity(16384)
         let mut head = string.new()
         loop {
-            let Ok(n) = host.recv_bounded(mut reader, mut input, 16384 - list.len(input), At(clock,
-                LAW_DEADLINE)) else {
+            let Ok(n) = host.recv_bounded(mut reader, mut input, 16384 - list.len(input),
+                At(clock, LAW_DEADLINE)) else {
                 return
             }
             if n == 0 {
@@ -803,8 +793,8 @@ fn serve_genesis_fixture(take job: GenesisServerJob) waits {
 }
 
 fn page(mut pages: List[Page], host: String, path: String, body: String) {
-    list.push(mut pages, Page(host: clone(host), path: clone(path), body: clone(body), since_ns: 0,
-        latency_ns: 0))
+    list.push(mut pages,
+        Page(host: clone(host), path: clone(path), body: clone(body), since_ns: 0, latency_ns: 0))
 }
 
 fn txt_record(mut rows: List[TxtRow], host: String, name: String, text: String) {
@@ -840,8 +830,8 @@ fn enroll_scope(mut client: Lookup, scope: String) -> Result[String, Refusal] wa
     list.append(mut der, sha256_raw(b"hirsel registry law fixture key: auth_laws publisher"))
     let key = result.unwrap(secret.seal(take der, "sign(ed25519)"))
     let mut signature: Bytes = list.with_capacity(64)
-    let _ = result.unwrap(secret.sign(key, Ed25519, provide.random(4104), string.as_bytes(wire),
-        mut signature))
+    let _ = result.unwrap(
+        secret.sign(key, Ed25519, provide.random(4104), string.as_bytes(wire), mut signature))
     let authorized = verify_key(i, owner_key(), signature)?
     let e = fetch_enrollment(mut client, i, authorized, LAW_DEADLINE)?
     Ok(clone(e.evidence))
@@ -901,11 +891,13 @@ fn genesis_fixture(tasks: Tasks, take pages: List[Page], take rows: List[TxtRow]
         std.sim.net.handshake_as(mut network, clone(h), Ok(Handshake(protocol: Some(0), peer: (0, 0,
             0, 0))))
     }
-    let driver = task.spawn(tasks, bytes 8388608, AuthNetJob(network: take network, port: take port,
-        clock: clock, tasks, root), drive_auth_net)
+    let driver = task.spawn(tasks, bytes 8388608,
+        AuthNetJob(network: take network, port: take port, clock: clock, tasks, root),
+        drive_auth_net)
     let (listener, _) = result.unwrap(host.listen(root, Addr(ip: ip, port: 443), 8))
-    let server = task.spawn(tasks, bytes 4194304, GenesisServerJob(site: take listener,
-        clock: clock, pages: take pages, txt: take rows), serve_genesis_fixture)
+    let server = task.spawn(tasks, bytes 4194304,
+        GenesisServerJob(site: take listener, clock: clock, pages: take pages, txt: take rows),
+        serve_genesis_fixture)
     GenesisFixture(clock, root, server: take server, driver: take driver, timer: take timer)
 }
 
@@ -1104,7 +1096,7 @@ fn genesis_refuses_nonpublic_targets(tasks: Tasks) -> Result[(), ()] waits {
     let driver = task.spawn(tasks, bytes 65536, AuthClock(world: take world), drive_auth_clock)
     let (root, port) = provide.net(bytes 65536)
     let mut forges: List[Forge] = list.new()
-    for (name, url) in[
+    for (name, url) in [
         ("loopback.example", "https://127.0.0.1"),
         ("private.example", "https://10.0.0.1"),
         ("link-local.example", "https://[fe80::1]"),
@@ -1114,10 +1106,11 @@ fn genesis_refuses_nonpublic_targets(tasks: Tasks) -> Result[(), ()] waits {
             api_base: clone(url), credential: None, max_token_s: 3600))
     }
     let network = std.sim.net.new(std.sim.net.defaults())
-    let net_task = task.spawn(tasks, bytes 8388608, AuthNetJob(network: take network,
-        port: take port, clock: clock, tasks: tasks, root), drive_auth_net)
+    let net_task = task.spawn(tasks, bytes 8388608,
+        AuthNetJob(network: take network, port: take port, clock: clock, tasks: tasks, root),
+        drive_auth_net)
     let mut c = result.unwrap(lookup(root, clock, tasks, resolver_urls(), forges))
-    for scope in["loopback.example/acme", "private.example/acme", "link-local.example/acme"] {
+    for scope in ["loopback.example/acme", "private.example/acme", "link-local.example/acme"] {
         require(enroll_scope(mut c, scope) == Error(EnrollmentRefused),
             "nonpublic genesis endpoint must refuse before network work")
     }

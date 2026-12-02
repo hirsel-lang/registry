@@ -19,7 +19,7 @@ pub type LogConfig: send {
 
 pub type CurrentCheckpoint: send {
     head: tlog.note.SignedHead,
-    etag: std.object.ETag,
+    etag: s3.ETag,
     wire: String,
 }
 
@@ -32,7 +32,7 @@ pub type CheckpointError: send =
     | NoteFailed
     | Interrupted
     | Uncertain
-    | Storage(std.object.Error)
+    | Storage(s3.Error)
 
 pub type NoClobberOutcome = CreatedNew | ExistedBytes(Bytes)
 
@@ -68,7 +68,7 @@ pub fn tile_key(kind: LogKind, rel_path: String) -> String {
     take out
 }
 
-pub fn is_uncertain_object_err(e: std.object.Error) -> bool {
+pub fn is_uncertain_object_err(e: s3.Error) -> bool {
     match e {
         Uncertain(_) => true,
         Retriable(_) => true,
@@ -77,19 +77,19 @@ pub fn is_uncertain_object_err(e: std.object.Error) -> bool {
 }
 
 /// Fetches an object into a bounded buffer, resizing once via HEAD if initial_cap is too small.
-pub fn fetch_object(mut client: std.object.Client, key: String, initial_cap: u64, max_cap: u64,
-    deadline_ns: u64) -> Result[(std.object.Meta, Bytes), std.object.Error] waits {
+pub fn fetch_object(mut client: s3.Client, key: String, initial_cap: u64, max_cap: u64,
+    deadline_ns: u64) -> Result[(s3.Meta, Bytes), s3.Error] waits {
     let cap = order.min(initial_cap, max_cap)
-    let (res, take data) = std.object.fetch(mut client, key, list.with_capacity(cap), deadline_ns)
+    let (res, take data) = s3.fetch(mut client, key, list.with_capacity(cap), deadline_ns)
     match take res {
         Ok(meta) => Ok((meta, take data)),
         Error(TooLarge) => {
-            let meta = std.object.stat(std.object.opener(client), key, deadline_ns)?
+            let meta = s3.stat(s3.opener(client), key, deadline_ns)?
             if meta.size > max_cap {
                 return Error(TooLarge)
             }
-            let (res2, take data2) = std.object.fetch(mut client, key, list.with_capacity(
-                meta.size), deadline_ns)
+            let (res2, take data2) = s3.fetch(mut client, key, list.with_capacity(meta.size),
+                deadline_ns)
             match take res2 {
                 Ok(m2) => Ok((m2, take data2)),
                 Error(e) => Error(e),
@@ -100,21 +100,21 @@ pub fn fetch_object(mut client: std.object.Client, key: String, initial_cap: u64
 }
 
 /// Conditional GET against storage using If-None-Match. Returns Ok(None) on HTTP 304.
-pub fn fetch_object_if_changed(mut client: std.object.Client, key: String,
-    unchanged: std.object.ETag, initial_cap: u64, max_cap: u64, deadline_ns: u64) -> Result[Option[(
-    std.object.Meta, Bytes)], std.object.Error] waits {
+pub fn fetch_object_if_changed(mut client: s3.Client, key: String, unchanged: s3.ETag,
+    initial_cap: u64, max_cap: u64, deadline_ns: u64) -> Result[Option[(s3.Meta, Bytes)],
+    s3.Error] waits {
     let cap = order.min(initial_cap, max_cap)
-    let (res, take data) = std.object.fetch_if_changed(mut client, key, unchanged,
-        list.with_capacity(cap), deadline_ns)
+    let (res, take data) = s3.fetch_if_changed(mut client, key, unchanged, list.with_capacity(cap),
+        deadline_ns)
     match take res {
         Ok(Some(meta)) => Ok(Some((meta, take data))),
         Ok(None) => Ok(None),
         Error(TooLarge) => {
-            let meta = std.object.stat(std.object.opener(client), key, deadline_ns)?
+            let meta = s3.stat(s3.opener(client), key, deadline_ns)?
             if meta.size > max_cap {
                 return Error(TooLarge)
             }
-            let (res2, take data2) = std.object.fetch_if_changed(mut client, key, unchanged,
+            let (res2, take data2) = s3.fetch_if_changed(mut client, key, unchanged,
                 list.with_capacity(meta.size), deadline_ns)
             match take res2 {
                 Ok(Some(m2)) => Ok(Some((m2, take data2))),
@@ -127,12 +127,12 @@ pub fn fetch_object_if_changed(mut client: std.object.Client, key: String,
 }
 
 /// Conditional no-clobber PUT with strict uncertain-PUT readback from origin.
-pub fn put_no_clobber_readback(mut client: std.object.Client, key: String, body: Bytes,
-    max_read_cap: u64, deadline_ns: u64) -> Result[NoClobberOutcome, CheckpointError] waits {
+pub fn put_no_clobber_readback(mut client: s3.Client, key: String, body: Bytes, max_read_cap: u64,
+    deadline_ns: u64) -> Result[NoClobberOutcome, CheckpointError] waits {
     let mut tries: u64 = 0
     while tries < 8 {
         tries += 1
-        let (res, _) = std.object.store_no_clobber(mut client, key, clone(body), deadline_ns)
+        let (res, _) = s3.store_no_clobber(mut client, key, clone(body), deadline_ns)
         match take res {
             Ok(Created(_)) => return Ok(CreatedNew),
             Ok(Exists) => {
@@ -160,7 +160,7 @@ pub fn put_no_clobber_readback(mut client: std.object.Client, key: String, body:
 }
 
 /// Reads the immutable winner bound to this exact parent.
-pub fn read_pending(mut client: std.object.Client, cfg: LogConfig, n: u64, root: tlog.Hash,
+pub fn read_pending(mut client: s3.Client, cfg: LogConfig, n: u64, root: tlog.Hash,
     deadline_ns: u64) -> Result[Option[pending.Proposal], CheckpointError] waits {
     let key = pending_key(cfg.kind, n)
     let raw = match fetch_object(mut client, key, 65536, 1048576, deadline_ns) {
@@ -178,8 +178,8 @@ pub fn read_pending(mut client: std.object.Client, cfg: LogConfig, n: u64, root:
     Ok(Some(take proposal))
 }
 
-pub fn fetch_missing_entries(mut client: std.object.Client, kind: LogKind, from_size: u64,
-    target_size: u64, deadline_ns: u64) -> Result[List[Bytes], CheckpointError] waits {
+pub fn fetch_missing_entries(mut client: s3.Client, kind: LogKind, from_size: u64, target_size: u64,
+    deadline_ns: u64) -> Result[List[Bytes], CheckpointError] waits {
     let mut added: List[Bytes] = list.with_capacity(target_size - from_size)
     let start_bundle = from_size / 256
     let end_bundle = (target_size - 1) / 256
@@ -218,9 +218,9 @@ pub fn fetch_missing_entries(mut client: std.object.Client, kind: LogKind, from_
 }
 
 /// Step 4: materialize all new entry bundles and hash tiles from old_size to new_size.
-pub fn materialize_tiles(mut client: std.object.Client, kind: LogKind, cand: tlog.Log,
-    old_size: u64, new_size: u64, deadline_ns: u64, on_tile: scoped fn() -> Result[(),
-    CheckpointError]) -> Result[(), CheckpointError] waits {
+pub fn materialize_tiles(mut client: s3.Client, kind: LogKind, cand: tlog.Log, old_size: u64,
+    new_size: u64, deadline_ns: u64, on_tile: scoped fn() -> Result[(), CheckpointError]) -> Result[
+    (), CheckpointError] waits {
     let start_b = old_size / 256
     let end_b = (new_size - 1) / 256
     for b in start_b .. end_b + 1 {
@@ -308,16 +308,16 @@ pub fn verify_envelope(cfg: LogConfig, wire: String, now_opt: Option[u64]) -> Re
     Ok(take head)
 }
 
-fn is_strong_etag(tag: std.object.ETag) -> bool {
+fn is_strong_etag(tag: s3.ETag) -> bool {
     tag.len >= 2 && tag.octets[0] == b'"' && tag.octets[tag.len - 1] == b'"'
 }
 
 /// Reads the signed parent checkpoint and its strong ETag together from the origin.
-pub fn read_checkpoint(mut client: std.object.Client, cfg: LogConfig, deadline_ns: u64) -> Result[
-    Option[CurrentCheckpoint], CheckpointError] waits {
+pub fn read_checkpoint(mut client: s3.Client, cfg: LogConfig, deadline_ns: u64) -> Result[Option[
+    CurrentCheckpoint], CheckpointError] waits {
     let key = checkpoint_key(cfg.kind)
     let buf: Bytes = list.with_capacity(tlog.note.MAX_NOTE_BYTES + 1)
-    let (res, take data) = std.object.fetch(mut client, key, take buf, deadline_ns)
+    let (res, take data) = s3.fetch(mut client, key, take buf, deadline_ns)
     match take res {
         Ok(meta) => {
             if !is_strong_etag(meta.etag) {
@@ -423,8 +423,8 @@ fn verify_existing_head_bytes(cfg: LogConfig, take data: Bytes, size: u64, root:
 }
 
 /// Writes immutable <prefix>/heads/<size> by no-clobber with uncertain-PUT readback.
-pub fn write_historical_head(mut client: std.object.Client, cfg: LogConfig,
-    head: tlog.note.SignedHead, deadline_ns: u64) -> Result[(), CheckpointError] waits {
+pub fn write_historical_head(mut client: s3.Client, cfg: LogConfig, head: tlog.note.SignedHead,
+    deadline_ns: u64) -> Result[(), CheckpointError] waits {
     let size = tlog.note.tree_size(head)
     let root = tlog.note.tree_root(head)
     let key = head_key(cfg.kind, size)
@@ -437,7 +437,7 @@ pub fn write_historical_head(mut client: std.object.Client, cfg: LogConfig,
 }
 
 /// Conditionally initializes genesis (signed empty head at size 0) at <prefix>/checkpoint.
-pub fn init_genesis(mut client: std.object.Client, cfg: LogConfig, mut known_sizes: List[u64],
+pub fn init_genesis(mut client: s3.Client, cfg: LogConfig, mut known_sizes: List[u64],
     random: Random, deadline_ns: u64, now_seconds: scoped fn() -> u64, post_witness: scoped fn(u64,
     String, String) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[
     CurrentCheckpoint, CheckpointError] waits {
@@ -468,7 +468,7 @@ pub fn init_genesis(mut client: std.object.Client, cfg: LogConfig, mut known_siz
     let mut tries: u64 = 0
     while tries < 8 {
         tries += 1
-        let (res, _) = std.object.store_if(mut client, key, Absent, string.into_bytes(clone(wire)),
+        let (res, _) = s3.store_if(mut client, key, Absent, string.into_bytes(clone(wire)),
             deadline_ns)
         match take res {
             Ok(Applied(meta)) => {
@@ -501,20 +501,20 @@ pub fn init_genesis(mut client: std.object.Client, cfg: LogConfig, mut known_siz
 
 /// Replaces c/<P>.zst with a permanent zero-byte deletion marker using its strong ETag,
 /// or creates the zero-byte marker with Absent if the frame was not yet uploaded.
-pub fn install_deletion_marker(mut client: std.object.Client, root: String, deadline_ns: u64) ->
-    Result[(), CheckpointError] waits {
+pub fn install_deletion_marker(mut client: s3.Client, root: String, deadline_ns: u64) -> Result[(),
+    CheckpointError] waits {
     let mut key = string.from("c/")
     string.push(mut key, root)
     string.push(mut key, ".zst")
     let mut tries: u64 = 0
     while tries < 16 {
         tries += 1
-        match std.object.stat(std.object.opener(client), key, deadline_ns) {
+        match s3.stat(s3.opener(client), key, deadline_ns) {
             Ok(meta) => {
                 if meta.size == 0 {
                     return Ok(())
                 }
-                let (res, _) = std.object.store_if(mut client, key, Match(meta.etag), list.new(),
+                let (res, _) = s3.store_if(mut client, key, Match(meta.etag), list.new(),
                     deadline_ns)
                 match take res {
                     Ok(Applied(_)) => return Ok(()),
@@ -527,7 +527,7 @@ pub fn install_deletion_marker(mut client: std.object.Client, root: String, dead
                 }
             },
             Error(NotFound) => {
-                let (res, _) = std.object.store_if(mut client, key, Absent, list.new(), deadline_ns)
+                let (res, _) = s3.store_if(mut client, key, Absent, list.new(), deadline_ns)
                 match take res {
                     Ok(Applied(_)) => return Ok(()),
                     Ok(Mismatch) => (),

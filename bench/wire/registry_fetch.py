@@ -176,7 +176,7 @@ class Enrollment(Handler):
 
 
 class Bucket(Handler):
-    """Strong conditional PUT and exact object GET/HEAD for std.object."""
+    """Strong conditional PUT and exact object GET/HEAD for hirsel.ai/s3."""
     def do_PUT(self):
         body = self.rfile.read(int(self.headers['Content-Length']))
         with self.server.lock:
@@ -199,7 +199,7 @@ class Bucket(Handler):
             try:
                 self.reply(200, obj[0], obj[1].items())
             except (ssl.SSLEOFError, BrokenPipeError, ConnectionResetError):
-                # std.object may close a GET after reading the size and retry with room.
+                # hirsel.ai/s3 may close a GET after reading the size and retry with room.
                 self.close_connection = True
 
     do_HEAD = do_GET

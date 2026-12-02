@@ -20,7 +20,7 @@ pub type Error: send =
     | WitnessFailed
     | Uncertain
     | Interrupted
-    | Storage(std.object.Error)
+    | Storage(s3.Error)
     | Checkpoint(checkpoint.CheckpointError)
 
 pub type StepPoint: key + send =
@@ -249,7 +249,7 @@ fn stage_entry(mut delta: pending.Fold, folded: pending.Fold, kind: checkpoint.L
     }
 }
 
-fn sync_one_log(mut seq: Sequencer, mut client: std.object.Client, kind: checkpoint.LogKind,
+fn sync_one_log(mut seq: Sequencer, mut client: s3.Client, kind: checkpoint.LogKind,
     deadline_ns: u64) -> Result[Option[checkpoint.CurrentCheckpoint], Error] waits {
     match kind {
         Release => sync_log(mut seq.logs.release, mut seq.folded, mut seq.withdrawals, mut client,
@@ -270,7 +270,7 @@ fn apply_committed_fold(mut folded: pending.Fold, mut withdrawals: Map[String, (
 }
 
 fn sync_log(mut state: LogState, mut folded: pending.Fold, mut withdrawals: Map[String, ()],
-    mut client: std.object.Client, deadline_ns: u64) -> Result[Option[checkpoint.CurrentCheckpoint],
+    mut client: s3.Client, deadline_ns: u64) -> Result[Option[checkpoint.CurrentCheckpoint],
     Error] waits {
     let kind = state.cfg.kind
     let current_opt = checkpoint.read_checkpoint(mut client, state.cfg, deadline_ns)
@@ -308,7 +308,7 @@ fn sync_log(mut state: LogState, mut folded: pending.Fold, mut withdrawals: Map[
     Ok(Some(take current))
 }
 
-fn stage_replay(folded: pending.Fold, cfg: checkpoint.LogConfig, mut client: std.object.Client,
+fn stage_replay(folded: pending.Fold, cfg: checkpoint.LogConfig, mut client: s3.Client,
     kind: checkpoint.LogKind, mut cand: tlog.Log, added: List[Bytes], target: u64, root: tlog.Hash,
     deadline_ns: u64) -> Result[pending.Fold, Error] waits {
     let start = tlog.size(cand)
@@ -343,29 +343,29 @@ fn stage_replay(folded: pending.Fold, cfg: checkpoint.LogConfig, mut client: std
     Ok(take delta)
 }
 
-pub fn sync_release(mut seq: Sequencer, mut client: std.object.Client, deadline_ns: u64) -> Result[
-    Option[checkpoint.CurrentCheckpoint], Error] waits {
+pub fn sync_release(mut seq: Sequencer, mut client: s3.Client, deadline_ns: u64) -> Result[Option[
+    checkpoint.CurrentCheckpoint], Error] waits {
     sync_one_log(mut seq, mut client, Release, deadline_ns)
 }
 
-pub fn sync_status(mut seq: Sequencer, mut client: std.object.Client, deadline_ns: u64) -> Result[
-    Option[checkpoint.CurrentCheckpoint], Error] waits {
+pub fn sync_status(mut seq: Sequencer, mut client: s3.Client, deadline_ns: u64) -> Result[Option[
+    checkpoint.CurrentCheckpoint], Error] waits {
     sync_one_log(mut seq, mut client, Status, deadline_ns)
 }
 
-fn genesis_for_log(mut client: std.object.Client, mut state: LogState, random: Random,
-    deadline_ns: u64, now_seconds: scoped fn() -> u64, post: scoped fn(u64, String, String) ->
-    Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[
-    checkpoint.CurrentCheckpoint, checkpoint.CheckpointError] waits {
+fn genesis_for_log(mut client: s3.Client, mut state: LogState, random: Random, deadline_ns: u64,
+    now_seconds: scoped fn() -> u64, post: scoped fn(u64, String, String) -> Result[
+    tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[checkpoint.CurrentCheckpoint,
+    checkpoint.CheckpointError] waits {
     checkpoint.init_genesis(mut client, state.cfg, mut state.witness_sizes, random, deadline_ns,
         now_seconds, post)
 }
 
 /// Initializes genesis checkpoints for both release and status logs.
-pub fn init_genesis(mut seq: Sequencer, mut client: std.object.Client, random: Random,
-    deadline_ns: u64, now_seconds: scoped fn() -> u64, post_witness: scoped fn(checkpoint.LogKind,
-    u64, String, String) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[
-    (), Error] waits {
+pub fn init_genesis(mut seq: Sequencer, mut client: s3.Client, random: Random, deadline_ns: u64,
+    now_seconds: scoped fn() -> u64, post_witness: scoped fn(checkpoint.LogKind, u64, String,
+    String) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[(),
+    Error] waits {
     let genesis = scoped fn(mut state: LogState) -> Result[(), Error] waits {
         let kind = state.cfg.kind
         let _ = result.map_err(genesis_for_log(mut client, mut state, random, deadline_ns,
@@ -391,8 +391,8 @@ fn validate_evidence(items: List[EvidenceInput]) -> Result[(), Error] {
     Ok(())
 }
 
-fn store_evidence_list(mut client: std.object.Client, items: List[EvidenceInput],
-    deadline_ns: u64) -> Result[(), Error] waits {
+fn store_evidence_list(mut client: s3.Client, items: List[EvidenceInput], deadline_ns: u64) ->
+    Result[(), Error] waits {
     for ev in items {
         let key = prefix_key("e/", ev.digest)
         match checkpoint.put_no_clobber_readback(mut client, key, ev.data, order.max(list.len(
@@ -411,7 +411,7 @@ fn store_evidence_list(mut client: std.object.Client, items: List[EvidenceInput]
 
 type FinishOutcome = CommittedBatch(checkpoint.CurrentCheckpoint) | AdvancedElsewhere
 
-fn finish_winning_batch(mut seq: Sequencer, mut client: std.object.Client, kind: checkpoint.LogKind,
+fn finish_winning_batch(mut seq: Sequencer, mut client: s3.Client, kind: checkpoint.LogKind,
     take parent_in: checkpoint.CurrentCheckpoint, entries: List[Bytes], random: Random,
     deadline_ns: u64, now_seconds: scoped fn() -> u64, post_witness: scoped fn(u64, String,
     String) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits, on_step: scoped fn(
@@ -453,7 +453,7 @@ fn witness_for_log(mut state: LogState, size: u64, root: tlog.Hash, random: Rand
         now_seconds, post, reply)
 }
 
-fn witnessed_batch(mut client: std.object.Client, mut state: LogState, old_size: u64, new_size: u64,
+fn witnessed_batch(mut client: s3.Client, mut state: LogState, old_size: u64, new_size: u64,
     new_root: tlog.Hash, random: Random, deadline_ns: u64, now_seconds: scoped fn() -> u64,
     post: scoped fn(u64, String, String) -> Result[tlog.witness.HttpResponse,
     tlog.witness.Error] waits, reply: scoped fn(u64) -> Result[(), checkpoint.CheckpointError]) ->
@@ -475,7 +475,7 @@ fn witnessed_batch(mut client: std.object.Client, mut state: LogState, old_size:
     }
 }
 
-fn publish_staged(mut client: std.object.Client, mut state: LogState,
+fn publish_staged(mut client: s3.Client, mut state: LogState,
     take parent_in: checkpoint.CurrentCheckpoint, entries: List[Bytes], random: Random,
     deadline_ns: u64, now_seconds: scoped fn() -> u64, post_witness: scoped fn(u64, String,
     String) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits, on_step: scoped fn(
@@ -522,8 +522,8 @@ fn publish_staged(mut client: std.object.Client, mut state: LogState,
         cas_tries += 1
         on_step(BeforeCheckpointCas)?
         let wire = string.from(tlog.note.envelope(witnessed))
-        let (res, _) = std.object.store_if(mut client, cp_key, Match(parent.etag),
-            string.into_bytes(clone(wire)), deadline_ns)
+        let (res, _) = s3.store_if(mut client, cp_key, Match(parent.etag), string.into_bytes(clone(
+            wire)), deadline_ns)
         let need_reconcile = match take res {
             Ok(Applied(meta)) => {
                 return Ok(CommittedBatch(checkpoint.CurrentCheckpoint(head: take witnessed,
@@ -572,7 +572,7 @@ fn publish_staged(mut client: std.object.Client, mut state: LogState,
     Error(Uncertain)
 }
 
-fn propose_and_finish(mut seq: Sequencer, mut client: std.object.Client, kind: checkpoint.LogKind,
+fn propose_and_finish(mut seq: Sequencer, mut client: s3.Client, kind: checkpoint.LogKind,
     take parent: checkpoint.CurrentCheckpoint, take my_batch: List[Bytes], random: Random,
     deadline_ns: u64, now_seconds: scoped fn() -> u64, post_witness: scoped fn(u64, String,
     String) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits, on_step: scoped fn(
@@ -661,9 +661,9 @@ fn bind_admits(scope: String, signer: String, need: registry_auth.Need, bind: By
 // Step 2 of a genesis commit (registry.md:686): store the bind's evidence and reserve
 // `s/<scope>`. Returns the bind that reservation fixed, the only one this scope can commit; a
 // reservation holding a different grant set refuses.
-fn reserve_scope(mut client: std.object.Client, scope: String, signer: String,
-    need: registry_auth.Need, bind: Bytes, evidence: List[EvidenceInput], deadline_ns: u64,
-    on_step: scoped fn(StepPoint) -> Result[(), Error]) -> Result[Bytes, Error] waits {
+fn reserve_scope(mut client: s3.Client, scope: String, signer: String, need: registry_auth.Need,
+    bind: Bytes, evidence: List[EvidenceInput], deadline_ns: u64, on_step: scoped fn(StepPoint) ->
+    Result[(), Error]) -> Result[Bytes, Error] waits {
     let Ok(ScopeBind(_, req_grants_json, _, _, _, _)) = pending.decode_release_entry(bind) else {
         return Error(InvalidInput)
     }
@@ -702,12 +702,11 @@ fn check_bind_included(seq: Sequencer, scope: String, checkpoint_wire: String) -
 /// Commit of a standalone `enroll` (registry.md:134, :703): the saved scope-bind alone, through
 /// the reservation and helped-commit steps a publish carrying enrollment takes. An enroll that
 /// finds the scope reserved for its own grant set commits that reservation.
-pub fn commit_enroll_with_hook(mut seq: Sequencer, mut client: std.object.Client,
-    req: EnrollRequest, random: Random, deadline_ns: u64, now_seconds: scoped fn() -> u64,
-    post_witness: scoped fn(u64, String, String) -> Result[tlog.witness.HttpResponse,
-    tlog.witness.Error] waits, recheck: scoped fn(mut std.object.Client, u64, bool) -> Result[(),
-    Error] waits, on_step: scoped fn(StepPoint) -> Result[(), Error]) -> Result[Receipt,
-    Error] waits {
+pub fn commit_enroll_with_hook(mut seq: Sequencer, mut client: s3.Client, req: EnrollRequest,
+    random: Random, deadline_ns: u64, now_seconds: scoped fn() -> u64, post_witness: scoped fn(u64,
+    String, String) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits,
+    recheck: scoped fn(mut s3.Client, u64, bool) -> Result[(), Error] waits, on_step: scoped fn(
+    StepPoint) -> Result[(), Error]) -> Result[Receipt, Error] waits {
     validate_evidence(req.scope_bind_evidence)?
     let Some(initial_parent) = sync_release(mut seq, mut client, deadline_ns)? else {
         return Error(IntegrityFailure)
@@ -749,12 +748,11 @@ pub fn commit_enroll_with_hook(mut seq: Sequencer, mut client: std.object.Client
 }
 
 /// Full 6-step publication commit with optional G14 step interruption hook and parent-advance recheck.
-pub fn commit_publish_with_hook(mut seq: Sequencer, mut client: std.object.Client,
-    req: PublishRequest, random: Random, deadline_ns: u64, now_seconds: scoped fn() -> u64,
-    post_witness: scoped fn(u64, String, String) -> Result[tlog.witness.HttpResponse,
-    tlog.witness.Error] waits, recheck: scoped fn(mut std.object.Client, u64, bool) -> Result[(),
-    Error] waits, on_step: scoped fn(StepPoint) -> Result[(), Error]) -> Result[Receipt,
-    Error] waits {
+pub fn commit_publish_with_hook(mut seq: Sequencer, mut client: s3.Client, req: PublishRequest,
+    random: Random, deadline_ns: u64, now_seconds: scoped fn() -> u64, post_witness: scoped fn(u64,
+    String, String) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits,
+    recheck: scoped fn(mut s3.Client, u64, bool) -> Result[(), Error] waits, on_step: scoped fn(
+    StepPoint) -> Result[(), Error]) -> Result[Receipt, Error] waits {
     let mut has_head = false
     for f in req.frames {
         has_head = has_head || f.root == req.root
@@ -770,12 +768,12 @@ pub fn commit_publish_with_hook(mut seq: Sequencer, mut client: std.object.Clien
         post_witness, recheck, on_step)
 }
 
-pub fn commit_verified_publish(mut seq: Sequencer, mut client: std.object.Client,
-    req: PublishRequest, hints: List[String], random: Random, deadline_ns: u64,
-    now_seconds: scoped fn() -> u64, post_witness: scoped fn(u64, String, String) -> Result[
-    tlog.witness.HttpResponse, tlog.witness.Error] waits, recheck: scoped fn(mut std.object.Client,
-    u64, bool) -> Result[(), Error] waits, on_step: scoped fn(StepPoint) -> Result[(), Error]) ->
-    Result[Receipt, Error] waits {
+pub fn commit_verified_publish(mut seq: Sequencer, mut client: s3.Client, req: PublishRequest,
+    hints: List[String], random: Random, deadline_ns: u64, now_seconds: scoped fn() -> u64,
+    post_witness: scoped fn(u64, String, String) -> Result[tlog.witness.HttpResponse,
+    tlog.witness.Error] waits, recheck: scoped fn(mut s3.Client, u64, bool) -> Result[(),
+    Error] waits, on_step: scoped fn(StepPoint) -> Result[(), Error]) -> Result[Receipt,
+    Error] waits {
     let Ok(Release(rel_fields)) = pending.decode_release_entry(req.release_entry) else {
         return Error(InvalidInput)
     }
@@ -933,13 +931,13 @@ pub fn commit_verified_publish(mut seq: Sequencer, mut client: std.object.Client
     Error(Uncertain)
 }
 
-pub fn commit_publish(mut seq: Sequencer, mut client: std.object.Client, req: PublishRequest,
+pub fn commit_publish(mut seq: Sequencer, mut client: s3.Client, req: PublishRequest,
     random: Random, deadline_ns: u64, now_seconds: scoped fn() -> u64, post_witness: scoped fn(u64,
     String, String) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[
     Receipt, Error] waits {
     commit_publish_with_hook(mut seq, mut client, req, random, deadline_ns, now_seconds,
-        post_witness, scoped fn(mut store: std.object.Client, _n: u64, _bind_changed: bool) ->
-        Result[(), Error] {
+        post_witness, scoped fn(mut store: s3.Client, _n: u64, _bind_changed: bool) -> Result[(),
+        Error] {
         Ok(())
     }, scoped fn(_pt: StepPoint) -> Result[(), Error] {
         Ok(())
@@ -957,11 +955,11 @@ fn rebind_authority(seq: Sequencer, req: RebindRequest) -> Result[(), Error] {
 }
 
 /// Full commit for a scope-rebind entry on the release log (never mutates s/<scope>).
-pub fn commit_rebind_with_hook(mut seq: Sequencer, mut client: std.object.Client,
-    req: RebindRequest, random: Random, deadline_ns: u64, now_seconds: scoped fn() -> u64,
-    post_witness: scoped fn(u64, String, String) -> Result[tlog.witness.HttpResponse,
-    tlog.witness.Error] waits, recheck: scoped fn(u64) -> Result[(), Error], on_step: scoped fn(
-    StepPoint) -> Result[(), Error]) -> Result[Receipt, Error] waits {
+pub fn commit_rebind_with_hook(mut seq: Sequencer, mut client: s3.Client, req: RebindRequest,
+    random: Random, deadline_ns: u64, now_seconds: scoped fn() -> u64, post_witness: scoped fn(u64,
+    String, String) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits,
+    recheck: scoped fn(u64) -> Result[(), Error], on_step: scoped fn(StepPoint) -> Result[(),
+    Error]) -> Result[Receipt, Error] waits {
     let Ok(ScopeRebind(scope, old_gen, _, _, _, auth)) = pending.decode_release_entry(
         req.rebind_entry) else {
         return Error(InvalidInput)
@@ -1005,10 +1003,10 @@ pub fn commit_rebind_with_hook(mut seq: Sequencer, mut client: std.object.Client
     Error(Uncertain)
 }
 
-pub fn commit_rebind(mut seq: Sequencer, mut client: std.object.Client, req: RebindRequest,
-    random: Random, deadline_ns: u64, now_seconds: scoped fn() -> u64, post_witness: scoped fn(u64,
-    String, String) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[
-    Receipt, Error] waits {
+pub fn commit_rebind(mut seq: Sequencer, mut client: s3.Client, req: RebindRequest, random: Random,
+    deadline_ns: u64, now_seconds: scoped fn() -> u64, post_witness: scoped fn(u64, String,
+    String) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[Receipt,
+    Error] waits {
     commit_rebind_with_hook(mut seq, mut client, req, random, deadline_ns, now_seconds,
         post_witness, scoped fn(_n: u64) -> Result[(), Error] {
         Ok(())
@@ -1090,8 +1088,8 @@ fn validate_status_transition(seq: Sequencer, entry: pending.StatusEntry, req: S
 }
 
 /// A repeated receipt takes the same cleanup path as the original takedown.
-pub fn finish_takedown(mut seq: Sequencer, mut client: std.object.Client, root: String,
-    deadline_ns: u64) -> Result[(), Error] waits {
+pub fn finish_takedown(mut seq: Sequencer, mut client: s3.Client, root: String, deadline_ns: u64) ->
+    Result[(), Error] waits {
     if !map.contains(seq.withdrawals, root) {
         return Ok(())
     }
@@ -1115,8 +1113,8 @@ pub fn withdrawals_pending(seq: Sequencer) -> bool {
 }
 
 /// Resumes cleanup for committed takedowns after a crash or a failed purge.
-pub fn reconcile_takedowns(mut seq: Sequencer, mut client: std.object.Client, deadline_ns: u64) ->
-    Result[u64, Error] waits {
+pub fn reconcile_takedowns(mut seq: Sequencer, mut client: s3.Client, deadline_ns: u64) -> Result[
+    u64, Error] waits {
     let _ = sync_status(mut seq, mut client, deadline_ns)?
     let mut cleaned: u64 = 0
     let mut roots: List[String] = list.with_capacity(map.len(seq.withdrawals))
@@ -1141,11 +1139,10 @@ pub fn reconcile_takedowns(mut seq: Sequencer, mut client: std.object.Client, de
 }
 
 /// Full commit for a status change (retire, reinstate, advise, takedown) on the status log.
-pub fn commit_status_with_hook(mut seq: Sequencer, mut client: std.object.Client,
-    req: StatusRequest, random: Random, deadline_ns: u64, now_seconds: scoped fn() -> u64,
-    post_witness: scoped fn(u64, String, String) -> Result[tlog.witness.HttpResponse,
-    tlog.witness.Error] waits, on_step: scoped fn(StepPoint) -> Result[(), Error]) -> Result[
-    Receipt, Error] waits {
+pub fn commit_status_with_hook(mut seq: Sequencer, mut client: s3.Client, req: StatusRequest,
+    random: Random, deadline_ns: u64, now_seconds: scoped fn() -> u64, post_witness: scoped fn(u64,
+    String, String) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits,
+    on_step: scoped fn(StepPoint) -> Result[(), Error]) -> Result[Receipt, Error] waits {
     let Ok(parsed) = pending.decode_status_entry(req.status_entry) else {
         return Error(InvalidInput)
     }
@@ -1235,10 +1232,10 @@ pub fn commit_status_with_hook(mut seq: Sequencer, mut client: std.object.Client
     Error(Uncertain)
 }
 
-pub fn commit_status(mut seq: Sequencer, mut client: std.object.Client, req: StatusRequest,
-    random: Random, deadline_ns: u64, now_seconds: scoped fn() -> u64, post_witness: scoped fn(u64,
-    String, String) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[
-    Receipt, Error] waits {
+pub fn commit_status(mut seq: Sequencer, mut client: s3.Client, req: StatusRequest, random: Random,
+    deadline_ns: u64, now_seconds: scoped fn() -> u64, post_witness: scoped fn(u64, String,
+    String) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[Receipt,
+    Error] waits {
     commit_status_with_hook(mut seq, mut client, req, random, deadline_ns, now_seconds,
         post_witness, scoped fn(_pt: StepPoint) -> Result[(), Error] {
         Ok(())
@@ -1246,7 +1243,7 @@ pub fn commit_status(mut seq: Sequencer, mut client: std.object.Client, req: Sta
 }
 
 /// Explicitly recovers an orphaned pending/<N> proposal without any caller request.
-pub fn recover_pending(mut seq: Sequencer, mut client: std.object.Client, kind: checkpoint.LogKind,
+pub fn recover_pending(mut seq: Sequencer, mut client: s3.Client, kind: checkpoint.LogKind,
     random: Random, deadline_ns: u64, now_seconds: scoped fn() -> u64, post_witness: scoped fn(u64,
     String, String) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[bool,
     Error] waits {
@@ -1257,7 +1254,7 @@ pub fn recover_pending(mut seq: Sequencer, mut client: std.object.Client, kind: 
         post_witness)
 }
 
-fn help_pending_at(mut seq: Sequencer, mut client: std.object.Client, kind: checkpoint.LogKind,
+fn help_pending_at(mut seq: Sequencer, mut client: s3.Client, kind: checkpoint.LogKind,
     take parent: checkpoint.CurrentCheckpoint, random: Random, deadline_ns: u64,
     now_seconds: scoped fn() -> u64, post_witness: scoped fn(u64, String, String) -> Result[
     tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[bool, Error] waits {
@@ -1280,7 +1277,7 @@ fn help_pending_at(mut seq: Sequencer, mut client: std.object.Client, kind: chec
 
 /// Quiet-log heartbeat: refreshes witness cosignatures over unchanged size/root via CAS,
 /// never rolling back a concurrent forward commit.
-pub fn heartbeat(mut seq: Sequencer, mut client: std.object.Client, kind: checkpoint.LogKind,
+pub fn heartbeat(mut seq: Sequencer, mut client: s3.Client, kind: checkpoint.LogKind,
     random: Random, deadline_ns: u64, now_seconds: scoped fn() -> u64, post_witness: scoped fn(u64,
     String, String) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[
     checkpoint.CurrentCheckpoint, Error] waits {
@@ -1322,8 +1319,8 @@ pub fn heartbeat(mut seq: Sequencer, mut client: std.object.Client, kind: checkp
         }
         let wire = string.from(tlog.note.envelope(witnessed))
         let cp_key = checkpoint.checkpoint_key(kind)
-        let (res, _) = std.object.store_if(mut client, cp_key, Match(current.etag),
-            string.into_bytes(clone(wire)), deadline_ns)
+        let (res, _) = s3.store_if(mut client, cp_key, Match(current.etag), string.into_bytes(clone(
+            wire)), deadline_ns)
         let need_reconcile = match take res {
             Ok(Applied(meta)) => return Ok(checkpoint.CurrentCheckpoint(head: take witnessed,
                 etag: meta.etag, wire: take wire)),

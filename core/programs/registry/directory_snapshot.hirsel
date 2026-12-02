@@ -322,13 +322,13 @@ pub fn unpack(data: Bytes, root: Dir, limit: u64) -> Result[(), String] waits {
     Ok(())
 }
 
-fn deadline(client: std.object.Client) -> u64 {
-    std.object.deadline_after_ms(client, 300000)
+fn deadline(client: s3.Client) -> u64 {
+    s3.deadline_after_ms(client, 300000)
 }
 
 /// Reads a generation's pointer with the entity tag a pointer advance must match.
-pub fn read_pointer(mut client: std.object.Client, generation: String) -> Result[Option[(
-    std.object.ETag, Pointer)], String] waits {
+pub fn read_pointer(mut client: s3.Client, generation: String) -> Result[Option[(s3.ETag, Pointer)],
+    String] waits {
     let fetched = checkpoint.fetch_object(mut client, head_key(generation), POINTER_BYTES,
         POINTER_BYTES, deadline(client))
     let (meta, raw) = match take fetched {
@@ -369,23 +369,22 @@ fn key_heads(prefix_len: u64, key: String) -> Option[(u64, u64)] {
 
 // Deletes snapshots older than the pointer's previous target. A reader that loses the race
 // gets 404 and reads the pointer again.
-fn retire(mut client: std.object.Client, generation: String, previous: Pointer) waits {
+fn retire(mut client: s3.Client, generation: String, previous: Pointer) waits {
     let base = prefix(generation)
     let floor = (previous.release.size, previous.status.size)
     let mut after = string.new()
     loop {
-        let mut entries: List[std.object.Entry] = list.with_capacity(int.widen(
-            std.object.LIST_PAGE_MAX))
-        let Ok(page) = std.object.list(mut client, mut entries, base, after,
-            std.object.LIST_PAGE_MAX, deadline(client)) else {
+        let mut entries: List[s3.Entry] = list.with_capacity(int.widen(s3.LIST_PAGE_MAX))
+        let Ok(page) = s3.list(mut client, mut entries, base, after, s3.LIST_PAGE_MAX, deadline(
+            client)) else {
             return
         }
         for entry in entries {
             let mut key = string.new()
-            std.object.push_key(mut key, entry.key)
+            s3.push_key(mut key, entry.key)
             if let Some(heads) = key_heads(string.byte_len(base), key) {
                 if heads.0 < floor.0 || (heads.0 == floor.0 && heads.1 < floor.1) {
-                    let _ = std.object.erase(mut client, key, deadline(client))
+                    let _ = s3.erase(mut client, key, deadline(client))
                 }
             }
         }
@@ -393,14 +392,14 @@ fn retire(mut client: std.object.Client, generation: String, previous: Pointer) 
             return
         }
         string.clear(mut after)
-        std.object.push_key(mut after, page.after)
+        s3.push_key(mut after, page.after)
     }
 }
 
 /// Publishes a snapshot taken at the given heads. The object is created once per head;
 /// a publisher that finds it already there points at the bytes that won. The pointer
 /// advances by entity tag, only to a larger release head. Returns whether it advanced.
-pub fn publish(mut client: std.object.Client, generation: String, release: directory_graph.Head,
+pub fn publish(mut client: s3.Client, generation: String, release: directory_graph.Head,
     status: directory_graph.Head, take data: Bytes) -> Result[bool, String] waits {
     if let Some((_, current)) = read_pointer(mut client, generation)? {
         if newer(current, release) {
@@ -410,7 +409,7 @@ pub fn publish(mut client: std.object.Client, generation: String, release: direc
     let key = snapshot_key(generation, release, status)
     let mut length = list.len(data)
     let mut sha = digest(data)
-    let (created, _) = std.object.store_if(mut client, key, Absent, take data, deadline(client))
+    let (created, _) = s3.store_if(mut client, key, Absent, take data, deadline(client))
     match take created {
         Ok(Applied(_)) => {},
         Ok(Mismatch) => {
@@ -429,7 +428,7 @@ pub fn publish(mut client: std.object.Client, generation: String, release: direc
     std.json.push_typed(mut body, format, pointer,
         mut scratch) ?=> |_| "cannot encode snapshot pointer"
     for _ in 0u64 .. 8 {
-        let mut pre: std.object.Precondition = Absent
+        let mut pre: s3.Precondition = Absent
         let mut previous: Option[Pointer] = None
         if let Some((tag, current)) = read_pointer(mut client, generation)? {
             if newer(current, release) {
@@ -438,8 +437,8 @@ pub fn publish(mut client: std.object.Client, generation: String, release: direc
             pre = Match(tag)
             previous = Some(clone(current))
         }
-        let (advanced, _) = std.object.store_if(mut client, head_key(generation), pre,
-            string.into_bytes(clone(body)), deadline(client))
+        let (advanced, _) = s3.store_if(mut client, head_key(generation), pre, string.into_bytes(
+            clone(body)), deadline(client))
         match take advanced {
             Ok(Applied(_)) => {
                 if let Some(old) = previous {
@@ -456,8 +455,7 @@ pub fn publish(mut client: std.object.Client, generation: String, release: direc
 
 /// Fills an absent generation directory below parent from its pointer's snapshot.
 /// Every refusal leaves the directory absent and reports why the Directory starts cold.
-pub fn hydrate(mut client: std.object.Client, parent: Dir, generation: String, limit: u64) ->
-    Start waits {
+pub fn hydrate(mut client: s3.Client, parent: Dir, generation: String, limit: u64) -> Start waits {
     for _ in 0u64 .. 2 {
         let pointer = match read_pointer(mut client, generation) {
             Ok(Some((_, take p))) => take p,

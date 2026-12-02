@@ -7,7 +7,7 @@ fn law_head(size: u64, fill: String) -> directory_graph.Head {
 }
 
 // The pointer must name a stored object with the length and digest it records.
-fn pointed_bytes(mut client: std.object.Client) -> Result[Bytes, String] waits {
+fn pointed_bytes(mut client: s3.Client) -> Result[Bytes, String] waits {
     let Some((_, pointer)) = directory_snapshot.read_pointer(mut client,
         SNAPSHOT_GENERATION)? else {
         return Error("no snapshot pointer")
@@ -19,7 +19,7 @@ fn pointed_bytes(mut client: std.object.Client) -> Result[Bytes, String] waits {
     Ok(take data)
 }
 
-fn present(mut client: std.object.Client, key: String) -> bool waits {
+fn present(mut client: s3.Client, key: String) -> bool waits {
     match checkpoint.fetch_object(mut client, key, 4096, 1048576, DEADLINE) {
         Ok(_) => true,
         _ => false,
@@ -38,7 +38,7 @@ fn snapshot_publishers_share_one_pointer(tasks: Tasks) -> Result[(), String] wai
     let run = scoped fn() -> Result[(), String] waits {
         // The first publisher stored its snapshot and stopped before advancing the pointer.
         let key = directory_snapshot.snapshot_key(SNAPSHOT_GENERATION, first, status)
-        let (stored, _) = std.object.store_if(mut c, key, Absent, b"first publisher", DEADLINE)
+        let (stored, _) = s3.store_if(mut c, key, Absent, b"first publisher", DEADLINE)
         let Ok(Applied(_)) = take stored else {
             return Error("cannot store the first snapshot")
         }
@@ -51,7 +51,7 @@ fn snapshot_publishers_share_one_pointer(tasks: Tasks) -> Result[(), String] wai
         require(pointed_bytes(mut c)? == b"first publisher",
             "same-head publish replaced the pointer")?
         let older = directory_snapshot.snapshot_key(SNAPSHOT_GENERATION, law_head(1, "b"), status)
-        let (_, _) = std.object.store_if(mut c, older, Absent, b"older", DEADLINE)
+        let (_, _) = s3.store_if(mut c, older, Absent, b"older", DEADLINE)
         let second = law_head(3, "c")
         require(directory_snapshot.publish(mut c, SNAPSHOT_GENERATION, second, status,
             b"head three")?, "larger head did not advance")?
@@ -97,9 +97,9 @@ fn fixture_object(fixture: CatchupFixture, size: u64, random: Random, key: Strin
 }
 
 // Prepares a fresh projection directory against the fixture's whole signed log.
-fn prepare_fixture(worker: Compiler, parent: Dir, fixture: CatchupFixture,
-    mut client: std.object.Client, clock: Clock, tasks: Tasks, random: Random) -> Result[(
-    directory_prepare.Prepared, String), String] waits {
+fn prepare_fixture(worker: Compiler, parent: Dir, fixture: CatchupFixture, mut client: s3.Client,
+    clock: Clock, tasks: Tasks, random: Random) -> Result[(directory_prepare.Prepared, String),
+    String] waits {
     let mut name = string.from("registry-snapshot-")
     string.reserve(mut name, host.TEMP_NAME_SPARE_BYTES)
     let projection = host.mkdtemp(parent, mut name) ?=> |_| "create projection"
@@ -178,7 +178,7 @@ fn snapshot_refused_falls_back_to_replay(worker: Compiler, parent: Dir, clock: C
         list.push(mut cases, (take truncated, "snapshot is truncated"))
         list.push(mut cases, (take altered, "snapshot digest does not match its pointer"))
         for (body, reason) in cases {
-            let (put, _) = std.object.store(mut c, pointer.key, clone(body), DEADLINE)
+            let (put, _) = s3.store(mut c, pointer.key, clone(body), DEADLINE)
             if let Error(_) = put {
                 return Error("cannot replace snapshot")
             }

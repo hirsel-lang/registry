@@ -21,19 +21,19 @@ pub fn scope_from_key(object_key: String) -> Option[String] {
     }
 }
 
-fn write(mut client: std.object.Client, name: String, take rows: Bytes, deadline: u64) -> Result[(),
-    std.object.Error] waits {
+fn write(mut client: s3.Client, name: String, take rows: Bytes, deadline: u64) -> Result[(),
+    s3.Error] waits {
     if list.len(rows) > MAX_BYTES {
         return Error(TooLarge)
     }
-    let (result, _) = std.object.store(mut client, key(name), take rows, deadline)
+    let (result, _) = s3.store(mut client, key(name), take rows, deadline)
     let _ = result?
     Ok(())
 }
 
 // Reconcile at startup after replaying the release log and loading the private deny table.
-pub fn publish(mut client: std.object.Client, seq: commit.Sequencer, rules: submit.Deny,
-    deadline: u64) -> Result[(), std.object.Error] waits {
+pub fn publish(mut client: s3.Client, seq: commit.Sequencer, rules: submit.Deny, deadline: u64) ->
+    Result[(), s3.Error] waits {
     let mut written: Map[String, ()] = map.new()
     for (name, _) in rules.scopes {
         let rows = match map.get(seq.folded.scopes, name) {
@@ -56,16 +56,14 @@ pub fn publish(mut client: std.object.Client, seq: commit.Sequencer, rules: subm
     }
     let mut after = string.new()
     loop {
-        let mut entries: List[std.object.Entry] = list.with_capacity(int.widen(
-            std.object.LIST_PAGE_MAX))
-        let page = std.object.list(mut client, mut entries, PREFIX, after, std.object.LIST_PAGE_MAX,
-            deadline)?
+        let mut entries: List[s3.Entry] = list.with_capacity(int.widen(s3.LIST_PAGE_MAX))
+        let page = s3.list(mut client, mut entries, PREFIX, after, s3.LIST_PAGE_MAX, deadline)?
         for entry in entries {
             let mut object = string.new()
-            std.object.push_key(mut object, entry.key)
+            s3.push_key(mut object, entry.key)
             if let Some(name) = scope_from_key(object) {
                 if !map.contains(written, name) {
-                    std.object.erase(mut client, object, deadline)?
+                    s3.erase(mut client, object, deadline)?
                 }
             }
         }
@@ -73,6 +71,6 @@ pub fn publish(mut client: std.object.Client, seq: commit.Sequencer, rules: subm
             return Ok(())
         }
         string.clear(mut after)
-        std.object.push_key(mut after, page.after)
+        s3.push_key(mut after, page.after)
     }
 }

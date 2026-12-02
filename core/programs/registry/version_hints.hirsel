@@ -13,8 +13,8 @@ fn hints(versions: Map[String, String], only: Option[String]) -> Map[String, Str
     take result
 }
 
-fn refresh(mut seq: commit.Sequencer, mut client: std.object.Client, only: Option[String],
-    deadline: u64) -> Result[(), commit.Error] waits {
+fn refresh(mut seq: commit.Sequencer, mut client: s3.Client, only: Option[String], deadline: u64) ->
+    Result[(), commit.Error] waits {
     loop {
         let Some(head) = commit.sync_release(mut seq, mut client, deadline)? else {
             return Error(IntegrityFailure)
@@ -28,7 +28,7 @@ fn refresh(mut seq: commit.Sequencer, mut client: std.object.Client, only: Optio
             let mut body = string.from("[")
             string.push(mut body, prefix)
             string.push(mut body, "]")
-            let pre: std.object.Precondition = match checkpoint.fetch_object(mut client, key, 16384,
+            let pre: s3.Precondition = match checkpoint.fetch_object(mut client, key, 16384,
                 16777216, deadline) {
                 Ok((meta, current)) => {
                     if current == string.as_bytes(body) {
@@ -48,8 +48,8 @@ fn refresh(mut seq: commit.Sequencer, mut client: std.object.Client, only: Optio
                 raced = true
                 break
             }
-            let (written, _) = std.object.store_if(mut client, key, pre, string.into_bytes(
-                take body), deadline)
+            let (written, _) = s3.store_if(mut client, key, pre, string.into_bytes(take body),
+                deadline)
             match take written {
                 Ok(Applied(_)) => (),
                 Ok(Mismatch) => {
@@ -65,13 +65,13 @@ fn refresh(mut seq: commit.Sequencer, mut client: std.object.Client, only: Optio
     }
 }
 
-pub fn rebuild(mut seq: commit.Sequencer, mut client: std.object.Client, deadline: u64) -> Result[
-    (), commit.Error] waits {
+pub fn rebuild(mut seq: commit.Sequencer, mut client: s3.Client, deadline: u64) -> Result[(),
+    commit.Error] waits {
     refresh(mut seq, mut client, None, deadline)
 }
 
-pub fn update(mut seq: commit.Sequencer, mut client: std.object.Client, identity: String,
-    deadline: u64) -> Result[(), commit.Error] waits {
+pub fn update(mut seq: commit.Sequencer, mut client: s3.Client, identity: String, deadline: u64) ->
+    Result[(), commit.Error] waits {
     let Some((name, _)) = std.string.split_once(identity, "@") else {
         return Error(InvalidInput)
     }

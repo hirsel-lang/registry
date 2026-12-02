@@ -1,6 +1,6 @@
 type WithdrawalOrigin: send {
     site: Listener,
-    endpoint: std.sim.s3.Endpoint,
+    endpoint: s3.sim.Endpoint,
     network: Net,
     clock: Clock,
     random: Random,
@@ -145,7 +145,7 @@ fn http_hot_denial(c: Compiler, tasks: Tasks, random: Random) -> Result[(), Stri
     }
     require(compiling == FIRST_ROOT,
         "the signed publish must reach its compiler before the policy write")?
-    let (written, _) = std.object.store(mut store, "policy/deny.json",
+    let (written, _) = s3.store(mut store, "policy/deny.json",
         b"[\"1\",[[\"scope\",\"acme.dev\",\"publishing suspended\"]]]", DEADLINE)
     let _ = result.unwrap(take written)
     result.unwrap(channel.send(release, ()))
@@ -160,7 +160,7 @@ fn http_hot_denial(c: Compiler, tasks: Tasks, random: Random) -> Result[(), Stri
     let (projected, rows) = exchange(client, "GET", "/deny/acme.dev.json", list.new())?
     require(projected == 200 && rows == b"[[\"scope\",\"acme.dev\",\"publishing suspended\"]]",
         "public scope reasons update while the writer serves")?
-    let (broken, _) = std.object.store(mut store, "policy/deny.json", b"{", DEADLINE)
+    let (broken, _) = s3.store(mut store, "policy/deny.json", b"{", DEADLINE)
     let _ = result.unwrap(take broken)
     std.clock.sleep_ns(bucket.clock, 6000000000)
     let (ack, _) = exchange(client, "GET", "/v1/deny-version/2", list.new())?
@@ -168,7 +168,7 @@ fn http_hot_denial(c: Compiler, tasks: Tasks, random: Random) -> Result[(), Stri
     let (refused, retained_body) = exchange(client, "POST", "/v1/submit", clone(candidate))?
     require(refused == 403 && coded_body(take retained_body) == Some("denied"),
         "a malformed policy retains the last deny rows")?
-    result.unwrap(std.object.erase(mut store, "policy/deny.json", DEADLINE))
+    result.unwrap(s3.erase(mut store, "policy/deny.json", DEADLINE))
     std.clock.sleep_ns(bucket.clock, 6000000000)
     let (missing, missing_body) = exchange(client, "POST", "/v1/submit", clone(candidate))?
     require(missing == 403 && coded_body(take missing_body) == Some("denied"),
@@ -187,7 +187,7 @@ fn http_hot_denial(c: Compiler, tasks: Tasks, random: Random) -> Result[(), Stri
     let (removed, reason) = exchange(client, "GET", path, list.new())?
     require(removed == 410 && reason == b"[\"takedown\",\"legal\",\"removed\"]",
         "the legal takedown changed the frame read")?
-    let (lifted, _) = std.object.store(mut store, "policy/deny.json", b"[\"2\",[]]", DEADLINE)
+    let (lifted, _) = s3.store(mut store, "policy/deny.json", b"[\"2\",[]]", DEADLINE)
     let _ = result.unwrap(take lifted)
     std.clock.sleep_ns(bucket.clock, 6000000000)
     let (ack_lift, ack_body) = exchange(client, "GET", "/v1/deny-version/2", list.new())?

@@ -1,5 +1,5 @@
 // Registry §4 G14 fault matrix and static read plane laws.
-// Independent RFC 6962 oracle, two stateful Ed25519 C2SP witnesses, and std.sim.s3 holds/drops.
+// Independent RFC 6962 oracle, two stateful Ed25519 C2SP witnesses, and s3.sim holds/drops.
 const RELEASE_ORIGIN: String = "pkg.example/log"
 
 const STATUS_ORIGIN: String = "pkg.example/status"
@@ -307,19 +307,19 @@ fn post_pair(mut pair: WitnessPair, kind: checkpoint.LogKind, idx: u64, path: St
 }
 
 type SimBucket {
-    endpoint: std.sim.s3.Endpoint,
+    endpoint: s3.sim.Endpoint,
     clock: Clock,
-    server: Task[std.sim.s3.Report],
+    server: Task[s3.sim.Report],
     driver: Task[()],
 }
 
-fn start_bucket(tasks: Tasks, seed: u64, take holds: List[std.sim.s3.Hold]) -> SimBucket waits {
+fn start_bucket(tasks: Tasks, seed: u64, take holds: List[s3.sim.Hold]) -> SimBucket waits {
     start_bucket_sized(tasks, seed, take holds, 262144, 16777216)
 }
 
-fn start_bucket_sized(tasks: Tasks, seed: u64, take holds: List[std.sim.s3.Hold], max_body: u64,
+fn start_bucket_sized(tasks: Tasks, seed: u64, take holds: List[s3.sim.Hold], max_body: u64,
     service_bytes: u64) -> SimBucket waits {
-    let mut spec = std.sim.bucket.spec(seed)
+    let mut spec = s3.bucket.spec(seed)
     list.push(mut spec.faults, Clean)
     spec.holds = take holds
     spec.plan = std.sim.world.plan_from(std.sim.world.Script(tail_seed: seed, streams: list.new()),
@@ -328,29 +328,27 @@ fn start_bucket_sized(tasks: Tasks, seed: u64, take holds: List[std.sim.s3.Hold]
     spec.server_bytes = service_bytes
     let (world, clock) = std.sim.world.new(seed, 0, 1369353600000)
     let driver = task.spawn(tasks, bytes 65536, take world, live_clock)
-    let (endpoint, server) = std.sim.bucket.serve(tasks, clock, take spec)
+    let (endpoint, server) = s3.bucket.serve(tasks, clock, take spec)
     SimBucket(endpoint: endpoint, clock: clock, server: take server, driver: take driver)
 }
 
-fn connect_client(endpoint: std.sim.s3.Endpoint, tasks: Tasks, clock: Clock, seed: u64) ->
-    std.object.Client waits {
+fn connect_client(endpoint: s3.sim.Endpoint, tasks: Tasks, clock: Clock, seed: u64) ->
+    s3.Client waits {
     connect_client_sized(endpoint, tasks, clock, seed, 524288)
 }
 
-fn connect_client_sized(endpoint: std.sim.s3.Endpoint, tasks: Tasks, clock: Clock, seed: u64,
-    lane_bytes: u64) -> std.object.Client waits {
+fn connect_client_sized(endpoint: s3.sim.Endpoint, tasks: Tasks, clock: Clock, seed: u64,
+    lane_bytes: u64) -> s3.Client waits {
     let root = result.unwrap(secret.seal(string.into_bytes(string.from(
         "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")), "kdf"))
-    let bucket = std.object.Bucket(endpoint: string.from("http://s3.test:8080"),
-        aws_region: string.from("us-east-1"), bucket: string.from("bucket"), prefix: string.from(
-        ""), style: Virtual)
+    let bucket = s3.Bucket(endpoint: string.from("http://s3.test:8080"), aws_region: string.from(
+        "us-east-1"), bucket: string.from("bucket"), prefix: string.from(""), style: Virtual)
     let creds = std.cred.from_secret("AKIAIOSFODNN7EXAMPLE", take root, "")
-    result.unwrap(std.object.start_simulated(endpoint, tasks, take bucket, take creds, clock,
-        provide.random(seed), std.object.LaneConfig(requested_lanes: 2, lane_bytes: lane_bytes),
-        DEADLINE))
+    result.unwrap(s3.start_simulated(endpoint, tasks, take bucket, take creds, clock,
+        provide.random(seed), s3.LaneConfig(requested_lanes: 2, lane_bytes: lane_bytes), DEADLINE))
 }
 
-fn finish_bucket(take b: SimBucket) -> std.sim.s3.Report waits {
+fn finish_bucket(take b: SimBucket) -> s3.sim.Report waits {
     let SimBucket(server: take server, driver: take driver, ..) = take b
     let report = result.unwrap(task.join(take server))
     result.unwrap(task.join(take driver))
@@ -491,7 +489,7 @@ fn subjects_two(a: String, b: String) -> String {
     cat3("[[\"owner\",", cat3(first, "],[\"owner\",", second), "]]")
 }
 
-fn do_init_pair(mut seq: commit.Sequencer, mut c: std.object.Client, mut w: WitnessPair,
+fn do_init_pair(mut seq: commit.Sequencer, mut c: s3.Client, mut w: WitnessPair,
     random: Random) waits {
     let now = w.a.clock_s
     result.unwrap(commit.init_genesis(mut seq, mut c, random, DEADLINE, scoped fn() -> u64 {
@@ -502,7 +500,7 @@ fn do_init_pair(mut seq: commit.Sequencer, mut c: std.object.Client, mut w: Witn
     }))
 }
 
-fn do_pub(mut seq: commit.Sequencer, mut c: std.object.Client, mut w: WitnessPair,
+fn do_pub(mut seq: commit.Sequencer, mut c: s3.Client, mut w: WitnessPair,
     req: commit.PublishRequest, stop_at: Option[commit.StepPoint], random: Random) -> Result[
     commit.Receipt, commit.Error] waits {
     let now = w.a.clock_s
@@ -511,8 +509,7 @@ fn do_pub(mut seq: commit.Sequencer, mut c: std.object.Client, mut w: WitnessPai
     }, scoped fn(i: u64, p: String, b: String) -> Result[tlog.witness.HttpResponse,
         tlog.witness.Error] {
         post_pair(mut w, Release, i, p, b, random)
-    }, scoped fn(mut store: std.object.Client, _n: u64, _bind_changed: bool) -> Result[(),
-        commit.Error] {
+    }, scoped fn(mut store: s3.Client, _n: u64, _bind_changed: bool) -> Result[(), commit.Error] {
         Ok(())
     }, scoped fn(pt: commit.StepPoint) -> Result[(), commit.Error] {
         if stop_at == Some(pt) {
@@ -522,7 +519,7 @@ fn do_pub(mut seq: commit.Sequencer, mut c: std.object.Client, mut w: WitnessPai
     })
 }
 
-fn do_status(mut seq: commit.Sequencer, mut c: std.object.Client, mut w: WitnessPair,
+fn do_status(mut seq: commit.Sequencer, mut c: s3.Client, mut w: WitnessPair,
     req: commit.StatusRequest, stop_at: Option[commit.StepPoint], random: Random) -> Result[
     commit.Receipt, commit.Error] waits {
     let now = w.a.clock_s
@@ -539,7 +536,7 @@ fn do_status(mut seq: commit.Sequencer, mut c: std.object.Client, mut w: Witness
     })
 }
 
-fn is_exists(r: Result[std.object.Created, std.object.Error]) -> bool {
+fn is_exists(r: Result[s3.Created, s3.Error]) -> bool {
     match r {
         Ok(Exists) => true,
         _ => false,
@@ -562,7 +559,7 @@ fn err_tag(r: Result[commit.Receipt, commit.Error]) -> u64 {
     }
 }
 
-fn verify_oracle_log(objects: Map[String, std.sim.s3.Object], cfg: checkpoint.LogConfig,
+fn verify_oracle_log(objects: Map[String, s3.sim.Object], cfg: checkpoint.LogConfig,
     w_a: WitnessLogState, w_b: WitnessLogState, acked: List[commit.Receipt]) -> Result[(), String] {
     let Some(cp_obj) = map.get(objects, checkpoint.checkpoint_key(cfg.kind)) else {
         return Error("oracle: missing checkpoint")
@@ -771,8 +768,8 @@ fn case_step_deaths_and_helpers(tasks: Tasks, random: Random) -> Result[(), Stri
 // --- G14 Row 4: Lost response (Uncertain) on EACH conditional PUT (applied & absent) ---
 fn run_uncertain_put_case(tasks: Tasks, random: Random, key_spec: String, apply_write: bool,
     seed: u64) -> Result[(), String] waits {
-    let mut holds: List[std.sim.s3.Hold] = list.new()
-    let then_act: std.sim.s3.Then = if apply_write {
+    let mut holds: List[s3.sim.Hold] = list.new()
+    let then_act: s3.sim.Then = if apply_write {
         ApplyLoseReply
     } else {
         Drop
@@ -782,11 +779,11 @@ fn run_uncertain_put_case(tasks: Tasks, random: Random, key_spec: String, apply_
     } else {
         (1u64, string.from(key_spec))
     }
-    list.push(mut holds, std.sim.s3.Hold(method: string.from("PUT"), key: string.from(actual_key),
+    list.push(mut holds, s3.sim.Hold(method: string.from("PUT"), key: string.from(actual_key),
         from: put_from, count: 1, until: At(0), then: then_act))
     if actual_key != "log/checkpoint" {
-        list.push(mut holds, std.sim.s3.Hold(method: string.from("HEAD"), key: string.from(
-            actual_key), from: 1, count: 5, until: At(0), then: Drop))
+        list.push(mut holds, s3.sim.Hold(method: string.from("HEAD"), key: string.from(actual_key),
+            from: 1, count: 5, until: At(0), then: Drop))
     }
     let bucket = start_bucket(tasks, seed, take holds)
     let mut w = new_witness_pair(1730001000)
@@ -819,11 +816,11 @@ fn case_uncertain_puts(tasks: Tasks, random: Random) -> Result[(), String] waits
         run_uncertain_put_case(tasks, random, k, false, seed)?
         seed += 10
     }
-    let mut holds: List[std.sim.s3.Hold] = list.new()
-    list.push(mut holds, std.sim.s3.Hold(method: string.from("PUT"), key: string.from(
-        "log/checkpoint"), from: 2, count: 1, until: At(0), then: ApplyLoseReply))
-    list.push(mut holds, std.sim.s3.Hold(method: string.from("GET"), key: string.from(
-        "log/checkpoint"), from: 5, count: 20, until: At(0), then: Drop))
+    let mut holds: List[s3.sim.Hold] = list.new()
+    list.push(mut holds, s3.sim.Hold(method: string.from("PUT"), key: string.from("log/checkpoint"),
+        from: 2, count: 1, until: At(0), then: ApplyLoseReply))
+    list.push(mut holds, s3.sim.Hold(method: string.from("GET"), key: string.from("log/checkpoint"),
+        from: 5, count: 20, until: At(0), then: Drop))
     let bucket = start_bucket(tasks, 450, take holds)
     let mut w = new_witness_pair(1730001500)
     let mut c = connect_client(bucket.endpoint, tasks, bucket.clock, 451)
@@ -882,7 +879,7 @@ fn rpc_witness(tx: Sender[WitnessMsg], kind: checkpoint.LogKind, idx: u64, path:
 }
 
 type PublishTaskArg: send {
-    endpoint: std.sim.s3.Endpoint,
+    endpoint: s3.sim.Endpoint,
     tasks: Tasks,
     clock: Clock,
     seed: u64,
@@ -907,8 +904,8 @@ fn run_publish_task(take arg: PublishTaskArg) -> Result[commit.Receipt, commit.E
     take res
 }
 
-fn do_init_rpc(mut seq: commit.Sequencer, mut c: std.object.Client, w_tx: Sender[WitnessMsg],
-    now_s: u64, random: Random) waits {
+fn do_init_rpc(mut seq: commit.Sequencer, mut c: s3.Client, w_tx: Sender[WitnessMsg], now_s: u64,
+    random: Random) waits {
     result.unwrap(commit.init_genesis(mut seq, mut c, random, DEADLINE, scoped fn() -> u64 {
         now_s
     }, scoped fn(k: checkpoint.LogKind, i: u64, p: String, b: String) -> Result[
@@ -917,7 +914,7 @@ fn do_init_rpc(mut seq: commit.Sequencer, mut c: std.object.Client, w_tx: Sender
     }))
 }
 
-fn do_pub_rpc(mut seq: commit.Sequencer, mut c: std.object.Client, w_tx: Sender[WitnessMsg],
+fn do_pub_rpc(mut seq: commit.Sequencer, mut c: s3.Client, w_tx: Sender[WitnessMsg],
     req: commit.PublishRequest, now_s: u64, stop_at: Option[commit.StepPoint], random: Random) ->
     Result[commit.Receipt, commit.Error] waits {
     commit.commit_publish_with_hook(mut seq, mut c, req, random, DEADLINE, scoped fn() -> u64 {
@@ -925,8 +922,7 @@ fn do_pub_rpc(mut seq: commit.Sequencer, mut c: std.object.Client, w_tx: Sender[
     }, scoped fn(i: u64, p: String, b: String) -> Result[tlog.witness.HttpResponse,
         tlog.witness.Error] waits {
         rpc_witness(w_tx, Release, i, p, b)
-    }, scoped fn(mut store: std.object.Client, _n: u64, _bind_changed: bool) -> Result[(),
-        commit.Error] {
+    }, scoped fn(mut store: s3.Client, _n: u64, _bind_changed: bool) -> Result[(), commit.Error] {
         Ok(())
     }, scoped fn(pt: commit.StepPoint) -> Result[(), commit.Error] {
         if stop_at == Some(pt) {
@@ -942,13 +938,13 @@ fn case_two_writers_and_heartbeat(tasks: Tasks, random: Random) -> Result[(), St
     // Hold Writer C's PUT log/pending/4 (#1) (after Writer C already captured parent ETag at size 4)
     // until heartbeat applies PUT log/checkpoint (updating ETag at unchanged size 4), forcing
     // Writer C's Step 6 CAS to hit Mismatch on the heartbeat ETag and retry cleanly!
-    let mut holds: List[std.sim.s3.Hold] = list.new()
-    list.push(mut holds, std.sim.s3.Hold(method: string.from("PUT"), key: string.from(
-        "log/pending/2"), from: 1, count: 1, until: Applied(string.from("PUT"), string.from(
-        "log/checkpoint"), 3), then: Apply))
-    list.push(mut holds, std.sim.s3.Hold(method: string.from("PUT"), key: string.from(
-        "log/pending/4"), from: 1, count: 1, until: Applied(string.from("PUT"), string.from(
-        "log/checkpoint"), 6), then: Apply))
+    let mut holds: List[s3.sim.Hold] = list.new()
+    list.push(mut holds, s3.sim.Hold(method: string.from("PUT"), key: string.from("log/pending/2"),
+        from: 1, count: 1, until: Applied(string.from("PUT"), string.from("log/checkpoint"), 3),
+        then: Apply))
+    list.push(mut holds, s3.sim.Hold(method: string.from("PUT"), key: string.from("log/pending/4"),
+        from: 1, count: 1, until: Applied(string.from("PUT"), string.from("log/checkpoint"), 6),
+        then: Apply))
     let bucket = start_bucket(tasks, 501, take holds)
     let (w_tx, w_rx): (Sender[WitnessMsg], Receiver[WitnessMsg]) = channel.new(64)
     let w_task = task.spawn(tasks, bytes 2097152, WitnessServerArg(rx: take w_rx,
@@ -964,7 +960,7 @@ fn case_two_writers_and_heartbeat(tasks: Tasks, random: Random) -> Result[(), St
         tasks: tasks, clock: bucket.clock, seed: 510, req: build_publish_req("acme.dev",
         "acme.dev/wa@1", "1.0.0", "writer-a", 1, None, SUB_A, false), w_tx: channel.sender(w_tx),
         now_s: 1730002000), run_publish_task)
-    result.unwrap(std.sim.s3.requested(bucket.endpoint, "PUT", "log/pending/2", 1))
+    result.unwrap(s3.sim.requested(bucket.endpoint, "PUT", "log/pending/2", 1))
     list.push(mut acked, result.unwrap(do_pub_rpc(mut seq, mut c, w_tx, build_publish_req(
         "acme.dev", "acme.dev/wb@1", "1.0.0", "writer-b", 1, None, SUB_A, false), 1730002000, None,
         random)))
@@ -975,7 +971,7 @@ fn case_two_writers_and_heartbeat(tasks: Tasks, random: Random) -> Result[(), St
         tasks: tasks, clock: bucket.clock, seed: 520, req: build_publish_req("acme.dev",
         "acme.dev/wc@1", "1.0.0", "writer-c", 1, None, SUB_A, false), w_tx: channel.sender(w_tx),
         now_s: 1730002005), run_publish_task)
-    result.unwrap(std.sim.s3.requested(bucket.endpoint, "PUT", "log/pending/4", 1))
+    result.unwrap(s3.sim.requested(bucket.endpoint, "PUT", "log/pending/4", 1))
     let _ = channel.send(w_tx, Tick(5))
     let hb_cp = result.unwrap(commit.heartbeat(mut seq, mut c, Release, random, DEADLINE,
         scoped fn() -> u64 {
@@ -1143,7 +1139,7 @@ fn takedown_and_static_plane(tasks: Tasks, random: Random) -> Result[(), String]
     for i in 0u64 .. 8192 {
         list.push(mut full_hashes, int.truncate(i % 251))
     }
-    let (hp, _) = std.object.store(mut c, "log/tile/0/001", clone(full_hashes), DEADLINE)
+    let (hp, _) = s3.store(mut c, "log/tile/0/001", clone(full_hashes), DEADLINE)
     let _ = result.unwrap(take hp)
     let pf_h = static.serve_get(mut reader, mut c, "/log/tile/0/001.p/3", DEADLINE)
     require(pf_h.status == 200 && pf_h.content_type == static.CT_TILE && pf_h.body == list.slice(
@@ -1157,7 +1153,7 @@ fn takedown_and_static_plane(tasks: Tasks, random: Random) -> Result[(), String]
         list.put_word_be(mut full_bundle, (int.truncate(list.len(b)) : u16))
         list.append(mut full_bundle, b)
     }
-    let (bp, _) = std.object.store(mut c, "log/tile/entries/001", clone(full_bundle), DEADLINE)
+    let (bp, _) = s3.store(mut c, "log/tile/entries/001", clone(full_bundle), DEADLINE)
     let _ = result.unwrap(take bp)
     let pf_b = static.serve_get(mut reader, mut c, "/log/tile/entries/001.p/3", DEADLINE)
     require(pf_b.status == 200 && pf_b.body == list.slice(full_bundle, 0, option.unwrap(
@@ -1196,8 +1192,8 @@ fn takedown_and_static_plane(tasks: Tasks, random: Random) -> Result[(), String]
         "1.0.1", "taken-down-pkg", 1, None, SUB_A, false), None, random)) == 6,
         "delayed step-2 PUT fenced")?
     let fkey = cat3("c/", root_td, ".zst")
-    let (raw_delayed, _) = std.object.store_no_clobber(mut c, fkey, clone(
-        req_td.frames[0].compressed), DEADLINE)
+    let (raw_delayed, _) = s3.store_no_clobber(mut c, fkey, clone(req_td.frames[0].compressed),
+        DEADLINE)
     require(is_exists(raw_delayed), "zero-byte marker fences raw PUT")?
     let after = edge_get(events, mut reader, mut c, frame_url, 104)
     let after_body = result.unwrap(string.from_utf8(clone(after.body)))
@@ -1215,7 +1211,7 @@ fn takedown_and_static_plane(tasks: Tasks, random: Random) -> Result[(), String]
         "takedown terminal")?
     let absent_root = pending.sha256_hex(string.into_bytes(string.from("never-uploaded")))
     result.unwrap(checkpoint.install_deletion_marker(mut c, absent_root, DEADLINE))
-    let (res_abs, _) = std.object.store_no_clobber(mut c, cat3("c/", absent_root, ".zst"), clone(
+    let (res_abs, _) = s3.store_no_clobber(mut c, cat3("c/", absent_root, ".zst"), clone(
         req_td.frames[0].compressed), DEADLINE)
     require(is_exists(res_abs), "absent deletion marker fences delayed PUT")?
     let _ = take reader
@@ -1259,7 +1255,7 @@ fn reviewed_entry_bundles(tasks: Tasks) -> Result[(), String] waits {
 
 type ConditionalOrigin: send {
     site: Listener,
-    endpoint: std.sim.s3.Endpoint,
+    endpoint: s3.sim.Endpoint,
     net: Net,
     clock: Clock,
     c: Compiler,
@@ -1290,7 +1286,7 @@ fn serve_conditional_origin(take job: ConditionalOrigin) waits {
     for i in 0u64 .. 8192 {
         list.push(mut full_hashes, int.truncate((i * 7 + 3) % 251))
     }
-    let (hp, _) = std.object.store(mut client, "log/tile/0/001", take full_hashes, DEADLINE)
+    let (hp, _) = s3.store(mut client, "log/tile/0/001", take full_hashes, DEADLINE)
     let _ = result.unwrap(take hp)
     let mut full_bundle: Bytes = list.new()
     for i in 0u64 .. 256 {
@@ -1300,7 +1296,7 @@ fn serve_conditional_origin(take job: ConditionalOrigin) waits {
         list.put_word_be(mut full_bundle, (int.truncate(list.len(b)) : u16))
         list.append(mut full_bundle, b)
     }
-    let (bp, _) = std.object.store(mut client, "log/tile/entries/001", take full_bundle, DEADLINE)
+    let (bp, _) = s3.store(mut client, "log/tile/entries/001", take full_bundle, DEADLINE)
     let _ = result.unwrap(take bp)
     let _ = channel.send(ready, (take root, take ev_digest))
     let lookup = result.unwrap(registry_auth.lookup(network, clock, tasks, resolvers(), list.new()))
@@ -1501,7 +1497,7 @@ fn conditional_reads_and_static_query_guards(c: Compiler, tasks: Tasks, random: 
 
 // Seed the current signed log through pending recovery. The HTTP law then crosses
 // each boundary with a real signed enrollment request and observes the bucket.
-fn seed_bind_windows(mut seq: commit.Sequencer, mut client: std.object.Client, mut w: WitnessPair,
+fn seed_bind_windows(mut seq: commit.Sequencer, mut client: s3.Client, mut w: WitnessPair,
     random: Random) waits {
     let hash = pending.hash_to_hex(option.unwrap(tlog.root_at(seq.logs.release.log, 0)))
     let mut rows: List[Bytes] = list.new()
@@ -1517,8 +1513,7 @@ fn seed_bind_windows(mut seq: commit.Sequencer, mut client: std.object.Client, m
         list.push(mut rows, make_scope_bind_entry(scope, grants, digest, 1369353600, SUB_B, digest))
     }
     let proposal = result.unwrap(pending.encode_proposal(RELEASE_ORIGIN, 0, hash, rows))
-    let (stored, _) = std.object.store_no_clobber(mut client, "log/pending/0", take proposal,
-        DEADLINE)
+    let (stored, _) = s3.store_no_clobber(mut client, "log/pending/0", take proposal, DEADLINE)
     let _ = result.unwrap(take stored)
     let _ = result.unwrap(commit.recover_pending(mut seq, mut client, Release, random, DEADLINE,
         fn() -> u64 {

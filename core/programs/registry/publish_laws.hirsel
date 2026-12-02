@@ -266,8 +266,8 @@ fn blob(hex: String) -> List[Bytes] {
     take frames
 }
 
-fn run_submit(c: Compiler, mut seq: commit.Sequencer, mut client: std.object.Client,
-    cfg: submit.Config, data: Bytes, mut lookup: registry_auth.Lookup, clock: Clock, random: Random,
+fn run_submit(c: Compiler, mut seq: commit.Sequencer, mut client: s3.Client, cfg: submit.Config,
+    data: Bytes, mut lookup: registry_auth.Lookup, clock: Clock, random: Random,
     mut w: WitnessPair) -> Result[commit.Receipt, submit.Error] waits {
     let s = submit.decode(seq.profile, data)?
     let keys = match submit.forge_of(cfg.forges, s.subject)? {
@@ -619,7 +619,7 @@ const SELF_SCOPE_AB: String = "k.hirsel.ai/kytffwbukj4jqpn2otajsyopff"
 
 type Origin: send {
     site: Listener,
-    endpoint: std.sim.s3.Endpoint,
+    endpoint: s3.sim.Endpoint,
     net: Net,
     clock: Clock,
     c: Compiler,
@@ -1061,10 +1061,10 @@ fn fixed_audience_token_commits_one_intent(tasks: Tasks, random: Random) -> Resu
     String] waits {
     // The racing writer admits its intent while the token is unspent, then its PUT
     // log/pending/2 is held until the first writer's checkpoint lands on that parent.
-    let mut holds: List[std.sim.s3.Hold] = list.new()
-    list.push(mut holds, std.sim.s3.Hold(method: string.from("PUT"), key: string.from(
-        "log/pending/2"), from: 1, count: 1, until: Applied(string.from("PUT"), string.from(
-        "log/checkpoint"), 3), then: Apply))
+    let mut holds: List[s3.sim.Hold] = list.new()
+    list.push(mut holds, s3.sim.Hold(method: string.from("PUT"), key: string.from("log/pending/2"),
+        from: 1, count: 1, until: Applied(string.from("PUT"), string.from("log/checkpoint"), 3),
+        then: Apply))
     let bucket = start_bucket(tasks, 3380, take holds)
     let (w_tx, w_rx): (Sender[WitnessMsg], Receiver[WitnessMsg]) = channel.new(64)
     let w_task = task.spawn(tasks, bytes 2097152, WitnessServerArg(rx: take w_rx,
@@ -1083,7 +1083,7 @@ fn fixed_audience_token_commits_one_intent(tasks: Tasks, random: Random) -> Resu
     let racer = task.spawn(tasks, bytes 4194304, PublishTaskArg(endpoint: bucket.endpoint,
         tasks: tasks, clock: bucket.clock, seed: 3390, req: clone(second), w_tx: channel.sender(
         w_tx), now_s: 1730002000), run_publish_task)
-    result.unwrap(std.sim.s3.requested(bucket.endpoint, "PUT", "log/pending/2", 1))
+    result.unwrap(s3.sim.requested(bucket.endpoint, "PUT", "log/pending/2", 1))
     let won = result.unwrap(do_pub_rpc(mut seq, mut c, w_tx, clone(first), 1730002000, None,
         random))
     let raced = result.unwrap(task.join(take racer))
@@ -1124,15 +1124,14 @@ fn enroll_request(set: String, signer: String) -> commit.EnrollRequest {
         scope_bind_evidence: take evidence)
 }
 
-fn do_enroll_rpc(mut seq: commit.Sequencer, mut c: std.object.Client, w_tx: Sender[WitnessMsg],
+fn do_enroll_rpc(mut seq: commit.Sequencer, mut c: s3.Client, w_tx: Sender[WitnessMsg],
     req: commit.EnrollRequest, random: Random) -> Result[commit.Receipt, commit.Error] waits {
     commit.commit_enroll_with_hook(mut seq, mut c, req, random, DEADLINE, scoped fn() -> u64 {
         1730002000
     }, scoped fn(i: u64, p: String, b: String) -> Result[tlog.witness.HttpResponse,
         tlog.witness.Error] waits {
         rpc_witness(w_tx, Release, i, p, b)
-    }, scoped fn(mut store: std.object.Client, _n: u64, _bind_changed: bool) -> Result[(),
-        commit.Error] {
+    }, scoped fn(mut store: s3.Client, _n: u64, _bind_changed: bool) -> Result[(), commit.Error] {
         Ok(())
     }, scoped fn(_pt: commit.StepPoint) -> Result[(), commit.Error] {
         Ok(())
@@ -1146,10 +1145,10 @@ fn do_enroll_rpc(mut seq: commit.Sequencer, mut c: std.object.Client, w_tx: Send
 fn enroll_races_first_publish(tasks: Tasks, random: Random) -> Result[(), String] waits {
     // The first publish reserves the scope, then its PUT log/pending/0 is held until the
     // enroll's checkpoint lands on that parent.
-    let mut holds: List[std.sim.s3.Hold] = list.new()
-    list.push(mut holds, std.sim.s3.Hold(method: string.from("PUT"), key: string.from(
-        "log/pending/0"), from: 1, count: 1, until: Applied(string.from("PUT"), string.from(
-        "log/checkpoint"), 2), then: Apply))
+    let mut holds: List[s3.sim.Hold] = list.new()
+    list.push(mut holds, s3.sim.Hold(method: string.from("PUT"), key: string.from("log/pending/0"),
+        from: 1, count: 1, until: Applied(string.from("PUT"), string.from("log/checkpoint"), 2),
+        then: Apply))
     let bucket = start_bucket(tasks, 3386, take holds)
     let (w_tx, w_rx): (Sender[WitnessMsg], Receiver[WitnessMsg]) = channel.new(64)
     let w_task = task.spawn(tasks, bytes 2097152, WitnessServerArg(rx: take w_rx,
@@ -1163,7 +1162,7 @@ fn enroll_races_first_publish(tasks: Tasks, random: Random) -> Result[(), String
     let racer = task.spawn(tasks, bytes 4194304, PublishTaskArg(endpoint: bucket.endpoint,
         tasks: tasks, clock: bucket.clock, seed: 3389, req: clone(first), w_tx: channel.sender(
         w_tx), now_s: 1730002000), run_publish_task)
-    result.unwrap(std.sim.s3.requested(bucket.endpoint, "PUT", "log/pending/0", 1))
+    result.unwrap(s3.sim.requested(bucket.endpoint, "PUT", "log/pending/0", 1))
     let enrolled = do_enroll_rpc(mut seq, mut c, w_tx, enroll_request(set, SUB_A), random)
     let raced = result.unwrap(task.join(take racer))
     let other = do_enroll_rpc(mut seq, mut c, w_tx, enroll_request(subjects_one(SUB_B), SUB_B),
@@ -1279,7 +1278,7 @@ fn serve_counting_documents(take docs: CountingDocuments) waits {
 
 type ForgeOrigin: send {
     site: Listener,
-    endpoint: std.sim.s3.Endpoint,
+    endpoint: s3.sim.Endpoint,
     net: Net,
     clock: Clock,
     c: Compiler,
@@ -1576,7 +1575,7 @@ fn http_denial(c: Compiler, tasks: Tasks, random: Random, parent: Dir, n: Net, c
     check_deny_views(views, "acme.dev", expected, "replacement reason", n, clock, tasks)?
     let _ = std.task.cancel_join(take serving)
     let replacement = b"[\"2\",[[\"scope\",\"acme.dev\",\"replacement reason\"]]]"
-    let (changed, _) = std.object.store(mut store, "policy/deny.json", take replacement, DEADLINE)
+    let (changed, _) = s3.store(mut store, "policy/deny.json", take replacement, DEADLINE)
     let _ = result.unwrap(take changed)
     serving = start_deny_writer(c, network, bucket, tasks, random)
     list.clear(mut expected)
@@ -1585,7 +1584,7 @@ fn http_denial(c: Compiler, tasks: Tasks, random: Random, parent: Dir, n: Net, c
     let (removed, _) = exchange(client, "GET", "/deny/github.com/example.json", list.new())?
     require(removed == 404, "startup left a stale subject-only snapshot")?
     let _ = std.task.cancel_join(take serving)
-    let (lifted, _) = std.object.store(mut store, "policy/deny.json", b"[\"3\",[]]", DEADLINE)
+    let (lifted, _) = s3.store(mut store, "policy/deny.json", b"[\"3\",[]]", DEADLINE)
     let _ = result.unwrap(take lifted)
     serving = start_deny_writer(c, network, bucket, tasks, random)
     check_deny_views(views, "acme.dev", list.new(), "replacement reason", n, clock, tasks)?

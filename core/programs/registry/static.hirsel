@@ -245,12 +245,12 @@ fn empty_status(status: u16) -> StaticResponse {
         body: list.new())
 }
 
-fn etag_option(tag: std.object.ETag) -> Option[String] {
+fn etag_option(tag: s3.ETag) -> Option[String] {
     if tag.len == 0 {
         return None
     }
     let mut value: Bytes = list.new()
-    std.object.push_tag(mut value, tag)
+    s3.push_tag(mut value, tag)
     match string.from_utf8(take value) {
         Ok(take s) => Some(take s),
         Error(_) => None,
@@ -372,7 +372,7 @@ pub fn request_if_none_match(req: std.http.Request) -> List[String] {
     take out
 }
 
-fn single_strong_etag(headers: List[String]) -> Option[std.object.ETag] {
+fn single_strong_etag(headers: List[String]) -> Option[s3.ETag] {
     if list.len(headers) != 1 {
         return None
     }
@@ -394,7 +394,7 @@ fn single_strong_etag(headers: List[String]) -> Option[std.object.ETag] {
     for i in 0u64 .. len {
         octets[i] = raw[lo + i]
     }
-    Some(std.object.ETag(octets: take octets, len))
+    Some(s3.ETag(octets: take octets, len))
 }
 
 fn apply_conditional(if_none_match: List[String], take resp: StaticResponse) -> StaticResponse {
@@ -416,9 +416,8 @@ fn apply_conditional(if_none_match: List[String], take resp: StaticResponse) -> 
     take resp
 }
 
-fn fetch_maybe_conditional(mut client: std.object.Client, key: String, initial_cap: u64,
-    max_cap: u64, deadline_ns: u64, ct: String, cc: String, if_none_match: List[String]) ->
-    StaticResponse waits {
+fn fetch_maybe_conditional(mut client: s3.Client, key: String, initial_cap: u64, max_cap: u64,
+    deadline_ns: u64, ct: String, cc: String, if_none_match: List[String]) -> StaticResponse waits {
     if let Some(unchanged) = single_strong_etag(if_none_match) {
         return match checkpoint.fetch_object_if_changed(mut client, key, unchanged, initial_cap,
             max_cap, deadline_ns) {
@@ -439,7 +438,7 @@ fn fetch_maybe_conditional(mut client: std.object.Client, key: String, initial_c
     }
 }
 
-fn storage_error_status(e: std.object.Error) -> StaticResponse {
+fn storage_error_status(e: s3.Error) -> StaticResponse {
     match e {
         NotFound => empty_status(404),
         Fatal(Deadline) => empty_status(504),
@@ -450,17 +449,17 @@ fn storage_error_status(e: std.object.Error) -> StaticResponse {
 }
 
 /// Serves one static origin GET against the bucket and committed status log.
-pub fn serve_get(mut seq: commit.Sequencer, mut client: std.object.Client, path: String,
+pub fn serve_get(mut seq: commit.Sequencer, mut client: s3.Client, path: String,
     deadline_ns: u64) -> StaticResponse waits {
     serve_get_bounded(mut seq, mut client, path, deadline_ns, 18446744073709551615u64)
 }
 
-pub fn serve_get_bounded(mut seq: commit.Sequencer, mut client: std.object.Client, path: String,
+pub fn serve_get_bounded(mut seq: commit.Sequencer, mut client: s3.Client, path: String,
     deadline_ns: u64, response_bytes: u64) -> StaticResponse waits {
     serve_get_conditional(mut seq, mut client, path, deadline_ns, response_bytes, list.new())
 }
 
-pub fn serve_get_conditional(mut seq: commit.Sequencer, mut client: std.object.Client, path: String,
+pub fn serve_get_conditional(mut seq: commit.Sequencer, mut client: s3.Client, path: String,
     deadline_ns: u64, response_bytes: u64, if_none_match: List[String]) -> StaticResponse waits {
     match parse_path(path) {
         PrivateDenied => empty_status(403),

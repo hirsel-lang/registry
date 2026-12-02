@@ -21,7 +21,6 @@ import json
 import math
 import os
 from pathlib import Path
-import re
 import shutil
 import socket
 import ssl
@@ -352,11 +351,11 @@ def cli(args, cwd, store, *command, expected=0, trace=None, pin=False):
     prefix = ['strace', '-f', '-qq', '-e', 'trace=socket,connect', '-o', trace] if trace else []
     if pin:
         prefix += ['taskset', '-c', '16']
-    libraries = ['--libraries', REPO / 'core'] if command[0] in ('registry', 'check') else []
+    libraries = ['--libraries', REPO / 'core'] if command[0] in ('publish', 'check') else []
     run = subprocess.run([*prefix, args.driver, *command, '--package-store', store, *libraries],
                          env=env, cwd=cwd, capture_output=True, text=True)
     check(run.returncode == expected, f'{command}: exit {run.returncode}\n{run.stdout}{run.stderr}')
-    return run.stdout + run.stderr
+    return run.stdout if '--json' in command else run.stdout + run.stderr
 
 
 def sample(args, app, store, proxy, gate, command, pin):
@@ -386,11 +385,9 @@ def sample(args, app, store, proxy, gate, command, pin):
     return result
 
 
-def status(work, action, root):
-    name = 'legal' if action == 'takedown' else 'publisher'
+def admin_submit(work, name, action, root, generation, body):
     k = key(work, name)
-    intent = ['hirsel-intent-v1', ORIGIN, action, PUBLISHER, '0' if name == 'legal' else '1',
-              root, [None, ['legal' if name == 'legal' else 'security', 'qualification']]]
+    intent = ['hirsel-intent-v1', ORIGIN, action, PUBLISHER, generation, root, body]
     meta = compact([intent, ['ed25519', b64(public(k))], b64(k.sign(compact(intent))), [], []])
     connection = http.client.HTTPSConnection('registry.test', 4443,
         context=ssl.create_default_context(cafile=work / 'ca.pem'))
@@ -398,20 +395,32 @@ def status(work, action, root):
         connection.request('POST', '/v1/submit', len(meta).to_bytes(4, 'big') + meta,
                            headers={'Content-Type': 'application/octet-stream'})
         res = connection.getresponse()
-        body = res.read()
-        check(res.status == 200 and json.loads(body)[3] == root, (action, res.status, body))
+        reply = res.read()
+        check(res.status == 200 and json.loads(reply)[3] == root, (action, res.status, reply))
     finally:
         connection.close()
+
+
+def status(work, action, root):
+    name = 'legal' if action == 'takedown' else 'publisher'
+    reason = 'legal' if action == 'takedown' else 'security'
+    admin_submit(work, name, action, root, '0' if name == 'legal' else '1',
+                 [None, [reason, 'qualification']])
 
 
 def qualify(args, proxy, scratch):
     w = args.work
     producer, store = scratch / 'producer', scratch / 'publish-store'
     shutil.copytree(w / 'producer', producer, ignore=shutil.ignore_patterns('.hirsel-core', 'hirsel.lock'))
-    # The scope enrolls in the publish batch once `hirsel publish` (C2) carries enrollment.
-    output = cli(args, producer, store, 'registry', 'publish', '--key', w / 'publisher.pem', '--workspace')
-    receipts = dict(re.findall(r'^fixture\.test/(\w+)@1 1\.0\.0 sha256:([0-9a-f]{64}) ', output, re.M))
-    check(len(receipts) == 30, output)
+    # The measured status operations use the fixture's owner. Bind that owner
+    # once before publishing the workspace with the public CLI.
+    grants = [['owner', ['ed25519', b64(public(key(w, 'publisher')))]]]
+    admin_submit(w, 'publisher', 'enroll', None, '0', grants)
+    publish = ('publish', '--key', w / 'publisher.pem', '--json')
+    receipt = json.loads(cli(args, producer, store, *publish, '--workspace'))
+    receipts = {item['name'].rsplit('/', 1)[1]: item['root'].removeprefix('sha256:')
+                for item in receipt['members']}
+    check(len(receipts) == 30, receipt)
     print('30 verified workspace receipts', flush=True)
     apps = []
     results = []
@@ -445,9 +454,10 @@ def qualify(args, proxy, scratch):
     check(before == (proxy.connections, len(proxy.rows)), frozen)
     base = producer / 'base/hirsel.hcfg'
     original = base.read_text()
-    base.write_text(original.replace('version = "1.0.0"', 'version = "1.0.1"'))
-    new = cli(args, base.parent, store, *publish)
-    updated = re.search(r'fixture\.test/base@1 1\.0\.1 sha256:([0-9a-f]{64}) ', new)[1]
+    base.write_text(original.replace('version: "1.0.0"', 'version: "1.0.1"'))
+    new = json.loads(cli(args, base.parent, store, *publish))
+    check(new['name'] == PUBLISHER + '/base' and new['version'] == '1.0.1', new)
+    updated = new['root'].removeprefix('sha256:')
     status(w, 'retire', receipts['base'])
     # Use a separate copy so this refusal cannot warm the measured update.
     trial = scratch / 'cooldown'

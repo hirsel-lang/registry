@@ -811,6 +811,43 @@ fn http_namespace_refusal(c: Compiler, tasks: Tasks, random: Random) -> Result[(
     Ok(())
 }
 
+// Read the bind and release through the public log endpoints. A receipt can
+// point at a valid release yet omit the bind, commit it in another head, or
+// point at leaves that were never covered by the signed checkpoint.
+fn first_publish_log(cl: std.http_client.Client) -> Result[(), String] waits {
+    let (checkpoint_status, wire) = exchange(cl, "GET", "/log/checkpoint", list.new())?
+    require(checkpoint_status == 200, "first publish checkpoint")?
+    let Ok(note) = string.from_utf8(take wire) else {
+        return Error("the release checkpoint was not text")
+    }
+    let key = result.unwrap(tlog.note.verifier_key(RELEASE_VKEY))
+    let Ok(head) = tlog.note.verify(RELEASE_ORIGIN, key, note) else {
+        return Error("the first publish checkpoint signature did not verify")
+    }
+    let (status, bundle) = exchange(cl, "GET", "/log/tile/entries/000.p/2", list.new())?
+    require(status == 200, "first publish entry bundle")?
+    let Ok(rows) = pending.decode_entry_bundle(bundle, 2) else {
+        return Error("the first publish entry bundle did not decode")
+    }
+    let mut rebuilt = tlog.empty()
+    let _ = result.unwrap(tlog.append(mut rebuilt, clone(rows[0])))
+    let _ = result.unwrap(tlog.append(mut rebuilt, clone(rows[1])))
+    require(tlog.note.tree_size(head) == 2 && tlog.root_at(rebuilt, 2) == Some(tlog.note.tree_root(
+        head)), "the signed head does not cover the bind and release together")?
+    let Ok(ScopeBind(scope, _, _, _, _, bind_auth)) = pending.decode_release_entry(rows[0]) else {
+        return Error("the first authenticated entry was not a bind")
+    }
+    let Ok(Release(release)) = pending.decode_release_entry(rows[1]) else {
+        return Error("the second authenticated entry was not a release")
+    }
+    let intent = result.unwrap(submit.parts(FIRST_KEY_META))
+    let expected = pending.sha256_hex(string.as_bytes(intent[0]))
+    require(scope == "acme.dev" && release.identity == "acme.dev/leaf@1" && release.version ==
+        "1.0.0" && release.root == FIRST_ROOT && release.generation == 1 &&
+        bind_auth.intent_digest == expected && release.auth.intent_digest == expected,
+        "decoded batch does not commit the first publish intent")
+}
+
 @test
 fn http_first_key(c: Compiler, tasks: Tasks, random: Random) -> Result[(), String] waits {
     let bucket = start_bucket(tasks, 3370, list.new())
@@ -882,6 +919,7 @@ fn http_first_key(c: Compiler, tasks: Tasks, random: Random) -> Result[(), Strin
     let wanted = cat3("[\"pkg.example/log\",\"1\",\"2\",", pending.quoted(FIRST_ROOT), "]")
     require(code == 200 && reply == string.as_bytes(wanted),
         "HTTP key enrollment and publish receipt")?
+    first_publish_log(client)?
     let (get, data) = exchange(client, "GET", cat3("/c/", FIRST_ROOT, ".zst"), list.new())?
     require(get == 200 && data == frame, "HTTP static package bytes")?
     let (bad, refused) = exchange(client, "POST", "/v1/submit", b"\x00\x10\x00\x01")?

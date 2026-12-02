@@ -37,11 +37,17 @@ def wait_port(port, timeout=10.0):
     raise AssertionError(f'nginx did not respond on 127.0.0.1:{port} within {timeout}s')
 
 
-def raw_status(port, target):
+def raw_status(port, target, method='GET', length=None, client_ip=None):
+    headers = ''
+    if length is not None:
+        headers += f'Content-Length: {length}\r\n'
+    if client_ip is not None:
+        headers += f'Fly-Client-IP: {client_ip}\r\n'
     request = (
-        f'GET {target} HTTP/1.1\r\n'
+        f'{method} {target} HTTP/1.1\r\n'
         'Host: pkg.hirsel.test\r\n'
         'Connection: close\r\n'
+        f'{headers}'
         '\r\n'
     ).encode('ascii')
     with socket.create_connection(('127.0.0.1', port), timeout=5.0) as sock:
@@ -142,6 +148,20 @@ class PkgNginxMisrouteTests(unittest.TestCase):
         for target, expected in allowed_cases:
             with self.subTest(target=target):
                 self.assertEqual(raw_status(self.port, target), expected)
+
+    def test_submit_budget_is_per_client_and_discovery_has_its_own_budget(self):
+        for _ in range(7):
+            self.assertEqual(raw_status(self.port, '/v1/submit', 'POST', 0, '192.0.2.1'), 502)
+        self.assertEqual(raw_status(self.port, '/v1/submit', 'POST', 0, '192.0.2.1'), 429)
+        self.assertEqual(raw_status(self.port, '/v1/submit', 'POST', 0, '192.0.2.2'), 502)
+        self.assertEqual(raw_status(self.port, '/v1/discovery/ready', client_ip='192.0.2.1'), 503)
+
+    def test_body_budgets_are_scoped_to_the_route(self):
+        for path in ('/search', '/p/example', '/s/example', '/mcp', '/v1/discovery/ready'):
+            with self.subTest(path=path):
+                self.assertEqual(raw_status(self.port, path, 'POST', 65537), 413)
+        self.assertEqual(raw_status(self.port, '/log/checkpoint', 'POST', 1048577), 413)
+        self.assertEqual(raw_status(self.port, '/v1/submit', 'POST', 513 * 1048576 + 1), 413)
 
 
 if __name__ == '__main__':

@@ -751,9 +751,7 @@ pub fn commit_enroll_with_hook(mut seq: Sequencer, mut client: s3.Client, req: E
     recheck: ReleaseRecheck, on_step: scoped fn(StepPoint) -> Result[(), Error]) -> Result[Receipt,
     Error] waits {
     validate_evidence(req.scope_bind_evidence)?
-    let Some(initial_parent) = sync_release(mut seq, mut client, deadline_ns)? else {
-        return Error(IntegrityFailure)
-    }
+    let initial_parent = sync_release(mut seq, mut client, deadline_ns)? ?=> |_| IntegrityFailure
     if let Some(take receipt) = check_intent_included(seq, req.intent_digest, initial_parent.wire) {
         return resolve_bind_receipt(seq, mut client, take receipt, deadline_ns)
     }
@@ -773,9 +771,7 @@ pub fn commit_enroll_with_hook(mut seq: Sequencer, mut client: s3.Client, req: E
     let mut rounds: u64 = 0
     while rounds < 128 {
         rounds += 1
-        let Some(parent) = sync_release(mut seq, mut client, deadline_ns)? else {
-            return Error(IntegrityFailure)
-        }
+        let parent = sync_release(mut seq, mut client, deadline_ns)? ?=> |_| IntegrityFailure
         if let Some(take receipt) = check_intent_included(seq, req.intent_digest, parent.wire) {
             return resolve_bind_receipt(seq, mut client, take receipt, deadline_ns)
         }
@@ -841,9 +837,7 @@ pub fn commit_verified_publish(mut seq: Sequencer, mut client: s3.Client, req: P
     let need: registry_auth.Need = PublishIn(take package)
     validate_evidence(req.scope_bind_evidence)?
     validate_evidence(req.evidence)?
-    let Some(initial_parent) = sync_release(mut seq, mut client, deadline_ns)? else {
-        return Error(IntegrityFailure)
-    }
+    let initial_parent = sync_release(mut seq, mut client, deadline_ns)? ?=> |_| IntegrityFailure
     let _ = sync_status(mut seq, mut client, deadline_ns)?
     if let Some(take receipt) = check_release_included(seq, req.identity, req.version, req.root,
         req.intent_digest, initial_parent.wire)? {
@@ -881,9 +875,7 @@ pub fn commit_verified_publish(mut seq: Sequencer, mut client: s3.Client, req: P
     let mut rounds: u64 = 0
     while rounds < 128 {
         rounds += 1
-        let Some(parent) = sync_release(mut seq, mut client, deadline_ns)? else {
-            return Error(IntegrityFailure)
-        }
+        let parent = sync_release(mut seq, mut client, deadline_ns)? ?=> |_| IntegrityFailure
         if let Some(take receipt) = check_release_included(seq, req.identity, req.version, req.root,
             req.intent_digest, parent.wire)? {
             return Ok(take receipt)
@@ -983,9 +975,7 @@ pub fn commit_rebind_with_hook(mut seq: Sequencer, mut client: s3.Client, req: R
         auth.intent_digest != req.intent_digest {
         return Error(InvalidInput)
     }
-    let Some(initial_parent) = sync_release(mut seq, mut client, deadline_ns)? else {
-        return Error(IntegrityFailure)
-    }
+    let initial_parent = sync_release(mut seq, mut client, deadline_ns)? ?=> |_| IntegrityFailure
     if let Some(take receipt) = check_intent_included(seq, req.intent_digest, initial_parent.wire) {
         return Ok(take receipt)
     }
@@ -998,9 +988,7 @@ pub fn commit_rebind_with_hook(mut seq: Sequencer, mut client: s3.Client, req: R
     let mut rounds: u64 = 0
     while rounds < 128 {
         rounds += 1
-        let Some(parent) = sync_release(mut seq, mut client, deadline_ns)? else {
-            return Error(IntegrityFailure)
-        }
+        let parent = sync_release(mut seq, mut client, deadline_ns)? ?=> |_| IntegrityFailure
         if let Some(take receipt) = check_intent_included(seq, req.intent_digest, parent.wire) {
             return Ok(take receipt)
         }
@@ -1195,9 +1183,7 @@ pub fn commit_status_with_hook(mut seq: Sequencer, mut client: s3.Client, req: S
         _ => false,
     }
     let _ = sync_release(mut seq, mut client, deadline_ns)?
-    let Some(initial_parent) = sync_status(mut seq, mut client, deadline_ns)? else {
-        return Error(IntegrityFailure)
-    }
+    let initial_parent = sync_status(mut seq, mut client, deadline_ns)? ?=> |_| IntegrityFailure
     if let Some(take receipt) = check_status_included(seq, req.intent_digest, req.previous_event,
         initial_parent.wire) {
         if takedown {
@@ -1218,9 +1204,7 @@ pub fn commit_status_with_hook(mut seq: Sequencer, mut client: s3.Client, req: S
     let mut rounds: u64 = 0
     while rounds < 64 {
         rounds += 1
-        let Some(parent) = sync_status(mut seq, mut client, deadline_ns)? else {
-            return Error(IntegrityFailure)
-        }
+        let parent = sync_status(mut seq, mut client, deadline_ns)? ?=> |_| IntegrityFailure
         if let Some(take receipt) = check_status_included(seq, req.intent_digest,
             req.previous_event, parent.wire) {
             if takedown {
@@ -1306,9 +1290,7 @@ pub fn heartbeat(mut seq: Sequencer, mut client: s3.Client, kind: checkpoint.Log
     let mut tries: u64 = 0
     while tries < 8 {
         tries += 1
-        let Some(current) = sync_one_log(mut seq, mut client, kind, deadline_ns)? else {
-            return Error(IntegrityFailure)
-        }
+        let current = sync_one_log(mut seq, mut client, kind, deadline_ns)? ?=> |_| IntegrityFailure
         let size = tlog.note.tree_size(current.head)
         let root = tlog.note.tree_root(current.head)
         let witness = scoped fn(mut state: LogState) -> Result[tlog.note.SignedHead,
@@ -1325,9 +1307,8 @@ pub fn heartbeat(mut seq: Sequencer, mut client: s3.Client, kind: checkpoint.Log
         let witnessed = match take observed {
             Ok(take h) => take h,
             Error(WitnessAhead(_)) => {
-                let Some(latest) = sync_one_log(mut seq, mut client, kind, deadline_ns)? else {
-                    return Error(WitnessFork)
-                }
+                let latest = sync_one_log(mut seq, mut client, kind,
+                    deadline_ns)? ?=> |_| WitnessFork
                 if tlog.note.tree_size(latest.head) > size {
                     return Ok(take latest)
                 }
@@ -1356,9 +1337,7 @@ pub fn heartbeat(mut seq: Sequencer, mut client: s3.Client, kind: checkpoint.Log
             },
         }
         if need_reconcile {
-            let Some(latest) = sync_one_log(mut seq, mut client, kind, deadline_ns)? else {
-                return Error(Uncertain)
-            }
+            let latest = sync_one_log(mut seq, mut client, kind, deadline_ns)? ?=> |_| Uncertain
             let latest_size = tlog.note.tree_size(latest.head)
             if latest_size > size {
                 return Ok(take latest)

@@ -51,9 +51,7 @@ fn coverage(tx: store.Tx, tables: directory.Tables, tab: directory_index.Tab) ->
 
 fn source_block(tx: store.Tx, index: directory_index.Index, key: directory_index.LineKey, n: u64) ->
     Result[directory_index.Block, store.Error] {
-    let Some(block) = store.fetch(tx, index.blocks, (clone(key.0), key.1, n))? else {
-        return Error(NotFound)
-    }
+    let block = store.fetch(tx, index.blocks, (clone(key.0), key.1, n))? ?=> |_| NotFound
     Ok(take block)
 }
 
@@ -81,20 +79,14 @@ fn column(text: String, byte: u64) -> u64 noalloc {
 
 fn code_hit(tx: store.Tx, tables: directory.Tables, key: directory_index.LineKey, wanted: List[
     directory_code.Atom]) -> Result[directory_index.CodeHit, store.Error] {
-    let Some(row) = store.fetch(tx, tables.index.lines, key)? else {
-        return Error(NotFound)
-    }
+    let row = store.fetch(tx, tables.index.lines, key)? ?=> |_| NotFound
     let block = source_block(tx, tables.index, key, row.block_number)?
     let source = line_text(block, key.2)?
     let Some(matches) = directory_code.verify(source, wanted) else {
         return Error(NotFound)
     }
-    let Some(file) = store.fetch(tx, tables.index.files, (clone(key.0), key.1))? else {
-        return Error(NotFound)
-    }
-    let Some(doc) = store.fetch(tx, tables.docs, key.0)? else {
-        return Error(NotFound)
-    }
+    let file = store.fetch(tx, tables.index.files, (clone(key.0), key.1))? ?=> |_| NotFound
+    let doc = store.fetch(tx, tables.docs, key.0)? ?=> |_| NotFound
     let url = directory_source.source_url(doc.identity, doc.version, file.path, key.2,
         row.window) ?=> |_| NotFound
     let mut context: List[directory_source.Context] = list.new()
@@ -116,8 +108,8 @@ fn code_hit(tx: store.Tx, tables: directory.Tables, key: directory_index.LineKey
         }
     }
     Ok(directory_index.CodeHit(identity: clone(doc.identity), version: clone(doc.version),
-        root: clone(key.0), path: clone(file.path), line: key.2, column: column(source,
-        matches[0].start), context: take context, source_url: take url))
+        root: clone(key.0), path: clone(file.path), line: key.2,
+        column: column(source, matches[0].start), context: take context, source_url: take url))
 }
 
 pub fn code_search(tx: store.Tx, tables: directory.Tables, q: directory_query.CodeArgs) -> Result[
@@ -139,9 +131,7 @@ pub fn code_search_in(tx: store.Tx, tables: directory.Tables, q: directory_query
                 return Ok(Excluded)
             }
         }
-        let Some(row) = store.fetch(tx, tables.index.lines, key)? else {
-            return Error(NotFound)
-        }
+        let row = store.fetch(tx, tables.index.lines, key)? ?=> |_| NotFound
         let block = source_block(tx, tables.index, key, row.block_number)?
         let source = line_text(block, key.2)?
         if let Some(_) = directory_code.verify(source, wanted) {
@@ -151,8 +141,8 @@ pub fn code_search_in(tx: store.Tx, tables: directory.Tables, q: directory_query
     }) ?=> |_| "code search unavailable"
     let mut result: List[directory_index.CodeHit] = list.new()
     for i in order.min(page.start, list.len(hits)) .. order.min(page.stop, list.len(hits)) {
-        list.push(mut result, code_hit(tx, tables, hits[i].key,
-            wanted) ?=> |_| "source lookup failed")
+        list.push(mut result,
+            code_hit(tx, tables, hits[i].key, wanted) ?=> |_| "source lookup failed")
     }
     Ok(directory_index.Hits(hits: take result, page: page.page, has_more: list.len(hits) >
         page.stop, coverage: take info))
@@ -295,9 +285,7 @@ pub fn symbol_search_in(tx: store.Tx, tables: directory.Tables, q: directory_que
         let ranked = search.query_groups(tx, tables.index.symbol_text, candidates, page.want -
             list.len(hits), search.defaults(), scoped fn(key: directory_index.SymbolKey) -> Result[
             search.Membership, store.Error] {
-            let Some(row) = store.fetch(tx, tables.index.symbols, key)? else {
-                return Error(NotFound)
-            }
+            let row = store.fetch(tx, tables.index.symbols, key)? ?=> |_| NotFound
             if rank_band(row, folded) != 2 || !eligible(row, q, root) {
                 return Ok(Excluded)
             }
@@ -323,9 +311,7 @@ pub fn symbol_search_in(tx: store.Tx, tables: directory.Tables, q: directory_que
         let ranked = search.query_groups(tx, tables.index.symbol_grams, gram_query, page.want -
             list.len(hits), search.defaults(), scoped fn(key: directory_index.SymbolKey) -> Result[
             search.Membership, store.Error] {
-            let Some(row) = store.fetch(tx, tables.index.symbols, key)? else {
-                return Error(NotFound)
-            }
+            let row = store.fetch(tx, tables.index.symbols, key)? ?=> |_| NotFound
             if eligible(row, q, root) && rank_band(row, folded) == 2 && !lexical_match(row, words) {
                 let mut signature = string.new()
                 std.string.push_case_fold(mut signature, row.hit.signature)
@@ -376,9 +362,7 @@ pub fn files(tx: store.Tx, index: directory_index.Index, root: String, first: u6
     if let Some(path) = view selected_path {
         let mut exact = store.lookup(tx, index.paths, Included((clone(root), clone(path))),
             Included((clone(root), clone(path))))?
-        let Some((_, file)) = store.next_indexed(mut exact)? else {
-            return Error(NotFound)
-        }
+        let (_, file) = store.next_indexed(mut exact)? ?=> |_| NotFound
         selected = Some(take file)
     }
     Ok(Files(entries: take entries, selected: take selected, next: next))

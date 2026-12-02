@@ -352,9 +352,7 @@ pub fn packages(tx: store.Tx, tables: directory.Tables, q: SearchArgs, page: u64
                 if previous == link.identity {
                     continue
                 }
-                let Some(doc) = store.fetch(tx, tables.docs, link.root)? else {
-                    return Error(MigrationFault)
-                }
+                let doc = store.fetch(tx, tables.docs, link.root)? ?=> |_| MigrationFault
                 if !allows(doc, q) {
                     continue
                 }
@@ -394,9 +392,7 @@ pub fn packages(tx: store.Tx, tables: directory.Tables, q: SearchArgs, page: u64
     }
     let hits = search.query_groups(tx, tables.text_index, directory_facts.release_terms(q.query), k,
         search.defaults(), scoped fn(root: String) -> Result[search.Membership, store.Error] {
-        let Some(doc) = store.fetch(tx, tables.docs, root)? else {
-            return Error(NotFound)
-        }
+        let doc = store.fetch(tx, tables.docs, root)? ?=> |_| NotFound
         if allows(doc, q) {
             return Ok(Group(clone(doc.identity)))
         }
@@ -404,9 +400,7 @@ pub fn packages(tx: store.Tx, tables: directory.Tables, q: SearchArgs, page: u64
     })?
     let mut docs: List[directory_facts.Document] = list.new()
     for i in order.min(last - limit, list.len(hits)) .. order.min(last, list.len(hits)) {
-        let Some(doc) = store.fetch(tx, tables.docs, hits[i].key)? else {
-            return Error(NotFound)
-        }
+        let doc = store.fetch(tx, tables.docs, hits[i].key)? ?=> |_| NotFound
         list.push(mut docs, take doc)
     }
     Ok(PackagePage(releases: take docs, has_more: list.len(hits) > last))
@@ -451,8 +445,8 @@ fn search_rows(tx: store.Tx, tables: directory.Tables, q: SearchArgs) -> Result[
             list.push(mut rows, summary(hit.key, doc))
         }
     } else if let Some(root) = view q.depends_on {
-        let Ok(cursor) = store.lookup(tx, tables.dependents, Included(clone(root)), Included(clone(
-            root))) else {
+        let Ok(cursor) = store.lookup(tx, tables.dependents, Included(clone(root)),
+            Included(clone(root))) else {
             return Error("dependent lookup failed")
         }
         let mut iter = take cursor
@@ -484,8 +478,8 @@ fn search_rows(tx: store.Tx, tables: directory.Tables, q: SearchArgs) -> Result[
 }
 
 fn releases(tx: store.Tx, tables: directory.Tables, identity: String) -> Result[String, String] {
-    let Ok(cursor) = store.lookup(tx, tables.identities, Included(string.from(identity)), Included(
-        string.from(identity))) else {
+    let Ok(cursor) = store.lookup(tx, tables.identities, Included(string.from(identity)),
+        Included(string.from(identity))) else {
         return Error("identity lookup failed")
     }
     let mut iter = take cursor

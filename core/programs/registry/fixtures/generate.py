@@ -10,7 +10,7 @@ profiles and status leaf hashes.
 
 Signing keys are test keys only: each Ed25519 seed is SHA-256 of a fixed label below, so a
 rerun reproduces every byte. The SSHSIG key is the OpenSSH oracle key `ed` of
-core/std/tests/sshsig.hirsel, and each blob built here is checked with `ssh-keygen -Y
+hirsel-lang/ssh laws.hirsel, and each blob built here is checked with `ssh-keygen -Y
 check-novalidate` when OpenSSH is installed. The ML-DSA-65 key is NIST ACVP keyGen tgId 2
 tcId 26, signed by mldsa65_sign.py, which first reproduces ACVP's own signatures. Run from the
 repository root:
@@ -41,7 +41,7 @@ AUTH_OUT = HERE.parent.parent / "registry_auth" / "auth_fixture.hirsel"
 MIN_HIRSEL = "0.4.4"
 
 
-# core/std/tests/sshsig.hirsel: the private seed of its OpenSSH key `ed`.
+# hirsel-lang/ssh laws.hirsel: the private seed of its OpenSSH key `ed`.
 OPENSSH_ED_SEED = bytes.fromhex("182e1f66579280b89da5ee31e24365921f882cade437fcca3151f4c002364b91")
 
 

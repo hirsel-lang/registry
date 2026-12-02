@@ -129,7 +129,7 @@ def configure(args):
     config_path = client / 'hirsel' / 'config.hcfg'
     config_path.parent.mkdir(parents=True, mode=0o700)
     config_path.write_text(
-        f'user_v1.Config(contexts: [], routes: [Route(prefix: HostPrefix("{host}"), '
+        f'user_v1.Config(routes: [Route(prefix: HostPrefix("{host}"), '
         f'url: "{origin}", release_key: "{log}", status_key: "{status}", '
         f'legal_key: "{legal}", quorum: Preview)])\n'
     )

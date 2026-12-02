@@ -104,7 +104,7 @@ def prepare(args):
     }))
     (w / 'config/hirsel').mkdir(parents=True)
     (w / 'config/hirsel/config.hcfg').write_text(
-        f'user_v1.Config(contexts: [], routes: [Route(prefix: HostPrefix("{PUBLISHER}"), '
+        f'user_v1.Config(routes: [Route(prefix: HostPrefix("{PUBLISHER}"), '
         f'url: "{ORIGIN}", release_key: "{release}", status_key: "{status}", '
         f'legal_key: "{legal}", quorum: Preview)])\n')
     (w / 'hosts').write_text(f'127.0.0.1 localhost registry.test bucket.s3.test {socket.gethostname()}\n{DOMAIN_IP} {PUBLISHER}\n')

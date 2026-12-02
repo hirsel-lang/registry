@@ -81,15 +81,17 @@ fn read_calls(take job: DiscoveryReader) waits {
     }
 }
 
-fn no_notice(_n: mcp.client.Notice) -> bool {
+fn no_notice(_n: mcp.streamable_http.Notice) -> bool {
     true
 }
 
-fn dispatched(n: Net, c: Clock, peer: mcp.client.Endpoint, session: mcp.client.Session,
-    tool: mcp.metadata.ToolDefinition, args: String) -> Result[(String, u64), String] waits {
+fn dispatched(n: Net, c: Clock, peer: mcp.streamable_http.Endpoint,
+    session: mcp.streamable_http.Session, tool: mcp.metadata.ToolDefinition, args: String) ->
+    Result[(String, u64), String] waits {
     let id = option.unwrap(mcp.rpc.id_value("27"))
-    let result = mcp.client.call_tool(n, c, peer, session, None, clone(id), tool, string.from(args),
-        None, 1048576, 1048576, std.clock.deadline_after_ms(host.mono_ns(c), 5000), no_notice)
+    let result = mcp.streamable_http.call_tool(n, c, peer, session, None, clone(id), tool,
+        string.from(args), None, 1048576, 1048576, std.clock.deadline_after_ms(host.mono_ns(c),
+        5000), no_notice)
     let Ok(reply) = take result else {
         return Error(cat2("MCP call failed: ", mcp.metadata.tool_name(tool)))
     }
@@ -106,16 +108,17 @@ fn dispatched(n: Net, c: Clock, peer: mcp.client.Endpoint, session: mcp.client.S
 
 fn check_tools(n: Net, clock: Clock, address: Addr, roots: SampleRoots, expected_bytes: List[
     String], out: Stdout, cfg_dir: Dir, newer: Bytes) -> Result[(), String] waits {
-    let peer = mcp.client.Endpoint(address: address, authority: cat2("127.0.0.1:", pending.decimal(
-        int.widen(address.port))), target: "/mcp", origin: "http://registry.test", security: Plain)
+    let peer = mcp.streamable_http.Endpoint(address: address, authority: cat2("127.0.0.1:",
+        pending.decimal(int.widen(address.port))), target: "/mcp", origin: "http://registry.test",
+        security: Plain)
     let identity = mcp.rpc.Identity(name: "directory-law", version: "1")
-    let Ok(session) = mcp.client.connect(n, clock, peer, None, identity, 1048576, 1048576,
+    let Ok(session) = mcp.streamable_http.connect(n, clock, peer, None, identity, 1048576, 1048576,
         std.clock.deadline_after_ms(host.mono_ns(clock), 5000)) else {
         return Error("MCP connect failed")
     }
-    let Ok(catalog) = mcp.client.call(n, clock, peer, session, None, option.unwrap(mcp.rpc.id_value(
-        "26")), "tools/list", map.new(), 1048576, 1048576, std.clock.deadline_after_ms(host.mono_ns(
-        clock), 5000), no_notice) else {
+    let Ok(catalog) = mcp.streamable_http.call(n, clock, peer, session, None, option.unwrap(
+        mcp.rpc.id_value("26")), "tools/list", map.new(), 1048576, 1048576,
+        std.clock.deadline_after_ms(host.mono_ns(clock), 5000), no_notice) else {
         return Error("MCP list failed")
     }
     let listed = result.unwrap(mcp.metadata.tools(catalog.body))
@@ -541,14 +544,15 @@ fn check_deny_views(views: DenyViews, scope: String, expected: List[String], abs
     let json = string.from_utf8(take data) ?=> |_| "scope JSON is not UTF-8"
     require(deny_view_reasons(json)? == expected, "scope JSON shows the wrong deny reasons")?
     let address = views.mcp_address
-    let peer = mcp.client.Endpoint(address: address, authority: "127.0.0.1:\(address.port)",
-        target: "/mcp", origin: "http://registry.test", security: Plain)
+    let peer = mcp.streamable_http.Endpoint(address: address,
+        authority: "127.0.0.1:\(address.port)", target: "/mcp", origin: "http://registry.test",
+        security: Plain)
     let identity = mcp.rpc.Identity(name: "directory-deny-law", version: "1")
     let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 5000)
-    let session = mcp.client.connect(n, clock, peer, None, identity, 1048576, 1048576,
+    let session = mcp.streamable_http.connect(n, clock, peer, None, identity, 1048576, 1048576,
         deadline) ?=> |_| "deny MCP connect failed"
-    let catalog = mcp.client.call(n, clock, peer, session, None, option.unwrap(mcp.rpc.id_value(
-        "26")), "tools/list", map.new(), 1048576, 1048576, deadline,
+    let catalog = mcp.streamable_http.call(n, clock, peer, session, None, option.unwrap(
+        mcp.rpc.id_value("26")), "tools/list", map.new(), 1048576, 1048576, deadline,
         no_notice) ?=> |_| "deny MCP list failed"
     let listed = mcp.metadata.tools(catalog.body) ?=> |_| "deny MCP catalog invalid"
     for tool in listed.tools {
@@ -774,14 +778,15 @@ fn subject_scope_http(client: std.http_client.Client, base: String, clock: Clock
 
 fn subject_scope_mcp(n: Net, clock: Clock, address: Addr, args: String, expected: String) -> Result[
     (), String] waits {
-    let peer = mcp.client.Endpoint(address: address, authority: "127.0.0.1:\(address.port)",
-        target: "/mcp", origin: "http://registry.test", security: Plain)
+    let peer = mcp.streamable_http.Endpoint(address: address,
+        authority: "127.0.0.1:\(address.port)", target: "/mcp", origin: "http://registry.test",
+        security: Plain)
     let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 5000)
-    let session = mcp.client.connect(n, clock, peer, None, mcp.rpc.Identity(
+    let session = mcp.streamable_http.connect(n, clock, peer, None, mcp.rpc.Identity(
         name: "directory-subject-scope-law", version: "1"), 1048576, 1048576,
         deadline) ?=> |_| "subject scopes MCP connect failed"
-    let catalog = mcp.client.call(n, clock, peer, session, None, option.unwrap(mcp.rpc.id_value(
-        "26")), "tools/list", map.new(), 1048576, 1048576, deadline,
+    let catalog = mcp.streamable_http.call(n, clock, peer, session, None, option.unwrap(
+        mcp.rpc.id_value("26")), "tools/list", map.new(), 1048576, 1048576, deadline,
         no_notice) ?=> |_| "subject scopes MCP list failed"
     let listed = mcp.metadata.tools(catalog.body) ?=> |_| "subject scopes MCP catalog invalid"
     for tool in listed.tools {

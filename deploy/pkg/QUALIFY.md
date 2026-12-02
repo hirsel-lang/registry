@@ -7,13 +7,15 @@ python3 deploy/pkg/qualify.py build "$toolchain" "$runtime" "$image" "$keys" "$c
   --app "$app" --host "$host" --run "$run"
 ```
 
-The builder copies the deployment templates, substitutes the staging TLS resolver grant and trust pins, and sets distinct object prefixes under `divine-glitter-523/or-qualify-5198/<run>/`. The app serves only the staging namespace. Add the emitted `enrollment_txt` as a TXT record at `_hirsel.$host`. Give the app a TLS certificate and proxy the hostname with Cloudflare. Apply the current cache policy to the staging hostname. For a v7 comparison, cache frames and evidence with origin TTL, include provider `PURGE` in the rule and bypass other requests.
+The builder copies the deployment templates, substitutes the staging hostname in the HTTP origin and TLS grants, and sets new trust pins and distinct object prefixes under `divine-glitter-523/or-qualify-5198/<run>/`. The app serves only the staging namespace. The grant set has a throwaway ML-DSA-65 owner and an Ed25519 publisher that signs the enrollment and releases. Add the emitted `enrollment_txt` as a TXT record at `_hirsel.$host` and verify it through both configured DoH resolvers before enrollment. Create a separate Cloudflare Tunnel with ingress for `$host` at `unix:/run/registry-tunnel/origin.sock` and a final `http_status:404` fallback. Point a proxied staging CNAME at that Tunnel. The Fly app uses private readiness and needs no public IPs or services.
 
-Stage the dev Tigris key as both `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` and `SNAPSHOT_ACCESS_KEY_ID` / `SNAPSHOT_SECRET_ACCESS_KEY`. Import the Ed25519 log and status signers as `REGISTRY_LOG_DER` and `REGISTRY_STATUS_DER`, using base64 of `openssl pkey -outform DER` for each corresponding throwaway PEM. Use a staging purge token as `REGISTRY_PURGE_TOKEN` with Fly's base64 file encoding. Pipe all secrets to `flyctl secrets import --stage -a "$app"` over stdin. Source `cloudflare.env` only in a subshell.
+Copy the production cache rules to staging-specific rules that match only `$host`. Include provider `PURGE` in the eligible rule so Cloudflare invalidates the same key used by GET and HEAD. For a v7 comparison, cache only frames and evidence with origin TTL and bypass other staging requests. The production Worker routes only the public registry and its read-only canary. Staging submits go through its own Tunnel to nginx.
+
+Stage the dev Tigris key as both `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` and `SNAPSHOT_ACCESS_KEY_ID` / `SNAPSHOT_SECRET_ACCESS_KEY`. Import the Ed25519 log and status signers as `REGISTRY_LOG_DER` and `REGISTRY_STATUS_DER`, using base64 of `openssl pkey -outform DER` for each corresponding throwaway PEM. Stage the staging Tunnel connector credential as `REGISTRY_TUNNEL_TOKEN`. Use a staging purge token as `REGISTRY_PURGE_TOKEN` with Fly's base64 file encoding. Pipe all secrets to `flyctl secrets import --stage -a "$app"` over stdin. Source `cloudflare.env` only in a subshell.
 
 ## Cold boot, replay and install
 
-Deploy the copied image with `flyctl deploy --local-only --skip-release-command -a "$app"` from the image directory. The first generation has no serving predecessor. Record the empty release and status checkpoints and the first ready response. The Fly configuration uses 2 GiB Machines. After initial readiness, run the signed enrollment and publish the staging catalog in dependency order.
+Deploy the copied image with `flyctl deploy --local-only --no-public-ips --skip-release-command -a "$app"` from the image directory. The first generation has no serving predecessor. Record the empty release and status checkpoints and the first ready response. The Fly configuration uses 2 GiB Machines. After initial readiness, run the signed enrollment and publish the staging catalog in dependency order.
 
 ```sh
 python3 deploy/pkg/qualify.py enroll "$keys" --host "$host"
@@ -33,7 +35,7 @@ After the staging origin serves the populated generation, redeploy with the defa
 Generate a workload from the published catalog. Add `--extended-cache-rules` only when the staging hostname uses the expanded allowlist. Run the same workload from at least three Cloudflare PoPs in each phase. Record the actual PoPs from `CF-Ray`. Start the cold phase with a fresh cache, sample the warm phase, and measure after the staging evidence object's 60-second TTL expires. The builder applies that TTL only to evidence so the withdrawal probe can still check the default frame TTL. Include the MCP search in the all-read population.
 
 ```sh
-python3 deploy/pkg/qualify.py workload "$catalog" --host "$host" --origin-ip "$fly_ip" > "$routes"
+python3 deploy/pkg/qualify.py workload "$catalog" --host "$host" --extended-cache-rules > "$routes"
 python3 deploy/pkg/qualify.py probe "$routes" --host "$host" --run "$run" --phase cold > cold-fra.jsonl
 ```
 
@@ -43,10 +45,10 @@ Copy staging nginx's `/var/log/nginx/qualification.jsonl` before every replaceme
 python3 deploy/pkg/qualify.py summarize "$origin_log" "$edge_logs"/*.jsonl --run "$run"
 ```
 
-For withdrawal, use a route file containing only the `withdraw` frame and repeat the probe until it records a HIT at two of the PoPs. Use `--origin-ip` for a probe directly to Fly with the same hostname and check `Cache-Control` there and beyond Cloudflare. Submit the real legal signature using the root from the catalog. Require a completed receipt and 410 from those same PoPs. Use the independent `repeat` frame for the failure case. Warm it while purge credentials are working, then deploy a rejected purge credential and resend the same signed takedown twice. Require both submits to withhold completion while purge fails. Restore a valid credential and record eventual 410. Save the two checkpoint heads and response receipts with the captures.
+For withdrawal, use a route file containing only the `withdraw` frame and repeat the probe until it records a HIT at two of the PoPs. From inside the staging Machine, request the frame through nginx's Unix socket with `Host: $host`. Compare `Cache-Control` there and beyond Cloudflare, and capture `Cloudflare-CDN-Cache-Control` at nginx because Cloudflare consumes that header. Submit the real legal signature using the root from the catalog. Require a completed receipt and 410 from those same PoPs. Use the independent `repeat` frame for the failure case. Warm it while purge credentials are working, then deploy a rejected purge credential and resend the same signed takedown twice. Require both submits to withhold completion while purge fails. Restore a valid credential and record eventual 410. Save the two checkpoint heads and response receipts with the captures.
 
 ```sh
 python3 deploy/pkg/qualify.py takedown "$keys" "$withdraw_root" --host "$host"
 ```
 
-Destroy both the staging service and any client Apps. Remove the staging DNS records and rules. Revoke the temporary purge token. Delete all objects under the run prefix and verify that the prefix lists empty. Remove the throwaway keys and client stores.
+Destroy the staging Fly app and any probe apps. Remove the staging DNS records, Tunnel and cache rules. Revoke the temporary purge token. Delete all objects under the run prefix and verify that the prefix lists empty. Remove the throwaway keys and client stores.

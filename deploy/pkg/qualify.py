@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -56,7 +57,7 @@ def note_key(name, path):
 
 
 def grant_set(keys):
-    return [['owner', ['ed25519', b64(public_key(keys / 'owner.pem'))]]]
+    return json.loads((keys / 'grants.json').read_text())
 
 
 def build(args):
@@ -65,13 +66,15 @@ def build(args):
     with tempfile.NamedTemporaryFile(dir=script.parent, suffix='.sh') as staging:
         staging.write(script.read_text().replace('pkg.hirsel.ai', args.host).encode())
         staging.flush()
-        subprocess.run(['sh', staging.name, args.toolchain, args.runtime, args.image], check=True)
+        subprocess.run(['sh', staging.name, args.toolchain, args.runtime, args.image],
+                       stdout=sys.stderr, check=True)
     configure(args)
 
 
 def validate_staging(args):
     image, keys, client, host = args.image, args.keys, args.client, args.host
-    if not RUN.fullmatch(args.run) or not re.fullmatch(r'hirsel-pkg-stage-[a-z0-9-]+', args.app):
+    if (not STAGING.fullmatch(host) or not RUN.fullmatch(args.run)
+            or not re.fullmatch(r'hirsel-pkg-stage-[a-z0-9-]+', args.app)):
         raise ValueError('expected a staging app and a unique run ID')
     if image.resolve().is_relative_to(Path(__file__).resolve().parents[2]):
         raise ValueError('use a staging image directory outside the checkout')
@@ -84,8 +87,15 @@ def configure(args):
     validate_staging(args)
     image, keys, client, host = args.image, args.keys, args.client, args.host
     keys.mkdir(mode=0o700)
-    for key in ('log', 'status', 'legal', 'owner'):
+    for key in ('log', 'status', 'legal', 'publisher'):
         openssl('genpkey', '-algorithm', 'ED25519', '-out', keys / (key + '.pem'))
+    hirsel = args.toolchain / 'hirsel' if args.command == 'build' else args.hirsel
+    owner = json.loads(subprocess.check_output([
+        hirsel.resolve(), 'registry', 'keygen', keys / 'owner.pem', '--json',
+    ]))['subject']
+    publisher = ['ed25519', b64(public_key(keys / 'publisher.pem'))]
+    grants = [['publisher', publisher, None, ['publish']], ['owner', owner]]
+    (keys / 'grants.json').write_bytes(canonical(grants))
     log = note_key(f'{host}/log', keys / 'log.pem')
     status = note_key(f'{host}/status', keys / 'status.pem')
     legal = b64(public_key(keys / 'legal.pem'))
@@ -126,17 +136,15 @@ def configure(args):
                   r'secret_name = "REGISTRY_GITHUB_READ_TOKEN"\n', '\n', text)
     fly.write_text(text)
     nginx = image / 'nginx.conf'
-    text = nginx.read_text().replace('    access_log off;', LOG_FORMAT, 1)
-    cached = '    map "$request_method:$status:$http_authorization" $registry_cache {'
-    if cached not in text or '    access_log off;' in text or LOG_FORMAT not in text:
+    text = nginx.read_text().replace('pkg.hirsel.ai', host)
+    access_log = '    access_log off;'
+    edge = '    map "$uri|$registry_public_cache" $registry_public_edge_cache {'
+    if access_log not in text or edge not in text:
         raise ValueError('the staging nginx instrumentation needs the current cache maps')
-    evidence = f'''    map $uri $qualification_cache {{
-        "~^/e/[0-9a-f]{{64}}$" "public, max-age={EVIDENCE_TTL_SECONDS}, must-revalidate";
-        default $registry_public_cache;
-    }}
-'''
-    text = text.replace(cached, evidence + cached, 1)
-    text = text.replace(':$ $registry_public_cache;', ':$ $qualification_cache;', 1)
+    text = text.replace(access_log, LOG_FORMAT, 1)
+    evidence = (f'\n        "~^/e/[0-9a-f]{{64}}\\|" '
+                f'"public, max-age={EVIDENCE_TTL_SECONDS}, must-revalidate";')
+    text = text.replace(edge, edge + evidence, 1)
     nginx.write_text(text)
     startup = image / 'start.py'
     instrumented = startup.read_text().replace('import os\n', 'import os\nimport resource\n', 1)
@@ -154,12 +162,8 @@ def configure(args):
     print(json.dumps({'bucket': BUCKET, 'prefix': prefix, 'enrollment_txt': f'hirsel-enroll={proof}'}))
 
 
-def get_response(host, path, *, data=None, headers=None, ip=None):
+def get_response(host, path, *, data=None, headers=None):
     conn = http.client.HTTPSConnection(host, timeout=30)
-    if ip:
-        # Connect to the Fly IP while retaining staging SNI and Host.
-        connect = conn._create_connection
-        conn._create_connection = lambda address, *params: connect((ip, address[1]), *params)
     try:
         conn.request('POST' if data is not None else 'GET', path, data, headers or {})
         response = conn.getresponse()
@@ -171,7 +175,7 @@ def get_response(host, path, *, data=None, headers=None, ip=None):
 def intent(args):
     """Submit a signed intent to the public endpoint using only a throwaway key."""
     if args.command == 'enroll':
-        key = args.keys / 'owner.pem'
+        key = args.keys / 'publisher.pem'
         root, body = None, grant_set(args.keys)
     else:
         if not ROOT.fullmatch(args.root):
@@ -187,7 +191,7 @@ def intent(args):
     metadata = canonical([value, subject, b64(signature), [], []])
     status, headers, response = get_response(
         args.host, '/v1/submit', data=len(metadata).to_bytes(4, 'big') + metadata,
-        headers={'Content-Type': 'application/octet-stream'}, ip=args.origin_ip,
+        headers={'Content-Type': 'application/octet-stream'},
     )
     print(json.dumps({'status': status, 'ray': headers.get('cf-ray'), 'body': response.decode()}))
     return 0 if 200 <= status < 300 else 1
@@ -204,6 +208,7 @@ def package(path, name, version, expression, dependencies=''):
 
 def hirsel(args, cwd, store, *command):
     env = os.environ | {'XDG_CONFIG_HOME': str(args.client.resolve()),
+                        'XDG_DATA_HOME': str((args.client / 'data').resolve()),
                         'XDG_CACHE_HOME': str((args.scratch / 'cache').resolve())}
     return subprocess.check_output(
         [args.hirsel.resolve(), *command, '--package-store', store.resolve()],
@@ -225,8 +230,8 @@ def publish(args):
                           f'root: "sha256:{releases[-1]["root"]}", '
                           f'locator: Registry("https://{args.host}"), authority: []))')
         package(path, identity, version, expression, dependency)
-        receipt = hirsel(args, path, args.scratch / 'publish-store', 'registry', 'publish',
-                         '--key', str((args.keys / 'owner.pem').resolve()))
+        receipt = hirsel(args, path, args.scratch / 'publish-store', 'publish', '.',
+                         '--key', str((args.keys / 'publisher.pem').resolve()))
         match = re.search(rf'^{re.escape(identity)}@1 {re.escape(version)} sha256:([a-f0-9]{{64}}) ',
                           receipt, re.MULTILINE)
         if not match:
@@ -256,14 +261,15 @@ def workload(args):
     if not releases or any(not row['identity'].startswith(args.host + '/') or
                            not ROOT.fullmatch(row['root']) for row in releases):
         raise ValueError('expected a populated staging catalog')
-    code, _, checkpoint = get_response(args.host, '/log/checkpoint', ip=args.origin_ip)
+    bypass = {'Cache-Control': 'no-cache'}
+    code, _, checkpoint = get_response(args.host, '/log/checkpoint', headers=bypass)
     if code != 200 or not checkpoint.startswith(f'{args.host}/log\n'.encode()):
         raise ValueError('could not read the staging release checkpoint')
     size = int(checkpoint.splitlines()[1])
     if not 0 < size < 256:
         raise ValueError('expected a partial tile for the rehearsal catalog')
     entries = f'/log/tile/entries/000.p/{size}'
-    code, _, bundle = get_response(args.host, entries, ip=args.origin_ip)
+    code, _, bundle = get_response(args.host, entries, headers=bypass)
     if code != 200 or len(bundle) < 2:
         raise ValueError('could not read the scope enrollment entry')
     first = json.loads(bundle[2:2 + int.from_bytes(bundle[:2], 'big')])
@@ -312,7 +318,7 @@ def probe(args):
             try:
                 status, received, body = get_response(
                     args.host, path, data=canonical(rpc) if rpc is not None else None,
-                    headers=headers, ip=args.origin_ip,
+                    headers=headers,
                 )
             except (OSError, http.client.HTTPException) as error:
                 status, received, body = 0, {}, b''
@@ -335,6 +341,7 @@ def probe(args):
                 'pop': match[2] if match else None, 'cache': received.get('cf-cache-status'),
                 'age': received.get('age'), 'cache_control': received.get('cache-control'),
                 'cdn_cache_control': received.get('cloudflare-cdn-cache-control'),
+                'etag': received.get('etag'),
                 'mitigated': received.get('cf-mitigated'),
                 'rpc_failed': rpc_failed,
                 'transport_error': transport_error,
@@ -414,6 +421,8 @@ def main():
         if action == build:
             stage.add_argument('toolchain', type=Path)
             stage.add_argument('runtime', type=Path)
+        else:
+            stage.add_argument('hirsel', type=Path)
         for name in ('image', 'keys', 'client'):
             stage.add_argument(name, type=Path)
         stage.add_argument('--app', required=True)
@@ -424,7 +433,6 @@ def main():
         signed.add_argument('keys', type=Path)
         if name == 'takedown':
             signed.add_argument('root')
-        signed.add_argument('--origin-ip')
         signed.set_defaults(call=intent)
     for action in (publish, install):
         client = commands.add_parser(action.__name__)
@@ -435,14 +443,12 @@ def main():
         client.set_defaults(call=action)
     mix = commands.add_parser('workload')
     mix.add_argument('catalog', type=Path)
-    mix.add_argument('--origin-ip')
     mix.add_argument('--extended-cache-rules', action='store_true')
     mix.set_defaults(call=workload)
     read = commands.add_parser('probe')
     read.add_argument('routes', type=Path)
     read.add_argument('--run', required=True)
     read.add_argument('--phase', required=True)
-    read.add_argument('--origin-ip')
     read.add_argument('--rounds', type=int, default=1)
     read.set_defaults(call=probe)
     tally = commands.add_parser('summarize')

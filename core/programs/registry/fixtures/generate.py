@@ -257,6 +257,11 @@ def publish_fixture():
         [("consumer.hirsel", "consumer", "pub fn value() -> u64 { dep.one() }\n")],
     )
     child_root = library_root(child_c)
+    extra_c = content(
+        "acme.dev/extra", 1, MIN_HIRSEL, [],
+        [("extra.hirsel", "extra", "pub fn two() -> u64 { 2 }\n")],
+    )
+    extra_root = library_root(extra_c)
 
     def signed(action, generation, root, body, key, frames, children, scope=scope):
         wire_intent = intent(origin, action, scope, generation, root, body)
@@ -401,6 +406,24 @@ def publish_fixture():
             ("LEGAL_PK", legal.public.hex()),
             ("REBIND_META", rebind_meta),
             ("ENROLL_META", enroll(enrollment)),
+            ("ADMIN_EXTRA_C", extra_c.hex()),
+            ("ADMIN_EXTRA_ROOT", extra_root),
+            ("ADMIN_GRANT_META", signed(
+                "scope-rebind", 1, None,
+                grant_set(*enrollment, publisher_grant(ed25519_subject(rebound))),
+                publisher, [], [],
+            )[0]),
+            ("ADMIN_REVOKE_META", signed("scope-rebind", 2, None, enrollment, publisher, [], [])[0]),
+            ("ADMIN_GRANTED_PUBLISH_META", signed(
+                "publish", 2, extra_root,
+                publish_body("acme.dev/extra@1", "1.0.0", "extra", None, []),
+                rebound, [extra_root], [],
+            )[0]),
+            ("ADMIN_REVOKED_PUBLISH_META", signed(
+                "publish", 3, extra_root,
+                publish_body("acme.dev/extra@1", "1.0.1", "extra again", None, []),
+                rebound, [extra_root], [],
+            )[0]),
             ("GITLAB_ENROLL_META", signed(
                 "enroll", 0, None, grant_set(owner(ed25519_subject(publisher))),
                 publisher, [], [], "gitlab.com/alice",

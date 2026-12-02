@@ -1002,6 +1002,26 @@ fn http_first_key(c: Compiler, tasks: Tasks, random: Random) -> Result[(), Strin
     first_publish_log(client)?
     let (get, data) = exchange(client, "GET", cat3("/c/", FIRST_ROOT, ".zst"), list.new())?
     require(get == 200 && data == frame, "HTTP static package bytes")?
+    let (grant, grant_receipt) = exchange(client, "POST", "/v1/submit", packet(ADMIN_GRANT_META,
+        list.new()))?
+    require(grant == 200 && grant_receipt == b"[\"pkg.example/log\",\"2\",\"3\",null]",
+        "grant commits a rebind without a package root")?
+    let (publish, publish_receipt) = exchange(client, "POST", "/v1/submit", packet(
+        ADMIN_GRANTED_PUBLISH_META, blob(ADMIN_EXTRA_C)))?
+    let expected = cat3("[\"pkg.example/log\",\"3\",\"4\",", pending.quoted(ADMIN_EXTRA_ROOT), "]")
+    require(publish == 200 && publish_receipt == string.as_bytes(expected),
+        "the new publisher uses its grant at generation 2")?
+    let (revoke, revoke_receipt) = exchange(client, "POST", "/v1/submit", packet(ADMIN_REVOKE_META,
+        list.new()))?
+    require(revoke == 200 && revoke_receipt == b"[\"pkg.example/log\",\"4\",\"5\",null]",
+        "revoke commits a rebind without a package root")?
+    let (after_revoke, after_revoke_body) = exchange(client, "POST", "/v1/submit", packet(
+        ADMIN_REVOKED_PUBLISH_META, blob(ADMIN_EXTRA_C)))?
+    require(after_revoke == 403 && coded_body(take after_revoke_body) == Some("authority"),
+        "the removed publisher cannot release at generation 3")?
+    let (extra, versions) = exchange(client, "GET", "/versions/acme.dev/extra", list.new())?
+    require(extra == 200 && versions == b"[[\"1.0.0\",\"0.4.4\",\"3\",\"4\"]]",
+        "revocation refusal changes no version locator")?
     let (bad, refused) = exchange(client, "POST", "/v1/submit", b"\x00\x10\x00\x01")?
     require(bad == 413 && refused ==
         b"[\"too-large\",\"registry.submit.metadata_bytes\",\"1048576\"]",

@@ -269,8 +269,8 @@ fn log_config(profile: policy.Bound, kind: checkpoint.LogKind, host: String, key
         witnesses: clone(witnesses), quorum: list.len(witnesses)))
 }
 
-fn settings(profile: policy.Bound, raw: String, release: Secret, status_key: Secret) -> Result[
-    Settings, submit.Error] {
+fn settings(profile: policy.Bound, raw: String, release: Secret, status_key: Secret, config: Dir) ->
+    Result[Settings, submit.Error] waits {
     let fs = submit.parts(raw)?
     if list.len(fs) != 11 {
         return Error(Invalid)
@@ -322,10 +322,11 @@ fn settings(profile: policy.Bound, raw: String, release: Secret, status_key: Sec
         b[1u64])?, bucket: submit.text(b[2u64])?, prefix: submit.text(b[3u64])?, style: Virtual)
     let mut forges: List[registry_auth.Forge] = list.new()
     for f in submit.parts(fs[7u64])? {
-        // A forge profile row: [kind, issuer, jwks_url, host, api_base, algorithm, max_token_s].
+        // A forge profile row: [kind, issuer, jwks_url, host, api_base, algorithm, max_token_s,
+        // org_credential]. The credential is a filename relative to the configuration directory.
         // An unset (null) max_token_s is 3600 seconds (registry §1, Fixed audience).
         let row = submit.parts(f)?
-        if list.len(row) != 7 {
+        if list.len(row) != 8 {
             return Error(Invalid)
         }
         let kind_name = submit.text(row[0u64])?
@@ -355,9 +356,18 @@ fn settings(profile: policy.Bound, raw: String, release: Secret, status_key: Sec
         } else {
             return Error(Invalid)
         }
+        let api = submit.text(row[4u64])?
+        let credential = match submit.optional(row[7u64])? {
+            None => None,
+            Some(path) => {
+                let mut token: Bytes = list.new()
+                std.file.read_bounded(config, mut token, path, 16384) ?=> |_| Invalid
+                Some(registry_auth.org_credential(api, take token) ?=> |_| Invalid)
+            },
+        }
         list.push(mut forges, registry_auth.Forge(kind: kind, issuer: submit.text(row[1u64])?,
             jwks_url: submit.text(row[2u64])?, allow: take alg, host: submit.text(row[3u64])?,
-            api_base: submit.text(row[4u64])?, credential: None, max_token_s: max_token_s))
+            api_base: take api, credential: take credential, max_token_s: max_token_s))
     }
     let Ok(port) = (int.parse(submit.text(fs[8u64])?) : Result[u16, ParseError]) else {
         return Error(Invalid)
@@ -427,7 +437,7 @@ fn configuration(argv: Args, err: Stderr, c: Compiler, config: Dir, release_sign
     let (profile, purge) = policy.read_with_purge(config, c, values) ?=> |reason| policy.report(err,
         reason)
     policy.fund_http(profile, HANDLER_BYTES) ?=> |reason| policy.report(err, reason)
-    let Ok(cfg) = settings(profile, raw, release_signer, status_signer) else {
+    let Ok(cfg) = settings(profile, raw, release_signer, status_signer, config) else {
         return Error(invalid)
     }
     let mut configured = take cfg

@@ -6,7 +6,8 @@ pub opaque type Lookup {
     clock: Clock,
     resolvers: List[String],
     forges: List[Forge],
-    misses: List[Miss]
+    misses: List[Miss],
+    retry_at: Map[String, u64],
 }
 
 /// The host of self-certifying scopes `k.hirsel.ai/FP` (registry.md:219).
@@ -41,11 +42,11 @@ pub fn lookup(n: Net, clock: Clock, tasks: Tasks, resolvers: List[String], forge
         return Error(Unavailable)
     }
     let mut rules: List[Rule] = list.new()
-    list.push(mut rules, Rule(dir: Connect, prefix: std.net.UNSPECIFIED_V4, bits: 0, ports: (1,
-        65535), reach: Public))
-    list.push(mut rules, Rule(dir: Connect, prefix: std.net.UNSPECIFIED_V6, bits: 0, ports: (1,
-        65535), reach: Public))
-    list.push(mut rules, Tls(names: "*", ports: (1, 65535), trust: SystemPin))
+    list.push(mut rules, Rule(dir: Connect, prefix: std.net.UNSPECIFIED_V4, bits: 0, ports: (443,
+        443), reach: Public))
+    list.push(mut rules, Rule(dir: Connect, prefix: std.net.UNSPECIFIED_V6, bits: 0, ports: (443,
+        443), reach: Public))
+    list.push(mut rules, Tls(names: "*", ports: (443, 443), trust: SystemPin))
     list.push(mut rules, Resolve(names: "*"))
     let Ok(public_net) = net.narrow(n, rules) else {
         return Error(Unavailable)
@@ -60,7 +61,7 @@ pub fn lookup(n: Net, clock: Clock, tasks: Tasks, resolvers: List[String], forge
         list.push(mut rows, shared_forge(f))
     }
     Ok(Lookup(pool: take pool, clock: clock, resolvers: clone(resolvers), forges: take rows,
-        misses: list.new()))
+        misses: list.new(), retry_at: map.new()))
 }
 
 // The JWKS client the registry's keyring fetches through: the same narrowed public pool.
@@ -70,16 +71,58 @@ pub fn keys_client(client: Lookup) -> std.http_client.Client {
 
 // Registry §1 "Fetches" (registry.md:276): a genesis reads https URLs on port 443 only.
 fn genesis_url(url: String) -> bool {
-    if !https_url(url) {
-        return false
-    }
+    genesis_host(url) != None
+}
+
+pub fn genesis_host(url: String) -> Option[String] {
     let Ok(parsed) = std.uri.parse(url) else {
-        return false
+        return None
     }
-    match parsed.port {
-        None => true,
-        Some(p) => list.slice(string.as_bytes(url), p.start, p.end) == b"443",
+    if !std.string.starts_with(url, "https://") || parsed.userinfo != None || parsed.fragment !=
+        None || (parsed.port != None && std.uri.port_number(url, parsed) != Some(443u16)) {
+        return None
     }
+    let Some(raw_host) = parsed.host else {
+        return None
+    }
+    let span = match raw_host {
+        Name(s) => s,
+        Ip6(s) => s,
+    }
+    let mut name = string.new()
+    std.string.push_lower(mut name, string.slice(url, span.start, span.end))
+    if let Ok(ip) = std.net.parse_ip(name) {
+        if let Public = net.class(ip) {} else {
+            return None
+        }
+        let mut canonical = string.new()
+        std.net.push_ip(mut canonical, ip)
+        return Some(take canonical)
+    }
+    if !dns_name(name) {
+        return None
+    }
+    Some(take name)
+}
+
+// registry.md:253-279. Seal the operator's token for the exact forge API host.
+pub fn org_credential(api: String, take token: Bytes) -> Result[Secret, Refusal] {
+    let Some(name) = genesis_host(api) else {
+        return Error(Unavailable)
+    }
+    let mut raw = take token
+    if list.len(raw) != 0 && raw[list.len(raw) - 1] == b'\n' {
+        let _ = list.pop(mut raw)
+    }
+    if list.len(raw) == 0 {
+        return Error(Unavailable)
+    }
+    for b in raw {
+        if b <= 32 || b >= 127 {
+            return Error(Unavailable)
+        }
+    }
+    Ok(secret.seal(take raw, "tls_send(\(name))") ?=> |_| Unavailable)
 }
 
 fn sha256_raw(data: Bytes) -> Bytes {
@@ -273,30 +316,83 @@ fn archive(client: Lookup, mut fetches: List[Fetched], url: String, body: Bytes)
 
 // One genesis GET (registry.md:276-279): a 200 body of at most `cap` bytes, archived; a 404 is
 // no record; a larger body refuses; any other answer is unavailable or rate limited.
-fn genesis_get(client: Lookup, url: String, credential: Option[Secret], cap: u64, mut fetches: List[
-    Fetched], deadline_ns: u64) -> Result[Option[String], Refusal] waits {
-    if !genesis_url(url) {
+fn genesis_get(mut client: Lookup, url: String, credential: Option[Secret], cap: u64,
+    mut fetches: List[Fetched], deadline_ns: u64) -> Result[Option[String], Refusal] waits {
+    let Some(peer) = genesis_host(url) else {
         return Error(EnrollmentRefused)
     }
+    let now = host.mono_ns(client.clock)
+    if let Some(at) = option.copied(map.get(client.retry_at, peer)) {
+        if now < at {
+            return Error(RateLimited)
+        }
+    }
     let by = until(client, deadline_ns)?
-    let mut body: Bytes = list.new()
     let req = std.http_client.Fetch(method: "GET", url: clone(url), headers: request_headers(
         credential), body: list.new())
-    match std.http_client.fetch_all(keys_client(client), mut body, req, by) {
-        Ok(h) if std.http_client.status(h) == 200 => {
-            if list.len(body) > cap {
-                return Error(EnrollmentRefused)
-            }
-            archive(client, mut fetches, url, body)
-            match string.from_utf8(take body) {
-                Ok(take text) => Ok(Some(take text)),
-                Error(_) => Error(EnrollmentRefused),
-            }
-        },
-        Ok(h) if std.http_client.status(h) == 404 => Ok(None),
-        Ok(h) => Error(refused(h)),
-        Error(_) => Error(Unavailable),
+    let Ok(take incoming_response) = std.http_client.fetch(keys_client(client), req, by) else {
+        return Error(Unavailable)
     }
+    let mut response = take incoming_response
+    let status = std.http_client.status(std.http_client.fetch_head(response))
+    if status == 404 {
+        return Ok(None)
+    }
+    if status != 200 {
+        let head = std.http_client.fetch_head(response)
+        let refusal = refused(head)
+        if refusal == RateLimited {
+            let delay = retry_delay(head, host.wall_ms(client.clock))
+            let retry_end = std.clock.deadline_after_ms(host.mono_ns(client.clock), delay)
+            let mut expired: List[String] = list.new()
+            for (name, end) in client.retry_at {
+                if end <= now {
+                    list.push(mut expired, clone(name))
+                }
+            }
+            for name in expired {
+                let _ = map.remove(mut client.retry_at, name)
+            }
+            map.insert(mut client.retry_at, take peer, retry_end)
+        }
+        return Error(refusal)
+    }
+    let body = read_document(mut response, cap)?
+    archive(client, mut fetches, url, body)
+    match string.from_utf8(take body) {
+        Ok(take text) => Ok(Some(take text)),
+        Error(_) => Error(EnrollmentRefused),
+    }
+}
+
+fn read_document(mut response: std.http_client.Response, cap: u64) -> Result[Bytes, Refusal] waits {
+    let mut body: Bytes = list.with_capacity(cap + 1)
+    loop {
+        let Ok(n) = std.http_client.fetch_read(mut response, mut body) else {
+            return Error(Unavailable)
+        }
+        if list.len(body) > cap {
+            return Error(EnrollmentRefused)
+        }
+        if n == 0 {
+            break
+        }
+    }
+    Ok(take body)
+}
+
+// Honor Retry-After within the operator's backoff bounds. A malformed or absent
+// header gets the default cooldown. Requests never retry within the same admission.
+fn retry_delay(h: std.http_client.ResponseHead, now_ms: u64) -> u64 {
+    for i in 0u64 .. std.http_client.field_count(h) {
+        let (name, value) = option.unwrap(std.http_client.field_at(h, i))
+        if std.http1.equal_ascii(name, b"retry-after") {
+            if let Ok(delay) = std.http_date.retry_after_ms(value, now_ms) {
+                return order.min(order.max(delay, 1000u64), 600000u64)
+            }
+        }
+    }
+    60000
 }
 
 fn content_type(h: std.http_client.ResponseHead) -> Option[Bytes] {
@@ -327,18 +423,19 @@ fn doh_strings(client: Lookup, resolver: String, name: std.dns.Name, mut fetches
     let mut headers = request_headers(None)
     list.push(mut headers, std.http_client.Header(name: "Accept", value: Public(
         b"application/dns-message")))
-    let mut body: Bytes = list.new()
     let req = std.http_client.Fetch(method: "GET", url: clone(url), headers: take headers,
         body: list.new())
-    let h = match std.http_client.fetch_all(keys_client(client), mut body, req, by) {
-        Ok(h) => h,
-        Error(_) => return Error(Unavailable),
+    let Ok(take incoming_response) = std.http_client.fetch(keys_client(client), req, by) else {
+        return Error(Unavailable)
     }
-    let status = std.http_client.status(h)
+    let mut response = take incoming_response
+    let status = std.http_client.status(std.http_client.fetch_head(response))
     if status != 200 {
-        return Error(refused(h))
+        return Error(refused(std.http_client.fetch_head(response)))
     }
-    let Ok(reply) = std.doh.check(status, content_type(h), body, name, Txt) else {
+    let media = content_type(std.http_client.fetch_head(response))
+    let body = read_document(mut response, DOCUMENT_BYTES)?
+    let Ok(reply) = std.doh.check(status, media, body, name, Txt) else {
         return Error(Unavailable)
     }
     match reply.rcode {
@@ -494,9 +591,9 @@ fn key_subject(s: Subject) -> bool {
 // Registry §1 forge channels (registry.md:217-218, 228-251): an organization or group record
 // classifies TENANT and proves it by its description; otherwise the user's signing key list,
 // then login key list, then bio.
-fn forge_proof(client: Lookup, site: Site, tenant: String, signer: Subject, line: String,
+fn forge_proof(mut client: Lookup, site: Site, tenant: String, signer: Subject, line: String,
     mut fetches: List[Fetched], deadline_ns: u64) -> Result[Option[Proof], Refusal] waits {
-    let org = genesis_get(client, org_url(site, tenant), site.credential, DOCUMENT_BYTES,
+    let org = genesis_get(mut client, org_url(site, tenant), site.credential, DOCUMENT_BYTES,
         mut fetches, deadline_ns)?
     if let Some(body) = org {
         let Ok(rec) = std.json.decode(body, read_account) else {
@@ -507,8 +604,8 @@ fn forge_proof(client: Lookup, site: Site, tenant: String, signer: Subject, line
         }
         return proved("forge-org", None, account_wire(site, rec.id))
     }
-    let Some(body) = genesis_get(client, user_url(site, tenant), site.credential, DOCUMENT_BYTES,
-        mut fetches, deadline_ns)? else {
+    let Some(body) = genesis_get(mut client, user_url(site, tenant), site.credential,
+        DOCUMENT_BYTES, mut fetches, deadline_ns)? else {
         return Ok(None)
     }
     let user: Account = match site.kind {
@@ -543,7 +640,7 @@ fn forge_proof(client: Lookup, site: Site, tenant: String, signer: Subject, line
     let account = account_wire(site, user.id)
     if key_subject(signer) {
         if let Some(url) = signing_url(site, tenant, user.id) {
-            if let Some(listing) = genesis_get(client, url, site.credential, KEY_LIST_BYTES,
+            if let Some(listing) = genesis_get(mut client, url, site.credential, KEY_LIST_BYTES,
                 mut fetches, deadline_ns)? {
                 let Ok(rows) = std.json.decode(listing, read_key_rows) else {
                     return Error(EnrollmentRefused)
@@ -558,7 +655,12 @@ fn forge_proof(client: Lookup, site: Site, tenant: String, signer: Subject, line
             }
         }
         let login = "https://\(site.host)/\(tenant).keys"
-        if let Some(listing) = genesis_get(client, login, site.credential, KEY_LIST_BYTES,
+        let credential = if genesis_host(login) == genesis_host(site.api_base) {
+            shared_credential(site.credential)
+        } else {
+            None
+        }
+        if let Some(listing) = genesis_get(mut client, login, credential, KEY_LIST_BYTES,
             mut fetches, deadline_ns)? {
             for parsed in ssh.parse_lines(listing) {
                 if let Ok(k) = parsed {
@@ -588,7 +690,7 @@ fn declared_site(kind: String, host: String) -> Result[Site, Refusal] {
 
 // The channel the scope's spelling selects (registry.md:212-219), and whether it proves the
 // scope. Ok(None) is a channel that found no proof.
-fn prove(client: Lookup, i: Intent, v: Verified, line: String, mut fetches: List[Fetched],
+fn prove(mut client: Lookup, i: Intent, v: Verified, line: String, mut fetches: List[Fetched],
     deadline_ns: u64) -> Result[Option[Proof], Refusal] waits {
     let (host, tenant): (String, Option[String]) = match std.string.split_once(i.scope, "/") {
         Some((h, t)) => (string.from(h), Some(string.from(t))),
@@ -602,7 +704,7 @@ fn prove(client: Lookup, i: Intent, v: Verified, line: String, mut fetches: List
             return Ok(None)
         }
         if let Some(site) = site_for(client.forges, host) {
-            return forge_proof(client, site, t, v.subject, line, mut fetches, deadline_ns)
+            return forge_proof(mut client, site, t, v.subject, line, mut fetches, deadline_ns)
         }
     }
     let Ok(name) = std.dns.name("_hirsel.\(host)") else {
@@ -617,20 +719,20 @@ fn prove(client: Lookup, i: Intent, v: Verified, line: String, mut fetches: List
         }
         if let Some(kind) = declared {
             let site = declared_site(kind, host)?
-            return forge_proof(client, site, t, v.subject, line, mut fetches, deadline_ns)
+            return forge_proof(mut client, site, t, v.subject, line, mut fetches, deadline_ns)
         }
     }
     if dns_holds(a, b, line)? {
         return proved("dns", None, None)
     }
-    let Some(document) = genesis_get(client, "https://\(host)/.well-known/hirsel-enroll", None,
+    let Some(document) = genesis_get(mut client, "https://\(host)/.well-known/hirsel-enroll", None,
         WELL_KNOWN_BYTES, mut fetches, deadline_ns)? else {
         return Ok(None)
     }
     if let Some(t) = view tenant {
         if let Some(kind) = declared_line(document) {
             let site = declared_site(kind, host)?
-            return forge_proof(client, site, t, v.subject, line, mut fetches, deadline_ns)
+            return forge_proof(mut client, site, t, v.subject, line, mut fetches, deadline_ns)
         }
     }
     if has_line(document, line) {
@@ -692,7 +794,7 @@ pub fn fetch_enrollment(mut client: Lookup, i: Intent, v: Verified, deadline_ns:
     let value = enrollment_value(i)?
     let line = proof_line(value)
     let mut fetches: List[Fetched] = list.new()
-    let Some(p) = prove(client, i, v, line, mut fetches, deadline_ns)? else {
+    let Some(p) = prove(mut client, i, v, line, mut fetches, deadline_ns)? else {
         remember_miss(mut client.misses, i.scope, host.mono_ns(client.clock))
         return Error(EnrollmentRefused)
     }

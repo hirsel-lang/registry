@@ -602,7 +602,7 @@ fn genesis_fetch_policy() -> Result[(), ()] {
     let public_headers = request_headers(None)
     require(list.len(public_headers) == 1 && public_headers[0].name == "User-Agent",
         "no credential on anonymous enrollment")
-    let token = result.unwrap(secret.seal(clone(b"fixture-token"), "tls_send(api.github.com)"))
+    let token = result.unwrap(org_credential("https://api.github.com", b"fixture-token"))
     let headers = request_headers(Some(take token))
     require(list.len(headers) == 2 && headers[1].name == "Authorization",
         "configured credential supplied to org API")
@@ -721,6 +721,10 @@ fn genesis_reply(pages: List[Page], txt: List[TxtRow], head: String, clock: Cloc
     }
     let target = string.from(string.slice(head, 4, sp))
     let hostname = header_value(head, "host")
+    if hostname == "api.github.com" && target == "/orgs/rate-limited" {
+        return clone(
+            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 6\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+    }
     let (kind, body): (String, Bytes) = if let Some(q) = std.string.strip_prefix(target,
         "/dns-query?dns=") {
         let mut query: Bytes = list.new()
@@ -812,7 +816,16 @@ fn owner_only() -> List[Grant] {
 // refusal.
 fn enroll_scope(mut client: Lookup, scope: String) -> Result[String, Refusal] waits {
     let i = enroll_of(scope, owner_only())
-    let e = fetch_enrollment(mut client, i, proven(i, owner_key()), LAW_DEADLINE)?
+    let wire = intent_wire(i)?
+    // RFC 8410 PKCS#8 prefix for the Ed25519 seed used by fixtures/generate.py.
+    let mut der: Bytes = clone(b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20")
+    list.append(mut der, sha256_raw(b"hirsel registry law fixture key: auth_laws publisher"))
+    let key = result.unwrap(secret.seal(take der, "sign(ed25519)"))
+    let mut signature: Bytes = list.with_capacity(64)
+    let _ = result.unwrap(secret.sign(key, Ed25519, provide.random(4104), string.as_bytes(wire),
+        mut signature))
+    let authorized = verify_key(i, owner_key(), signature)?
+    let e = fetch_enrollment(mut client, i, authorized, LAW_DEADLINE)?
     Ok(clone(e.evidence))
 }
 
@@ -938,6 +951,16 @@ fn genesis_channels(tasks: Tasks) -> Result[(), ()] waits {
     refuses(mut c, "bad-web.dev", "a well-known line for another enrollment value")
     refuses(mut c, "old.dev",
         "registry.md:199-204: the removed JSON-equality document is no proof line")
+    // registry.md:276-281. A rate limit on one tenant suppresses an otherwise
+    // successful read on the same host. An independent host still answers.
+    require(enroll_scope(mut c, "github.com/rate-limited") == Error(RateLimited),
+        "forge returns 429")
+    for _ in 0u64 .. 4 {
+        require(enroll_scope(mut c, "github.com/acme") == Error(RateLimited),
+            "same forge stays in cooldown across scopes")
+    }
+    proves(mut c, "web.dev", "[\"https\",null,null,", "another host remains available")
+    std.clock.sleep_ns(fixture.clock, 6000000000)
     // Organization description (registry.md:228-230).
     proves(mut c, "github.com/acme",
         "[\"forge-org\",null,[\"github\",\"https://api.github.com\",\"42\"],",
@@ -1040,5 +1063,39 @@ fn genesis_negative_cache_ttl(tasks: Tasks) -> Result[(), ()] waits {
         "the same lookup sees the HTTPS proof at expiry")
     let _ = take c
     close_genesis_fixture(take fixture)
+    Ok(())
+}
+
+// registry.md:276-281. The public enrollment path refuses nonpublic literal
+// endpoints before dialing them. The public-only Net narrow also governs DNS answers.
+@test
+fn genesis_refuses_nonpublic_targets(tasks: Tasks) -> Result[(), ()] waits {
+    let (world, clock) = std.sim.world.new(4103, 0, 100000)
+    let driver = task.spawn(tasks, bytes 65536, AuthClock(world: take world), drive_auth_clock)
+    let (root, port) = provide.net(bytes 65536)
+    let mut forges: List[Forge] = list.new()
+    for (name, url) in[
+        ("loopback.example", "https://127.0.0.1"),
+        ("private.example", "https://10.0.0.1"),
+        ("link-local.example", "https://[fe80::1]"),
+    ] {
+        list.push(mut forges, Forge(kind: Github, issuer: string.from(ISSUER),
+            jwks_url: "\(ISSUER)/keys", allow: std.jwt.allow(EdDsa), host: clone(name),
+            api_base: clone(url), credential: None, max_token_s: 3600))
+    }
+    let network = std.sim.net.new(std.sim.net.defaults())
+    let net_task = task.spawn(tasks, bytes 8388608, AuthNetJob(network: take network,
+        port: take port, clock: clock, tasks: tasks, root), drive_auth_net)
+    let mut c = result.unwrap(lookup(root, clock, tasks, resolver_urls(), forges))
+    for scope in["loopback.example/acme", "private.example/acme", "link-local.example/acme"] {
+        require(enroll_scope(mut c, scope) == Error(EnrollmentRefused),
+            "nonpublic genesis endpoint must refuse before network work")
+    }
+    require(net.denials(root).not_public == 0, "no nonpublic dial reached the Net boundary")
+    let _ = take c
+    let _ = take root
+    let _ = task.join(take net_task)
+    let _ = take clock
+    let _ = task.join(take driver)
     Ok(())
 }

@@ -68,3 +68,7 @@ it, so every rename stays on one filesystem. Fly bluegreen
 deploys take no volumes and the root filesystem resets at boot, so the cache lasts one Machine
 lifetime: a dependency is checked once per boot. `runner`, `store` and the other toolchain
 libraries need no warm-up, because their images ship in `/opt/hirsel/core-packages/images`.
+
+The forge profile's `org_credential` names a file under `/etc/hirsel/registry`.
+The GitHub profile reads `github-read-token`, which the deploy configuration supplies from
+`REGISTRY_GITHUB_READ_TOKEN` (base64 of the read token).

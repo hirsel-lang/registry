@@ -106,7 +106,7 @@ FLOOR = 2
 
 
 def content(name, major, minimum, bindings, files):
-    out = bytearray(number(4))
+    out = bytearray(number(5))
     for part in minimum.split("."):
         out += number(int(part))
     out += text(name) + number(major) + number(0) + number(0) + text("") + text("charge-v1")

@@ -7,6 +7,7 @@
 // Hirsel and the registry compiler's version below it. Readmit never leaves `apply`.
 pub type Error =
     Authority
+    | Denied(String)
     | Role
     | TokenReused
     | EnrollmentRefused
@@ -31,6 +32,7 @@ fn coded(status: u16, code: String, message: String) -> (u16, Bytes) {
 pub fn refusal(e: Error) -> (u16, Bytes) {
     match e {
         Authority => coded(403, "authority", "no grant authorizes the signer, or its proof fails"),
+        Denied(reason) => coded(403, "denied", reason),
         Role => coded(403, "role", "the signer's grant does not include this action"),
         TokenReused => coded(403, "token-reused", "the token already authorized another intent"),
         EnrollmentRefused => coded(403, "enrollment-refused", "the enrollment proof was not found"),
@@ -332,12 +334,85 @@ pub fn decode(profile: policy.Bound, body: Bytes) -> Result[Submission, Error] w
 pub type Config: send {
     forges: List[registry_auth.Forge],
     namespaces: List[String],
+    deny: Deny,
+}
+
+pub type Deny: send {
+    scopes: Map[String, String],
+    subjects: Map[String, String],
+}
+
+pub fn no_denials() -> Deny {
+    Deny(scopes: map.new(), subjects: map.new())
+}
+
+pub fn parse_denials(raw: String) -> Result[Deny, Error] {
+    let mut rules = no_denials()
+    for text_row in parts(raw)? {
+        let row = parts(text_row)?
+        if list.len(row) != 3 {
+            return Error(Invalid)
+        }
+        let reason = text(row[2u64])?
+        if string.byte_len(reason) == 0 {
+            return Error(Invalid)
+        }
+        match text(row[0u64])? {
+            "scope" => {
+                let key = text(row[1u64])?
+                if !registry_auth.valid_scope(key) || map.contains(rules.scopes, key) {
+                    return Error(Invalid)
+                }
+                map.insert(mut rules.scopes, take key, take reason)
+            },
+            "subject" => {
+                let key = registry_auth.subject_wire(subject(row[1u64])?)
+                if map.contains(rules.subjects, key) {
+                    return Error(Invalid)
+                }
+                map.insert(mut rules.subjects, take key, take reason)
+            },
+            _ => return Error(Invalid),
+        }
+    }
+    Ok(take rules)
+}
+
+pub fn denial_rows(rules: Deny, scope: String, current_grants: List[registry_auth.Grant]) -> Bytes {
+    let mut rows: List[String] = list.new()
+    if let Some(reason) = map.get(rules.scopes, scope) {
+        list.push(mut rows, "[\"scope\",\(pending.quoted(scope)),\(pending.quoted(reason))]")
+    }
+    for grant in current_grants {
+        let key = registry_auth.grant_subject(grant)
+        if let Some(reason) = map.get(rules.subjects, key) {
+            list.push(mut rows, "[\"subject\",\(key),\(pending.quoted(reason))]")
+        }
+    }
+    encode_row(rows)
 }
 
 pub fn check_namespace(origin: String, namespaces: List[String], s: Submission) -> Result[(),
     Error] {
     if origin != s.intent.origin || !admit.owns(namespaces, s.intent.scope) {
         return Error(Authority)
+    }
+    Ok(())
+}
+
+pub fn check_denials(deny: Deny, s: Submission) -> Result[(), Error] {
+    let checks_deny = match s.intent.action {
+        Publish(_) => true,
+        Enroll(_) => true,
+        _ => false,
+    }
+    if checks_deny {
+        if let Some(reason) = map.get(deny.scopes, s.intent.scope) {
+            return Error(Denied(clone(reason)))
+        }
+        if let Some(reason) = map.get(deny.subjects, registry_auth.subject_wire(s.subject)) {
+            return Error(Denied(clone(reason)))
+        }
     }
     Ok(())
 }
@@ -772,6 +847,7 @@ pub fn apply(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut client: 
     checkpoint.LogKind, u64, String, String) -> Result[tlog.witness.HttpResponse,
     tlog.witness.Error] waits) -> Result[commit.Receipt, Error] waits {
     check_namespace(seq.registry_origin, cfg.namespaces, s)?
+    check_denials(cfg.deny, s)?
     let now_seconds: scoped fn() -> u64 = fn() -> u64 {
         host.wall_ms(clock) / 1000
     }

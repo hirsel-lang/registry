@@ -125,6 +125,7 @@ type Decoder: send {
     profile: policy.Bound,
     origin: String,
     namespaces: List[String],
+    deny: submit.Deny,
     jobs: Receiver[Upload],
     keys: Sender[KeyMsg]
 }
@@ -132,14 +133,18 @@ type Decoder: send {
 // A decoded submission goes to the keyring with its handler's reply port; the handler
 // hears from the keyring or the sequencer.
 fn decode_uploads(take decoder: Decoder) waits {
-    let Decoder(profile, origin: take origin, namespaces: take namespaces, jobs: take jobs,
-        keys: take keys) = take decoder
+    let Decoder(profile, origin: take origin, namespaces: take namespaces, deny: take deny,
+        jobs: take jobs, keys: take keys) = take decoder
     while let Ok(job) = channel.receive(jobs) {
         let Upload(chunks: take rx, deadline, reply: take reply) = take job
         match streamed(profile, origin, namespaces, take rx) {
             Ok(s) => {
-                let _ = channel.send(keys, Want(Waiter(submission: take s, deadline: deadline,
-                    reply: take reply)))
+                if let Error(e) = submit.check_denials(deny, s) {
+                    let _ = channel.try_send(reply, refusal(e))
+                } else {
+                    let _ = channel.send(keys, Want(Waiter(submission: take s, deadline: deadline,
+                        reply: take reply)))
+                }
             },
             Error(e) => {
                 let _ = channel.try_send(reply, refusal(e))
@@ -189,14 +194,15 @@ type Server: send {
     errors: Stderr,
     origin: String,
     namespaces: List[String],
+    deny: submit.Deny,
     forges: List[registry_auth.Forge],
     jwks: List[std.http_client.Client]
 }
 
 fn http_server(take job: Server) -> Result[(), std.http.ServeError] waits {
     let Server(profile, listener: take site, clock, tasks, tx: take tx, handler_bytes, errors,
-        origin: take origin, namespaces: take namespaces, forges: take forges, jwks: take jwks) =
-        take job
+        origin: take origin, namespaces: take namespaces, deny: take deny, forges: take forges,
+        jwks: take jwks) = take job
     let mut sites: List[Listener] = list.new()
     list.push(mut sites, take site)
     let mut routes: std.router.Builder[Front] = std.router.builder()
@@ -213,7 +219,8 @@ fn http_server(take job: Server) -> Result[(), std.http.ServeError] waits {
         forges: take forges, clients: take jwks, clock: clock, tasks: tasks, inbox: take inbox,
         back: channel.sender(keys), sequencer: channel.sender(tx)), run_keyring)
     let decoder = task.spawn(tasks, bytes handler_bytes, Decoder(profile, origin: take origin,
-        namespaces: take namespaces, jobs: take jobs, keys: take keys), decode_uploads)
+        namespaces: take namespaces, deny: take deny, jobs: take jobs, keys: take keys),
+        decode_uploads)
     let result = std.http.serve_with_factory(take sites, clock, tasks, errors, take cfg,
         result.unwrap(std.router.build(take routes)), 256, scoped fn() -> Front {
         Front(tx: channel.sender(tx), uploads: channel.sender(uploads))
@@ -399,9 +406,10 @@ fn settings(profile: policy.Bound, raw: String, release: Secret, status_key: Sec
     if list.len(resolvers) != 2 || resolvers[0u64] == resolvers[1u64] {
         return Error(Invalid)
     }
-    Ok(Settings(admission: submit.Config(forges: take forges, namespaces: take namespaces),
-        bucket: take bucket, seq: commit.new(profile, take rc, take sc, clone(origin), take legal),
-        urls: take urls, port: port, purge: None, resolvers: take resolvers))
+    Ok(Settings(admission: submit.Config(forges: take forges, namespaces: take namespaces,
+        deny: submit.no_denials()), bucket: take bucket, seq: commit.new(profile, take rc, take sc,
+        clone(origin), take legal), urls: take urls, port: port, purge: None,
+        resolvers: take resolvers))
 }
 
 fn witness(cl: std.http_client.Client, base: String, p: String, b: String, deadline: u64) -> Result[
@@ -535,10 +543,39 @@ fn start(c: Compiler, n: Net, clock: Clock, random: Random, tasks: Tasks, err: S
     let Ok((site, _)) = host.listen(n, std.net.localhost(port), 32) else {
         return Error(down)
     }
-    serve(take site, mut seq, mut client, cfg, take lookup, scoped fn(
+    let mut admission = take cfg
+    admission.deny = load_denials(mut client, deadline) ?=> |_| down
+    serve(take site, mut seq, mut client, admission, take lookup, scoped fn(
         request: compiler.CheckLibrary) -> Result[compiler.CheckedLibrary, compiler.Refusal] waits {
         compiler.check_library(c, request)
     }, clock, random, tasks, err, HANDLER_BYTES, post)
+}
+
+pub fn load_denials(mut client: std.object.Client, deadline: u64) -> Result[submit.Deny,
+    submit.Error] waits {
+    match checkpoint.fetch_object(mut client, "policy/deny.json", 4096, 1048576, deadline) {
+        Error(NotFound) => Ok(submit.no_denials()),
+        Error(_) => Error(Unavailable),
+        Ok((_, take data)) => {
+            let Ok(take raw) = string.from_utf8(take data) else {
+                return Error(Invalid)
+            }
+            submit.parse_denials(raw)
+        },
+    }
+}
+
+// registry.md:322-325. Directory uses this same snapshot for public reasons.
+fn scope_denials(seq: commit.Sequencer, rules: submit.Deny, scope: String) ->
+    static.StaticResponse {
+    if !registry_auth.valid_scope(scope) {
+        return refusal(Invalid)
+    }
+    let body = match commit.scope_state(seq, scope) {
+        Some(record) => submit.denial_rows(rules, scope, record.grants),
+        None => submit.denial_rows(rules, scope, list.new()),
+    }
+    json(200, take body)
 }
 
 pub fn serve(take site: Listener, mut seq: commit.Sequencer, mut client: std.object.Client,
@@ -560,7 +597,8 @@ pub fn serve(take site: Listener, mut seq: commit.Sequencer, mut client: std.obj
     let http = task.spawn(tasks, bytes (2 * handler_bytes + keyring_bytes(handler_bytes, list.len(
         forges)) + 16777216), Server(profile, listener: take site, clock: clock, tasks: tasks,
         tx: take tx, handler_bytes: handler_bytes, errors: err, origin: clone(seq.registry_origin),
-        namespaces: clone(cfg.namespaces), forges: take forges, jwks: take jwks), http_server)
+        namespaces: clone(cfg.namespaces), deny: clone(cfg.deny), forges: take forges,
+        jwks: take jwks), http_server)
     let mut next_refresh = host.mono_ns(clock)
     loop {
         if host.mono_ns(clock) >= next_refresh {
@@ -595,8 +633,11 @@ pub fn serve(take site: Listener, mut seq: commit.Sequencer, mut client: std.obj
         }
         let Call(query: take query, deadline: end, reply: take reply) = take msg
         let response = match take query {
-            Get(path) => static.serve_get_bounded(mut seq, mut client, path, end, handler_bytes /
-                policy.http_slots(profile) - 65536),
+            Get(path) => match std.string.strip_prefix(path, "/v1/deny/") {
+                Some(scope) => scope_denials(seq, cfg.deny, scope),
+                None => static.serve_get_bounded(mut seq, mut client, path, end, handler_bytes /
+                    policy.http_slots(profile) - 65536),
+            },
             Submit(s, keys) => match submit.apply(worker, mut seq, mut client, cfg, s, keys,
                 mut lookup, clock, random, end, post) {
                 Ok(r) => json(200, submit.locator(r)),

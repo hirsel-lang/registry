@@ -380,7 +380,8 @@ fn publish_lifecycle(c: Compiler, tasks: Tasks, random: Random) -> Result[(), St
     list.push(mut forges, registry_auth.Forge(kind: Github, issuer: "https://issuer.example",
         jwks_url: "https://issuer.example/jwks", allow: std.jwt.allow(EdDsa), host: "github.com",
         api_base: "https://api.github.com", credential: None, max_token_s: 3600))
-    let cfg = submit.Config(forges: take forges, namespaces: namespaces())
+    let cfg = submit.Config(forges: take forges, namespaces: namespaces(),
+        deny: submit.no_denials())
     let mut seq = service_sequencer()
     let mut client = connect_client(bucket.endpoint, tasks, bucket.clock, 3369)
     let mut w = new_witness_pair(1369353600)
@@ -566,7 +567,8 @@ fn enroll_then_ci_publish(c: Compiler, tasks: Tasks, random: Random) -> Result[(
     list.push(mut forges, registry_auth.Forge(kind: Github, issuer: "https://issuer.example",
         jwks_url: "https://issuer.example/jwks", allow: std.jwt.allow(EdDsa), host: "github.com",
         api_base: "https://api.github.com", credential: None, max_token_s: 3600))
-    let cfg = submit.Config(forges: take forges, namespaces: namespaces())
+    let cfg = submit.Config(forges: take forges, namespaces: namespaces(),
+        deny: submit.no_denials())
     let mut seq = service_sequencer()
     let mut client = connect_client(bucket.endpoint, tasks, bucket.clock, 3385)
     let mut w = new_witness_pair(1369353600)
@@ -668,7 +670,8 @@ fn test_origin(take job: Origin) waits {
     do_init_pair(mut seq, mut client, mut w, random)
     let mut lookup = result.unwrap(registry_auth.lookup(network, clock, tasks, resolvers(),
         list.new()))
-    let cfg = submit.Config(forges: list.new(), namespaces: namespaces())
+    let cfg = submit.Config(forges: list.new(), namespaces: namespaces(), deny: result.unwrap(
+        main.load_denials(mut client, DEADLINE)))
     let mut checks = 0u64
     let worker: admit.CheckLibrary = scoped fn(request: compiler.CheckLibrary) -> Result[
         compiler.CheckedLibrary, compiler.Refusal] waits {
@@ -1135,7 +1138,8 @@ fn serve_forge_origin(take job: ForgeOrigin) waits {
     let mut w = new_witness_pair(1369353600)
     do_init_pair(mut seq, mut client, mut w, random)
     let lookup = result.unwrap(registry_auth.lookup(network, clock, tasks, resolvers(), forges))
-    let cfg = submit.Config(forges: take forges, namespaces: namespaces())
+    let cfg = submit.Config(forges: take forges, namespaces: namespaces(),
+        deny: submit.no_denials())
     let _ = main.serve(take site, mut seq, mut client, cfg, take lookup, scoped fn(
         request: compiler.CheckLibrary) -> Result[compiler.CheckedLibrary, compiler.Refusal] waits {
         compiler.check_library(c, request)
@@ -1316,4 +1320,48 @@ fn oidc_jwks_cache_and_stalled_issuer_get(c: Compiler, tasks: Tasks, random: Ran
         return Error("stalled OIDC issuer delayed concurrent Get(path)")
     }
     require(std.http_client.status(get_head) == 200, "concurrent Get(path) did not return 200")
+}
+
+@test
+fn http_denial(c: Compiler, tasks: Tasks, random: Random) -> Result[(), String] waits {
+    let bucket = start_bucket(tasks, 3373, list.new())
+    let mut store = connect_client(bucket.endpoint, tasks, bucket.clock, 3373)
+    let rows = b"[[\"scope\",\"acme.dev\",\"publishing suspended\"]]"
+    result.unwrap(checkpoint.put_no_clobber_readback(mut store, "policy/deny.json", rows, 1048576,
+        DEADLINE))
+    let _ = take store
+    let (network, link, docs) = document_network(tasks, bucket.clock)
+    let (site, _) = result.unwrap(host.listen(network, std.net.localhost(3370), 8))
+    let mut serving = task.spawn(tasks, bytes 100663296, Origin(site: take site, endpoint: clone(
+        bucket.endpoint), net: network, clock: bucket.clock, c: c, tasks: tasks, random: random),
+        test_origin)
+    let pool = result.unwrap(std.http_client.pool(network, bucket.clock, tasks, System,
+        std.http_client.limits(1048576)))
+    let client = std.http_client.handle(pool)
+    // registry.md:322-343. Denial and its public reason come from the same
+    // stored row, and block both publication and standalone enrollment.
+    let (publish, publish_body) = exchange(client, "POST", "/v1/submit", packet(FIRST_KEY_META,
+        blob(FIRST_C))) ?=> |e| "publish: \(e)"
+    require(publish == 403 && coded_body(take publish_body) == Some("denied"),
+        "deny the scope's publish before the compiler")?
+    let (enroll, body) = exchange(client, "POST", "/v1/submit", packet(ENROLL_META,
+        list.new())) ?=> |e| "enroll: \(e)"
+    require(enroll == 403 && coded_body(take body) == Some("denied"), "deny the scope's enroll")?
+    let (read, rows_read) = exchange(client, "GET", "/v1/deny/acme.dev", list.new())?
+    require(read == 200 && rows_read == rows, "read the scope denial through the writer")?
+    task.cancel(mut serving)
+    let _ = task.join(take serving)
+    let _ = take client
+    let _ = take pool
+    let mut documents = take docs
+    task.cancel(mut documents)
+    let _ = task.join(take documents)
+    let _ = take network
+    let _ = task.join(take link)
+    let report = finish_bucket(take bucket)
+    for row in report.requests {
+        require(row.method != "PUT" || row.key != "s/acme.dev",
+            "denied scope has no Store reservation")?
+    }
+    Ok(())
 }

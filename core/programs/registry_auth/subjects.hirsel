@@ -2,16 +2,18 @@
 // environment, and the audience mode (github: PerIntent, gitlab and forgejo: Fixed).
 pub type ForgeKind: key + send = Github | Gitlab | Forgejo
 
-// Administrator configuration. `kind` selects the claim profile; `max_token_s` bounds
-// `exp - iat` of a fixed-audience token. No URL comes from a token.
+// A forge profile row (registry.md:253-267), administrator configuration. `kind` selects the
+// claim profile and fixes the genesis URL shapes under `api_base`; `credential` is sent on
+// genesis reads and never archived; `max_token_s` bounds `exp - iat` of a fixed-audience
+// token. No URL comes from a token.
 pub type Forge: send {
     kind: ForgeKind,
     issuer: String,
     jwks_url: String,
     allow: std.jwt.Allow,
     host: String,
-    org_api: String,
-    org_credential: Option[Secret],
+    api_base: String,
+    credential: Option[Secret],
     max_token_s: u64
 }
 
@@ -25,16 +27,7 @@ pub opaque type Verified {
     subject: Subject,
     expires: Option[u64],
     token_sha256: Option[String],
-    signature: Option[String],
-    organization: Option[Organization]
-}
-
-type Organization {
-    login: String,
-    id: String,
-    host: String,
-    org_api: String,
-    org_credential: Option[Secret]
+    signature: Option[String]
 }
 
 fn positive(s: String) -> bool {
@@ -90,7 +83,7 @@ fn shared_credential(credential: Option[Secret]) -> Option[Secret] {
 }
 
 fn load_keys(f: Forge, document: String) -> Result[Profile, Refusal] {
-    if !https_url(f.issuer) || !https_url(f.jwks_url) || !https_url(f.org_api) || !dns_name(
+    if !https_url(f.issuer) || !https_url(f.jwks_url) || !https_url(f.api_base) || !dns_name(
         f.host) || !asymmetric(f.allow.first) {
         return Error(Unauthorized)
     }
@@ -110,8 +103,8 @@ fn load_keys(f: Forge, document: String) -> Result[Profile, Refusal] {
 
 pub fn shared_forge(f: Forge) -> Forge {
     Forge(kind: f.kind, issuer: clone(f.issuer), jwks_url: clone(f.jwks_url), allow: clone(f.allow),
-        host: clone(f.host), org_api: clone(f.org_api), org_credential: shared_credential(
-        f.org_credential), max_token_s: f.max_token_s)
+        host: clone(f.host), api_base: clone(f.api_base), credential: shared_credential(
+        f.credential), max_token_s: f.max_token_s)
 }
 
 // One GET of the forge's pinned JWKS. The registry's keyring calls it off the sequencer loop,
@@ -199,8 +192,7 @@ fn read_workflow(s: String, mut c: std.json.Cursor) -> Result[WorkflowClaims, st
 // The repository ID and workflow a token's signed claims name under its profile.
 type Matched {
     repo_id: String,
-    workflow: String,
-    organization: Option[Organization]
+    workflow: String
 }
 
 fn before_last(s: String, mark: u8) -> Option[String] {
@@ -219,7 +211,7 @@ fn before_last(s: String, mark: u8) -> Option[String] {
 
 // Registry §1 claim profiles `github` and `forgejo`: `repository_id`, and `workflow_ref` without
 // its `<repository>/` prefix and the suffix from its last `@`.
-fn github_claims(c: WorkflowClaims, f: Forge) -> Result[Matched, Refusal] {
+fn github_claims(c: WorkflowClaims) -> Result[Matched, Refusal] {
     let Some((owner, name)) = std.string.split_once(c.repository, "/") else {
         return Error(Unauthorized)
     }
@@ -233,9 +225,7 @@ fn github_claims(c: WorkflowClaims, f: Forge) -> Result[Matched, Refusal] {
         !positive(c.owner_id) {
         return Error(Unauthorized)
     }
-    let org = Organization(login: clone(c.owner), id: clone(c.owner_id), host: clone(f.host),
-        org_api: clone(f.org_api), org_credential: shared_credential(f.org_credential))
-    Ok(Matched(repo_id: clone(c.repo_id), workflow: take path, organization: Some(take org)))
+    Ok(Matched(repo_id: clone(c.repo_id), workflow: take path))
 }
 
 // Registry §1 claim profile `gitlab`: `project_id`, never from a merge request pipeline, and
@@ -258,7 +248,7 @@ fn gitlab_claims(c: WorkflowClaims, f: Forge) -> Result[Matched, Refusal] {
     let Some(path) = before_last(rest, b'@') else {
         return Error(Unauthorized)
     }
-    Ok(Matched(repo_id: clone(c.project_id), workflow: take path, organization: None))
+    Ok(Matched(repo_id: clone(c.project_id), workflow: take path))
 }
 
 pub fn verify_workload(i: Intent, requested: Subject, token: String, p: Profile, now: u64) ->
@@ -303,11 +293,10 @@ pub fn verify_workload(i: Intent, requested: Subject, token: String, p: Profile,
     let Ok(c) = std.json.decode(jwt.claims.json, read_workflow) else {
         return Error(Unauthorized)
     }
-    let Matched(repo_id: token_repo, workflow: token_flow, organization: take organization) =
-        match p.forge.kind {
-        Github => github_claims(c, p.forge)?,
+    let Matched(repo_id: token_repo, workflow: token_flow) = match p.forge.kind {
+        Github => github_claims(c)?,
         Gitlab => gitlab_claims(c, p.forge)?,
-        Forgejo => github_claims(c, p.forge)?,
+        Forgejo => github_claims(c)?,
     }
     if !positive(token_repo) || token_repo != repo_id || token_flow != workflow {
         return Error(Unauthorized)
@@ -319,7 +308,7 @@ pub fn verify_workload(i: Intent, requested: Subject, token: String, p: Profile,
         }
     }
     Ok(Verified(intent_digest: digest(wire), subject: clone(requested), expires: Some(exp),
-        token_sha256: Some(digest(token)), signature: None, organization: take organization))
+        token_sha256: Some(digest(token)), signature: None))
 }
 
 /// The SSHSIG namespace of an intent signature (registry §1): a signature made under any
@@ -373,7 +362,7 @@ pub fn verify_key(i: Intent, subject: Subject, proof: Bytes) -> Result[Verified,
         return Error(Unauthorized)
     }
     Ok(Verified(intent_digest: digest(wire), subject: clone(subject), expires: None,
-        token_sha256: None, signature: Some(base64_text(proof)), organization: None))
+        token_sha256: None, signature: Some(base64_text(proof))))
 }
 
 fn auth_row(v: Verified) -> String {

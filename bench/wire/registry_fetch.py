@@ -86,9 +86,14 @@ def prepare(args):
                        for log, name in [('log', 'release'), ('status', 'status')]]
     legal = b64(public(key(w, 'legal')))
     grants = [['owner', ['ed25519', b64(public(key(w, 'publisher')))]]]
-    (w / 'document').write_bytes(compact(['hirsel-enroll-v1', ORIGIN, PUBLISHER, grants]))
+    value = compact(['hirsel-enroll-v1', ORIGIN, PUBLISHER, grants])
+    digest = base64.b32encode(hashlib.sha256(value).digest()).decode().lower().rstrip('=')
+    (w / 'document').write_bytes(b'hirsel-enroll=' + digest.encode() + b'\n')
+    # Both DoH resolvers are the isolated peer; its empty answers send genesis to HTTPS.
+    resolvers = [f'https://{PUBLISHER}/dns-query', f'https://{PUBLISHER}/dns-query-2']
     (w / 'registry.json').write_bytes(compact([ORIGIN, legal, release, status, 'preview', [],
-        ['https://s3.test:8112', 'us-east-1', 'bucket', ''], [], '8111', [PUBLISHER + '/*']]))
+        ['https://s3.test:8112', 'us-east-1', 'bucket', ''], [], '8111', [PUBLISHER + '/*'],
+        resolvers]))
     (w / 'config/hirsel').mkdir(parents=True)
     (w / 'config/hirsel/config.hcfg').write_text(
         f'user_v1.Config(contexts: [], routes: [Route(prefix: HostPrefix("{PUBLISHER}"), '
@@ -150,9 +155,19 @@ class Metadata(Handler):
                 Expiration=expires.strftime('%Y-%m-%dT%H:%M:%SZ'))))
 
 
+def empty_answer(query):
+    """An RFC 1035 NOERROR response to a one-question query, with no records."""
+    question = query[12:]
+    return query[:2] + b'\x81\x80' + b'\x00\x01\x00\x00\x00\x00\x00\x00' + question
+
+
 class Enrollment(Handler):
     def do_GET(self):
-        if self.path == '/.well-known/hirsel-registry.json':
+        path, _, query = self.path.partition('?dns=')
+        if path in ('/dns-query', '/dns-query-2') and query:
+            wire = base64.urlsafe_b64decode(query + '=' * (-len(query) % 4))
+            self.reply(200, empty_answer(wire), [('Content-Type', 'application/dns-message')])
+        elif self.path == '/.well-known/hirsel-enroll':
             self.reply(200, self.server.document)
         else:
             self.reply(404)

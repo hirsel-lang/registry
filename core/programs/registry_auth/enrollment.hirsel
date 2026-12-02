@@ -1,65 +1,3 @@
-// One pool for pinned JWKS, authenticated organization records and domain enrollment.
-// DNS and each connection are subject to the same public-address grant.
-pub opaque type Lookup {
-    pool: std.http_client.Pool,
-    clock: Clock,
-    orgs: List[OrgDocument]
-}
-
-pub fn lookup(n: Net, clock: Clock, tasks: Tasks) -> Result[Lookup, Refusal] {
-    let mut rules: List[Rule] = list.new()
-    list.push(mut rules, Rule(dir: Connect, prefix: std.net.UNSPECIFIED_V4, bits: 0, ports: (1,
-        65535), reach: Public))
-    list.push(mut rules, Rule(dir: Connect, prefix: std.net.UNSPECIFIED_V6, bits: 0, ports: (1,
-        65535), reach: Public))
-    list.push(mut rules, Tls(names: "*", ports: (1, 65535), trust: SystemPin))
-    list.push(mut rules, Resolve(names: "*"))
-    let Ok(public_net) = net.narrow(n, rules) else {
-        return Error(Unavailable)
-    }
-    let mut limits = std.http_client.limits(std.jwt.MAX_JWKS)
-    limits.redirects = Return
-    let Ok(pool) = std.http_client.pool(public_net, clock, tasks, System, limits) else {
-        return Error(Unavailable)
-    }
-    Ok(Lookup(pool: take pool, clock: clock, orgs: list.new()))
-}
-
-const ORG_TTL_NS: u64 = 60000000000
-
-const ORG_CACHE_SIZE: u64 = 64
-
-type OrgDocument {
-    api: String,
-    tenant: String,
-    body: String,
-    fetched: u64,
-}
-
-fn cached_org(rows: List[OrgDocument], api: String, tenant: String, now: u64) -> Option[String] {
-    for row in rows {
-        if row.api == api && row.tenant == tenant && now >= row.fetched && now - row.fetched <
-            ORG_TTL_NS {
-            return Some(clone(row.body))
-        }
-    }
-    None
-}
-
-fn remember_org(mut rows: List[OrgDocument], api: String, tenant: String, body: String, now: u64) {
-    for i in 0u64 .. list.len(rows) {
-        if rows[i].api == api && rows[i].tenant == tenant {
-            let _ = list.remove(mut rows, i)
-            break
-        }
-    }
-    if list.len(rows) == ORG_CACHE_SIZE {
-        let _ = list.remove(mut rows, 0)
-    }
-    list.push(mut rows, OrgDocument(api: clone(api), tenant: clone(tenant), body: clone(body),
-        fetched: now))
-}
-
 fn rate_limited(status: u16, exhausted: bool, retry_after: bool) -> bool {
     status == 429 || (status == 403 && (exhausted || retry_after))
 }
@@ -75,9 +13,22 @@ fn request_headers(credential: Option[Secret]) -> List[std.http_client.Header] {
     take headers
 }
 
-// The JWKS client the registry's keyring fetches through: the same narrowed public pool.
-pub fn keys_client(client: Lookup) -> std.http_client.Client {
-    std.http_client.handle(client.pool)
+// The refusal a response other than the one a read wanted answers: `rate-limited` when the
+// forge says so (429, or 403 with an exhausted budget or a retry-after), else unavailable.
+fn refused(h: std.http_client.ResponseHead) -> Refusal {
+    let mut exhausted = false
+    let mut retry_after = false
+    for i in 0u64 .. std.http_client.field_count(h) {
+        let (name, value) = option.unwrap(std.http_client.field_at(h, i))
+        exhausted = exhausted || (std.http1.equal_ascii(name, b"x-ratelimit-remaining") && value ==
+            b"0")
+        retry_after = retry_after || std.http1.equal_ascii(name, b"retry-after")
+    }
+    if rate_limited(std.http_client.status(h), exhausted, retry_after) {
+        RateLimited
+    } else {
+        Unavailable
+    }
 }
 
 fn fetch_document(cl: std.http_client.Client, url: String, credential: Option[Secret],
@@ -93,21 +44,7 @@ fn fetch_document(cl: std.http_client.Client, url: String, credential: Option[Se
             Ok(take text) => Ok(take text),
             Error(_) => Error(EnrollmentRefused),
         },
-        Ok(h) => {
-            let mut exhausted = false
-            let mut retry_after = false
-            for i in 0u64 .. std.http_client.field_count(h) {
-                let (name, value) = option.unwrap(std.http_client.field_at(h, i))
-                exhausted = exhausted || (std.http1.equal_ascii(name, b"x-ratelimit-remaining") &&
-                    value == b"0")
-                retry_after = retry_after || std.http1.equal_ascii(name, b"retry-after")
-            }
-            if rate_limited(std.http_client.status(h), exhausted, retry_after) {
-                Error(RateLimited)
-            } else {
-                Error(Unavailable)
-            }
-        },
+        Ok(h) => Error(refused(h)),
         Error(_) => Error(Unavailable),
     }
 }
@@ -180,65 +117,6 @@ fn enrollment_value(i: Intent) -> Result[String, Refusal] {
     Ok(take out)
 }
 
-fn source(i: Intent, v: Verified) -> Result[(String, String), Refusal] {
-    if let Some((host, tenant)) = std.string.split_once(i.scope, "/") {
-        let Some(org) = view v.organization else {
-            return Error(EnrollmentRefused)
-        }
-        let Workload(issuer, _, _, _) = view v.subject else {
-            return Error(EnrollmentRefused)
-        }
-        let mut login = string.new()
-        std.string.push_lower(mut login, org.login)
-        if org.host != host || login != tenant {
-            return Error(EnrollmentRefused)
-        }
-        return Ok((clone(issuer), "\(org.org_api)/orgs/\(tenant)"))
-    }
-    Ok((string.from("domain"), "https://\(i.scope)/.well-known/hirsel-registry.json"))
-}
-
-type OrgRecord {
-    login: String,
-    id: u64,
-    description: String,
-    seen: std.set.Set[String]
-}
-
-fn read_record(s: String, mut c: std.json.Cursor) -> Result[OrgRecord, std.json.Error] {
-    let seed = OrgRecord(login: string.new(), id: 0, description: string.new(), seen: std.set.new())
-    std.json.record_of(s, mut c, take seed, fn(k: String, text: String, mut cursor: std.json.Cursor,
-        mut rec: OrgRecord) -> Result[(), std.json.Error] {
-        if !std.set.insert(mut rec.seen, clone(k)) {
-            return Error(Syntax(0))
-        }
-        if k == "login" {
-            rec.login = string.new()
-            std.json.read_string(mut rec.login, text, mut cursor)?
-        } else if k == "id" {
-            rec.id = std.json.read_u64(text, mut cursor)?
-        } else if k == "description" {
-            rec.description = string.new()
-            std.json.read_string(mut rec.description, text, mut cursor)?
-        } else {
-            std.json.skip_value(text, mut cursor)?
-        }
-        Ok(())
-    })
-}
-
-fn endorsement(description: String, hash: String) -> bool {
-    let line = "hirsel-enroll-v1=\(hash)"
-    let mut at: u64 = 0
-    while let Some((s, next)) = std.string.next_line(description, at) {
-        if s == line {
-            return true
-        }
-        at = next
-    }
-    false
-}
-
 // The §1 role-table row an intent needs of its signer. An advise names the package of the
 // release at its status head. Takedown has no row: only the registry legal key takes down.
 fn needed(i: Intent, head: Option[StatusHead]) -> Result[Need, Refusal] {
@@ -274,58 +152,6 @@ fn genesis(i: Intent, v: Verified) -> Result[List[Grant], Refusal] {
         Outside => Error(Role),
         Stranger => Error(EnrollmentRefused),
     }
-}
-
-fn confirm_document(i: Intent, v: Verified, document: String) -> Result[Enrollment, Refusal] {
-    let (profile, url) = source(i, v)?
-    let value = enrollment_value(i)?
-    if digest(intent_wire(i)?) != v.intent_digest {
-        return Error(EnrollmentRefused)
-    }
-    let _ = genesis(i, v)?
-    if profile == "domain" {
-        // Equality with the encoded, validated proposal checks every field and canonical byte.
-        if document != value {
-            return Error(EnrollmentRefused)
-        }
-    } else {
-        let Some(org) = view v.organization else {
-            return Error(EnrollmentRefused)
-        }
-        let Ok(rec) = std.json.decode(document, read_record) else {
-            return Error(EnrollmentRefused)
-        }
-        if rec.login != org.login || decimal(rec.id) != org.id || !endorsement(rec.description,
-            digest(value)) {
-            return Error(EnrollmentRefused)
-        }
-    }
-    let evidence = "[\(quoted(profile)),\(quoted(url)),\(value)]"
-    Ok(Enrollment(intent_digest: clone(v.intent_digest), signer: subject_wire(v.subject),
-        evidence: take evidence))
-}
-
-pub fn fetch_enrollment(mut client: Lookup, i: Intent, v: Verified, deadline_ns: u64) -> Result[
-    Enrollment, Refusal] waits {
-    if digest(intent_wire(i)?) != v.intent_digest {
-        return Error(EnrollmentRefused)
-    }
-    let _ = genesis(i, v)?
-    let (_, url) = source(i, v)?
-    if let Some((_, tenant)) = std.string.split_once(i.scope, "/") {
-        let Some(org) = view v.organization else {
-            return Error(EnrollmentRefused)
-        }
-        if let Some(body) = cached_org(client.orgs, org.org_api, tenant, host.mono_ns(
-            client.clock)) {
-            return confirm_document(i, v, body)
-        }
-        let body = fetch_document(keys_client(client), url, org.org_credential, deadline_ns)?
-        remember_org(mut client.orgs, org.org_api, tenant, body, host.mono_ns(client.clock))
-        return confirm_document(i, v, body)
-    }
-    let document = fetch_document(keys_client(client), url, None, deadline_ns)?
-    confirm_document(i, v, document)
 }
 
 // Registry §1 rule 3: a member whose grant does not reach the intent's row refuses with

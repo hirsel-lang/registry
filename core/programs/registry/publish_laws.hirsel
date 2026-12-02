@@ -162,6 +162,62 @@ fn drive_documents(take link: DocumentNetwork) waits {
     let _ = std.sim.net.serve(tasks, root, network, mut plan, clock, take port)
 }
 
+// The two DoH resolvers of the fixture registry: both answer from the document server.
+fn resolvers() -> List[String] {
+    let mut urls: List[String] = list.new()
+    list.push(mut urls, string.from("https://issuer.example/dns-query"))
+    list.push(mut urls, string.from("https://issuer.example/dns-query-2"))
+    take urls
+}
+
+// RFC 1035 NOERROR with no records for the one-question ID-0 query a DoH GET carries: the
+// publisher domain holds no TXT proof, so genesis reads its HTTPS channel.
+fn empty_answer(head: String) -> Option[Bytes] {
+    let Some(at) = std.string.find(head, 0, "?dns=") else {
+        return None
+    }
+    let Some(end) = std.string.find(head, at, " ") else {
+        return None
+    }
+    let mut query: Bytes = list.new()
+    if !std.base64.decode_url(mut query, string.as_bytes(string.from(string.slice(head, at + 5,
+        end))), false) || list.len(query) < 12 {
+        return None
+    }
+    let mut answer: Bytes = clone(list.slice(query, 0, 2))
+    // QR, RD and RA set with NOERROR; one question and no answer, authority or extra records.
+    list.push(mut answer, 129u8)
+    list.push(mut answer, 128u8)
+    list.push(mut answer, 0u8)
+    list.push(mut answer, 1u8)
+    for _ in 0u64 .. 6 {
+        list.push(mut answer, 0u8)
+    }
+    list.append(mut answer, list.slice(query, 12, list.len(query)))
+    Some(take answer)
+}
+
+fn document_reply(head: String) -> Bytes {
+    let (kind, data): (String, Bytes) = if std.string.starts_with(head, "GET /jwks ") ||
+        std.string.starts_with(head, "GET /stalled-jwks ") {
+        (string.from("application/json"), string.into_bytes(string.from(SERVICE_JWKS)))
+    } else if std.string.starts_with(head, "GET /.well-known/hirsel-enroll ") {
+        (string.from("text/plain"), string.into_bytes("\(SERVICE_ENROLLMENT)\n"))
+    } else if let Some(answer) = empty_answer(head) {
+        (string.from("application/dns-message"), clone(answer))
+    } else {
+        (string.from("application/json"), clone(b"{}"))
+    }
+    let mut msg = string.from("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: ")
+    string.push(mut msg, kind)
+    string.push(mut msg, "\r\nContent-Length: ")
+    string.push_u64(mut msg, list.len(data))
+    string.push(mut msg, "\r\n\r\n")
+    let mut wire = string.into_bytes(take msg)
+    list.append(mut wire, data)
+    take wire
+}
+
 fn serve_documents(take docs: Documents) waits {
     let Documents(site: take site, clock) = take docs
     let mut listener = take site
@@ -190,19 +246,7 @@ fn serve_documents(take docs: Documents) waits {
                 break
             }
         }
-        let data = if std.string.starts_with(path, "GET /jwks ") {
-            string.from(SERVICE_JWKS)
-        } else if std.string.starts_with(path, "GET /.well-known/hirsel-registry.json ") {
-            string.from(SERVICE_ENROLLMENT)
-        } else {
-            string.from("{}")
-        }
-        let mut msg = string.from(
-            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ")
-        string.push_u64(mut msg, string.byte_len(data))
-        string.push(mut msg, "\r\n\r\n")
-        string.push(mut msg, data)
-        let _ = std.http.write_wire(mut writer, string.as_bytes(msg), b"", clock, DEADLINE)
+        let _ = std.http.write_wire(mut writer, document_reply(path), b"", clock, DEADLINE)
     }
 }
 
@@ -319,11 +363,12 @@ fn contains_raw(data: Bytes, needle: Bytes) -> bool {
 fn publish_lifecycle(c: Compiler, tasks: Tasks, random: Random) -> Result[(), String] waits {
     let bucket = start_bucket(tasks, 3368, list.new())
     let (network, link, server) = document_network(tasks, bucket.clock)
-    let mut lookup = result.unwrap(registry_auth.lookup(network, bucket.clock, tasks))
+    let mut lookup = result.unwrap(registry_auth.lookup(network, bucket.clock, tasks, resolvers(),
+        list.new()))
     let mut forges: List[registry_auth.Forge] = list.new()
     list.push(mut forges, registry_auth.Forge(kind: Github, issuer: "https://issuer.example",
         jwks_url: "https://issuer.example/jwks", allow: std.jwt.allow(EdDsa), host: "github.com",
-        org_api: "https://api.github.com", org_credential: None, max_token_s: 3600))
+        api_base: "https://api.github.com", credential: None, max_token_s: 3600))
     let cfg = submit.Config(forges: take forges, namespaces: namespaces())
     let mut seq = service_sequencer()
     let mut client = connect_client(bucket.endpoint, tasks, bucket.clock, 3369)
@@ -504,11 +549,12 @@ const ENROLLED_CI: String =
 fn enroll_then_ci_publish(c: Compiler, tasks: Tasks, random: Random) -> Result[(), String] waits {
     let bucket = start_bucket(tasks, 3384, list.new())
     let (network, link, server) = document_network(tasks, bucket.clock)
-    let mut lookup = result.unwrap(registry_auth.lookup(network, bucket.clock, tasks))
+    let mut lookup = result.unwrap(registry_auth.lookup(network, bucket.clock, tasks, resolvers(),
+        list.new()))
     let mut forges: List[registry_auth.Forge] = list.new()
     list.push(mut forges, registry_auth.Forge(kind: Github, issuer: "https://issuer.example",
         jwks_url: "https://issuer.example/jwks", allow: std.jwt.allow(EdDsa), host: "github.com",
-        org_api: "https://api.github.com", org_credential: None, max_token_s: 3600))
+        api_base: "https://api.github.com", credential: None, max_token_s: 3600))
     let cfg = submit.Config(forges: take forges, namespaces: namespaces())
     let mut seq = service_sequencer()
     let mut client = connect_client(bucket.endpoint, tasks, bucket.clock, 3385)
@@ -609,7 +655,8 @@ fn test_origin(take job: Origin) waits {
     seq.profile = result.unwrap(policy.resolve(input))
     let mut w = new_witness_pair(1369353600)
     do_init_pair(mut seq, mut client, mut w, random)
-    let mut lookup = result.unwrap(registry_auth.lookup(network, clock, tasks))
+    let mut lookup = result.unwrap(registry_auth.lookup(network, clock, tasks, resolvers(),
+        list.new()))
     let cfg = submit.Config(forges: list.new(), namespaces: namespaces())
     let mut checks = 0u64
     let worker: admit.CheckLibrary = scoped fn(request: compiler.CheckLibrary) -> Result[
@@ -1010,20 +1057,7 @@ fn serve_counting_documents(take docs: CountingDocuments) waits {
             "GET /stalled-jwks ") {
             let _ = channel.try_send(jwks_hits, clone(head))
         }
-        let data = if std.string.starts_with(head, "GET /jwks ") || std.string.starts_with(head,
-            "GET /stalled-jwks ") {
-            string.from(SERVICE_JWKS)
-        } else if std.string.starts_with(head, "GET /.well-known/hirsel-registry.json ") {
-            string.from(SERVICE_ENROLLMENT)
-        } else {
-            string.from("{}")
-        }
-        let mut msg = string.from(
-            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ")
-        string.push_u64(mut msg, string.byte_len(data))
-        string.push(mut msg, "\r\n\r\n")
-        string.push(mut msg, data)
-        let _ = std.http.write_wire(mut writer, string.as_bytes(msg), b"", clock, DEADLINE)
+        let _ = std.http.write_wire(mut writer, document_reply(head), b"", clock, DEADLINE)
     }
 }
 
@@ -1049,14 +1083,14 @@ fn serve_oidc_origin(take job: OidcOrigin) waits {
     seq.profile = result.unwrap(policy.resolve(input))
     let mut w = new_witness_pair(1369353600)
     do_init_pair(mut seq, mut client, mut w, random)
-    let lookup = result.unwrap(registry_auth.lookup(network, clock, tasks))
+    let lookup = result.unwrap(registry_auth.lookup(network, clock, tasks, resolvers(), list.new()))
     let mut forges: List[registry_auth.Forge] = list.new()
     list.push(mut forges, registry_auth.Forge(kind: Github, issuer: "https://issuer.example",
         jwks_url: "https://issuer.example/jwks", allow: std.jwt.allow(EdDsa), host: "github.com",
-        org_api: "https://api.github.com", org_credential: None, max_token_s: 3600))
+        api_base: "https://api.github.com", credential: None, max_token_s: 3600))
     list.push(mut forges, registry_auth.Forge(kind: Github, issuer: "https://stalled.example",
         jwks_url: "https://stalled.example/stalled-jwks", allow: std.jwt.allow(EdDsa),
-        host: "github.com", org_api: "https://api.github.com", org_credential: None,
+        host: "github.com", api_base: "https://api.github.com", credential: None,
         max_token_s: 3600))
     let cfg = submit.Config(forges: take forges, namespaces: namespaces())
     let _ = main.serve(take site, mut seq, mut client, cfg, take lookup, scoped fn(

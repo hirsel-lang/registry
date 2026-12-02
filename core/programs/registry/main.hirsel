@@ -247,6 +247,7 @@ type Settings {
     urls: List[String],
     port: u16,
     purge: Option[PurgeSecret],
+    resolvers: List[String],
 }
 
 type PurgeSecret {
@@ -271,7 +272,7 @@ fn log_config(profile: policy.Bound, kind: checkpoint.LogKind, host: String, key
 fn settings(profile: policy.Bound, raw: String, release: Secret, status_key: Secret) -> Result[
     Settings, submit.Error] {
     let fs = submit.parts(raw)?
-    if list.len(fs) != 10 {
+    if list.len(fs) != 11 {
         return Error(Invalid)
     }
     let origin = submit.text(fs[0u64])?
@@ -321,7 +322,7 @@ fn settings(profile: policy.Bound, raw: String, release: Secret, status_key: Sec
         b[1u64])?, bucket: submit.text(b[2u64])?, prefix: submit.text(b[3u64])?, style: Virtual)
     let mut forges: List[registry_auth.Forge] = list.new()
     for f in submit.parts(fs[7u64])? {
-        // A forge row: [kind, issuer, jwks_url, host, org_api, algorithm, max_token_s].
+        // A forge profile row: [kind, issuer, jwks_url, host, api_base, algorithm, max_token_s].
         // An unset (null) max_token_s is 3600 seconds (registry §1, Fixed audience).
         let row = submit.parts(f)?
         if list.len(row) != 7 {
@@ -356,7 +357,7 @@ fn settings(profile: policy.Bound, raw: String, release: Secret, status_key: Sec
         }
         list.push(mut forges, registry_auth.Forge(kind: kind, issuer: submit.text(row[1u64])?,
             jwks_url: submit.text(row[2u64])?, allow: take alg, host: submit.text(row[3u64])?,
-            org_api: submit.text(row[4u64])?, org_credential: None, max_token_s: max_token_s))
+            api_base: submit.text(row[4u64])?, credential: None, max_token_s: max_token_s))
     }
     let Ok(port) = (int.parse(submit.text(fs[8u64])?) : Result[u16, ParseError]) else {
         return Error(Invalid)
@@ -372,9 +373,17 @@ fn settings(profile: policy.Bound, raw: String, release: Secret, status_key: Sec
     if list.len(namespaces) == 0 {
         return Error(Invalid)
     }
+    // The two DoH resolvers a genesis reads DNS through (registry §1, Channels).
+    let mut resolvers: List[String] = list.new()
+    for r in submit.parts(fs[10u64])? {
+        list.push(mut resolvers, submit.text(r)?)
+    }
+    if list.len(resolvers) != 2 || resolvers[0u64] == resolvers[1u64] {
+        return Error(Invalid)
+    }
     Ok(Settings(admission: submit.Config(forges: take forges, namespaces: take namespaces),
         bucket: take bucket, seq: commit.new(profile, take rc, take sc, clone(origin), take legal),
-        urls: take urls, port: port, purge: None))
+        urls: take urls, port: port, purge: None, resolvers: take resolvers))
 }
 
 fn witness(cl: std.http_client.Client, base: String, p: String, b: String, deadline: u64) -> Result[
@@ -472,7 +481,7 @@ fn start(c: Compiler, n: Net, clock: Clock, random: Random, tasks: Tasks, err: S
     std.cred.RefreshSource], deadline: u64) -> Result[(), Exit] waits {
     let down = Exit(status: 1)
     let Settings(admission: take cfg, bucket: take bucket, seq: take empty, urls: take urls, port,
-        purge: take purge) = take configured
+        purge: take purge, resolvers: take resolvers) = take configured
     let mut seq = take empty
     let Ok(started) = std.object.start(n, tasks, take bucket, take credentials, refresh, System,
         clock, random, std.object.LaneConfig(requested_lanes: 2, lane_bytes: 83886080),
@@ -480,7 +489,7 @@ fn start(c: Compiler, n: Net, clock: Clock, random: Random, tasks: Tasks, err: S
         return Error(down)
     }
     let mut client = take started
-    let Ok(take lookup) = registry_auth.lookup(n, clock, tasks) else {
+    let Ok(take lookup) = registry_auth.lookup(n, clock, tasks, resolvers, cfg.forges) else {
         return Error(down)
     }
     let mut limits = std.http_client.limits(tlog.witness.MAX_RESPONSE_BYTES)

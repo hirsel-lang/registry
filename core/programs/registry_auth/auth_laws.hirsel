@@ -91,10 +91,10 @@ fn fixture_profile(tasks: Tasks, kind: ForgeKind, issuer: String, document: Stri
     let (listener, _) = result.unwrap(host.listen(root, Addr(ip: ip, port: 443), 8))
     let mut server = task.spawn(tasks, bytes 1048576, JwksServerJob(site: take listener,
         clock: clock, document: clone(document)), serve_jwks_fixture)
-    let client = result.unwrap(lookup(root, clock, tasks))
+    let client = result.unwrap(lookup(root, clock, tasks, resolver_urls(), list.new()))
     let f = Forge(kind: kind, issuer: clone(issuer), jwks_url: "\(issuer)/keys",
-        allow: std.jwt.allow(EdDsa), host: "github.com", org_api: "https://api.github.com",
-        org_credential: None, max_token_s: 3600)
+        allow: std.jwt.allow(EdDsa), host: "github.com", api_base: "https://api.github.com",
+        credential: None, max_token_s: 3600)
     let profile = result.unwrap(fetch_profile(keys_client(client), f, LAW_DEADLINE))
     let _ = take client
     task.cancel(mut server)
@@ -151,28 +151,30 @@ fn org_grants() -> List[Grant] {
     take set
 }
 
+// The enrollment a genesis channel answers for `v`, with placeholder evidence; the channels
+// themselves are `genesis_channels`.
+fn enrollment_for(v: Verified) -> Enrollment {
+    Enrollment(intent_digest: clone(v.intent_digest), signer: subject_wire(v.subject),
+        evidence: string.from("[]"))
+}
+
 fn bind_org(p: Profile) -> Authority {
     let first = release(SCOPE, 0, ROOT_A, "fixture", Some(org_grants()))
     let v = result.unwrap(verify_workload(first, ci_subject(), FIRST, p, 100))
-    require(denied(confirm_document(first, v, "{}")), "a job cannot enroll its organization alone")
-    let mut wrong_line = string.new()
-    std.string.push_replaced(mut wrong_line, ORG_DOCUMENT, "hirsel-enroll", "prefix hirsel-enroll")
-    require(denied(confirm_document(first, v, wrong_line)), "delegation occupies a whole line")
-    let mut bad_owner = string.new()
-    std.string.push_replaced(mut bad_owner, ORG_DOCUMENT, "42,", "43,")
-    require(denied(confirm_document(first, v, bad_owner)),
-        "org API and JWT must agree on the numeric owner")
-    let evidence = result.unwrap(confirm_document(first, v, ORG_DOCUMENT))
-    let admit = result.unwrap(authorize(ORIGIN, first, Unclaimed, v, Some(take evidence), None,
+    require(denied(authorize(ORIGIN, first, Unclaimed, v, None, None, 100)),
+        "a job cannot enroll its organization without a channel's proof")
+    let mut other = enrollment_for(v)
+    other.signer = subject_wire(owner_key())
+    require(denied(authorize(ORIGIN, first, Unclaimed, v, Some(take other), None, 100)),
+        "an enrollment proven for another signer")
+    let admit = result.unwrap(authorize(ORIGIN, first, Unclaimed, v, Some(enrollment_for(v)), None,
         100))
     // These are the complete bytes for the immutable sidecars and the public auth log field.
     // Compare against independent wire fixtures, including ordinary SHA-256 of the whole compact token.
-    require(admit.intent == FIRST_INTENT && admit.auth == FIRST_ROW && admit.enrollment_evidence ==
-        Some(string.from(FIRST_EVIDENCE)),
+    require(admit.intent == FIRST_INTENT && admit.auth == FIRST_ROW,
         "G13: only public evidence and token digest cross admission")
     require(std.string.find(admit.intent, 0, FIRST) == None && std.string.find(admit.auth, 0,
-        FIRST) == None && std.string.find(FIRST_EVIDENCE, 0, FIRST) == None,
-        "G13: a live bearer cannot occur in a durable write")
+        FIRST) == None, "G13: a live bearer cannot occur in a durable write")
     option.unwrap(clone(admit.next_authority))
 }
 
@@ -298,9 +300,7 @@ fn key_authority() {
     let v = result.unwrap(verify_key(first, owner_key(), decode_fixture(DOMAIN_SIG)))
     require(denied(authorize(ORIGIN, first, Unclaimed, v, None, None, 100)),
         "first-use signature still needs domain endorsement")
-    require(denied(confirm_document(first, v, "\(DOMAIN_DOCUMENT)\n")),
-        "well-known enrollment requires canonical bytes")
-    let doc = result.unwrap(confirm_document(first, v, DOMAIN_DOCUMENT))
+    let doc = enrollment_for(v)
     let mut reserved: List[Grant] = list.new()
     list.push(mut reserved, Owner(filled_key(9)))
     let prior = Authority(scope: string.from(DOMAIN), generation: 0, grants: take reserved)
@@ -383,7 +383,7 @@ fn only(name: String) -> Option[List[String]] {
 fn answer(i: Intent, state: ScopeState, signer: Subject, head: Option[StatusHead]) -> Option[
     Refusal] {
     let v = Verified(intent_digest: digest(result.unwrap(intent_wire(i))), subject: clone(signer),
-        expires: None, token_sha256: None, signature: None, organization: None)
+        expires: None, token_sha256: None, signature: None)
     match authorize(ORIGIN, i, state, v, None, head, 100) {
         Ok(_) => None,
         Error(e) => Some(e),
@@ -495,7 +495,7 @@ fn enroll_of(scope: String, take set: List[Grant]) -> Intent {
 
 fn proven(i: Intent, signer: Subject) -> Verified {
     Verified(intent_digest: digest(result.unwrap(intent_wire(i))), subject: clone(signer),
-        expires: None, token_sha256: None, signature: None, organization: None)
+        expires: None, token_sha256: None, signature: None)
 }
 
 // Registry §1 "Intents" (registry.md:125, :134) and the genesis rule (:207): an `enroll` is at
@@ -514,11 +514,13 @@ fn enroll_binds_a_scope_alone(tasks: Tasks) -> Result[(), ()] waits {
     let v = result.unwrap(verify_workload(enroll, ci_subject(), ENROLL_TOKEN, p, 100))
     require(denied(verify_workload(enroll, ci_subject(), FIRST, p, 100)),
         "a token for the publish carrying this enrollment does not sign the enroll")
-    require(denied(confirm_document(enroll, v, "{}")), "an enroll without its proof line")
-    let doc = result.unwrap(confirm_document(enroll, v, ORG_DOCUMENT))
-    let admit = result.unwrap(authorize(ORIGIN, enroll, Unclaimed, v, Some(take doc), None, 100))
-    require(admit.enrollment_evidence == Some(string.from(FIRST_EVIDENCE)),
-        "an enroll archives the evidence of a publish carrying the same enrollment")
+    require(denied(authorize(ORIGIN, enroll, Unclaimed, v, None, None, 100)),
+        "an enroll without its channel's proof")
+    let admit = result.unwrap(authorize(ORIGIN, enroll, Unclaimed, v, Some(enrollment_for(v)), None,
+        100))
+    let first = release(SCOPE, 0, ROOT_A, "fixture", Some(org_grants()))
+    require(enrollment_value(enroll) == enrollment_value(first),
+        "an enroll proves the same line as a publish carrying the same enrollment")
     let enrolled: Authority = option.unwrap(clone(admit.next_authority))
     require(enrolled.generation == 1 && grant_set(enrolled.grants) == grant_set(org_grants()),
         "the bind commits the enrolled set at generation one")
@@ -592,8 +594,11 @@ fn advisory_evidence() -> Result[(), ()] {
     Ok(())
 }
 
+// Registry §1 "Fetches" (registry.md:276-281): a forge row's read credential goes out as a
+// protected bearer, a rate limit is told apart from a refusal, and a scope whose channel found
+// no line answers from the negative cache for 10 minutes.
 @test
-fn organization_cache() -> Result[(), ()] {
+fn genesis_fetch_policy() -> Result[(), ()] {
     let public_headers = request_headers(None)
     require(list.len(public_headers) == 1 && public_headers[0].name == "User-Agent",
         "no credential on anonymous enrollment")
@@ -606,21 +611,329 @@ fn organization_cache() -> Result[(), ()] {
     } else {
         fail("org credential must use protected HTTP serialization")
     }
-    let mut rows: List[OrgDocument] = list.new()
-    remember_org(mut rows, "forge-a", "acme", "doc-a", 100)
-    require(cached_org(rows, "forge-a", "acme", 101) == Some(string.from("doc-a")),
-        "reuse fresh org document")
-    require(cached_org(rows, "forge-b", "acme", 101) == None && cached_org(rows, "forge-a", "other",
-        101) == None, "cache keys separate forges and tenants")
-    require(cached_org(rows, "forge-a", "acme", 100 + ORG_TTL_NS) == None,
-        "expired enrollment must be fetched again")
-    for i in 0u64 .. ORG_CACHE_SIZE + 2 {
-        remember_org(mut rows, "forge-a", decimal(i), "doc", 102)
+    let mut rows: List[Miss] = list.new()
+    remember_miss(mut rows, "acme.dev", 100)
+    require(missed(rows, "acme.dev", 101) && !missed(rows, "acme.dev/team", 101),
+        "a miss answers its own scope only")
+    require(missed(rows, "acme.dev", 99 + 600000000000) && !missed(rows, "acme.dev", 100 +
+        600000000000), "a miss expires after 10 minutes")
+    for i in 0u64 .. MISS_CACHE_SIZE {
+        remember_miss(mut rows, decimal(i), 102)
     }
-    require(list.len(rows) == ORG_CACHE_SIZE && cached_org(rows, "forge-a", "acme", 103) == None,
-        "oldest entry evicted")
+    require(list.len(rows) == MISS_CACHE_SIZE && !missed(rows, "acme.dev", 103),
+        "the oldest miss is evicted")
     require(rate_limited(429, false, false) && rate_limited(403, true, false) && rate_limited(403,
         false, true) && !rate_limited(403, false, false),
         "classify rate limits independently of access refusals")
+    Ok(())
+}
+
+const DNS_A: String = "https://dns-a.example/dns-query"
+
+const DNS_B: String = "https://dns-b.example/dns-query"
+
+fn resolver_urls() -> List[String] {
+    let mut urls: List[String] = list.new()
+    list.push(mut urls, string.from(DNS_A))
+    list.push(mut urls, string.from(DNS_B))
+    take urls
+}
+
+// One document the genesis fixture serves with 200 at https://HOST PATH.
+type Page: send {
+    host: String,
+    path: String,
+    body: String
+}
+
+// One TXT character-string the DoH resolver at HOST answers for NAME.
+type TxtRow: send {
+    host: String,
+    name: String,
+    text: String
+}
+
+type GenesisServerJob: send {
+    site: Listener,
+    clock: Clock,
+    pages: List[Page],
+    txt: List[TxtRow]
+}
+
+fn header_value(head: String, name: String) -> String {
+    let mut lower = string.new()
+    std.string.push_lower(mut lower, head)
+    let Some(at) = std.string.find(lower, 0, "\r\n\(name): ") else {
+        return string.new()
+    }
+    let start = at + string.byte_len(name) + 4
+    let Some(end) = std.string.find(lower, start, "\r\n") else {
+        return string.new()
+    }
+    string.from(string.slice(lower, start, end))
+}
+
+fn push_u16(mut out: Bytes, v: u64) {
+    list.push(mut out, int.narrow(v >> 8))
+    list.push(mut out, int.narrow(v & 255))
+}
+
+// An RFC 1035 NOERROR response to the ID-0 query `q`, answering every TXT row of `host` whose
+// owner is the question name, each as one character-string.
+fn txt_answer(rows: List[TxtRow], host: String, q: Bytes) -> Bytes {
+    let mut records: Bytes = list.new()
+    let mut count = 0u64
+    for row in rows {
+        let n = result.unwrap(std.dns.name(row.name))
+        let end = 12 + list.len(n.wire)
+        if row.host != host || list.len(q) < end || list.slice(q, 12, end) != n.wire {
+            continue
+        }
+        let mut strings: List[Bytes] = list.new()
+        list.push(mut strings, string.into_bytes(clone(row.text)))
+        let mut rdata: Bytes = list.new()
+        let _ = result.unwrap(std.dns.encode_rdata(Txt(take strings), mut rdata))
+        push_u16(mut records, 49164)
+        push_u16(mut records, 16)
+        push_u16(mut records, 1)
+        push_u16(mut records, 0)
+        push_u16(mut records, 60)
+        push_u16(mut records, list.len(rdata))
+        list.append(mut records, rdata)
+        count += 1
+    }
+    let mut out: Bytes = clone(list.slice(q, 0, 2))
+    push_u16(mut out, 33152)
+    push_u16(mut out, 1)
+    push_u16(mut out, count)
+    push_u16(mut out, 0)
+    push_u16(mut out, 0)
+    list.append(mut out, list.slice(q, 12, list.len(q)))
+    list.append(mut out, records)
+    take out
+}
+
+fn genesis_reply(pages: List[Page], txt: List[TxtRow], head: String) -> Bytes {
+    let Some(sp) = std.string.find(head, 4, " ") else {
+        return clone(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+    }
+    let target = string.from(string.slice(head, 4, sp))
+    let host = header_value(head, "host")
+    let (kind, body): (String, Bytes) = if let Some(q) = std.string.strip_prefix(target,
+        "/dns-query?dns=") {
+        let mut query: Bytes = list.new()
+        assert(std.base64.decode_url(mut query, string.as_bytes(string.from(q)), false))
+        (string.from("application/dns-message"), txt_answer(txt, host, query))
+    } else {
+        let mut found: Option[Bytes] = None
+        for p in pages {
+            if p.host == host && p.path == target {
+                found = Some(string.into_bytes(clone(p.body)))
+            }
+        }
+        let Some(take data) = take found else {
+            return clone(
+                b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+        }
+        (string.from("text/plain"), take data)
+    }
+    let mut msg = string.from("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: ")
+    string.push(mut msg, kind)
+    string.push(mut msg, "\r\nContent-Length: ")
+    string.push_u64(mut msg, list.len(body))
+    string.push(mut msg, "\r\n\r\n")
+    let mut wire = string.into_bytes(take msg)
+    list.append(mut wire, body)
+    take wire
+}
+
+fn serve_genesis_fixture(take job: GenesisServerJob) waits {
+    let GenesisServerJob(site: take site, clock, pages: take pages, txt: take txt) = take job
+    let mut listener = take site
+    loop {
+        let Ok((sock, _)) = host.accept(mut listener, At(clock, LAW_DEADLINE)) else {
+            return
+        }
+        let (rx, tx) = net.split(take sock)
+        let mut reader = take rx
+        let mut writer = take tx
+        let mut input: Bytes = list.with_capacity(16384)
+        let mut head = string.new()
+        loop {
+            let Ok(n) = host.recv_bounded(mut reader, mut input, 16384 - list.len(input), At(clock,
+                LAW_DEADLINE)) else {
+                return
+            }
+            if n == 0 {
+                return
+            }
+            let Ok(text) = string.from_utf8(clone(input)) else {
+                return
+            }
+            if std.string.find(text, 0, "\r\n\r\n") != None {
+                head = take text
+                break
+            }
+        }
+        let reply = genesis_reply(pages, txt, head)
+        let _ = std.http.write_wire(mut writer, reply, b"", clock, LAW_DEADLINE)
+    }
+}
+
+fn page(mut pages: List[Page], host: String, path: String, body: String) {
+    list.push(mut pages, Page(host: clone(host), path: clone(path), body: clone(body)))
+}
+
+fn txt_row(mut rows: List[TxtRow], name: String, text: String, both: bool) {
+    list.push(mut rows, TxtRow(host: string.from("dns-a.example"), name: clone(name), text: clone(
+        text)))
+    if both {
+        list.push(mut rows, TxtRow(host: string.from("dns-b.example"), name: clone(name),
+            text: clone(text)))
+    }
+}
+
+fn owner_only() -> List[Grant] {
+    let mut set: List[Grant] = list.new()
+    list.push(mut set, Owner(owner_key()))
+    take set
+}
+
+// What `fetch_enrollment` answers the owner key's enroll of `scope`: its evidence, or the
+// refusal.
+fn enroll_scope(mut client: Lookup, scope: String) -> Result[String, Refusal] waits {
+    let i = enroll_of(scope, owner_only())
+    let e = fetch_enrollment(mut client, i, proven(i, owner_key()), LAW_DEADLINE)?
+    Ok(clone(e.evidence))
+}
+
+fn proves(mut client: Lookup, scope: String, head: String, why: String) waits {
+    match enroll_scope(mut client, scope) {
+        Ok(got) => require(std.string.starts_with(got, head), "\(why): \(got)"),
+        Error(e) => fail("\(why): refused \(refusal_name(e))"),
+    }
+}
+
+fn refuses(mut client: Lookup, scope: String, why: String) waits {
+    match enroll_scope(mut client, scope) {
+        Ok(got) => fail("\(why): accepted \(got)"),
+        Error(EnrollmentRefused) => (),
+        Error(e) => fail("\(why): refused \(refusal_name(e))"),
+    }
+}
+
+fn refusal_name(e: Refusal) -> String {
+    match e {
+        EnrollmentRefused => string.from("enrollment-refused"),
+        Unavailable => string.from("unavailable"),
+        RateLimited => string.from("rate-limited"),
+        _ => string.from("other"),
+    }
+}
+
+// Registry §1 "Genesis" (registry.md:197-293) end to end on the sim net: each channel the
+// scope's spelling selects accepts the exact proof line of its enrollment value and refuses
+// a line for any other value. Lines, documents and key lines come from the fixture
+// generator's own SHA-256, base32 and OpenSSH encoding.
+@test
+fn genesis_channels(tasks: Tasks) -> Result[(), ()] waits {
+    let mut pages: List[Page] = list.new()
+    let mut rows: List[TxtRow] = list.new()
+    txt_row(mut rows, "_hirsel.acme.dev", LINE_DNS, true)
+    txt_row(mut rows, "_hirsel.bad-dns.dev", LINE_DNS_BAD, true)
+    txt_row(mut rows, "_hirsel.split.dev", LINE_SPLIT, false)
+    txt_row(mut rows, "_hirsel.git.acme.dev", "hirsel-forge=forgejo", true)
+    page(mut pages, "web.dev", "/.well-known/hirsel-enroll", "Other text\n\(LINE_WEB)\n")
+    page(mut pages, "bad-web.dev", "/.well-known/hirsel-enroll", "\(LINE_WEB_BAD)\n")
+    page(mut pages, "old.dev", "/.well-known/hirsel-enroll", OLD_DOCUMENT)
+    let api = "api.github.com"
+    page(mut pages, api, "/orgs/acme", ORG_ACME)
+    page(mut pages, api, "/orgs/badorg", ORG_BAD)
+    page(mut pages, api, "/users/alice", USER_ALICE)
+    page(mut pages, api, "/users/alice/ssh_signing_keys", SIGNING_OWNER)
+    page(mut pages, api, "/users/bob", USER_BOB)
+    page(mut pages, api, "/users/bob/ssh_signing_keys", SIGNING_RSA)
+    page(mut pages, "github.com", "/bob.keys", "\(RSA_SSH)\n")
+    page(mut pages, api, "/users/carol", USER_CAROL)
+    page(mut pages, api, "/users/carol/ssh_signing_keys", SIGNING_NONE)
+    page(mut pages, "github.com", "/carol.keys", "\(OWNER_SSH)\n")
+    page(mut pages, api, "/users/dave", USER_DAVE)
+    page(mut pages, api, "/users/dave/ssh_signing_keys", SIGNING_NONE)
+    page(mut pages, api, "/users/eve", USER_EVE)
+    page(mut pages, api, "/users/eve/ssh_signing_keys", SIGNING_OTHER)
+    page(mut pages, "git.acme.dev", "/api/v1/orgs/team", TEAM_ORG)
+    let (world, clock) = std.sim.world.new(4102, 0, 100000)
+    let clock_task = task.spawn(tasks, bytes 65536, AuthClock(world: take world), drive_auth_clock)
+    let (root, port) = provide.net(bytes 65536)
+    let mut network = std.sim.net.new(std.sim.net.defaults())
+    let ip = V4(8, 8, 8, 8)
+    // Every host the fixture answers; bad-dns.dev serves no document, so its HTTPS read is 404.
+    let mut hosts: List[String] = list.new()
+    list.push(mut hosts, string.from("dns-a.example"))
+    list.push(mut hosts, string.from("dns-b.example"))
+    list.push(mut hosts, string.from("bad-dns.dev"))
+    for p in pages {
+        if !list.contains(hosts, p.host) {
+            list.push(mut hosts, clone(p.host))
+        }
+    }
+    for h in hosts {
+        let mut ips: List[Ip] = list.new()
+        list.push(mut ips, ip)
+        std.sim.net.resolve_as(mut network, clone(h), take ips)
+        std.sim.net.handshake_as(mut network, clone(h), Ok(Handshake(protocol: Some(0), peer: (0, 0,
+            0, 0))))
+    }
+    let driver = task.spawn(tasks, bytes 8388608, AuthNetJob(network: take network, port: take port,
+        clock: clock), drive_auth_net)
+    let (listener, _) = result.unwrap(host.listen(root, Addr(ip: ip, port: 443), 8))
+    let mut server = task.spawn(tasks, bytes 4194304, GenesisServerJob(site: take listener,
+        clock: clock, pages: take pages, txt: take rows), serve_genesis_fixture)
+    let mut forges: List[Forge] = list.new()
+    list.push(mut forges, Forge(kind: Github, issuer: string.from(ISSUER),
+        jwks_url: "\(ISSUER)/keys", allow: std.jwt.allow(EdDsa), host: "github.com",
+        api_base: "https://api.github.com", credential: None, max_token_s: 3600))
+    let mut c = result.unwrap(lookup(root, clock, tasks, resolver_urls(), forges))
+    // DNS (registry.md:221-225): both resolvers answer the line.
+    proves(mut c, "acme.dev", "[\"dns\",null,null,", "the DNS line through both resolvers")
+    refuses(mut c, "bad-dns.dev", "a DNS line for another enrollment value")
+    refuses(mut c, "split.dev", "registry.md:223-224: exactly one DoH answer holds the line")
+    // HTTPS (registry.md:226-227): one line of the well-known document.
+    proves(mut c, "web.dev", "[\"https\",null,null,", "the well-known line")
+    refuses(mut c, "bad-web.dev", "a well-known line for another enrollment value")
+    refuses(mut c, "old.dev",
+        "registry.md:199-204: the removed JSON-equality document is no proof line")
+    // Organization description (registry.md:228-230).
+    proves(mut c, "github.com/acme",
+        "[\"forge-org\",null,[\"github\",\"https://api.github.com\",\"42\"],",
+        "an organization description line")
+    refuses(mut c, "github.com/badorg", "an organization line for another enrollment value")
+    // Forge key lists (registry.md:241-251).
+    proves(mut c, "github.com/alice",
+        "[\"forge-keys\",\"signing\",[\"github\",\"https://api.github.com\",\"43\"],",
+        "the signer's key on the signing list")
+    refuses(mut c, "github.com/bob",
+        "registry.md:243-245: an ssh-rsa line holding the signer's key bytes never matches")
+    proves(mut c, "github.com/carol", LOGIN_EVIDENCE_HEAD,
+        "registry.md:249-251: a login-list-only match records login")
+    refuses(mut c, "github.com/eve", "another key on the list and a line for another value")
+    // User bio (registry.md:228-230), read after both key lists miss.
+    proves(mut c, "github.com/dave",
+        "[\"forge-bio\",null,[\"github\",\"https://api.github.com\",\"46\"],", "a bio line")
+    // Self-hosted forge declaration (registry.md:268-273) through both resolvers.
+    proves(mut c, "git.acme.dev/team",
+        "[\"forge-org\",null,[\"forgejo\",\"https://git.acme.dev\",\"7\"],",
+        "a domain-declared forgejo organization")
+    // Self-certifying (registry.md:235-238): no fetch, and the spelling digests the set.
+    require(enroll_scope(mut c, SELF_SCOPE) == Ok(string.from(SELF_EVIDENCE)),
+        "a self-certifying spelling of its own grant set")
+    refuses(mut c, SELF_SCOPE_BAD, "a self-certifying spelling of another grant set")
+    let _ = take c
+    task.cancel(mut server)
+    let _ = task.join(take server)
+    let _ = take root
+    let _ = task.join(take driver)
+    let _ = take clock
+    let _ = task.join(take clock_task)
     Ok(())
 }

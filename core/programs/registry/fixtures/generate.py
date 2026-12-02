@@ -155,6 +155,35 @@ def ssh_string(data):
     return struct.pack(">I", len(data)) + data
 
 
+# Registry §1 base32 (registry.md:28): RFC 4648, lowercase, no padding.
+def base32(data):
+    return base64.b32encode(data).decode().lower().rstrip("=")
+
+
+# Registry §1 proof line (registry.md:199-204) of a canonical enrollment value.
+def proof_line(value):
+    return "hirsel-enroll=" + base32(hashlib.sha256(value.encode()).digest())
+
+
+# Registry §1 self-certifying spelling (registry.md:235-238), H the length-framed SHA-256.
+def key_scope(grants):
+    domain = b"hirsel.key-scope.v1"
+    data = wire(grants).encode()
+    framed = struct.pack("<Q", len(domain)) + domain + struct.pack("<Q", len(data)) + data
+    return "k.hirsel.ai/" + base32(hashlib.sha256(framed).digest())[:26]
+
+
+# An OpenSSH authorized_keys line whose blob names `kind` and carries `key` as its key field.
+def ssh_line(kind, key, comment):
+    blob = ssh_string(kind.encode()) + ssh_string(key)
+    return f"{kind} {base64.b64encode(blob).decode()} {comment}"
+
+
+# The same proof line with its last digit changed: a line for some other enrollment.
+def tampered(line):
+    return line[:-1] + ("a" if line[-1] != "a" else "b")
+
+
 # OpenSSH PROTOCOL.sshsig version 1: an `ssh-ed25519` signature of `message` under `namespace`
 # with hash sha512, as the binary blob.
 def sshsig(key, namespace, message):
@@ -336,7 +365,8 @@ def publish_fixture():
                     }
                 ),
             ),
-            ("SERVICE_ENROLLMENT", wire(["hirsel-enroll-v1", origin, scope, enrollment])),
+            # The publisher domain's .well-known/hirsel-enroll line (registry.md:226).
+            ("SERVICE_ENROLLMENT", proof_line(wire(["hirsel-enroll-v1", origin, scope, enrollment]))),
             ("SERVICE_TOKEN", token),
             ("FIRST_META", first_meta),
             ("FIRST_KEY_META", first_key_meta),
@@ -466,7 +496,6 @@ def auth_fixture():
     status_intent = intent(
         origin, "retire", domain, 1, root_a, [None, ["security", "broken"]]
     )
-    enrollment_document = ["hirsel-enroll-v1", origin, scope, grants]
     # Registry §1 "Intents": the standalone `enroll` of the same scope and grant set, and the
     # CI job's PerIntent token for it, whose audience names "-" for the null root.
     enroll_intent = intent(origin, "enroll", scope, 0, None, grants)
@@ -479,6 +508,60 @@ def auth_fixture():
 
     def b64(data):
         return base64.b64encode(data).decode()
+
+    def value(enroll_scope):
+        return wire(["hirsel-enroll-v1", origin, enroll_scope, domain_grants])
+
+    def line(enroll_scope):
+        return proof_line(value(enroll_scope))
+
+    owner_line = ssh_line("ssh-ed25519", publisher.public, "owner@fixture")
+    self_scope = key_scope(domain_grants)
+
+    def account(ident, field, text, login):
+        return wire({"login": login, "id": ident, field: text})
+
+    def keys(*lines):
+        return wire([{"id": i + 1, "key": k, "title": "fixture"} for i, k in enumerate(lines)])
+
+    genesis = [
+        ("LINE_DNS", line("acme.dev")),
+        ("LINE_DNS_BAD", tampered(line("bad-dns.dev"))),
+        ("LINE_SPLIT", line("split.dev")),
+        ("LINE_WEB", line("web.dev")),
+        ("LINE_WEB_BAD", tampered(line("bad-web.dev"))),
+        # The removed JSON-equality domain record: the canonical value itself as the document.
+        ("OLD_DOCUMENT", value("old.dev")),
+        ("ORG_ACME", account(42, "description", "Builds\n" + line("github.com/acme"), "acme")),
+        ("ORG_BAD", account(48, "description", tampered(line("github.com/badorg")), "badorg")),
+        ("USER_ALICE", account(43, "bio", None, "alice")),
+        ("USER_CAROL", account(44, "bio", None, "carol")),
+        ("USER_BOB", account(45, "bio", "no proof here", "bob")),
+        ("USER_DAVE", account(46, "bio", "Hello\n" + line("github.com/dave"), "dave")),
+        ("USER_EVE", account(47, "bio", tampered(line("github.com/eve")), "eve")),
+        ("TEAM_ORG", account(7, "description", line("git.acme.dev/team"), "team")),
+        ("OWNER_SSH", owner_line),
+        ("SIGNING_OWNER", keys(owner_line)),
+        # An RSA blob carrying the owner's 32 key bytes: a key type that never matches.
+        ("RSA_SSH", ssh_line("ssh-rsa", publisher.public, "rsa@fixture")),
+        ("SIGNING_RSA", keys(ssh_line("ssh-rsa", publisher.public, "rsa@fixture"))),
+        ("SIGNING_OTHER", keys(ssh_line("ssh-ed25519", ssh.public, "other@fixture"))),
+        ("SIGNING_NONE", "[]"),
+        ("SELF_SCOPE", self_scope),
+        ("SELF_SCOPE_BAD", tampered(self_scope)),
+        (
+            "SELF_EVIDENCE",
+            wire(["self-certified", None, None, json.loads(value(self_scope)), []]),
+        ),
+        # Registry §1 evidence (registry.md:283-293) up to the first fetch's time: the login
+        # list match, its account, the value, and the user record read first.
+        (
+            "LOGIN_EVIDENCE_HEAD",
+            wire(["forge-keys", "login", ["github", "https://api.github.com", "44"],
+                  json.loads(value("github.com/carol"))])[:-1]
+            + ',[["https://api.github.com/users/carol",',
+        ),
+    ]
 
     return render(
         [
@@ -523,26 +606,11 @@ def auth_fixture():
             ("SSH_FILE_SIG", b64(sshsig(ssh, "file", later_intent.encode()))),
             ("MLDSA_KEY", b64(mldsa_public)),
             ("MLDSA_SIG", b64(mldsa65_sign.sign(mldsa_secret, later_intent.encode()))),
-            (
-                "ORG_DOCUMENT",
-                wire(
-                    {
-                        "login": "acme",
-                        "id": 42,
-                        "description": "Builds\nhirsel-enroll-v1="
-                        + sha256(wire(enrollment_document)),
-                    }
-                ),
-            ),
-            ("DOMAIN_DOCUMENT", wire(["hirsel-enroll-v1", origin, domain, domain_grants])),
+            *genesis,
             ("FIRST_INTENT", first_intent),
             ("FIRST_ROW", wire([ci_subject, sha256(first_intent), sha256(first), None])),
             ("ENROLL_INTENT", enroll_intent),
             ("ENROLL_TOKEN", enroll_token),
-            (
-                "FIRST_EVIDENCE",
-                wire([issuer, "https://api.github.com/orgs/acme", enrollment_document]),
-            ),
         ],
     )
 

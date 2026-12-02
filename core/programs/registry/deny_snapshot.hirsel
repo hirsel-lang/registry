@@ -1,0 +1,76 @@
+pub const PREFIX: String = "deny/"
+
+pub const MAX_BYTES: u64 = 1048576
+
+pub fn key(scope: String) -> String {
+    "deny/\(scope).json"
+}
+
+// The bucket key and public URL use the same validated scope, including a tenant path.
+pub fn scope_from_key(object_key: String) -> Option[String] {
+    let Some(rest) = std.string.strip_prefix(object_key, PREFIX) else {
+        return None
+    }
+    let Some(scope) = std.string.strip_suffix(rest, ".json") else {
+        return None
+    }
+    if registry_auth.valid_scope(scope) {
+        Some(string.from(scope))
+    } else {
+        None
+    }
+}
+
+fn write(mut client: std.object.Client, name: String, take rows: Bytes, deadline: u64) -> Result[(),
+    std.object.Error] waits {
+    if list.len(rows) > MAX_BYTES {
+        return Error(TooLarge)
+    }
+    let (result, _) = std.object.store(mut client, key(name), take rows, deadline)
+    let _ = result?
+    Ok(())
+}
+
+// Reconcile at startup after replaying the release log and loading the private deny table.
+pub fn publish(mut client: std.object.Client, seq: commit.Sequencer, rules: submit.Deny,
+    deadline: u64) -> Result[(), std.object.Error] waits {
+    let mut written: Map[String, ()] = map.new()
+    for (name, _) in rules.scopes {
+        let rows = match map.get(seq.folded.scopes, name) {
+            Some(record) => submit.denial_rows(rules, name, record.grants),
+            None => submit.denial_rows(rules, name, list.new()),
+        }
+        write(mut client, name, take rows, deadline)?
+        map.insert(mut written, clone(name), ())
+    }
+    if map.len(rules.subjects) > 0 {
+        for (name, record) in seq.folded.scopes {
+            if !map.contains(written, name) {
+                let rows = submit.denial_rows(rules, name, record.grants)
+                if rows != b"[]" {
+                    write(mut client, name, take rows, deadline)?
+                    map.insert(mut written, clone(name), ())
+                }
+            }
+        }
+    }
+    let mut after = string.new()
+    loop {
+        let mut entries: List[std.object.Entry] = list.with_capacity(std.object.LIST_PAGE_MAX)
+        let page = std.object.list(mut client, mut entries, PREFIX, after, deadline)?
+        for entry in entries {
+            let mut object = string.new()
+            std.object.push_key(mut object, entry.key)
+            if let Some(name) = scope_from_key(object) {
+                if !map.contains(written, name) {
+                    std.object.erase(mut client, object, deadline)?
+                }
+            }
+        }
+        if !page.truncated {
+            return Ok(())
+        }
+        string.clear(mut after)
+        std.object.push_key(mut after, page.after)
+    }
+}

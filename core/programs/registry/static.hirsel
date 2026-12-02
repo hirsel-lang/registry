@@ -1,5 +1,5 @@
 // Registry §§3-4 static origin read plane:
-// Serves /log/..., /status/..., /c/<P>.zst, /e/<digest>, and /versions/<name> with
+// Serves /log/..., /status/..., /c/<P>.zst, /e/<digest>, /versions/<name> and /deny/<scope>.json with
 // C2SP content types, no redirects, full-tile prefix fallback for historical partials,
 // strict denial of private keys (s/, l/, pending/, zero-byte deletion markers), and
 // committed takedown HTTP 410 enforcement even before/during frame cleanup.
@@ -37,6 +37,7 @@ pub type Target: send =
     | Frame(String)
     | Evidence(String)
     | VersionHint(String)
+    | DenySnapshot(String)
     | PrivateDenied
     | NotFound
 
@@ -214,6 +215,9 @@ pub fn parse_path(raw_path: String) -> Target {
             return Evidence(string.from(digest))
         }
         return NotFound
+    }
+    if let Some(scope) = deny_snapshot.scope_from_key(trimmed) {
+        return DenySnapshot(take scope)
     }
     if let Some(name) = std.string.strip_prefix(trimmed, "versions/") {
         if valid_hint_name(name) {
@@ -394,6 +398,15 @@ pub fn serve_get_bounded(mut seq: commit.Sequencer, mut client: std.object.Clien
                 Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(
                     CT_EVIDENCE), cache_control: immutable_cache_control(seq.profile),
                     etag: etag_option(meta.etag), body: take body),
+                Error(e) => storage_error_status(e),
+            }
+        },
+        DenySnapshot(scope) => {
+            match checkpoint.fetch_object(mut client, deny_snapshot.key(scope), 4096, order.min(
+                deny_snapshot.MAX_BYTES, response_bytes), deadline_ns) {
+                Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(
+                    CT_JSON), cache_control: string.from(CC_NO_STORE), etag: etag_option(meta.etag),
+                    body: take body),
                 Error(e) => storage_error_status(e),
             }
         },

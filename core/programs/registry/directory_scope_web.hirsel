@@ -71,7 +71,7 @@ fn policy_guide() -> Guide {
         "Content the operator must remove is taken down by a logged entry signed with the registry's legal key, which stays offline. A taken-down release answers 410 and its page names the reason. A takedown is final: the release stays in the log but its bytes are not served again.",
         ""))
     list.push(mut steps, step("Appeal",
-        "A scope owner who disputes a deny row or a takedown writes to the registry operator, naming the scope and the log index. A lifted deny row lets the scope write again at once. A taken-down release is never restored; its owner publishes a new version instead.",
+        "A scope owner who disputes a deny row or a takedown writes to the registry operator, naming the scope and, for takedowns, the log index. A lifted denial lets the scope write again after the writer restarts. A taken-down release is never restored; its owner publishes a new version instead.",
         ""))
     Guide(topic: "policy", title: "Registry policy",
         lead: "How abuse is handled on this registry, what a takedown does, and how to appeal.",
@@ -283,9 +283,31 @@ fn holder_row(mut d: directory_html.Doc, h: directory_scope.Holder) {
     directory_html.mark(mut d, "</td></tr>\n")
 }
 
-pub fn scope_page(tx: store.Tx, tables: directory.Tables, site: directory_web.Site,
-    scope: String) -> Result[directory_html.Html, ()] {
-    let Some(v) = directory_scope.scope_view(tx, tables, scope)? else {
+fn deny_rows(mut d: directory_html.Doc, rows: List[directory_scope.Denial]) {
+    if list.len(rows) == 0 {
+        return
+    }
+    directory_html.mark(mut d,
+        "  <section class=\"block\" id=\"denials\">\n    <h2>Write denials</h2>\n    <ul>\n")
+    for row in rows {
+        directory_html.mark(mut d, "      <li>")
+        directory_html.put(mut d, if row.kind == "scope" {
+            "Scope "
+        } else {
+            "Subject "
+        })
+        directory_html.mark(mut d, "<code>")
+        directory_html.put(mut d, row.target)
+        directory_html.mark(mut d, "</code>: ")
+        directory_html.put(mut d, row.reason)
+        directory_html.mark(mut d, "</li>\n")
+    }
+    directory_html.mark(mut d, "    </ul>\n  </section>\n")
+}
+
+pub fn scope_page(tx: store.Tx, tables: directory.Tables, site: directory_web.Site, scope: String,
+    denials: List[directory_scope.Denial]) -> Result[directory_html.Html, ()] {
+    let Some(v) = directory_scope.scope_view(tx, tables, scope, denials)? else {
         let mut lead = string.from("No scope named ")
         string.push(mut lead, scope)
         string.push(mut lead, " has enrolled.")
@@ -303,6 +325,7 @@ pub fn scope_page(tx: store.Tx, tables: directory.Tables, site: directory_web.Si
     string.push(mut lead, ".")
     let mut d = directory_html.open(200, s.name, lead, site.origin, scope_url(s.name))
     hero(mut d, "Scope", s.name, lead)
+    deny_rows(mut d, v.denials)
     if v.pq_owner {
         directory_html.mark(mut d,
             "  <p class=\"note\"><span class=\"badge\">Post-quantum owners</span> Every owner key is ML-DSA-65, so control of this scope does not rest on a classical key.</p>\n")
@@ -462,7 +485,7 @@ pub fn feed_text(tx: store.Tx, tables: directory.Tables, scope: String, origin: 
     if !registry_auth.valid_scope(scope) {
         return Error("invalid scope")
     }
-    match directory_scope.scope_view(tx, tables, scope) {
+    match directory_scope.scope_view(tx, tables, scope, list.new()) {
         Ok(Some(v)) => Ok(feed(v, origin)),
         Ok(None) => Error("unknown scope"),
         Error(()) => Error("scope lookup failed"),

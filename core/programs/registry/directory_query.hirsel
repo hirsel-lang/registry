@@ -158,6 +158,11 @@ pub fn validate(query: Query) -> Result[(), String] {
             let _ = directory_graph.page_limit(q.limit)?
             let _ = directory_graph.cursor(q.after, "dependents", q.identity)?
         },
+        ScopeInfo(q) => {
+            if !registry_auth.valid_scope(q.scope) {
+                return Error("invalid scope")
+            }
+        },
         Search(q) => {
             if string.byte_len(q.query) > 200 {
                 return Error("query exceeds 200 bytes")
@@ -546,7 +551,8 @@ pub fn bounded(query: Query) -> bool {
     }
 }
 
-pub fn answer(tx: store.Tx, inputs: (directory.Tables, Query)) -> Result[String, String] {
+pub fn answer(tx: store.Tx, inputs: (directory.Tables, Query, List[directory_scope.Denial])) ->
+    Result[String, String] {
     let tables = view inputs.0
     match view inputs.1 {
         Code(q) => Ok(mcp.rpc.typed_json(directory_hits.code_search(tx, tables, q)?)),
@@ -594,7 +600,7 @@ pub fn answer(tx: store.Tx, inputs: (directory.Tables, Query)) -> Result[String,
             }
             Ok("null")
         },
-        ScopeInfo(q) => directory_scope.scope_json(tx, tables, q.scope),
+        ScopeInfo(q) => directory_scope.scope_json(tx, tables, q.scope, inputs.2),
         Flags(q) => directory_scope.flags_json(tx, tables, q.root),
         GuideInfo(q) => directory_scope_web.guide_json(q.topic),
         Feed(scope, origin) => directory_scope_web.feed_text(tx, tables, scope, origin),

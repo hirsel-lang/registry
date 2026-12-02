@@ -29,19 +29,28 @@ pub type Ctx: send {
     requests: Sender[Call]
 }
 
+pub type DenialReader = scoped fn(String) -> Result[List[directory_scope.Denial], String] waits
+
 pub fn tool_answer(profile: policy.Bound, reader: store.Reader, snapshot: store.Snapshot,
     tables: directory.Tables, name: String, arguments: String, frame: scoped fn(String) -> Result[
-    Bytes, String] waits, extract: mcp_hub.SourceExtractor) -> Result[String, mcp_hub.Error] waits {
+    Bytes, String] waits, extract: mcp_hub.SourceExtractor, denials: DenialReader) -> Result[String,
+    mcp_hub.Error] waits {
     let query = result.map_err(directory_query.request(name, arguments), mcp_hub.request_error)?
-    read_tool(profile, reader, snapshot, tables, query, frame, extract)
+    read_tool(profile, reader, snapshot, tables, query, frame, extract, denials)
 }
 
 pub fn read_tool(profile: policy.Bound, reader: store.Reader, snapshot: store.Snapshot,
     tables: directory.Tables, query: directory_query.Query, frame: scoped fn(String) -> Result[
-    Bytes, String] waits, extract: mcp_hub.SourceExtractor) -> Result[String, mcp_hub.Error] waits {
+    Bytes, String] waits, extract: mcp_hub.SourceExtractor, denials: DenialReader) -> Result[String,
+    mcp_hub.Error] waits {
+    let rows = if let ScopeInfo(q) = query {
+        denials(q.scope) ?=> |reason| Temporary(take reason)
+    } else {
+        list.new()
+    }
     let value = read_snapshot(reader, snapshot, scoped fn() -> (directory.Tables,
-        directory_query.Query) {
-        (store.copy_env(tables), store.copy_env(query))
+        directory_query.Query, List[directory_scope.Denial]) {
+        (store.copy_env(tables), store.copy_env(query), store.copy_env(rows))
     }, directory_query.answer)?
     let data = match take value {
         Ok(wire) => take wire,
@@ -78,10 +87,19 @@ fn read_snapshot[E: inert, R](reader: store.Reader, snapshot: store.Snapshot, en
 }
 
 fn page_answer(reader: store.Reader, snapshot: store.Snapshot, tables: directory.Tables,
-    wanted: directory_web.Page, site: directory_web.Site) -> directory_html.Html waits {
+    wanted: directory_web.Page, site: directory_web.Site, denials: DenialReader) ->
+    directory_html.Html waits {
+    let rows = if let Scope(name) = wanted {
+        let Ok(take rows) = denials(name) else {
+            return directory_web.unavailable()
+        }
+        take rows
+    } else {
+        list.new()
+    }
     match read_snapshot(reader, snapshot, scoped fn() -> (directory.Tables, directory_web.Page,
-        directory_web.Site) {
-        (store.copy_env(tables), store.copy_env(wanted), store.copy_env(site))
+        directory_web.Site, List[directory_scope.Denial]) {
+        (store.copy_env(tables), store.copy_env(wanted), store.copy_env(site), store.copy_env(rows))
     }, directory_web.answer) {
         Ok(take page) => take page,
         Error(QueryTooBroad) => directory_web.query_too_broad(wanted),
@@ -91,18 +109,18 @@ fn page_answer(reader: store.Reader, snapshot: store.Snapshot, tables: directory
 
 pub fn answer(profile: policy.Bound, reader: store.Reader, snapshot: store.Snapshot,
     tables: directory.Tables, request: Request, frame: scoped fn(String) -> Result[Bytes,
-    String] waits, extract: mcp_hub.SourceExtractor) -> Answer waits {
+    String] waits, extract: mcp_hub.SourceExtractor, denials: DenialReader) -> Answer waits {
     match request {
         Readiness => Data(Ok("true")),
         Tool(query) => {
             if let Error(take reason) = directory_query.validate(query) {
                 return Data(Error(Request(take reason)))
             }
-            Data(read_tool(profile, reader, snapshot, tables, query, frame, extract))
+            Data(read_tool(profile, reader, snapshot, tables, query, frame, extract, denials))
         },
         JsonTool(name, arguments) => Data(tool_answer(profile, reader, snapshot, tables, name,
-            arguments, frame, extract)),
-        Page(wanted, site) => View(page_answer(reader, snapshot, tables, wanted, site)),
+            arguments, frame, extract, denials)),
+        Page(wanted, site) => View(page_answer(reader, snapshot, tables, wanted, site, denials)),
     }
 }
 

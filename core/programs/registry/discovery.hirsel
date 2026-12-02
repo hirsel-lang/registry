@@ -1,6 +1,6 @@
 // Read-only discovery daemon. Both listeners bind loopback. The only network
 // reads upstream are public checkpoints, entry bundles, evidence and frames.
-pub type Settings: codec {
+pub type Settings: codec + send {
     projection_bytes: u64,
     origin: String,
     release_key: String,
@@ -95,6 +95,14 @@ pub fn connection_pool(profile: policy.Bound, n: Net, clock: Clock, tasks: Tasks
 
 pub fn fetch(cl: std.http_client.Client, origin: String, key: String, limit: u64, clock: Clock) ->
     Result[Bytes, String] waits {
+    match fetch_optional(cl, origin, key, limit, clock)? {
+        Some(take data) => Ok(take data),
+        None => Error("registry object unavailable"),
+    }
+}
+
+fn fetch_optional(cl: std.http_client.Client, origin: String, key: String, limit: u64,
+    clock: Clock) -> Result[Option[Bytes], String] waits {
     let mut url = string.from(origin)
     string.push(mut url, "/")
     string.push(mut url, key)
@@ -105,8 +113,10 @@ pub fn fetch(cl: std.http_client.Client, origin: String, key: String, limit: u64
         return Error("registry read unavailable")
     }
     let mut r = take response
-    if std.http_client.status(std.http_client.fetch_head(r)) != 200 {
-        return Error("registry object unavailable")
+    match std.http_client.status(std.http_client.fetch_head(r)) {
+        404 => return Ok(None),
+        200 => (),
+        _ => return Error("registry object unavailable"),
     }
     let mut data: Bytes = list.new()
     loop {
@@ -120,9 +130,36 @@ pub fn fetch(cl: std.http_client.Client, origin: String, key: String, limit: u64
             return Error("registry object exceeds byte limit")
         }
         if n == 0 {
-            return Ok(take data)
+            return Ok(Some(take data))
         }
     }
+}
+
+pub fn deny_rows(cl: std.http_client.Client, origin: String, scope: String, clock: Clock) -> Result[
+    List[directory_scope.Denial], String] waits {
+    if !registry_auth.valid_scope(scope) {
+        return Error("invalid scope")
+    }
+    let Some(take body) = fetch_optional(cl, origin, deny_snapshot.key(scope),
+        deny_snapshot.MAX_BYTES, clock)? else {
+        return Ok(list.new())
+    }
+    let raw = string.from_utf8(take body) ?=> |_| "invalid deny snapshot"
+    let snapshot = submit.parse_denials(raw) ?=> |_| "invalid deny snapshot"
+    let mut out: List[directory_scope.Denial] = list.new()
+    for (name, reason) in snapshot.scopes {
+        if name != scope {
+            return Error("invalid deny snapshot")
+        }
+        list.push(mut out, directory_scope.Denial(kind: "scope", target: clone(name), reason: clone(
+            reason)))
+    }
+    for (wire, reason) in snapshot.subjects {
+        let subject = registry_auth.parse_subject(wire) ?=> |_| "invalid deny snapshot"
+        list.push(mut out, directory_scope.Denial(kind: "subject",
+            target: directory_scope.fingerprint(subject), reason: clone(reason)))
+    }
+    Ok(take out)
 }
 
 pub fn frame(profile: policy.Bound, cl: std.http_client.Client, origin: String, root: String,
@@ -503,6 +540,8 @@ pub fn main(argv: Args, c: Compiler, n: Net, clock: Clock, tasks: Tasks, random:
         frame(profile, std.http_client.handle(pool), writer_origin(cfg), root, clock)
     }, scoped fn(content: Bytes, path: String, limit: u64) -> Result[String, mcp_hub.Error] waits {
         compiler_source(c, content, path, limit)
+    }, scoped fn(scope: String) -> Result[List[directory_scope.Denial], String] waits {
+        deny_rows(std.http_client.handle(pool), writer_origin(cfg), scope, clock)
     }, scoped fn() -> Result[directory_graph.Head, String] waits {
         fresh_status(std.http_client.handle(pool), cfg, pins, clock)
     }, scoped fn() {
@@ -517,7 +556,8 @@ pub fn main(argv: Args, c: Compiler, n: Net, clock: Clock, tasks: Tasks, random:
 
 pub fn dispatch(take from: Receiver[directory_service.Call], profile: policy.Bound,
     frame_read: scoped fn(String) -> Result[Bytes, String] waits, extract: mcp_hub.SourceExtractor,
-    current_status: directory_service.FreshHead, refresh_needed: scoped fn()) waits {
+    denials: directory_service.DenialReader, current_status: directory_service.FreshHead,
+    refresh_needed: scoped fn()) waits {
     let mut active: Option[directory_service.Ready] = None
     while let Ok(msg) = channel.receive(from) {
         match take msg {
@@ -528,7 +568,7 @@ pub fn dispatch(take from: Receiver[directory_service.Call], profile: policy.Bou
             Call(request: take request, reply: take reply) => {
                 let value = if let Some(v) = view active {
                     let prepared = directory_service.answer(profile, v.reader, v.snapshot, v.tables,
-                        request, frame_read, extract)
+                        request, frame_read, extract, denials)
                     let answer = directory_service.fenced(v.reader, v.snapshot, v.tables,
                         take prepared, current_status, refresh_needed)
                     directory_service.Response(answer: take answer, head: Some(clone(v.head)))

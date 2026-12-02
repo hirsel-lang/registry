@@ -52,7 +52,7 @@ fn read_calls(take job: DiscoveryReader) waits {
                 return Error(Internal)
             }
             discovery.compiler_source(job.compiler, content, path, limit)
-        })
+        }, no_deny_rows)
         let guarded = directory_service.fenced(job.reader, job.snapshot, job.tables, take value,
             scoped fn() -> Result[directory_graph.Head, String] waits {
             discovery.fresh_status(job.client, cfg, pins, job.clock)
@@ -408,4 +408,118 @@ fn web_route_partition() -> Result[(), String] {
         }
     }
     Ok(())
+}
+
+type DenyDispatch: send {
+    calls: Receiver[directory_service.Call],
+    client: std.http_client.Client,
+    writer_clock: Clock,
+    cfg: discovery.Settings,
+}
+
+fn deny_dispatch(take job: DenyDispatch) waits {
+    let DenyDispatch(calls: take calls, client: take client, writer_clock, cfg: take cfg) = take job
+    discovery.dispatch(take calls, policy.defaults(), scoped fn(_root: String) -> Result[Bytes,
+        String] {
+        fail("scope view fetched a frame")
+    }, fixture_extract, scoped fn(scope: String) -> Result[List[directory_scope.Denial],
+        String] waits {
+        discovery.deny_rows(client, discovery.writer_origin(cfg), scope, writer_clock)
+    }, scoped fn() -> Result[directory_graph.Head, String] waits {
+        discovery.fresh_status(client, cfg, discovery_trust(), writer_clock)
+    }, scoped fn() {})
+}
+
+type DenyViews {
+    http_base: String,
+    mcp_address: Addr,
+    dispatcher: Task[()],
+    http: Task[Result[(), std.http.ServeError]],
+    mcp: Task[Result[(), std.http.ServeError]],
+    stop_http: Sender[u64],
+    stop_mcp: Sender[u64],
+}
+
+fn deny_views(w: WebDb, cfg: discovery.Settings, upstream: std.http_client.Pool,
+    writer_clock: Clock, n: Net, clock: Clock, tasks: Tasks, random: Random) -> DenyViews waits {
+    let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
+        channel.new(8)
+    let dispatcher = task.spawn(tasks, bytes 67108864, DenyDispatch(calls: take from,
+        client: std.http_client.handle(upstream), writer_clock, cfg: clone(cfg)), deny_dispatch)
+    result.unwrap(channel.send(to, Projection(directory_service.Ready(reader: result.unwrap(
+        store.reader(w.db, 0)), snapshot: store.snapshot(w.db), tables: store.copy_env(w.tables),
+        head: directory_graph.empty_head()))))
+    let (http_site, http_addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let (mcp_site, mcp_addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let (stop_http, http_stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let (stop_mcp, mcp_stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let http = task.spawn(tasks, bytes 671088640, DiscoveryListener(site: take http_site,
+        requests: channel.sender(to), stop: take http_stopping, clock, tasks, random),
+        serve_test_json)
+    let mcp = task.spawn(tasks, bytes 805306368, DiscoveryListener(site: take mcp_site,
+        requests: take to, stop: take mcp_stopping, clock, tasks, random), serve_discovery)
+    DenyViews(http_base: loopback(http_addr), mcp_address: mcp_addr, dispatcher: take dispatcher,
+        http: take http, mcp: take mcp, stop_http: take stop_http, stop_mcp: take stop_mcp)
+}
+
+fn loopback(address: Addr) -> String {
+    "http://127.0.0.1:\(address.port)"
+}
+
+fn close_deny_views(take views: DenyViews) waits {
+    let DenyViews(dispatcher: take dispatcher, http: take http, mcp: take mcp,
+        stop_http: take stop_http, stop_mcp: take stop_mcp, ..) = take views
+    let _ = channel.try_send(stop_http, 1)
+    let _ = channel.try_send(stop_mcp, 1)
+    result.unwrap(result.unwrap(task.join(take http)))
+    result.unwrap(result.unwrap(task.join(take mcp)))
+    result.unwrap(task.join(take dispatcher))
+}
+
+fn deny_view_reasons(raw: String) -> Result[List[String], String] {
+    json_texts(directory_facts.member(directory_facts.object(raw)?, "denials")?, "reason")
+}
+
+fn check_deny_views(views: DenyViews, scope: String, expected: List[String], absent: String, n: Net,
+    clock: Clock, tasks: Tasks) -> Result[(), String] waits {
+    let pool = result.unwrap(std.http_client.pool(n, clock, tasks, System, std.http_client.limits(
+        1048576)))
+    let client = std.http_client.handle(pool)
+    let (status, page) = probe_page(client, views.http_base, "/s/\(scope)", clock)?
+    require(status == 200, "scope page is unavailable")?
+    require(!std.string.contains(page, absent) && std.string.contains(page, "id=\"denials\"") ==
+        (list.len(expected) != 0), "scope page rendered a stale denial section or reason")?
+    for reason in expected {
+        require(std.string.contains(page, html_escaped(reason)),
+            "scope page misses an escaped deny reason")?
+    }
+    let arguments = "{\"scope\":\(pending.quoted(scope))}"
+    let mut payload: List[std.http_client.Segment] = list.new()
+    list.push(mut payload, Plain(string.into_bytes(clone(arguments))))
+    let req = std.http_client.Fetch(method: "POST", url: "\(views.http_base)/v1/discovery/scope",
+        headers: list.new(), body: take payload)
+    let mut data: Bytes = list.new()
+    let response = std.http_client.fetch_all(client, mut data, req, std.clock.deadline_after_ms(
+        host.mono_ns(clock), 5000)) ?=> |_| "scope JSON request failed"
+    require(std.http_client.status(response) == 200, "scope JSON view is unavailable")?
+    let json = string.from_utf8(take data) ?=> |_| "scope JSON is not UTF-8"
+    require(deny_view_reasons(json)? == expected, "scope JSON shows the wrong deny reasons")?
+    let address = views.mcp_address
+    let peer = mcp.client.Endpoint(address: address, authority: "127.0.0.1:\(address.port)",
+        target: "/mcp", origin: "http://registry.test", security: Plain)
+    let identity = mcp.rpc.Identity(name: "directory-deny-law", version: "1")
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 5000)
+    let session = mcp.client.connect(n, clock, peer, None, identity, 1048576, 1048576,
+        deadline) ?=> |_| "deny MCP connect failed"
+    let catalog = mcp.client.call(n, clock, peer, session, None, option.unwrap(mcp.rpc.id_value(
+        "26")), "tools/list", map.new(), 1048576, 1048576, deadline,
+        no_notice) ?=> |_| "deny MCP list failed"
+    let listed = mcp.metadata.tools(catalog.body) ?=> |_| "deny MCP catalog invalid"
+    for tool in listed.tools {
+        if mcp.metadata.tool_name(tool) == "scope" {
+            let (wire, _) = dispatched(n, clock, peer, session, tool, arguments)?
+            return require(wire == json, "scope MCP and JSON views disagree on deny rows")
+        }
+    }
+    Error("missing scope MCP tool")
 }

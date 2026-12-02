@@ -567,7 +567,8 @@ fn start(c: Compiler, n: Net, clock: Clock, random: Random, tasks: Tasks, err: S
 
 pub fn load_denials(mut client: std.object.Client, deadline: u64) -> Result[submit.Deny,
     submit.Error] waits {
-    match checkpoint.fetch_object(mut client, "policy/deny.json", 4096, 1048576, deadline) {
+    match checkpoint.fetch_object(mut client, "policy/deny.json", 4096, deny_snapshot.MAX_BYTES,
+        deadline) {
         Error(NotFound) => Ok(submit.no_denials()),
         Error(_) => Error(Unavailable),
         Ok((_, take data)) => {
@@ -577,19 +578,6 @@ pub fn load_denials(mut client: std.object.Client, deadline: u64) -> Result[subm
             submit.parse_denials(raw)
         },
     }
-}
-
-// registry.md:322-325. Directory uses this same snapshot for public reasons.
-fn scope_denials(seq: commit.Sequencer, rules: submit.Deny, scope: String) ->
-    static.StaticResponse {
-    if !registry_auth.valid_scope(scope) {
-        return refusal(Invalid)
-    }
-    let body = match commit.scope_state(seq, scope) {
-        Some(record) => submit.denial_rows(rules, scope, record.grants),
-        None => submit.denial_rows(rules, scope, list.new()),
-    }
-    json(200, take body)
 }
 
 pub fn serve(take site: Listener, mut seq: commit.Sequencer, mut client: std.object.Client,
@@ -613,6 +601,8 @@ pub fn serve(take site: Listener, mut seq: commit.Sequencer, mut client: std.obj
         list.push(mut forges, registry_auth.shared_forge(f))
         list.push(mut jwks, registry_auth.keys_client(lookup))
     }
+    let startup_deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 30000)
+    deny_snapshot.publish(mut client, seq, cfg.deny, startup_deadline) ?=> |_| down
     let http = task.spawn(tasks, bytes (2 * handler_bytes + keyring_bytes(handler_bytes, list.len(
         forges)) + 16777216), Server(profile, listener: take site, clock: clock, tasks: tasks,
         tx: take tx, handler_bytes: handler_bytes, errors: err, origin: clone(seq.registry_origin),
@@ -652,11 +642,8 @@ pub fn serve(take site: Listener, mut seq: commit.Sequencer, mut client: std.obj
         }
         let Call(query: take query, deadline: end, reply: take reply) = take msg
         let response = match take query {
-            Get(path) => match std.string.strip_prefix(path, "/v1/deny/") {
-                Some(scope) => scope_denials(seq, cfg.deny, scope),
-                None => static.serve_get_bounded(mut seq, mut client, path, end, handler_bytes /
-                    policy.http_slots(profile) - 65536),
-            },
+            Get(path) => static.serve_get_bounded(mut seq, mut client, path, end, handler_bytes /
+                policy.http_slots(profile) - 65536),
             Submit(s, keys, completed) => {
                 let response = match submit.apply(worker, mut seq, mut client, cfg, s, keys,
                     mut lookup, clock, random, end, post) {

@@ -1394,24 +1394,41 @@ fn oidc_jwks_cache_and_stalled_issuer_get(c: Compiler, tasks: Tasks, random: Ran
     require(std.http_client.status(get_head) == 200, "concurrent Get(path) did not return 200")
 }
 
+fn start_deny_writer(c: Compiler, network: Net, bucket: SimBucket, tasks: Tasks, random: Random) ->
+    Task[()] waits {
+    let (site, _) = result.unwrap(host.listen(network, std.net.localhost(3370), 8))
+    task.spawn(tasks, bytes 100663296, Origin(site: take site, endpoint: clone(bucket.endpoint),
+        net: network, clock: bucket.clock, c: c, tasks: tasks, random: random, queue: None,
+        quota_seed: 0), test_origin)
+}
+
+/// The writer derives public rows from private policy. The same
+/// running Directory must read the new snapshot after a writer restart and an erased snapshot
+/// as empty. Exercise the HTTP and MCP listeners, and check the backing object's request trace.
 @test
-fn http_denial(c: Compiler, tasks: Tasks, random: Random) -> Result[(), String] waits {
+fn http_denial(c: Compiler, tasks: Tasks, random: Random, parent: Dir, n: Net, clock: Clock) ->
+    Result[(), String] waits {
     let bucket = start_bucket(tasks, 3373, list.new())
     let mut store = connect_client(bucket.endpoint, tasks, bucket.clock, 3373)
-    let rows = b"[[\"scope\",\"acme.dev\",\"publishing suspended\"]]"
-    result.unwrap(checkpoint.put_no_clobber_readback(mut store, "policy/deny.json", rows, 1048576,
-        DEADLINE))
-    let _ = take store
+    let mut seq = service_sequencer()
+    let mut witnesses = new_witness_pair(1369353600)
+    do_init_pair(mut seq, mut store, mut witnesses, random)
+    let seed = build_publish_req("github.com/example", "github.com/example/seed@1", "1.0.0", "seed",
+        0, Some("[[\"owner\",\(SUB_A)]]"), SUB_A, false)
+    let _ = result.unwrap(do_pub(mut seq, mut store, mut witnesses, take seed, None, random))
+    let rows = b"[[\"scope\",\"acme.dev\",\"publishing <suspended>\"]]"
+    let policy =
+        "[[\"scope\",\"acme.dev\",\"publishing <suspended>\"],[\"subject\",\(SUB_A),\"blocked owner\"],[\"subject\",\(SUB_B),\"unrelated subject\"]]"
+    result.unwrap(checkpoint.put_no_clobber_readback(mut store, "policy/deny.json",
+        string.into_bytes(take policy), 1048576, DEADLINE))
     let (network, link, docs) = document_network(tasks, bucket.clock)
-    let (site, _) = result.unwrap(host.listen(network, std.net.localhost(3370), 8))
-    let mut serving = task.spawn(tasks, bytes 100663296, Origin(site: take site, endpoint: clone(
-        bucket.endpoint), net: network, clock: bucket.clock, c: c, tasks: tasks, random: random,
-        queue: None, quota_seed: 0), test_origin)
-    let pool = result.unwrap(std.http_client.pool(network, bucket.clock, tasks, System,
-        std.http_client.limits(1048576)))
-    let client = std.http_client.handle(pool)
-    // registry.md:322-343. Denial and its public reason come from the same
-    // stored row, and block both publication and standalone enrollment.
+    let mut serving = start_deny_writer(c, network, bucket, tasks, random)
+    let mut limits = std.http_client.limits(1048576)
+    limits.decode = false
+    limits.redirects = Return
+    limits.idle_ns = 0
+    let upstream = result.unwrap(std.http_client.pool(network, bucket.clock, tasks, System, limits))
+    let client = std.http_client.handle(upstream)
     let (publish, publish_body) = exchange(client, "POST", "/v1/submit", packet(FIRST_KEY_META,
         blob(FIRST_C))) ?=> |e| "publish: \(e)"
     require(publish == 403 && coded_body(take publish_body) == Some("denied"),
@@ -1419,23 +1436,63 @@ fn http_denial(c: Compiler, tasks: Tasks, random: Random) -> Result[(), String] 
     let (enroll, body) = exchange(client, "POST", "/v1/submit", packet(ENROLL_META,
         list.new())) ?=> |e| "enroll: \(e)"
     require(enroll == 403 && coded_body(take body) == Some("denied"), "deny the scope's enroll")?
-    let (read, rows_read) = exchange(client, "GET", "/v1/deny/acme.dev", list.new())?
-    require(read == 200 && rows_read == rows, "read the scope denial through the writer")?
-    task.cancel(mut serving)
-    let _ = task.join(take serving)
+    let (old_route, rows_read) = exchange(client, "GET", "/v1/deny/acme.dev", list.new())?
+    require(old_route == 404 && list.len(rows_read) == 0, "the old deny route must be absent")?
+    let (direct_status, direct_rows) = exchange(client, "GET", "/deny/acme.dev.json", list.new())?
+    require(direct_status == 200 && direct_rows == rows,
+        "writer did not publish the startup deny snapshot")?
+    let (subject_status, subject_rows) = exchange(client, "GET", "/deny/github.com/example.json",
+        list.new())?
+    require(subject_status == 200 && subject_rows == string.as_bytes(
+        "[[\"subject\",\(SUB_A),\"blocked owner\"]]"),
+        "tenant snapshot must contain exactly the deny row matching its replayed grant")?
+    let mut scopes: List[directory_scope.Scope] = list.new()
+    list.push(mut scopes, acme_scope("acme.dev", 1369353600))
+    let w = web_db_scoped(parent, clock, random, tasks, list.new(), take scopes)
+    fixture_config(parent, 3370)?
+    let cfg = discovery.settings(parent)?
+    let views = deny_views(w, cfg, upstream, bucket.clock, n, clock, tasks, random)
+    let mut expected: List[String] = list.new()
+    list.push(mut expected, "publishing <suspended>")
+    check_deny_views(views, "acme.dev", expected, "replacement reason", n, clock, tasks)?
+    let _ = std.task.cancel_join(take serving)
+    let replacement = b"[[\"scope\",\"acme.dev\",\"replacement reason\"]]"
+    let (changed, _) = std.object.store(mut store, "policy/deny.json", take replacement, DEADLINE)
+    let _ = result.unwrap(take changed)
+    serving = start_deny_writer(c, network, bucket, tasks, random)
+    list.clear(mut expected)
+    list.push(mut expected, "replacement reason")
+    check_deny_views(views, "acme.dev", expected, "publishing", n, clock, tasks)?
+    let (removed, _) = exchange(client, "GET", "/deny/github.com/example.json", list.new())?
+    require(removed == 404, "startup left a stale subject-only snapshot")?
+    let _ = std.task.cancel_join(take serving)
+    result.unwrap(std.object.erase(mut store, "policy/deny.json", DEADLINE))
+    serving = start_deny_writer(c, network, bucket, tasks, random)
+    check_deny_views(views, "acme.dev", list.new(), "replacement reason", n, clock, tasks)?
+    close_deny_views(take views)
+    web_close(parent, take w)
+    let _ = std.task.cancel_join(take serving)
+    let _ = take store
     let _ = take client
-    let _ = take pool
-    let mut documents = take docs
-    task.cancel(mut documents)
-    let _ = task.join(take documents)
+    let _ = take upstream
+    let _ = std.task.cancel_join(take docs)
     let _ = take network
     let _ = task.join(take link)
     let report = finish_bucket(take bucket)
+    let mut found = 0u64
+    let mut missing = 0u64
     for row in report.requests {
         require(row.method != "PUT" || row.key != "s/acme.dev",
             "denied scope has no Store reservation")?
+        if row.method == "GET" && row.key == "deny/acme.dev.json" {
+            if row.status == 200 {
+                found += 1
+            } else if row.status == 404 {
+                missing += 1
+            }
+        }
     }
-    Ok(())
+    require(found == 7 && missing == 3, "view did not read the public deny snapshot each time")
 }
 
 type CompileGate: send {

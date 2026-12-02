@@ -54,11 +54,18 @@ pub type Release: codec + send {
     flags: List[Flag]
 }
 
+pub type Denial: codec + send {
+    kind: String,
+    target: String,
+    reason: String
+}
+
 /// The `scope` tool's answer and the `/s/<scope>` page's data.
 pub type View: codec + send {
     scope: Scope,
     pq_owner: bool,
     login_key: bool,
+    denials: List[Denial],
     releases: List[Release]
 }
 
@@ -383,8 +390,8 @@ fn status_word(doc: directory_facts.Document) -> String {
 }
 
 /// The scope page's data: the scope row and its newest releases in log order.
-pub fn scope_view(tx: store.Tx, tables: directory.Tables, scope: String) -> Result[Option[View],
-    ()] {
+pub fn scope_view(tx: store.Tx, tables: directory.Tables, scope: String, denials: List[Denial]) ->
+    Result[Option[View], ()] {
     let Ok(row) = store.fetch(tx, tables.scopes, scope) else {
         return Error(())
     }
@@ -410,7 +417,8 @@ pub fn scope_view(tx: store.Tx, tables: directory.Tables, scope: String) -> Resu
     }
     let pq = pq_owner(s)
     let login = login_key(s)
-    Ok(Some(View(scope: take s, pq_owner: pq, login_key: login, releases: take releases)))
+    Ok(Some(View(scope: take s, pq_owner: pq, login_key: login, denials: clone(denials),
+        releases: take releases)))
 }
 
 /// `scope` tool arguments.
@@ -423,11 +431,9 @@ pub type FlagArgs: codec + send {
     root: String
 }
 
-pub fn scope_json(tx: store.Tx, tables: directory.Tables, scope: String) -> Result[String, String] {
-    if !registry_auth.valid_scope(scope) {
-        return Error("invalid scope")
-    }
-    match scope_view(tx, tables, scope) {
+pub fn scope_json(tx: store.Tx, tables: directory.Tables, scope: String, denials: List[Denial]) ->
+    Result[String, String] {
+    match scope_view(tx, tables, scope, denials) {
         Ok(Some(v)) => Ok(mcp.rpc.typed_json(v)),
         Ok(None) => Error("unknown scope"),
         Error(()) => Error("scope lookup failed"),

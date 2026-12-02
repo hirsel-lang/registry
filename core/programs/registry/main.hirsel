@@ -420,17 +420,7 @@ fn start(c: Compiler, n: Net, clock: Clock, random: Random, tasks: Tasks, err: S
         tasks, err, HANDLER_BYTES, compile_bytes, post)
 }
 
-fn publish_denials(mut client: s3.Client, seq: commit.Sequencer, live: Latest[submit.DenySnapshot],
-    mut projected: Option[u64], deadline: u64) -> Result[(), submit.Error] waits {
-    let snapshot = latest.read(live)
-    if projected != Some(snapshot.version) {
-        deny_snapshot.publish(mut client, seq, snapshot.rules, deadline) ?=> |_| Unavailable
-        projected = Some(snapshot.version)
-    }
-    Ok(())
-}
-
-fn deny_version(live: Latest[submit.DenySnapshot], projected: Option[u64], requested: String) ->
+fn deny_version(live: Latest[submit.DenySnapshot], settled_policy: u64, requested: String) ->
     static.StaticResponse {
     let Some(version) = tlog.note.parse_size(requested) else {
         return refusal(Invalid)
@@ -439,7 +429,7 @@ fn deny_version(live: Latest[submit.DenySnapshot], projected: Option[u64], reque
         return refusal(Invalid)
     }
     let snapshot = latest.read(live)
-    if snapshot.version != version || projected != Some(version) {
+    if snapshot.version != version || settled_policy != version {
         return refusal(Unavailable)
     }
     json(200, string.into_bytes("[\"\(version)\",\"\(snapshot.digest)\"]"))
@@ -475,8 +465,8 @@ pub fn serve[C: send](take site: Listener, mut seq: commit.Sequencer, mut client
     }
     let startup_deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 30000)
     submit.refresh_denials(mut client, cfg.deny, true, startup_deadline) ?=> |_| down
-    let mut projected: Option[u64] = None
-    publish_denials(mut client, seq, cfg.deny, mut projected, startup_deadline) ?=> |_| down
+    let mut settled_policy = latest.read(cfg.deny).version
+    seq.deny_dirty = map.new()
     let (take lookup_owner, take lookup_lane) = registry_auth.split_lookup(take initial_lookup)
     let proof_worker = task.spawn(tasks, bytes 16777216, ProofWorker(lookup: take lookup_lane,
         jobs: take proof_jobs, clock: clock), check_proofs)
@@ -541,7 +531,7 @@ pub fn serve[C: send](take site: Listener, mut seq: commit.Sequencer, mut client
                     host.mono_ns(clock), 1000))
             }
             let snapshot = latest.read(cfg.deny)
-            if projected != Some(snapshot.version) {
+            if settled_policy != snapshot.version {
                 let settle_deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 30000)
                 // A proposal admitted under a prior version can survive an interrupted commit.
                 // Finish that proposal before reporting readiness for the current version.
@@ -553,10 +543,12 @@ pub fn serve[C: send](take site: Listener, mut seq: commit.Sequencer, mut client
                     post(Release, i, p, b, by)
                 })
                 if let Ok(_) = recovered {
-                    let _ = publish_denials(mut client, seq, cfg.deny, mut projected,
-                        settle_deadline)
+                    settled_policy = snapshot.version
                 }
             }
+            let projection_deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 1000)
+            let _ = commit.sync_release(mut seq, mut client, projection_deadline)
+            deny_snapshot.purge_changed(mut seq, projection_deadline)
             next_denials = std.clock.deadline_after_ms(host.mono_ns(clock), 5000)
         }
         let next_maintenance = order.min(next_refresh, next_denials)
@@ -581,9 +573,26 @@ pub fn serve[C: send](take site: Listener, mut seq: commit.Sequencer, mut client
                     json(504, list.new())
                 } else {
                     match std.string.strip_prefix(path, "/v1/deny-version/") {
-                        Some(version) => deny_version(cfg.deny, projected, version),
-                        None => static.serve_get_conditional(mut seq, mut client, path, end,
-                            handler_bytes / slots - 65536, if_none_match),
+                        Some(version) => {
+                            if map.len(seq.deny_dirty) > 0 {
+                                refusal(Unavailable)
+                            } else {
+                                deny_version(cfg.deny, settled_policy, version)
+                            }
+                        },
+                        None => {
+                            if let Some(scope) = deny_snapshot.scope_from_path(path) {
+                                if let Ok(Some(_)) = commit.sync_release(mut seq, mut client, end) {
+                                    static.serve_denials(seq, latest.read(cfg.deny).rules, scope,
+                                        handler_bytes / slots - 65536)
+                                } else {
+                                    refusal(Unavailable)
+                                }
+                            } else {
+                                static.serve_get_conditional(mut seq, mut client, path, end,
+                                    handler_bytes / slots - 65536, if_none_match)
+                            }
+                        },
                     }
                 }
                 let _ = channel.try_send(reply, take response)
@@ -617,6 +626,7 @@ pub fn serve[C: send](take site: Listener, mut seq: commit.Sequencer, mut client
                         Error(e) => refusal(e),
                     }
                 }
+                deny_snapshot.purge_changed(mut seq, end)
                 let _ = take permit
                 let _ = channel.try_send(reply, take response)
             },

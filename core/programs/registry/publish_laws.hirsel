@@ -1541,8 +1541,8 @@ fn start_deny_writer(c: Compiler, network: Net, bucket: SimBucket, tasks: Tasks,
 }
 
 /// The writer derives public rows from private policy. The same
-/// running Directory must read the new snapshot after a writer restart and an erased snapshot
-/// as empty. Exercise the HTTP and MCP listeners, and check the backing object's request trace.
+/// running Directory must read the current reasons after a writer restart and a lifted policy
+/// as empty. Exercise the HTTP and MCP listeners against the writer.
 @test
 fn http_denial(c: Compiler, tasks: Tasks, random: Random, parent: Dir, n: Net, clock: Clock) ->
     Result[(), String] waits {
@@ -1618,20 +1618,11 @@ fn http_denial(c: Compiler, tasks: Tasks, random: Random, parent: Dir, n: Net, c
     let _ = take network
     let _ = task.join(take link)
     let report = finish_bucket(take bucket)
-    let mut found = 0u64
-    let mut missing = 0u64
     for row in report.requests {
-        require(row.method != "PUT" || row.key != "s/acme.dev",
-            "denied scope has no Store reservation")?
-        if row.method == "GET" && row.key == "deny/acme.dev.json" {
-            if row.status == 200 {
-                found += 1
-            } else if row.status == 404 {
-                missing += 1
-            }
-        }
+        require(!std.string.starts_with(row.key, "deny/"),
+            "the public deny view must come from the committed fold and current policy")?
     }
-    require(found == 7 && missing == 3, "view did not read the public deny snapshot each time")
+    Ok(())
 }
 
 type CompileGate: send {

@@ -121,6 +121,63 @@ fn http_repeat_takedown(tasks: Tasks, random: Random) -> Result[(), String] wait
 }
 
 @test
+fn http_deny_follows_grants(c: Compiler, tasks: Tasks, random: Random) -> Result[(), String] waits {
+    let bucket = start_bucket(tasks, 30164, list.new())
+    let mut store = connect_client(bucket.endpoint, tasks, bucket.clock, 30164)
+    let deny = string.into_bytes(
+        "[\"1\",[[\"subject\",\(SUB_B),\"blocked owner\"],[\"subject\",\(SUB_C),\"another denial\"]]]")
+    let (written, _) = s3.store(mut store, "policy/deny.json", take deny, DEADLINE)
+    let _ = result.unwrap(take written)
+    let (network, link, docs) = document_network(tasks, bucket.clock)
+    let serving = start_deny_writer(c, network, bucket, tasks, random)
+    let pool = result.unwrap(std.http_client.pool(network, bucket.clock, tasks, System,
+        std.http_client.limits(1048576)))
+    let client = std.http_client.handle(pool)
+    let path = "/deny/\(SELF_SCOPE_AB).json"
+    let (before, _) = exchange_head(client, "GET", path, list.new())?
+    require(std.http_client.status(before) == 404 && response_field(before, b"cache-control") ==
+        Some(b"no-store"), "the negative response must not be cached")?
+    let grants = subjects_two(SUB_A, SUB_B)
+    let (bind_code, _) = exchange(client, "POST", "/v1/submit", signed_enroll_packet(SELF_SCOPE_AB,
+        grants, random))?
+    require(bind_code == 200, "the admitted owner binds a scope with a denied co-owner")?
+    let (first, rows) = exchange_head(client, "GET", path, list.new())?
+    require(std.http_client.status(first) == 200 && rows == string.as_bytes(
+        "[[\"subject\",\(SUB_B),\"blocked owner\"]]"), "bind must publish the subject denial")?
+    require(response_field(first, b"cache-control") == Some(b"no-store"),
+        "the edge must re-fetch deny responses")?
+    let first_tag = option.unwrap(response_field(first, b"etag"))
+    let next = result.unwrap(registry_auth.parse_grant_set(subjects_two(SUB_A, SUB_C)))
+    let rebind = registry_auth.Intent(origin: "https://pkg.example", scope: clone(SELF_SCOPE_AB),
+        generation: 1, action: Rebind(take next))
+    let (rebound, _) = exchange(client, "POST", "/v1/submit", signed_control_packet(rebind,
+        random))?
+    require(rebound == 200, "the authorized owner changes grants")?
+    let (changed, changed_rows) = exchange_head(client, "GET", path, list.new())?
+    require(std.http_client.status(changed) == 200 && changed_rows == string.as_bytes(
+        "[[\"subject\",\(SUB_C),\"another denial\"]]"), "rebind must replace the denied subject")?
+    let changed_tag = option.unwrap(response_field(changed, b"etag"))
+    require(changed_tag != first_tag, "a changed deny representation requires a new validator")?
+    let alone = result.unwrap(registry_auth.parse_grant_set(subjects_one(SUB_A)))
+    let remove = registry_auth.Intent(origin: "https://pkg.example", scope: clone(SELF_SCOPE_AB),
+        generation: 2, action: Rebind(take alone))
+    let (removed, _) = exchange(client, "POST", "/v1/submit", signed_control_packet(remove,
+        random))?
+    require(removed == 200, "the owner removes the final denied grant")?
+    let (after, _) = exchange(client, "GET", path, list.new())?
+    require(after == 404, "rebind must remove the stale subject denial")?
+    let _ = std.task.cancel_join(take serving)
+    let _ = take client
+    let _ = take pool
+    let _ = take store
+    let _ = std.task.cancel_join(take docs)
+    let _ = take network
+    let _ = task.join(take link)
+    let _ = finish_bucket(take bucket)
+    Ok(())
+}
+
+@test
 fn http_hot_denial(c: Compiler, tasks: Tasks, random: Random) -> Result[(), String] waits {
     let bucket = start_bucket(tasks, 30136, list.new())
     let (network, link, docs) = document_network(tasks, bucket.clock)

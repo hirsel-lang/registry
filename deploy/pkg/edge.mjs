@@ -6,6 +6,7 @@ const evidence = /^\/e\/[0-9a-f]{64}$/;
 const head = /^\/(?:log|status)\/heads\/(0|[1-9][0-9]{0,19})$/;
 const tile = /^\/(?:log|status)\/tile\/(?:entries|[0-7])\/((?:x[0-9]{3}\/){0,6}[0-9]{3})(?:\.p\/([1-9][0-9]{0,2}))?$/;
 const hint = /^\/versions\/[a-z0-9._-]+(?:\/[a-z0-9._-]+)*$/;
+const denial = /^\/deny\/[a-z0-9.-]+(?:\/[a-z0-9-]+)?\.json$/;
 const asset = /^\/assets\/[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)*$/;
 const staticFiles = new Set([
   '/log/checkpoint', '/status/checkpoint', '/p/copy.js',
@@ -34,8 +35,8 @@ function allowedMethods(path) {
   if (path === '/v1/submit' || /^\/v1\/discovery\/[^/]+$/.test(path) && path !== '/v1/discovery/ready') {
     return ['POST'];
   }
-  if (path === '/' || path === '/search' || path === '/v1/discovery/ready' ||
-      ['/p/', '/s/', '/v1/deny/'].some(prefix => path.startsWith(prefix))) {
+  if (path === '/' || path === '/search' || path === '/v1/discovery/ready' || denial.test(path) ||
+      ['/p/', '/s/'].some(prefix => path.startsWith(prefix))) {
     return ['GET', 'HEAD'];
   }
   return [];
@@ -58,7 +59,8 @@ export default {
     if (/\\|\/\/|%(?:2f|5c|00)/i.test(path)) return refuse(400, 'Noncanonical path');
 
     const staticRoute = staticFiles.has(path) || staticPrefixes.some(prefix => path.startsWith(prefix));
-    if (staticRoute && (!canonicalStatic(path) || request.url.includes('?'))) {
+    if ((staticRoute && !canonicalStatic(path)) ||
+        ((staticRoute || denial.test(path)) && request.url.includes('?'))) {
       return refuse(400, 'Noncanonical static URL');
     }
 

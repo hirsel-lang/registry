@@ -136,6 +136,7 @@ pub type Sequencer: send {
     folded: pending.Fold,
     purge: Option[cdn.Target],
     withdrawals: Map[String, ()],
+    deny_dirty: Map[String, ()],
 }
 
 pub fn new(profile: policy.Bound, take release_cfg: checkpoint.LogConfig,
@@ -146,7 +147,7 @@ pub fn new(profile: policy.Bound, take release_cfg: checkpoint.LogConfig,
         witness_sizes: list.new()))
     Sequencer(profile, logs: take logs, registry_origin: take registry_origin,
         legal_key: take legal_key, folded: pending.empty_fold(), purge: None,
-        withdrawals: map.new())
+        withdrawals: map.new(), deny_dirty: map.new())
 }
 
 pub fn scope_state(seq: Sequencer, scope: String) -> Option[pending.ScopeRecord] {
@@ -252,15 +253,18 @@ fn stage_entry(mut delta: pending.Fold, folded: pending.Fold, kind: checkpoint.L
 fn sync_one_log(mut seq: Sequencer, mut client: s3.Client, kind: checkpoint.LogKind,
     deadline_ns: u64) -> Result[Option[checkpoint.CurrentCheckpoint], Error] waits {
     match kind {
-        Release => sync_log(mut seq.logs.release, mut seq.folded, mut seq.withdrawals, mut client,
-            deadline_ns),
-        Status => sync_log(mut seq.logs.status, mut seq.folded, mut seq.withdrawals, mut client,
-            deadline_ns),
+        Release => sync_log(mut seq.logs.release, mut seq.folded, mut seq.withdrawals,
+            mut seq.deny_dirty, mut client, deadline_ns),
+        Status => sync_log(mut seq.logs.status, mut seq.folded, mut seq.withdrawals,
+            mut seq.deny_dirty, mut client, deadline_ns),
     }
 }
 
 fn apply_committed_fold(mut folded: pending.Fold, mut withdrawals: Map[String, ()],
-    take delta: pending.Fold) {
+    mut deny_dirty: Map[String, ()], take delta: pending.Fold) {
+    for (scope, _) in delta.scopes {
+        map.insert(mut deny_dirty, clone(scope), ())
+    }
     for (root, status) in delta.statuses {
         if let TakenDown(_, _) = view status.state {
             map.insert(mut withdrawals, clone(root), ())
@@ -270,8 +274,8 @@ fn apply_committed_fold(mut folded: pending.Fold, mut withdrawals: Map[String, (
 }
 
 fn sync_log(mut state: LogState, mut folded: pending.Fold, mut withdrawals: Map[String, ()],
-    mut client: s3.Client, deadline_ns: u64) -> Result[Option[checkpoint.CurrentCheckpoint],
-    Error] waits {
+    mut deny_dirty: Map[String, ()], mut client: s3.Client, deadline_ns: u64) -> Result[Option[
+    checkpoint.CurrentCheckpoint], Error] waits {
     let kind = state.cfg.kind
     let current_opt = checkpoint.read_checkpoint(mut client, state.cfg, deadline_ns)
     let current = match take current_opt {
@@ -298,7 +302,7 @@ fn sync_log(mut state: LogState, mut folded: pending.Fold, mut withdrawals: Map[
         Error(take e) => return Error(map_cp_err(take e)),
     }
     match stage_replay(folded, kind, mut state.log, added, target_size, target_root) {
-        Ok(delta) => apply_committed_fold(mut folded, mut withdrawals, take delta),
+        Ok(delta) => apply_committed_fold(mut folded, mut withdrawals, mut deny_dirty, take delta),
         Error(e) => {
             tlog.truncate(mut state.log, local_size)
             return Error(take e)
@@ -467,7 +471,7 @@ fn finish_winning_batch(mut seq: Sequencer, mut client: s3.Client, kind: checkpo
         Status => publish(mut seq.logs.status, take parent_in),
     }
     if let Ok(CommittedBatch(_)) = view published {
-        apply_committed_fold(mut seq.folded, mut seq.withdrawals, take delta)
+        apply_committed_fold(mut seq.folded, mut seq.withdrawals, mut seq.deny_dirty, take delta)
         on_step(AfterCheckpointCasBeforeReply)?
     }
     if let Ok(AdvancedElsewhere) = view published {

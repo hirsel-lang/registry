@@ -37,7 +37,6 @@ pub type Target: send =
     | Frame(String)
     | Evidence(String)
     | VersionHint(String)
-    | DenySnapshot(String)
     | PrivateDenied
     | NotFound
 
@@ -216,9 +215,6 @@ pub fn parse_path(raw_path: String) -> Target {
             return Evidence(string.from(digest))
         }
         return NotFound
-    }
-    if let Some(scope) = deny_snapshot.scope_from_key(trimmed) {
-        return DenySnapshot(take scope)
     }
     if let Some(name) = std.string.strip_prefix(trimmed, "versions/") {
         if valid_hint_name(name) {
@@ -631,15 +627,6 @@ pub fn serve_get_conditional(mut seq: commit.Sequencer, mut client: s3.Client, p
             fetch_maybe_conditional(mut client, key, 65536, order.min(67108864, response_bytes),
                 deadline_ns, CT_EVIDENCE, immutable_cache_control(seq.profile), if_none_match)
         },
-        DenySnapshot(scope) => {
-            match checkpoint.fetch_object(mut client, deny_snapshot.key(scope), 4096, order.min(
-                deny_snapshot.MAX_BYTES, response_bytes), deadline_ns) {
-                Ok((meta, take body)) => StaticResponse(status: 200, content_type: string.from(
-                    CT_JSON), cache_control: string.from(CC_NO_STORE), edge_cache_control: None,
-                    etag: etag_option(meta.etag), body: take body),
-                Error(e) => storage_error_status(e),
-            }
-        },
         VersionHint(name) => {
             let mut key = string.from("versions/")
             string.push(mut key, name)
@@ -647,6 +634,24 @@ pub fn serve_get_conditional(mut seq: commit.Sequencer, mut client: s3.Client, p
                 deadline_ns, CT_JSON, mutable_cache_control(seq.profile), if_none_match)
         },
     }
+}
+
+/// Renders the scope's active denials from a verified release fold and the live policy.
+pub fn serve_denials(seq: commit.Sequencer, rules: submit.Deny, scope: String,
+    response_bytes: u64) -> StaticResponse {
+    let body = match map.get(seq.folded.scopes, scope) {
+        Some(record) => submit.denial_rows(rules, scope, record.grants),
+        None => submit.denial_rows(rules, scope, list.new()),
+    }
+    if body == b"[]" {
+        return empty_status(404)
+    }
+    if list.len(body) > order.min(deny_snapshot.MAX_BYTES, response_bytes) {
+        return empty_status(502)
+    }
+    let etag = bytes_etag(body)
+    StaticResponse(status: 200, content_type: string.from(CT_JSON), cache_control: string.from(
+        CC_NO_STORE), edge_cache_control: None, etag: Some(take etag), body: take body)
 }
 
 /// Converts a StaticResponse into a std.http.Response for Slice G's HTTP server.

@@ -21,7 +21,7 @@ fn heads(db: store.Db, tables: directory.Tables) -> Result[(directory_graph.Head
         "cannot read Directory heads")
     let snapshot = store.snapshot(db)
     let mut found: List[directory_graph.Head] = list.with_capacity(2)
-    let kinds: Inline[checkpoint.LogKind, 2] =[Release, Status]
+    let kinds: Inline[checkpoint.LogKind, 2] = [Release, Status]
     for kind in kinds {
         let head = store.get(reader, snapshot, tables.heads, kind) ?=> |e| directory.store_error(
             take e, "cannot read Directory heads")
@@ -91,7 +91,7 @@ pub fn prepare(profile: policy.Bound, c: Compiler, projection: Dir, projection_b
             tables = take t
         }
     }
-    discovery.refresh(profile, c, mut db, tables, mut history, pins, now, get,
+    discovery.refresh(tasks, profile, c, mut db, tables, mut history, pins, now, get,
         directory.uninterrupted)?
     let (release, status) = heads(db, tables)?
     store.close(take db) ?=> |e| directory.store_error(take e, "cannot close prepared Directory")
@@ -126,8 +126,9 @@ fn snapshot_client(n: Net, config: Dir, vars: Env, key: Secret, clock: Clock, ta
         bucket: clone(cfg.bucket), prefix: clone(cfg.prefix), style: Virtual)
     // One lane carries a whole snapshot body.
     let client = s3.start(n, tasks, take bucket, take credentials, None, System, clock, random,
-        s3.LaneConfig(requested_lanes: 1, lane_bytes: 1073741824), std.clock.deadline_after_ms(
-        host.mono_ns(clock), 30000)) ?=> |_| "snapshot bucket unavailable"
+        s3.LaneConfig(requested_lanes: 1, lane_bytes: 1073741824),
+        std.clock.deadline_after_ms(host.mono_ns(clock),
+        30000)) ?=> |_| "snapshot bucket unavailable"
     Ok(take client)
 }
 
@@ -160,8 +161,8 @@ pub fn main(argv: Args, compiler: Compiler, config: Dir, projection: Dir, n: Net
             Cold(reason) => line(err, "replayed from empty: ", reason),
         }
         match prepared.published {
-            Ok(true) => line(err, "published at release head ", pending.decimal(
-                prepared.release.size)),
+            Ok(true) => line(err, "published at release head ",
+                pending.decimal(prepared.release.size)),
             Ok(false) => {},
             Error(reason) => line(err, "not published: ", reason),
         }

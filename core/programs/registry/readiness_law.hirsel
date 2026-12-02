@@ -20,8 +20,9 @@ fn probe_page(client: std.http_client.Client, base: String, path: String, clock:
     let req = std.http_client.Fetch(method: "GET", url: cat2(base, path), headers: list.new(),
         body: list.new())
     let mut body: Bytes = list.new()
-    let head = std.http_client.fetch_all(client, mut body, req, std.clock.deadline_after_ms(
-        host.mono_ns(clock), 5000)) ?=> |_| "discovery listener unavailable"
+    let head = std.http_client.fetch_all(client, mut body, req,
+        std.clock.deadline_after_ms(host.mono_ns(clock),
+        5000)) ?=> |_| "discovery listener unavailable"
     Ok((std.http_client.status(head), string.from_utf8(take body) ?=> |_| "invalid UTF-8"))
 }
 
@@ -45,8 +46,8 @@ fn directory_cold_readiness(compiler: Compiler, net: Net, parent: Dir, clock: Cl
     let (stop, stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
     let server = task.spawn(tasks, bytes 536870912, DiscoveryListener(site: take site,
         requests: channel.sender(to), stop: take stopping, clock, tasks, random), serve_test_json)
-    let pool = result.unwrap(std.http_client.pool(net, clock, tasks, System, std.http_client.limits(
-        1048576)))
+    let pool = result.unwrap(
+        std.http_client.pool(net, clock, tasks, System, std.http_client.limits(1048576)))
     let client = std.http_client.handle(pool)
     let base = cat2("http://127.0.0.1:", pending.decimal(int.widen(addr.port)))
     let probe = "/v1/discovery/ready"
@@ -55,7 +56,7 @@ fn directory_cold_readiness(compiler: Compiler, net: Net, parent: Dir, clock: Cl
     let mut history = directory_log.empty()
     let mut observed = 2u64
     let run = scoped fn() -> Result[(), String] waits {
-        catchup_boundary(replay_catchup(compiler, mut db, tables, mut history, fixture, 2,
+        catchup_boundary(replay_catchup(tasks, compiler, mut db, tables, mut history, fixture, 2,
             mut observed, random, scoped fn(phase: directory.ReplayPhase) -> Result[(), String] {
             if phase == Ready {
                 return Error("restart at projection boundary")
@@ -68,8 +69,8 @@ fn directory_cold_readiness(compiler: Compiler, net: Net, parent: Dir, clock: Cl
             status))))?
         let (cold_page, _) = probe_page(client, base, page, clock)?
         require(cold_page == 503, "served an incomplete Directory")?
-        replay_catchup(compiler, mut db, tables, mut history, fixture, 2, mut observed, random,
-            directory.uninterrupted)?
+        replay_catchup(tasks, compiler, mut db, tables, mut history, fixture, 2, mut observed,
+            random, directory.uninterrupted)?
         let boot = tlog.size(fixture.log)
         discovery.announce(1, to, db, tables, fixture.log, boot, mut sent)?
         let (behind, _) = probe_page(client, base, probe, clock)?
@@ -77,8 +78,8 @@ fn directory_cold_readiness(compiler: Compiler, net: Net, parent: Dir, clock: Cl
         discovery.announce(1, to, db, tables, tlog.empty(), 0, mut sent)?
         let (ahead, _) = probe_page(client, base, probe, clock)?
         require(ahead == 503, "served a prepared pin ahead of the writer")?
-        replay_catchup(compiler, mut db, tables, mut history, fixture, boot, mut observed, random,
-            directory.uninterrupted)?
+        replay_catchup(tasks, compiler, mut db, tables, mut history, fixture, boot, mut observed,
+            random, directory.uninterrupted)?
         discovery.announce(1, to, db, tables, history.logs.release, boot, mut sent)?
         let (warm, _) = probe_page(client, base, probe, clock)?
         require(warm == 200, "completed Directory refused readiness")?
@@ -132,8 +133,8 @@ fn serve_held_checkpoint(take job: HeldCheckpoint) -> Result[(), std.http.ServeE
     let mut listeners: List[Listener] = list.new()
     list.push(mut listeners, take listener)
     let mut routes: std.router.Builder[CheckpointFront] = std.router.builder()
-    result.unwrap(std.router.add(mut routes, "GET", "/status/checkpoint", std.router.raw(
-        held_checkpoint)))
+    result.unwrap(
+        std.router.add(mut routes, "GET", "/status/checkpoint", std.router.raw(held_checkpoint)))
     let mut config = std.http.defaults()
     config.sockets_max = 4
     config.conns_max = 4
@@ -207,11 +208,12 @@ fn ready_probe(take input: (std.http_client.Client, String, Clock)) -> Result[(u
 
 fn refused_probe(client: std.http_client.Client, base: String, clock: Clock) -> Result[(),
     String] waits {
-    let request = std.http_client.Fetch(method: "POST", url: cat2(base,
-        "/v1/discovery/unknown_tool"), headers: list.new(), body: list.new())
+    let request = std.http_client.Fetch(method: "POST",
+        url: cat2(base, "/v1/discovery/unknown_tool"), headers: list.new(), body: list.new())
     let mut body: Bytes = list.new()
-    let head = std.http_client.fetch_all(client, mut body, request, std.clock.deadline_after_ms(
-        host.mono_ns(clock), 1000)) ?=> |_| "status fetch blocked an independent discovery request"
+    let head = std.http_client.fetch_all(client, mut body, request,
+        std.clock.deadline_after_ms(host.mono_ns(clock),
+        1000)) ?=> |_| "status fetch blocked an independent discovery request"
     require(std.http_client.status(head) == 422 && body == b"\"unknown discovery tool\"",
         "independent discovery request was not refused")
 }
@@ -244,8 +246,8 @@ fn checkpoint_concurrency(net: Net, parent: Dir, clock: Clock, tasks: Tasks, ran
     let checkpoint = task.spawn(tasks, bytes 33554432, HeldCheckpoint(listener: take upstream,
         clock, tasks, requests: take requests, stop: take upstream_stop), serve_held_checkpoint)
     let cfg = fixture_settings(writer.port)
-    let pool = result.unwrap(std.http_client.pool(net, clock, tasks, System, std.http_client.limits(
-        1048576)))
+    let pool = result.unwrap(
+        std.http_client.pool(net, clock, tasks, System, std.http_client.limits(1048576)))
     let dispatcher = task.spawn(tasks, bytes 536870912, CheckpointDispatch(calls: take incoming,
         clock, client: std.http_client.handle(pool), tasks, cfg: take cfg), checkpoint_dispatch)
     let (site, address) = result.unwrap(host.listen(net, std.net.localhost(0), 8))
@@ -255,17 +257,17 @@ fn checkpoint_concurrency(net: Net, parent: Dir, clock: Clock, tasks: Tasks, ran
         serve_test_json)
     let base = loopback(address)
     let mut probes: List[Task[Result[(u16, String), String]]] = list.new()
-    list.push(mut probes, task.spawn(tasks, bytes 1048576, (std.http_client.handle(pool), clone(
-        base), clock), ready_probe))
-    let arrived = channel.receive_until(entered, At(clock, std.clock.deadline_after_ms(host.mono_ns(
-        clock), 5000)))
+    list.push(mut probes, task.spawn(tasks, bytes 1048576,
+        (std.http_client.handle(pool), clone(base), clock), ready_probe))
+    let arrived = channel.receive_until(entered,
+        At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 5000)))
     let checked = if let Ok(()) = arrived {
         if independent {
             refused_probe(std.http_client.handle(pool), base, clock)
         } else {
             for _i in 0u64 .. 2 {
-                list.push(mut probes, task.spawn(tasks, bytes 1048576, (std.http_client.handle(
-                    pool), clone(base), clock), ready_probe))
+                list.push(mut probes, task.spawn(tasks, bytes 1048576,
+                    (std.http_client.handle(pool), clone(base), clock), ready_probe))
             }
             Ok(())
         }

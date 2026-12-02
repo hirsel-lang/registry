@@ -48,8 +48,8 @@ fn source_rows(inventory: List[compiler.IndexedMember], write_row: YieldRow) -> 
     for member in inventory {
         let file = file_info(member)
         let positions = directory_source.lines(member.source, directory_source.MAX_LINES)?
-        write_row(FileRow(clone(file)), string.byte_len(file.path) + string.byte_len(
-            file.module_path) + 128)?
+        write_row(FileRow(clone(file)),
+            string.byte_len(file.path) + string.byte_len(file.module_path) + 128)?
         let mut at = 0u64
         let mut block_number = 0u64
         while at < list.len(positions) {
@@ -161,14 +161,15 @@ fn symbol_rows(root: String, doc: directory_facts.Document, facts: directory_fac
         } else {
             string.push(mut authority, doc.verdict)
         }
-        let hit = directory_index.SymbolHit(identity: clone(doc.identity), version: clone(
-            doc.version), root: clone(root), module: clone(export.module_path), name: clone(
-            export.name), definition: clone(export.definition), signature: clone(export.signature),
-            package_authority: take authority, api_url: directory_api.api_url(doc.identity, Some(
-            clone(doc.version)), window, entry.anchor), location: take pos)
+        let hit = directory_index.SymbolHit(identity: clone(doc.identity),
+            version: clone(doc.version), root: clone(root), module: clone(export.module_path),
+            name: clone(export.name), definition: clone(export.definition),
+            signature: clone(export.signature), package_authority: take authority,
+            api_url: directory_api.api_url(doc.identity, Some(clone(doc.version)), window,
+            entry.anchor), location: take pos)
         let row = directory_index.Symbol(hit: take hit, lexical: take lexical, grams: take grams,
-            doc: take doc_text, kind: take kind, pure: doc.verdict == "pure", reached: clone(
-            doc.reached))
+            doc: take doc_text, kind: take kind, pure: doc.verdict == "pure",
+            reached: clone(doc.reached))
         let cost = std.codec.encoded_len((std.codec.of() : std.codec.Codec[directory_index.Symbol]),
             row) ?=> |_| "index row bytes"
         let row_key: (String, String) = (clone(root), clone(row.hit.definition))
@@ -210,18 +211,18 @@ pub fn load(c: Compiler, profile: policy.Bound, root: String, take compressed: B
 
 const SOURCE_BATCH_BYTES: u64 = 131072
 
-fn store_rows(mut tx: store.Tx, tables: directory.Tables, identity: String, root: String,
-    next: u64, rows: List[SourceRow], first: u64, end: u64) -> Result[(), store.Error] {
+fn store_rows(mut tx: store.Tx, tables: directory.Tables, identity: String, root: String, next: u64,
+    rows: List[SourceRow], first: u64, end: u64) -> Result[(), store.Error] {
     let idx = view tables.index
     for i in first .. end {
         match rows[i] {
             FileRow(file) => store.put(mut tx, idx.files, (clone(root), file.ordinal), file)?,
-            BlockRow(ordinal, number, block) => store.put(mut tx, idx.blocks, (clone(root),
-                ordinal, number), block)?,
+            BlockRow(ordinal, number, block) => store.put(mut tx, idx.blocks, (clone(root), ordinal,
+                number), block)?,
             CodeRow(ordinal, line, code) => store.put(mut tx, idx.lines, (clone(root), ordinal,
                 line), code)?,
-            SymbolRow(symbol) => store.put(mut tx, idx.symbols, (clone(root), clone(
-                symbol.hit.definition)), symbol)?,
+            SymbolRow(symbol) => store.put(mut tx, idx.symbols,
+                (clone(root), clone(symbol.hit.definition)), symbol)?,
         }
     }
     store.put(mut tx, tables.graph.dirty_identities, clone(identity), next)
@@ -376,25 +377,36 @@ fn plan(tx: store.Tx, tables: directory.Tables) -> Result[Option[(String, u64, O
     Ok(Some((take identity, next, take prior, take best, done)))
 }
 
-fn build_tab(mut db: store.Db, tables: directory.Tables, id: String, root: String, first: u64,
-    start: u64, symbols: bool, control: directory.ReplayControl, prepare: scoped fn(YieldRow) ->
-    Result[(), String] waits) -> Result[(u64, Option[String]), String] waits {
+type SourcePage: send = Batch(u64, List[SourceRow]) | Omit(directory_index.Tab)
+
+type Preparation: send {
+    root: String,
+    doc: directory_facts.Document,
+    facts: directory_facts.Facts,
+    items: List[compiler.IndexedMember],
+    start: u64,
+    pages: Sender[SourcePage],
+    committed: Receiver[()]
+}
+
+fn send_page(job: Preparation, take page: SourcePage) -> Result[(), String] waits {
+    channel.send(job.pages, take page) ?=> |_| "source writer closed"
+    channel.receive(job.committed) ?=> |_| "source writer closed"
+    Ok(())
+}
+
+fn prepare_tab(job: Preparation, first: u64, tab: directory_index.Tab, prepare: scoped fn(
+    YieldRow) -> Result[(), String] waits) -> Result[(u64, Option[String]), String] waits {
     let mut next = first
     let mut size = 0u64
     let mut rows: List[SourceRow] = list.new()
-    let mut unavailable = false
-    let write_row: YieldRow = scoped fn(take row: SourceRow, cost: u64) -> Result[(),
-        String] waits {
+    let handled = prepare(scoped fn(take row: SourceRow, cost: u64) -> Result[(), String] waits {
         if cost > 1048576 {
             return Error("index row bytes")
         }
-        if next >= start {
+        if next >= job.start {
             if list.len(rows) > 0 && (list.len(rows) >= 120 || size + cost > SOURCE_BATCH_BYTES) {
-                let batch = replace(mut rows, list.new())
-                if let Error(e) = flush(mut db, tables, id, root, next, take batch, control) {
-                    unavailable = true
-                    return Error(take e)
-                }
+                send_page(job, Batch(next, replace(mut rows, list.new())))?
                 size = 0
             }
             list.push(mut rows, take row)
@@ -402,29 +414,59 @@ fn build_tab(mut db: store.Db, tables: directory.Tables, id: String, root: Strin
         }
         next += 1
         Ok(())
+    })
+    if let Error(take reason) = take handled {
+        send_page(job, Omit(tab))?
+        return Ok((next, Some(take reason)))
     }
-    let handled = (bound bytes 33554432 {
-        prepare(write_row)
-    }) ?=> |_| "index preparation exceeds its memory allowance"
-    match take handled {
-        Error(e) => {
-            if unavailable {
-                return Error(take e)
-            }
-            if symbols {
-                erase(mut db, tables.index.symbols, root, control)?
-            } else {
-                drop_code(mut db, tables.index, root, control)?
-            }
-            Ok((next, Some(take e)))
-        },
-        Ok(()) => {
-            if list.len(rows) > 0 {
-                flush(mut db, tables, id, root, next, take rows, control)?
-            }
-            Ok((next, None))
-        },
+    if list.len(rows) > 0 {
+        send_page(job, Batch(next, take rows))?
     }
+    Ok((next, None))
+}
+
+fn prepare_source(take job: Preparation) -> Result[(Option[String], Option[String]), String] waits {
+    let (next, code) = prepare_tab(job, 0, Code, scoped fn(write_row: YieldRow) -> Result[(),
+        String] waits {
+        source_rows(job.items, write_row)
+    })?
+    let (_, symbols) = prepare_tab(job, next, Symbols, scoped fn(write_row: YieldRow) -> Result[(),
+        String] waits {
+        symbol_rows(job.root, job.doc, job.facts, job.items, write_row)
+    })?
+    Ok((take code, take symbols))
+}
+
+fn write_pages(mut db: store.Db, tables: directory.Tables, id: String, root: String,
+    take pages: Receiver[SourcePage], take committed: Sender[()],
+    control: directory.ReplayControl) -> Result[(), String] waits {
+    while let Ok(take page) = channel.receive(pages) forever {
+        match take page {
+            Batch(next, take rows) => flush(mut db, tables, id, root, next, rows, control)?,
+            Omit(Code) => drop_code(mut db, tables.index, root, control)?,
+            Omit(Symbols) => erase(mut db, tables.index.symbols, root, control)?,
+        }
+        channel.send(committed, ()) ?=> |_| "source preparation closed"
+    }
+    Ok(())
+}
+
+fn build_tabs(tasks: Tasks, mut db: store.Db, tables: directory.Tables, id: String, root: String,
+    start: u64, take doc: directory_facts.Document, take facts: directory_facts.Facts,
+    take items: List[compiler.IndexedMember], control: directory.ReplayControl) -> Result[(Option[
+    String], Option[String]), String] waits {
+    let (send, pages): (Sender[SourcePage], Receiver[SourcePage]) = channel.new(1)
+    let (committed, ack): (Sender[()], Receiver[()]) = channel.new(1)
+    let job = Preparation(root: clone(root), doc: take doc, facts: take facts, items: take items,
+        start, pages: take send, committed: take ack)
+    let producer = task.try_spawn(tasks, bytes 33554432, take job,
+        prepare_source) ?=> |_| "index preparation exceeds its memory allowance"
+    // The writer owns the Db and its budget. The producer waits for each commit so only one
+    // prepared page is outstanding, including when a replay stops at a durable cursor.
+    let written = write_pages(mut db, tables, id, root, take pages, take committed, control)
+    let prepared = task.join(take producer)
+    written?
+    prepared ?=> |_| "source preparation failed or exceeded its memory allowance"
 }
 
 // The immutable inventory is published with the snapshot even when the code
@@ -450,9 +492,9 @@ fn save_inventory(mut db: store.Db, idx: directory_index.Index, reader: store.Re
                     store.copy_env(idx), clone(root), first, end, take page)
                 let _ = directory.commit_value(store.run(mut db, Some(50000000), take env, fn(
                     mut tx, batch) -> Result[(), store.Error] {
-                    store.put(mut tx, batch.0 .inventory_pages, (clone(batch.1), batch.2), clone(
-                        batch.4))?
-                    store.put(mut tx, batch.0 .inventory_pending, clone(batch.1), batch.3)
+                    store.put(mut tx, batch.0.inventory_pages, (clone(batch.1), batch.2),
+                        clone(batch.4))?
+                    store.put(mut tx, batch.0.inventory_pending, clone(batch.1), batch.3)
                 }), "cannot write source inventory page")?
                 control(Inventory)?
                 first = end
@@ -464,8 +506,8 @@ fn save_inventory(mut db: store.Db, idx: directory_index.Index, reader: store.Re
         clone(root), take complete)
     let _ = directory.commit_value(store.run(mut db, Some(50000000), take env, fn(mut tx, done) ->
         Result[(), store.Error] {
-        store.put(mut tx, done.0 .inventory, clone(done.1), clone(done.2))?
-        let _ = store.delete(mut tx, done.0 .inventory_pending, done.1)?
+        store.put(mut tx, done.0.inventory, clone(done.1), clone(done.2))?
+        let _ = store.delete(mut tx, done.0.inventory_pending, done.1)?
         Ok(())
     }), "cannot complete source inventory")?
     Ok(())
@@ -494,15 +536,15 @@ pub fn reconcile_inventory(mut db: store.Db, tables: directory.Tables, reader: s
     }
 }
 
-pub fn reconcile(mut db: store.Db, tables: directory.Tables, reader: store.Reader, loader: Loader,
-    control: directory.ReplayControl) -> Result[(), String] waits {
+pub fn reconcile(tasks: Tasks, mut db: store.Db, tables: directory.Tables, reader: store.Reader,
+    loader: Loader, control: directory.ReplayControl) -> Result[(), String] waits {
     loop {
         let snapshot = store.snapshot(db)
         let answer = match store.look(reader, snapshot, Some(50000000), store.copy_env(tables),
             plan) {
             Ok(Seen(found)) => take found,
-            Ok(Refused(c, _)) => return Error(directory.store_error(Full(take c),
-                "cannot select index winner")),
+            Ok(Refused(c, _)) => return Error(
+                directory.store_error(Full(take c), "cannot select index winner")),
             Error(e) => return Error(directory.store_error(take e, "cannot select index winner")),
             _ => return Error("cannot select index winner"),
         }
@@ -529,8 +571,9 @@ pub fn reconcile(mut db: store.Db, tables: directory.Tables, reader: store.Reade
             if let Some(old) = view prior {
                 let removing: (directory.Tables, String, String) = (store.copy_env(tables), clone(
                     id), clone(old))
-                let _ = directory.commit_value(store.run(mut db, Some(50000000), take removing,
-                    invalidate), "cannot invalidate previous winner")?
+                let _ = directory.commit_value(
+                    store.run(mut db, Some(50000000), take removing, invalidate),
+                    "cannot invalidate previous winner")?
                 drop_code(mut db, tables.index, old, control)?
                 erase(mut db, tables.index.symbols, old, control)?
             }
@@ -562,15 +605,8 @@ pub fn reconcile(mut db: store.Db, tables: directory.Tables, reader: store.Reade
         let (code, symbols): (Option[String], Option[String]) = match take result {
             Refused(s) => (Some(clone(s)), Some(take s)),
             Members(items) => {
-                let (next, code) = build_tab(mut db, tables, id, link.root, 0, start, false,
-                    control, scoped fn(write_row: YieldRow) -> Result[(), String] waits {
-                    source_rows(items, write_row)
-                })?
-                let (_, symbols) = build_tab(mut db, tables, id, link.root, next, start, true,
-                    control, scoped fn(write_row: YieldRow) -> Result[(), String] waits {
-                    symbol_rows(link.root, doc, facts, items, write_row)
-                })?
-                (take code, take symbols)
+                build_tabs(tasks, mut db, tables, id, link.root, start, take doc, take facts,
+                    take items, control)?
             },
         }
         let _ = directory.commit_value(store.run(mut db, Some(50000000), Finish(

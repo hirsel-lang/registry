@@ -753,10 +753,10 @@ fn subject_scope_bind(mut history: directory_log.History, mut evidence: Map[Stri
         make_scope_bind_entry(name, grants, digest, 1730000000, signer, digest)))
 }
 
-fn replay_subject_scopes(mut db: store.Db, tables: directory.Tables,
+fn replay_subject_scopes(tasks: Tasks, mut db: store.Db, tables: directory.Tables,
     mut history: directory_log.History, evidence: Map[String, Bytes]) -> Result[(), String] waits {
-    directory.replay(mut db, tables, mut history, "https://pkg.example", scoped fn(hash: String,
-        _cap: u64) -> Result[Bytes, String] {
+    directory.replay(tasks, mut db, tables, mut history, "https://pkg.example", scoped fn(
+        hash: String, _cap: u64) -> Result[Bytes, String] {
         let Some(raw) = map.get(evidence, hash) else {
             return Error("missing enrollment evidence")
         }
@@ -860,7 +860,7 @@ fn check_subject_scopes(mut w: WebDb, calls: Sender[directory_service.Call], vie
     }
     let own_grants = subjects_one(SUB_A)
     subject_scope_bind(mut history, mut evidence, "a.dev", own_grants, SUB_A)
-    replay_subject_scopes(mut w.db, w.tables, mut history, evidence)?
+    replay_subject_scopes(tasks, mut w.db, w.tables, mut history, evidence)?
     let stamp = subject_scope_pin(calls, w, history, true)
     let pool = result.unwrap(
         std.http_client.pool(n, clock, tasks, System, std.http_client.limits(1048576)))
@@ -891,7 +891,7 @@ fn check_subject_scopes(mut w: WebDb, calls: Sender[directory_service.Call], vie
         make_rebind_entry("z.dev", 1, other_grants, 1730000001, SUB_B, intent)))
     let _ = result.unwrap(tlog.append(mut history.logs.release,
         make_rebind_entry("a.dev", 1, own_grants, 1730000001, SUB_A, intent)))
-    replay_subject_scopes(mut w.db, w.tables, mut history, evidence)?
+    replay_subject_scopes(tasks, mut w.db, w.tables, mut history, evidence)?
     let changed = subject_scope_http(client, views.http_base, clock, args, 200,
         subject_scope_pin(calls, w, history, false))?
     require(changed ==

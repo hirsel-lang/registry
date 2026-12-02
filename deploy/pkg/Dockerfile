@@ -3,7 +3,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 COPY toolchain/ /opt/hirsel/
 COPY writer discovery discovery_cli prepare_directory snapshot_length /opt/registry/
 COPY config/ /etc/hirsel/registry/
-RUN chmod 0644 /etc/hirsel/registry/*.json
+RUN mv /etc/hirsel/registry/discovery.json /etc/hirsel/registry/builtin-discovery.json \
+    && chmod 0644 /etc/hirsel/registry/*.json
 COPY assets/ /opt/registry/assets/
 RUN chmod -R a+rX /opt/registry/assets
 COPY nginx.conf /etc/nginx/nginx.conf

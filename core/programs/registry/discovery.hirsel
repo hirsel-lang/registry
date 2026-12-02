@@ -14,6 +14,41 @@ pub type Settings: codec {
     json_port: u16
 }
 
+// The trust fields the CLI embeds from deploy/pkg/config/discovery.json.
+type BuiltinRoute: codec {
+    origin: String,
+    release_key: String,
+    status_key: String,
+    legal_key: String,
+    mode: String,
+    witness_keys: List[String]
+}
+
+fn uses_builtin_route(cfg: Settings, config: Dir) -> bool waits {
+    let mut raw = string.new()
+    if let Error(_) = std.file.read_string_bounded(config, mut raw, "builtin-discovery.json",
+        65536) {
+        return false
+    }
+    let format: std.json.Format[BuiltinRoute] = result.unwrap(std.json.interop())
+    let Ok(pins) = std.json.from_string(format, raw, 65536) else {
+        return false
+    }
+    if cfg.origin != pins.origin || cfg.release_key != pins.release_key || cfg.status_key !=
+        pins.status_key || cfg.legal_key != pins.legal_key || cfg.mode != pins.mode {
+        return false
+    }
+    cfg.witness_keys == pins.witness_keys || (list.len(cfg.witness_keys) == 2 && list.len(
+        pins.witness_keys) == 2 && cfg.witness_keys[0] == pins.witness_keys[1] &&
+        cfg.witness_keys[1] == pins.witness_keys[0])
+}
+
+pub fn web_site(cfg: Settings, config: Dir) -> directory_web.Site waits {
+    directory_web.Site(origin: clone(cfg.origin), mode: clone(cfg.mode), release_key: clone(
+        cfg.release_key), status_key: clone(cfg.status_key), legal_key: clone(cfg.legal_key),
+        witness_keys: clone(cfg.witness_keys), builtin_route: uses_builtin_route(cfg, config))
+}
+
 pub fn trust(profile: policy.Bound, cfg: Settings) -> Result[directory_log.Trust, String] {
     let Ok(uri) = std.uri.parse(cfg.origin) else {
         return Error("invalid registry origin")
@@ -266,7 +301,7 @@ fn serve_json(take job: ListenerJob) -> Result[(), std.http.ServeError] waits {
     let ListenerJob(errors, site: take site, ctx: take ctx, clock, tasks, web: take web, ..) =
         take job
     let result = directory_http.serve(take site, channel.sender(ctx.requests), clock, errors, tasks,
-        web, None)
+        take web, None)
     let _ = channel.send(ctx.requests, ClosedListener)
     take result
 }
@@ -441,9 +476,7 @@ pub fn main(argv: Args, c: Compiler, n: Net, clock: Clock, tasks: Tasks, random:
         string.push(mut line, "\n")
         let _ = stderr.write(err, line)
     }
-    let site = directory_web.Site(origin: clone(cfg.origin), mode: clone(cfg.mode),
-        release_key: clone(cfg.release_key), status_key: clone(cfg.status_key), legal_key: clone(
-        cfg.legal_key))
+    let site = web_site(cfg, config)
     let Ok(pool) = connection_pool(profile, n, clock, tasks) else {
         return Error(down)
     }

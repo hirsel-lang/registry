@@ -7,13 +7,10 @@ const WEB_STATUS_KEY: String =
 
 const WEB_LEGAL_KEY: String = "rwdIgW0t0iNMEmbGMP1ITHVmJQVikWfmpSF89kgMimA="
 
-fn site_in(mode: String) -> directory_web.Site {
-    directory_web.Site(origin: "https://pkg.hirsel.ai", mode: string.from(mode),
-        release_key: WEB_RELEASE_KEY, status_key: WEB_STATUS_KEY, legal_key: WEB_LEGAL_KEY)
-}
-
 fn web_site() -> directory_web.Site {
-    site_in("preview")
+    directory_web.Site(origin: "https://pkg.hirsel.ai", mode: "preview",
+        release_key: WEB_RELEASE_KEY, status_key: WEB_STATUS_KEY, legal_key: WEB_LEGAL_KEY,
+        witness_keys: list.new(), builtin_route: false)
 }
 
 // A reference unescaper for the five entities text() writes.
@@ -287,6 +284,38 @@ fn page_get(db: store.Db, tables: directory.Tables, take site: directory_web.Sit
         Error(refused) => take refused,
     }
     directory_web.html_reply(take html, false)
+}
+
+fn serve_install(take job: (Listener, Sender[directory_service.Call], Receiver[u64], Clock, Tasks,
+    directory_web.Site)) -> Result[(), std.http.ServeError] waits {
+    let (take listener, take requests, take stop, clock, tasks, take site) = take job
+    let (budget_log, _) = provide.stderr(bytes 0, None)
+    directory_http.serve(take listener, take requests, clock, budget_log, tasks, take site, Some(
+        take stop))
+}
+
+fn install_get(w: WebDb, take site: directory_web.Site, net: Net, clock: Clock, tasks: Tasks) ->
+    Result[(u16, String), String] waits {
+    let (listener, addr) = result.unwrap(host.listen(net, std.net.localhost(0), 8))
+    let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
+        channel.new(8)
+    let worker = task.spawn(tasks, bytes 67108864, take from, readiness_dispatch)
+    let reader = result.unwrap(store.reader(w.db, 0))
+    result.unwrap(channel.send(to, Projection(directory_service.Ready(reader: take reader,
+        snapshot: store.snapshot(w.db), tables: store.copy_env(w.tables),
+        head: directory_graph.empty_head()))))
+    let (stop, stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let server = task.spawn(tasks, bytes 67108864, (take listener, channel.sender(to),
+        take stopping, clock, tasks, take site), serve_install)
+    let pool = result.unwrap(std.http_client.pool(net, clock, tasks, System, std.http_client.limits(
+        1048576)))
+    let base = cat2("http://127.0.0.1:", pending.decimal(int.widen(addr.port)))
+    let page = probe_page(std.http_client.handle(pool), base, "/p/acme.dev/codec@1", clock)
+    let _ = channel.try_send(stop, 1u64)
+    let _ = task.join(take server)
+    let _ = channel.send(to, ClosedListener)
+    let _ = task.join(take worker)
+    take page
 }
 
 fn field_value(reply: directory_web.Reply, name: String) -> String {
@@ -590,8 +619,7 @@ fn occurrences(s: String, needle: String) -> u64 {
     n
 }
 
-// One preview note, on the homepage only (Sam, 11-29); a preview package page adds only its
-// trust step (Option B).
+// The preview disclaimer belongs to the homepage.
 fn no_preview(reply: directory_web.Reply, page: String) -> Result[(), String] {
     let mut lower = visible(reply.body)?
     string.make_ascii_lower(mut lower)
@@ -599,16 +627,86 @@ fn no_preview(reply: directory_web.Reply, page: String) -> Result[(), String] {
         " still carries a preview disclaimer"))
 }
 
+fn install_settings() -> discovery.Settings {
+    discovery.Settings(projection_bytes: 536870912, origin: "https://pkg.hirsel.ai",
+        release_key: WEB_RELEASE_KEY, status_key: WEB_STATUS_KEY, legal_key: WEB_LEGAL_KEY,
+        mode: "preview", witness_keys: list.new(), allowed_origins: list.new(), mcp_port: 8112,
+        writer_port: None, json_port: 8113)
+}
+
+fn check_route_block(status: u16, body: String, pin: String) -> Result[(), String] {
+    let instructions = between(body, "<h3>Configure this registry (once)</h3>",
+        "<h3>Add the package</h3>")?
+    require(status == 200 && std.string.contains(instructions, "~/.config/hirsel/config.hcfg") &&
+        std.string.contains(instructions, "routes: [Route(\n        prefix: Global,") &&
+        std.string.contains(instructions, pin) && std.string.contains(body,
+        "<pre><code>hirsel add acme.dev/codec@1</code></pre>") && !std.string.contains(body,
+        "built-in registry route"), cat2("the site must give its config route before the add: ",
+        pin))
+}
+
+fn check_install(w: WebDb, config: Dir, net: Net, clock: Clock, tasks: Tasks) -> Result[(),
+    String] waits {
+    let active = install_settings()
+    let (without_pins, custom) = install_get(w, discovery.web_site(active, config), net, clock,
+        tasks)?
+    check_route_block(without_pins, custom, "url: &quot;https://pkg.hirsel.ai&quot;")?
+    let bundled = mcp.rpc.typed_json(active)
+    result.unwrap(std.file.write(config, "builtin-discovery.json", string.as_bytes(bundled)))
+    let (status, body) = install_get(w, discovery.web_site(active, config), net, clock, tasks)?
+    require(status == 200, "the built-in registry package page did not answer 200")?
+    require(!std.string.contains(body, "user_v1.Config") && !std.string.contains(body,
+        "config.hcfg") && !std.string.contains(body, "class=\"code-block route\"") &&
+        !std.string.contains(body, "class=\"route\"") && !std.string.contains(body,
+        "Configure this registry"), "the built-in registry package page must omit the route block")?
+    require(std.string.contains(body,
+        "No configuration is needed with Hirsel's built-in registry route.") && std.string.contains(
+        body, "<pre><code>hirsel add acme.dev/codec@1</code></pre>"),
+        "the built-in registry package page must explain the named add")?
+    let mut other = install_settings()
+    other.origin = string.from("https://registry.acme.dev")
+    let (alternate, body_alt) = install_get(w, discovery.web_site(other, config), net, clock,
+        tasks)?
+    check_route_block(alternate, body_alt,
+        "<pre><code>user_v1.Config(\n    contexts: [],\n    routes: [Route(\n        prefix: Global,\n        url: &quot;https://registry.acme.dev&quot;,\n        release_key: &quot;pkg.hirsel.ai/log+68717913+AddamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea&quot;,\n        status_key: &quot;pkg.hirsel.ai/status+419b7d2c+AT1AF8PoQ4lakrcKp00bfrycmCzPLsSWjMDNVfEq9GYM&quot;,\n        legal_key: &quot;rwdIgW0t0iNMEmbGMP1ITHVmJQVikWfmpSF89kgMimA=&quot;,\n        quorum: Preview,\n    )],\n)</code></pre>")?
+    let changed: Inline[(String, String), 3] =[("release_key", WEB_STATUS_KEY), ("status_key",
+        WEB_RELEASE_KEY), ("legal_key", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")]
+    for (field, key) in changed {
+        let mut rotated = install_settings()
+        match field {
+            "release_key" => {
+                rotated.release_key = string.from(key)
+            },
+            "status_key" => {
+                rotated.status_key = string.from(key)
+            },
+            _ => {
+                rotated.legal_key = string.from(key)
+            },
+        }
+        let (rotated_status, rotated_body) = install_get(w, discovery.web_site(rotated, config),
+            net, clock, tasks)?
+        check_route_block(rotated_status, rotated_body, "\(field): &quot;\(key)&quot;")?
+    }
+    other.mode = string.from("witnessed")
+    list.push(mut other.witness_keys, "first.example/witness+11111111+A")
+    list.push(mut other.witness_keys, "second.example/witness+22222222+B")
+    let (witnessed, body_witnessed) = install_get(w, discovery.web_site(other, config), net, clock,
+        tasks)?
+    check_route_block(witnessed, body_witnessed,
+        "quorum: Witnessed(first: &quot;first.example/witness+11111111+A&quot;, second: &quot;second.example/witness+22222222+B&quot;),")
+}
+
 /// bug: lexicographic version order, a prerelease or takedown chosen as latest, a takedown page
 /// that still offers the release, a malformed path or query reaching the Directory, an API
 /// window that drops an anchor past export 300 or exceeds the page ceiling, a footer inside
-/// main, a missing version answered without naming it, a preview package page without its
-/// trust route, or a witnessed page that offers a route or a preview disclaimer.
+/// main, a missing version answered without naming it, or a page that offers the wrong trust
+/// instructions for the origin and pins.
 /// oracle: SemVer §11 precedence by hand, DESIGN §2 and §5 bounds (300 exports, 512 KiB pages,
 /// sym-<SHA-256> anchors), registry.md §5 Route syntax by hand, and the fixture pins.
 @test
-fn web_package_states(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(),
-    String] waits {
+fn web_package_states(parent: Dir, clock: Clock, random: Random, tasks: Tasks, net: Net) -> Result[
+    (), String] waits {
     let mut rows: List[WebRow] = list.new()
     list.push(mut rows, web_row(web_doc("acme.dev/codec@1", "1.8.0", 0, Retired("deprecated", ""),
         "Codecs"), web_facts(list.new())))
@@ -649,12 +747,14 @@ fn web_package_states(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -
     list.push(mut rows, web_row(web_doc("acme.dev/wide@1", "1.0.0", 7, Active, "Wide"), web_facts(
         take short)))
     let w = web_db(parent, clock, random, tasks, take rows)
-    let checked = check_states(w)
+    let checked = check_states(w, parent, net, clock, tasks)
     web_close(parent, take w)
     checked
 }
 
-fn check_states(w: WebDb) -> Result[(), String] waits {
+fn check_states(w: WebDb, config: Dir, net: Net, clock: Clock, tasks: Tasks) -> Result[(),
+    String] waits {
+    check_install(w, config, net, clock, tasks)?
     let home = web_get(w, "/", "")
     require(occurrences(home.body, "class=\"preview-note\"") == 1 && std.string.contains(home.body,
         "<p class=\"preview-note\">"), "home must carry exactly one preview note")?
@@ -668,20 +768,6 @@ fn check_states(w: WebDb) -> Result[(), String] waits {
     require(latest.status == 200, "the identity page did not answer 200")?
     require(std.string.contains(latest.body, "</main>\n<footer class=\"reg-foot\">"),
         "the footer must follow main, not sit inside it")?
-    // A preview site ships no pins (registry.md §5): the page must hand over the route to
-    // trust before the add, in user_v1 syntax with preview quorum and the site's own keys.
-    require(std.string.contains(latest.body, "<h3>Trust this preview registry (once)</h3>") &&
-        std.string.contains(latest.body,
-        "<pre><code>user_v1.Config(\n    contexts: [],\n    routes: [Route(\n        prefix: Global,\n        url: &quot;https://pkg.hirsel.ai&quot;,\n        release_key: &quot;pkg.hirsel.ai/log+68717913+AddamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea&quot;,\n        status_key: &quot;pkg.hirsel.ai/status+419b7d2c+AT1AF8PoQ4lakrcKp00bfrycmCzPLsSWjMDNVfEq9GYM&quot;,\n        legal_key: &quot;rwdIgW0t0iNMEmbGMP1ITHVmJQVikWfmpSF89kgMimA=&quot;,\n        quorum: Preview,\n    )],\n)</code></pre>") &&
-        std.string.contains(latest.body, "<h3>Add the package</h3>"),
-        "a preview package page must give the trust route, then the add")?
-    // A witnessed site is the client's built-in default: the add alone, and no route to paste.
-    let witnessed = page_get(w.db, w.tables, site_in("witnessed"), "/p/acme.dev/codec@1", "")
-    require(witnessed.status == 200 && std.string.contains(witnessed.body,
-        "<pre><code>hirsel add acme.dev/codec@1</code></pre>") && !std.string.contains(
-        witnessed.body, "user_v1.Config") && !std.string.contains(witnessed.body, "config.hcfg"),
-        "a witnessed package page must install with the add alone")?
-    no_preview(witnessed, "the witnessed package page")?
     require(std.string.contains(latest.body, "<span class=\"mono\">1.10.0</span>"),
         "the latest of 1.8.0 (retired), 1.9.0, 1.10.0 and 2.0.0-rc.1 must be 1.10.0")?
     require(std.string.contains(latest.body, "hirsel add acme.dev/codec@1</code>"),
@@ -701,14 +787,6 @@ fn check_states(w: WebDb) -> Result[(), String] waits {
         "a version page must offer the major add first, then the exact add labelled as skipping the age wait")?
     require(!std.string.contains(latest.body, "--plan") && !std.string.contains(latest.body,
         "age wait"), "the identity page must offer only the major add")?
-    let witnessed_pin = page_get(w.db, w.tables, site_in("witnessed"), "/p/acme.dev/codec@1/1.9.0",
-        "")
-    require(std.string.contains(witnessed_pin.body,
-        "<pre><code>hirsel add acme.dev/codec@1</code></pre>\n    </div>\n    <p class=\"hint\">") &&
-        std.string.contains(witnessed_pin.body, "skips the default 72-hour age wait</span>") &&
-        std.string.contains(witnessed_pin.body,
-        "<pre><code>hirsel add acme.dev/codec@1.9.0</code></pre>"),
-        "a witnessed version page must label the exact add too")?
     let gone = web_get(w, "/p/acme.dev/gone@1", "")
     require(gone.status == 410, "a takedown must answer 410")?
     require(!std.string.contains(gone.body, "hirsel add") && !std.string.contains(gone.body,

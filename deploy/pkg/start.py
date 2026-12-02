@@ -17,6 +17,7 @@ DISCOVERY = 11002
 HIRSEL = "/opt/hirsel/hirsel"
 BASE_ENV = {"PATH": os.defpath, "LANG": "C.UTF-8"}
 CONFIG = Path("/etc/hirsel/registry/discovery.json")
+BUILTIN_CONFIG = CONFIG.with_name("builtin-discovery.json")
 PROJECTION = Path("/data/projection")
 IMAGE = Path("/var/lib/registry/search.ext4")
 # The writer's host-checked package images (host.registry.check.images). The root
@@ -111,7 +112,8 @@ def compiler_group(name, uid):
 
 
 def update_config(**fields):
-    config = json.loads(CONFIG.read_text())
+    source = CONFIG if CONFIG.exists() else BUILTIN_CONFIG
+    config = json.loads(source.read_text())
     config.update(fields)
     staged = CONFIG.with_suffix(".tmp")
     staged.write_text(json.dumps(config))
@@ -171,6 +173,8 @@ def release():
 
 def main():
     prepare_controllers()
+    if not CONFIG.exists():
+        update_config()
     private_dir(Path("/run/registry-keys"), WRITER)
     private_dir(CHECK_IMAGES, WRITER)
     signer("log", "REGISTRY_LOG_DER")

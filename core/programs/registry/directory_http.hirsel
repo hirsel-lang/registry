@@ -1,7 +1,7 @@
 pub type Front: send {
     ctx: directory_service.Ctx,
     clock: Clock,
-    site: directory_web.Site
+    site: Arc[directory_web.Site]
 }
 
 fn json_reply(code: u16, take wire: String) -> Result[std.http.Response, std.http.HandlerError] {
@@ -125,8 +125,8 @@ pub fn routes() -> std.router.Router[Front] {
 }
 
 pub fn serve(take listener: Listener, requests: Sender[directory_service.Call], clock: Clock,
-    errors: Stderr, tasks: Tasks, site: directory_web.Site, take stop: Option[Receiver[u64]]) ->
-    Result[(), std.http.ServeError] waits {
+    errors: Stderr, tasks: Tasks, take site: directory_web.Site, take stop: Option[Receiver[
+    u64]]) -> Result[(), std.http.ServeError] waits {
     let mut listeners: List[Listener] = list.new()
     list.push(mut listeners, take listener)
     let mut config = std.http.defaults()
@@ -135,9 +135,10 @@ pub fn serve(take listener: Listener, requests: Sender[directory_service.Call], 
     config.sockets_max = 16
     config.conns_max = 16
     config.http_max = 16
+    let shared = arc.new(take site)
     std.http.serve_with_factory(take listeners, clock, tasks, errors, take config, routes(), 256,
         scoped fn() -> Front {
-        Front(ctx: directory_service.Ctx(requests: channel.sender(requests)), clock, site: clone(
-            site))
+        Front(ctx: directory_service.Ctx(requests: channel.sender(requests)), clock,
+            site: arc.share(shared))
     }, take stop)
 }

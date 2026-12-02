@@ -1,11 +1,13 @@
 // The human-readable view of the Directory. Parsing runs in the HTTP task;
 // answer is a pure function of the snapshot, the parsed Page and the Site.
-pub type Site: send {
+pub type Site: shareable + send {
     origin: String,
     mode: String,
     release_key: String,
     status_key: String,
-    legal_key: String
+    legal_key: String,
+    witness_keys: List[String],
+    builtin_route: bool
 }
 
 pub type Tab: send = Packages | Symbols | Code
@@ -1556,15 +1558,20 @@ fn choose(rows: List[(String, directory_facts.Document)], version: Option[String
     Some(top)
 }
 
-// A preview route for every name, in user_v1 syntax. Preview quorum only:
-// witnessed pins ship with the client and are never pasted from a page.
+// The self-hosted site's trust policy, in user_v1 syntax.
 fn route_block(site: Site) -> String {
     let mut s = string.from(
         "user_v1.Config(\n    contexts: [],\n    routes: [Route(\n        prefix: Global,\n        url: ")
     string.push(mut s,
         "\(pending.quoted(site.origin)),\n        release_key: \(pending.quoted(site.release_key)),\n        status_key: \(pending.quoted(site.status_key))")
-    string.push(mut s,
-        ",\n        legal_key: \(pending.quoted(site.legal_key)),\n        quorum: Preview,\n    )],\n)")
+    string.push(mut s, ",\n        legal_key: \(pending.quoted(site.legal_key)),\n        quorum: ")
+    if site.mode == "witnessed" {
+        string.push(mut s,
+            "Witnessed(first: \(pending.quoted(site.witness_keys[0])), second: \(pending.quoted(site.witness_keys[1])))")
+    } else {
+        string.push(mut s, "Preview")
+    }
+    string.push(mut s, ",\n    )],\n)")
     take s
 }
 
@@ -1647,7 +1654,7 @@ fn package(tx: store.Tx, tables: directory.Tables, site: Site, name: String, maj
     } else {
         Some(string.from(doc.version))
     }
-    directory_sections.install(mut d, identity, plain_name, pinned, if site.mode == "witnessed" {
+    directory_sections.install(mut d, identity, plain_name, pinned, if site.builtin_route {
         None
     } else {
         Some(route_block(site))

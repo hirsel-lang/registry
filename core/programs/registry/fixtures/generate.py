@@ -257,6 +257,14 @@ def publish_fixture():
         [("consumer.hirsel", "consumer", "pub fn value() -> u64 { dep.one() }\n")],
     )
     child_root = library_root(child_c)
+    wrong_floor_c = content(
+        "acme.dev/consumer",
+        1,
+        MIN_HIRSEL,
+        [("dep", "acme.dev/leaf", 1, first_root, 1, 0)],
+        [("consumer.hirsel", "consumer", "pub fn value() -> u64 { dep.one() }\n")],
+    )
+    wrong_floor_root = library_root(wrong_floor_c)
     extra_c = content(
         "acme.dev/extra", 1, MIN_HIRSEL, [],
         [("extra.hirsel", "extra", "pub fn two() -> u64 { 2 }\n")],
@@ -395,12 +403,23 @@ def publish_fixture():
             ("FIRST_META", first_meta),
             ("FIRST_KEY_META", first_key_meta),
             ("CHILD_META", child([["dep", ["Clock", "Net"]]])),
+            ("UNPUBLISHED_CHILD_META", signed(
+                "publish", 0, child_root,
+                publish_body("acme.dev/consumer@1", "1.0.0", "consumer", enrollment, [["dep", []]]),
+                publisher, [child_root], child_hint,
+            )[0]),
+            ("WRONG_FLOOR_META", signed(
+                "publish", 1, wrong_floor_root,
+                publish_body("acme.dev/consumer@1", "1.0.0", "consumer", None, [["dep", []]]),
+                publisher, [wrong_floor_root], child_hint,
+            )[0]),
             # The consumer's intent declaring a minimum its head does not carry.
             ("MISMATCH_META", child([["dep", ["Clock", "Net"]]], "0.4.5")),
             ("WRONG_ALIAS_META", child([["other", []]])),
             ("CHANGED_GRANT_META", child([["dep", []]])),
             ("FIRST_C", first_c.hex()),
             ("CHILD_C", child_c.hex()),
+            ("WRONG_FLOOR_C", wrong_floor_c.hex()),
             ("FIRST_ROOT", first_root),
             ("CHILD_ROOT", child_root),
             ("LEGAL_PK", legal.public.hex()),

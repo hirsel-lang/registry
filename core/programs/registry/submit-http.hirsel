@@ -42,7 +42,7 @@ fn refill(rx: Receiver[Bytes], mut buf: Buffer) -> Result[bool, submit.Error] wa
         return Ok(true)
     }
     let Ok(chunk) = channel.receive(rx) else {
-        return Error(Invalid)
+        return Error(Invalid("submission body ended before HTTP end of body"))
     }
     buf.data = take chunk
     buf.at = 0
@@ -53,7 +53,7 @@ fn exact(rx: Receiver[Bytes], mut buf: Buffer, n: u64) -> Result[Bytes, submit.E
     let mut out: Bytes = list.with_capacity(n)
     while list.len(out) < n {
         if !refill(rx, mut buf)? {
-            return Error(Invalid)
+            return Error(Invalid("submission body ended inside a length-prefixed part"))
         }
         let count = order.min(n - list.len(out), list.len(buf.data) - buf.at)
         list.append(mut out, list.slice(buf.data, buf.at, buf.at + count))
@@ -65,30 +65,30 @@ fn exact(rx: Receiver[Bytes], mut buf: Buffer, n: u64) -> Result[Bytes, submit.E
 fn body_part(cap: submit.Cap, mut remaining: u64, read: scoped fn(u64) -> Result[Bytes,
     submit.Error] waits) -> Result[Bytes, submit.Error] waits {
     if remaining < 4 {
-        return Error(Invalid)
+        return Error(submit.incomplete(cap))
     }
     remaining -= 4
-    let prefix = read(4)?
+    let prefix = read(4) ?=> |_| submit.incomplete(cap)
     let count: u32 = list.word_be(prefix, 0)
     let n: u64 = int.widen(count)
     if n > cap.max {
         return Error(TooLarge(clone(cap.key), cap.limit))
     }
     if n > remaining {
-        return Error(Invalid)
+        return Error(submit.incomplete(cap))
     }
     remaining -= n
-    read(n)
+    Ok(read(n) ?=> |_| submit.incomplete(cap))
 }
 
 fn http_exact(mut body: std.http.Responder, n: u64) -> Result[Bytes, submit.Error] waits {
     let mut out: Bytes = list.with_capacity(n)
     while list.len(out) < n {
         let Ok(count) = std.http.read(mut body, mut out) else {
-            return Error(Invalid)
+            return Error(Invalid("submission body could not be read"))
         }
         if count == 0 {
-            return Error(Invalid)
+            return Error(Invalid("submission body ended inside a length-prefixed part"))
         }
     }
     Ok(take out)
@@ -207,7 +207,7 @@ fn submit_from_http(req: std.http.Request, mut body: std.http.Responder, front: 
         channel.new(1)
     if publish_or_enroll(s.intent.action) {
         let Some(plan) = take inspected else {
-            return Error(Invalid)
+            return Error(Internal)
         }
         let enrollment = enrollment_for(front, plan, s, verified, deadline)?
         submit.authorize_plan(plan, s, verified, enrollment, host.wall_ms(front.clock) / 1000)?
@@ -254,7 +254,8 @@ fn submit_from_http(req: std.http.Request, mut body: std.http.Responder, front: 
         })?
         let mut end: Bytes = list.with_capacity(1)
         let Ok(0u64) = std.http.read(mut body, mut end) else {
-            return Error(Invalid)
+            return Error(Invalid(
+                "submission body contains trailing bytes or ended without HTTP end of body"))
         }
         let job = CommitJob(submission: take decoded, verified: take verified,
             prepared: take prepared, permit: take permit, reply: take reply)
@@ -501,7 +502,7 @@ fn read_upload(profile: policy.Bound, take metadata: submit.Submission, roots: L
         })
     })?
     if refill(chunks, mut buf)? {
-        return Error(Invalid)
+        return Error(Invalid("submission body contains trailing bytes"))
     }
     Ok(take s)
 }
@@ -527,6 +528,10 @@ fn check_uploads[C: send](take worker: CheckWorker[C]) waits {
         }
         let mut prepared = take staged
         if let Error(e) = submit.check_upload_quota(prepared.plan, s) {
+            let _ = channel.try_send(reply, refusal(e))
+            continue
+        }
+        if let Error(e) = submit.check_unlogged_frame(prepared.plan, s, profile) {
             let _ = channel.try_send(reply, refusal(e))
             continue
         }

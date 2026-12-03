@@ -134,7 +134,7 @@ fn library_admission(c: Compiler, tasks: Tasks, random: Random) -> Result[(), St
         1730000000, DEADLINE)
     let _ = take client
     let report = finish_bucket(take bucket)
-    let Error(Invalid) = refused else {
+    let Error(Invalid(_)) = refused else {
         return Error("wrong library root accepted")
     }
     let mut started = false
@@ -369,20 +369,20 @@ fn publish_lifecycle(c: Compiler, tasks: Tasks, random: Random) -> Result[(), St
     refuses_with(run_submit(c, mut seq, mut client, cfg, packet(altered, blob(CHILD_C)), mut lookup,
         bucket.clock, random, mut w), "403 authority", "altered declaration retained authority")?
     // L64: a head whose minimum differs from its signed intent is refused before any write.
-    let Error(Invalid) = run_submit(c, mut seq, mut client, cfg,
+    let Error(Invalid(_)) = run_submit(c, mut seq, mut client, cfg,
         packet(MISMATCH_META, blob(CHILD_C)), mut lookup, bucket.clock, random, mut w) else {
         return Error("head minimum differing from the intent admitted")
     }
-    if let Error(Invalid) = run_submit(c, mut seq, mut client, cfg,
+    if let Error(Invalid(_)) = run_submit(c, mut seq, mut client, cfg,
         packet(WRONG_ALIAS_META, blob(CHILD_C)), mut lookup, bucket.clock, random, mut w) {} else {
         return Error("signed allowance for unchecked alias")
     }
-    let Error(Invalid) = run_submit(c, mut seq, mut client, cfg, packet(unlogged, blob(CHILD_C)),
+    let Error(Invalid(_)) = run_submit(c, mut seq, mut client, cfg, packet(unlogged, blob(CHILD_C)),
         mut lookup, bucket.clock, random, mut w) else {
         return Error("unlogged floor")
     }
-    let Error(Invalid) = run_submit(c, mut seq, mut client, cfg, packet(CHILD_META, blob(FIRST_C)),
-        mut lookup, bucket.clock, random, mut w) else {
+    let Error(Invalid(_)) = run_submit(c, mut seq, mut client, cfg,
+        packet(CHILD_META, blob(FIRST_C)), mut lookup, bucket.clock, random, mut w) else {
         return Error("wrong-root frame")
     }
     let mut full = blob(CHILD_C)
@@ -397,7 +397,7 @@ fn publish_lifecycle(c: Compiler, tasks: Tasks, random: Random) -> Result[(), St
         "worker refuses a floor without history")?
     let mut malformed: List[Bytes] = list.new()
     list.push(mut malformed, b"not a frame")
-    let Error(Invalid) = run_submit(c, mut seq, mut client, cfg, packet(CHILD_META, malformed),
+    let Error(Invalid(_)) = run_submit(c, mut seq, mut client, cfg, packet(CHILD_META, malformed),
         mut lookup, bucket.clock, random, mut w) else {
         return Error("malformed frame")
     }
@@ -406,7 +406,7 @@ fn publish_lifecycle(c: Compiler, tasks: Tasks, random: Random) -> Result[(), St
     std.string.push_replaced(mut route, metadata_fields[4u64], "acme.dev/leaf@1",
         "other.dev/leaf@1")
     wrong_route[4u64] = take route
-    let Error(Invalid) = run_submit(c, mut seq, mut client, cfg,
+    let Error(Invalid(_)) = run_submit(c, mut seq, mut client, cfg,
         packet(admit.array(wrong_route), blob(CHILD_C)), mut lookup, bucket.clock, random,
         mut w) else {
         return Error("unconfigured remote floor")
@@ -686,7 +686,7 @@ fn fixture_compile(mut w: FixtureWorker, request: compiler.CheckLibrary) -> Resu
         4 => Error(Limit(Wall)),
         5 => Error(Internal("fixture worker crashed")),
         6 => Error(Minimum("0.4.4", "0.4.3-pre")),
-        7 => Error(Rejected("fixture rejection")),
+        7 => Error(Rejected("fixture rejection at /private/compiler/source")),
         8 => Error(Unsupported("fixture feature")),
         _ => compiler.check_library(w.c, request),
     }
@@ -991,7 +991,8 @@ fn http_first_key(c: Compiler, tasks: Tasks, random: Random) -> Result[(), Strin
             packet(expected.2, blob(FIRST_C))
         }
         let (code, body) = exchange(client, "POST", "/v1/submit", take data)?
-        if code != expected.0 || coded_body(take body) != Some(clone(expected.1)) {
+        if code != expected.0 || contains_raw(body, b"/private/compiler/source") || coded_body(
+            take body) != Some(clone(expected.1)) {
             list.push(mut failed, cat3(expected.1, " got ", pending.decimal(int.widen(code))))
         }
     }
@@ -1011,11 +1012,14 @@ fn http_first_key(c: Compiler, tasks: Tasks, random: Random) -> Result[(), Strin
     list.append(mut frame, list.slice(small, 6, list.len(small)))
     let mut frames: List[Bytes] = list.new()
     list.push(mut frames, clone(frame))
+    let unpublished = exchange(client, "POST", "/v1/submit",
+        packet(UNPUBLISHED_CHILD_META, blob(CHILD_C)))?
     let (code, reply) = exchange(client, "POST", "/v1/submit", packet(FIRST_KEY_META, frames))?
     let wanted = cat3("[\"pkg.example/log\",\"1\",\"2\",", pending.quoted(FIRST_ROOT), "]")
     require(code == 200 && reply == string.as_bytes(wanted),
         "HTTP key enrollment and publish receipt")?
     first_publish_log(client)?
+    publish_refusal_details(client, take unpublished)?
     let (get, data) = exchange(client, "GET", cat3("/c/", FIRST_ROOT, ".zst"), list.new())?
     require(get == 200 && data == frame, "HTTP static package bytes")?
     let (grant, grant_receipt) = exchange(client, "POST", "/v1/submit",

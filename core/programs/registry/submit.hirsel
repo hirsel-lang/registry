@@ -17,10 +17,10 @@ pub type Error: send =
     | LabelConflict
     | StaleGeneration
     | Predecessor
-    | Invalid
+    | Invalid(String)
     | NoOwner
     | OwnerMustBeKey
-    | CheckFailed
+    | CheckFailed(String)
     | TooLarge(String, u64)
     | Quota(quota.Budget, u64)
     | MinHirsel(String, String)
@@ -47,10 +47,10 @@ pub fn refusal(e: Error) -> (u16, Bytes) {
             "the label or its root is bound or taken down"),
         StaleGeneration => coded(409, "stale-generation", "the scope is at another generation"),
         Predecessor => coded(409, "predecessor", "the status chain moved past the predecessor"),
-        Invalid => coded(422, "invalid", "the submission is malformed or inconsistent"),
+        Invalid(message) => coded(422, "invalid", message),
         NoOwner => coded(422, "no-owner", "the grant set holds no owner"),
         OwnerMustBeKey => coded(422, "owner-must-be-key", "the grant set holds no key owner"),
-        CheckFailed => coded(422, "check-failed", "the package check rejected the release"),
+        CheckFailed(message) => coded(422, "check-failed", message),
         Quota(budget, limit) => (429, string.into_bytes(
             "[\"quota\",\(pending.quoted(quota.budget_name(budget))),\(pending.quoted(pending.decimal(limit)))]")),
         TooLarge(key, limit) => (413, string.into_bytes(
@@ -71,50 +71,46 @@ pub type Submission: send {
     osv: Option[Bytes],
 }
 
-pub fn parts(raw: String) -> Result[List[String], Error] {
-    let Ok(items) = std.json.decode(raw, fn(s: String, mut c: std.json.Cursor) -> Result[List[
-        String], std.json.Error] {
-        let mut items: List[String] = list.new()
-        std.json.list_of(mut items, s, mut c, fn(t: String, mut cursor: std.json.Cursor) -> Result[
-            String, std.json.Error] {
-            let element = std.json.read_raw(t, mut cursor)?
-            Ok(string.from(element))
-        })?
-        Ok(take items)
-    }) else {
-        return Error(Invalid)
+fn array_field(raw: String, field: String) -> Result[List[String], Error] {
+    let invalid = scoped fn() -> Error {
+        Invalid("\(field) must be a canonical JSON array")
     }
+    let items = pending.read_raw_array(raw) ?=> |_| invalid()
     if admit.array(items) != raw {
-        return Error(Invalid)
+        return Error(invalid())
     }
     Ok(take items)
 }
 
-pub fn text(raw: String) -> Result[String, Error] {
-    let Ok(s) = std.json.decode(raw, fn(input: String, mut c: std.json.Cursor) -> Result[String,
-        std.json.Error] {
-        let mut decoded = string.new()
-        std.json.read_string(mut decoded, input, mut c)?
-        Ok(take decoded)
-    }) else {
-        return Error(Invalid)
+pub fn parts(raw: String) -> Result[List[String], Error] {
+    array_field(raw, "value")
+}
+
+fn text_field(raw: String, field: String) -> Result[String, Error] {
+    let invalid = scoped fn() -> Error {
+        Invalid("\(field) must be a canonical JSON string")
     }
+    let s = pending.decode_json_string(raw) ?=> |_| invalid()
     if pending.quoted(s) != raw {
-        return Error(Invalid)
+        return Error(invalid())
     }
     Ok(take s)
 }
 
-pub fn optional(raw: String) -> Result[Option[String], Error] {
+pub fn text(raw: String) -> Result[String, Error] {
+    text_field(raw, "value")
+}
+
+fn optional_field(raw: String, field: String) -> Result[Option[String], Error] {
     if raw == "null" {
         return Ok(None)
     }
-    Ok(Some(text(raw)?))
+    Ok(Some(text_field(raw, field)?))
 }
 
-fn decimal(raw: String) -> Result[u64, Error] {
-    let Some(n) = tlog.note.parse_size(text(raw)?) else {
-        return Error(Invalid)
+fn decimal_field(raw: String, field: String) -> Result[u64, Error] {
+    let Some(n) = tlog.note.parse_size(text_field(raw, field)?) else {
+        return Error(Invalid("\(field) must be a canonical unsigned decimal string"))
     }
     Ok(n)
 }
@@ -122,12 +118,12 @@ fn decimal(raw: String) -> Result[u64, Error] {
 fn binary(s: String) -> Result[Bytes, Error] {
     let mut raw: Bytes = list.new()
     if !std.base64.decode(mut raw, string.as_bytes(s)) {
-        return Error(Invalid)
+        return Error(Invalid("key proof must be canonical base64"))
     }
     let mut canonical = string.new()
     std.base64.encode(mut canonical, raw)
     if canonical != s {
-        return Error(Invalid)
+        return Error(Invalid("key proof must be canonical base64"))
     }
     Ok(take raw)
 }
@@ -135,6 +131,7 @@ fn binary(s: String) -> Result[Bytes, Error] {
 fn subject(raw: String) -> Result[registry_auth.Subject, Error] {
     match registry_auth.parse_subject(raw) {
         Ok(s) => Ok(take s),
+        Error(InvalidGrants) => Error(Invalid("subject must be a canonical signer subject")),
         Error(take e) => Error(auth_error(take e)),
     }
 }
@@ -147,15 +144,16 @@ fn grants(raw: String) -> Result[List[registry_auth.Grant], Error] {
 }
 
 pub fn parse_intent(raw: String) -> Result[registry_auth.Intent, Error] {
-    let row = parts(raw)?
+    let row = array_field(raw, "intent")?
     if list.len(row) != 7 || row[0u64] != "\"hirsel-intent-v1\"" {
-        return Error(Invalid)
+        return Error(Invalid("intent must have seven fields and the hirsel-intent-v1 tag"))
     }
-    let tag = text(row[2u64])?
-    let body = parts(row[6u64])?
+    let tag = text_field(row[2u64], "intent.action")?
+    let generation = decimal_field(row[4u64], "intent.generation")?
     let action: registry_auth.Action = if tag == "publish" {
+        let body = array_field(row[6], "intent.publish")?
         if list.len(body) != 8 || body[0] != "\"publish-v3\"" {
-            return Error(Invalid)
+            return Error(Invalid("intent.publish must have eight fields and the publish-v3 tag"))
         }
         let enrollment: Option[List[registry_auth.Grant]] = if body[6] == "null" {
             None
@@ -163,64 +161,81 @@ pub fn parse_intent(raw: String) -> Result[registry_auth.Intent, Error] {
             Some(grants(body[6])?)
         }
         let mut ceilings: registry_auth.Ceilings = list.new()
-        for item in parts(body[7])? {
-            let pair = parts(item)?
+        for item in array_field(body[7], "intent.ceilings")? {
+            let pair = array_field(item, "intent.ceilings entry")?
             if list.len(pair) != 2 {
-                return Error(Invalid)
+                return Error(Invalid(
+                    "each intent.ceilings entry must have an alias and a list of authority kinds"))
             }
             let mut kinds: List[String] = list.new()
-            for name in parts(pair[1])? {
-                list.push(mut kinds, text(name)?)
+            for name in array_field(pair[1], "intent.ceilings authority kinds")? {
+                list.push(mut kinds, text_field(name, "intent.ceilings authority kind")?)
             }
-            list.push(mut ceilings, (text(pair[0])?, take kinds))
+            list.push(mut ceilings, (text_field(pair[0], "intent.ceilings alias")?, take kinds))
         }
-        Publish(registry_auth.Publication(root: text(row[5])?, identity: text(body[1])?,
-            version: text(body[2])?, min_hirsel: text(body[3])?, description: text(body[4])?,
-            source_commit: optional(body[5])?, enrollment: take enrollment,
-            ceilings: take ceilings))
-    } else if tag == "enroll" {
-        Enroll(grants(row[6u64])?)
-    } else if tag == "scope-rebind" {
-        Rebind(grants(row[6u64])?)
-    } else {
-        if list.len(body) != 2 {
-            return Error(Invalid)
+        Publish(registry_auth.Publication(root: text_field(row[5], "intent.root")?,
+            identity: text_field(body[1], "intent.identity")?,
+            version: text_field(body[2], "intent.version")?,
+            min_hirsel: text_field(body[3], "intent.min_hirsel")?,
+            description: text_field(body[4], "intent.description")?,
+            source_commit: optional_field(body[5], "intent.source_commit")?,
+            enrollment: take enrollment, ceilings: take ceilings))
+    } else if tag == "enroll" || tag == "scope-rebind" {
+        if row[5] != "null" {
+            return Error(Invalid("intent.root must be null for enrollment and rebind"))
         }
-        let payload = parts(body[1u64])?
-        let change: registry_auth.Status = if tag == "reinstate" && list.len(payload) == 1 {
-            Reinstate(text(payload[0u64])?)
-        } else if list.len(payload) == 2 {
-            let a = text(payload[0u64])?
-            let b = text(payload[1u64])?
-            if tag == "retire" {
-                Retire(take a, take b)
-            } else if tag == "advise" {
-                Advise(take a, take b)
-            } else if tag == "takedown" {
-                Takedown(take a, take b)
-            } else {
-                return Error(Invalid)
+        if tag == "enroll" {
+            if generation != 0 {
+                return Error(Invalid("intent.generation must be zero for enrollment"))
             }
+            Enroll(grants(row[6u64])?)
         } else {
-            return Error(Invalid)
+            Rebind(grants(row[6u64])?)
         }
-        ChangeStatus(text(row[5u64])?, optional(body[0u64])?, take change)
+    } else {
+        if tag != "reinstate" && tag != "retire" && tag != "advise" && tag != "takedown" {
+            return Error(Invalid("intent.action must name a supported submission action"))
+        }
+        let body = array_field(row[6u64], "intent.status")?
+        if list.len(body) != 2 {
+            return Error(Invalid("intent.status must have a predecessor and an action payload"))
+        }
+        let payload = array_field(body[1u64], "intent.status payload")?
+        let change: registry_auth.Status = if tag == "reinstate" {
+            if list.len(payload) != 1 {
+                return Error(Invalid("intent.reinstate requires one message"))
+            }
+            Reinstate(text_field(payload[0u64], "intent.reinstate.message")?)
+        } else {
+            if list.len(payload) != 2 {
+                return Error(Invalid("intent.\(tag) requires two payload fields"))
+            }
+            if tag == "retire" {
+                Retire(text_field(payload[0], "intent.retire.reason")?,
+                    text_field(payload[1], "intent.retire.message")?)
+            } else if tag == "advise" {
+                Advise(text_field(payload[0], "intent.advise.id")?,
+                    text_field(payload[1], "intent.advise.hash")?)
+            } else {
+                Takedown(text_field(payload[0], "intent.takedown.reason")?,
+                    text_field(payload[1], "intent.takedown.message")?)
+            }
+        }
+        ChangeStatus(text_field(row[5u64], "intent.root")?,
+            optional_field(body[0u64], "intent.predecessor")?, take change)
     }
-    let i = registry_auth.Intent(origin: text(row[1u64])?, scope: text(row[3u64])?,
-        generation: decimal(row[4u64])?, action: take action)
-    let wire = match registry_auth.intent_wire(i) {
-        Ok(w) => take w,
-        Error(take e) => return Error(auth_error(take e)),
-    }
+    let i = registry_auth.Intent(origin: text_field(row[1u64], "intent.origin")?,
+        scope: text_field(row[3u64], "intent.scope")?, generation: generation, action: take action)
+    let wire = registry_auth.intent_wire(i) ?=> |e| auth_error(take e)
     if wire != raw {
-        return Error(Invalid)
+        return Error(Invalid("intent must match its canonical wire encoding"))
     }
     Ok(take i)
 }
 
 fn chunk(body: Bytes, mut at: u64, cap: Cap) -> Result[Bytes, Error] {
     if list.len(body) - at < 4 {
-        return Error(Invalid)
+        return Error(incomplete(cap))
     }
     let mut n = 0u64
     for i in at .. at + 4 {
@@ -231,7 +246,7 @@ fn chunk(body: Bytes, mut at: u64, cap: Cap) -> Result[Bytes, Error] {
         return Error(TooLarge(clone(cap.key), cap.limit))
     }
     if n > list.len(body) - at {
-        return Error(Invalid)
+        return Error(incomplete(cap))
     }
     let raw: Bytes = clone(list.slice(body, at, at + n))
     at += n
@@ -241,48 +256,71 @@ fn chunk(body: Bytes, mut at: u64, cap: Cap) -> Result[Bytes, Error] {
 pub fn metadata(profile: policy.Bound, take data: Bytes) -> Result[(Submission, List[String]),
     Error] {
     let Ok(meta) = string.from_utf8(take data) else {
-        return Error(Invalid)
+        return Error(Invalid("submission metadata must be UTF-8"))
     }
-    let row = parts(meta)?
+    let row = array_field(meta, "submission metadata")?
     if list.len(row) != 5 {
-        return Error(Invalid)
+        return Error(Invalid(
+            "submission metadata must contain intent, subject, proof, frame_roots and child_releases"))
     }
     let i = parse_intent(row[0u64])?
     let signer = subject(row[1u64])?
-    let roots = parts(row[3u64])?
-    let locators = parts(row[4u64])?
+    let roots = array_field(row[3u64], "frame_roots")?
+    let locators = array_field(row[4u64], "child_releases")?
     if list.len(roots) > policy.check_packages(profile) || list.len(locators) >=
         policy.check_packages(profile) {
         return Error(TooLarge("host.registry.check.packages", policy.check_packages(profile)))
     }
-    if let Publish(p) = view i.action {
-        if list.len(roots) == 0 || text(roots[0u64])? != p.root {
-            return Error(Invalid)
-        }
-    } else if list.len(roots) + list.len(locators) != 0 {
-        return Error(Invalid)
-    }
     let mut names: List[String] = list.new()
     for iroot in 0u64 .. list.len(roots) {
-        let root = text(roots[iroot])?
+        let root = text_field(roots[iroot], "frame_roots entry")?
         if !pending.lower_hex(root, 64) {
-            return Error(Invalid)
+            return Error(
+                Invalid("frame_roots entries must be 64-digit lowercase hexadecimal roots"))
         }
         if iroot > 0 && (names[0u64] == root || (iroot > 1 && names[iroot - 1] >= root)) {
-            return Error(Invalid)
+            return Error(Invalid(
+                "frame_roots must list the head first and distinct dependency roots in root order"))
         }
         list.push(mut names, take root)
     }
+    if let Publish(p) = view i.action {
+        if list.len(names) == 0 {
+            return Error(Invalid("frame_roots must start with intent.root"))
+        }
+        if names[0u64] != p.root {
+            return Error(Invalid(
+                "frame_roots expects intent.root sha256:\(p.root), but starts with sha256:\(names[0u64])"))
+        }
+    } else if list.len(roots) + list.len(locators) != 0 {
+        return Error(
+            Invalid("frame_roots and child_releases must be empty for non-publish actions"))
+    }
     let mut children: List[admit.Child] = list.new()
     for raw in locators {
-        let child = parts(raw)?
+        let child = array_field(raw, "child_releases entry")?
         if list.len(child) != 4 {
-            return Error(Invalid)
+            return Error(Invalid(
+                "each child_releases entry must contain identity, version, root and release_index"))
         }
-        list.push(mut children, admit.Child(identity: text(child[0u64])?,
-            version: text(child[1u64])?, root: text(child[2u64])?, index: decimal(child[3u64])?))
+        let identity = text_field(child[0u64], "child_releases identity")?
+        if !registry_auth.registry_identity(identity) {
+            return Error(Invalid("child_releases identity must be a scoped package identity"))
+        }
+        let version = text_field(child[1u64], "child_releases version")?
+        if !registry_auth.label_version(identity, version) {
+            return Error(Invalid(
+                "child_releases version must be canonical and match the major in child_releases identity"))
+        }
+        let root = text_field(child[2u64], "child_releases root")?
+        if !pending.lower_hex(root, 64) {
+            return Error(
+                Invalid("child_releases root must be a 64-digit lowercase hexadecimal root"))
+        }
+        list.push(mut children, admit.Child(identity: take identity, version: take version,
+            root: take root, index: decimal_field(child[3u64], "child_releases release_index")?))
     }
-    Ok((Submission(intent: take i, subject: take signer, proof: text(row[2u64])?,
+    Ok((Submission(intent: take i, subject: take signer, proof: text_field(row[2u64], "proof")?,
         frames: list.new(), children: take children, osv: None), take names))
 }
 
@@ -291,7 +329,12 @@ pub fn metadata(profile: policy.Bound, take data: Bytes) -> Result[(Submission, 
 pub type Cap {
     key: String,
     limit: u64,
-    max: u64
+    max: u64,
+    field: String,
+}
+
+pub fn incomplete(cap: Cap) -> Error {
+    Invalid("submission ends before the complete length-prefixed \(cap.field)")
 }
 
 pub const METADATA_BYTES: u64 = 1048576
@@ -300,8 +343,8 @@ pub const OSV_BYTES: u64 = 1048576
 
 pub fn read_metadata(profile: policy.Bound, read_chunk: scoped fn(Cap) -> Result[Bytes,
     Error] waits) -> Result[(Submission, List[String]), Error] waits {
-    metadata(profile, read_chunk(
-        Cap(key: "registry.submit.metadata_bytes", limit: METADATA_BYTES, max: METADATA_BYTES))?)
+    metadata(profile, read_chunk(Cap(key: "registry.submit.metadata_bytes", limit: METADATA_BYTES,
+        max: METADATA_BYTES, field: "metadata"))?)
 }
 
 pub fn read_frames(profile: policy.Bound, take base: Submission, roots: List[String],
@@ -312,20 +355,21 @@ pub fn read_frames(profile: policy.Bound, take base: Submission, roots: List[Str
         let frame_max = policy.upload_frame_bytes(profile)
         let total_max = policy.upload_total_bytes(profile)
         let remaining = total_max - total
+        let field = "frame for sha256:\(root)"
         let cap = if remaining < frame_max {
             Cap(key: string.from("host.registry.upload.total_bytes"), limit: total_max,
-                max: remaining)
+                max: remaining, field: take field)
         } else {
             Cap(key: string.from("host.registry.upload.frame_bytes"), limit: frame_max,
-                max: frame_max)
+                max: frame_max, field: take field)
         }
         let frame = read_chunk(take cap)?
         total += list.len(frame)
         list.push(mut s.frames, commit.FrameInput(root: clone(root), compressed: take frame))
     }
     if let ChangeStatus(_, _, Advise(_, _)) = s.intent.action {
-        s.osv = Some(read_chunk(
-            Cap(key: string.from("registry.submit.osv_bytes"), limit: OSV_BYTES, max: OSV_BYTES))?)
+        s.osv = Some(read_chunk(Cap(key: string.from("registry.submit.osv_bytes"), limit: OSV_BYTES,
+            max: OSV_BYTES, field: "OSV sidecar"))?)
     }
     Ok(take s)
 }
@@ -338,7 +382,7 @@ pub fn decode(profile: policy.Bound, body: Bytes) -> Result[Submission, Error] w
     let (base, roots) = read_metadata(profile, read)?
     let s = read_frames(profile, take base, roots, read)?
     if at != list.len(body) {
-        return Error(Invalid)
+        return Error(Invalid("submission body contains trailing bytes"))
     }
     Ok(take s)
 }
@@ -391,28 +435,28 @@ pub fn parse_denials(raw: String) -> Result[Deny, Error] {
     for text_row in parts(raw)? {
         let row = parts(text_row)?
         if list.len(row) != 3 {
-            return Error(Invalid)
+            return Error(Invalid("deny rule must contain a kind, key and reason"))
         }
         let reason = text(row[2u64])?
         if string.byte_len(reason) == 0 {
-            return Error(Invalid)
+            return Error(Invalid("deny rule reason must be nonempty"))
         }
         match text(row[0u64])? {
             "scope" => {
                 let key = text(row[1u64])?
                 if !registry_auth.valid_scope(key) || map.contains(rules.scopes, key) {
-                    return Error(Invalid)
+                    return Error(Invalid("deny scope must be canonical and appear once"))
                 }
                 map.insert(mut rules.scopes, take key, take reason)
             },
             "subject" => {
                 let key = registry_auth.subject_wire(subject(row[1u64])?)
                 if map.contains(rules.subjects, key) {
-                    return Error(Invalid)
+                    return Error(Invalid("deny subject must appear once"))
                 }
                 map.insert(mut rules.subjects, take key, take reason)
             },
-            _ => return Error(Invalid),
+            _ => return Error(Invalid("deny rule kind must be scope or subject")),
         }
     }
     Ok(take rules)
@@ -456,21 +500,21 @@ pub fn refresh_denials(mut client: s3.Client, live: Latest[DenySnapshot], startu
 fn install_denials(live: Latest[DenySnapshot], current: Arc[DenySnapshot], etag: s3.ETag,
     take data: Bytes) -> Result[(), Error] {
     let digest = pending.sha256_hex(data)
-    let raw = string.from_utf8(take data) ?=> |_| Invalid
+    let raw = string.from_utf8(take data) ?=> |_| Invalid("deny snapshot must be UTF-8")
     let snapshot = parts(raw)?
     if list.len(snapshot) != 2 {
-        return Error(Invalid)
+        return Error(Invalid("deny snapshot must contain a version and rules"))
     }
-    let version = decimal(snapshot[0u64])?
+    let version = decimal_field(snapshot[0u64], "deny snapshot version")?
     if version == 0 || version < current.version || (version == current.version && digest !=
         current.digest) {
-        return Error(Invalid)
+        return Error(Invalid("deny snapshot version must be positive and monotonic"))
     }
     let rules = parse_denials(snapshot[1u64])?
     let mut tag: Bytes = list.new()
     s3.push_tag(mut tag, etag)
     if !s3.strong_match(etag, tag) {
-        return Error(Invalid)
+        return Error(Invalid("deny snapshot requires a strong entity tag"))
     }
     latest.publish(live,
         arc.new(DenySnapshot(version, digest: take digest, etag: Some(etag), rules: take rules)))
@@ -537,8 +581,10 @@ fn recheck_denials(mut client: s3.Client, deny: Latest[DenySnapshot], s: Submiss
 
 pub fn auth_error(take e: registry_auth.Refusal) -> Error noalloc {
     match take e {
-        InvalidIntent => Invalid,
-        InvalidGrants => Invalid,
+        InvalidIntent => Invalid("intent does not meet the requirements for its action"),
+        InvalidIntentField(take message) => Invalid(take message),
+        InvalidGrants => Invalid(
+            "grant set must contain canonical, distinct subjects and valid grants"),
         NoOwner => NoOwner,
         OwnerMustBeKey => OwnerMustBeKey,
         Role => Role,
@@ -639,7 +685,7 @@ fn auth_token(a: registry_auth.Admission) -> Result[Option[String], Error] {
     if list.len(cols) != 4 {
         return Error(Unavailable)
     }
-    optional(cols[2u64])
+    optional_field(cols[2u64], "authorization token digest")
 }
 
 fn token_unspent(seq: commit.Sequencer, token: Option[String], digest: String) -> Result[(),
@@ -666,7 +712,7 @@ fn scope_bind(mut evidence: List[commit.EvidenceInput], scope: String, a: regist
     let _ = public_sidecar(mut evidence, string.into_bytes(clone(a.intent)))
     let enrol = public_sidecar(mut evidence, string.into_bytes(clone(doc)))
     let Ok(set) = registry_auth.grant_set(next.grants) else {
-        return Error(Invalid)
+        return Error(Invalid("enrollment grants must form a valid grant set"))
     }
     let mut b: List[String] = list.new()
     list.push(mut b, pending.quoted("scope-bind"))
@@ -705,12 +751,19 @@ pub opaque type Checked: send {
     compiler_id: String
 }
 
-fn check_result(profile: policy.Bound, take checked: Result[compiler.CheckedLibrary,
+fn admit_error(take e: admit.Error) -> Error noalloc {
+    match take e {
+        TooLarge(take key, limit) => TooLarge(take key, limit),
+        Invalid(take message) => Invalid(take message),
+        _ => Unavailable,
+    }
+}
+
+fn check_result(profile: policy.Bound, origin: String, take checked: Result[compiler.CheckedLibrary,
     admit.Error]) -> Result[Checked, Error] {
     match take checked {
         Ok(value) => Ok(Checked(facts_digest: clone(value.facts_digest),
             facts_bytes: clone(value.facts_bytes), compiler_id: clone(value.compiler_id))),
-        Error(TooLarge(key, limit)) => return Error(TooLarge(key, limit)),
         // The writer admits raw, total and package counts before the worker; its remaining
         // input cap is the verified history.
         Error(Worker(Limit(Input))) => return Error(
@@ -723,21 +776,22 @@ fn check_result(profile: policy.Bound, take checked: Result[compiler.CheckedLibr
             TooLarge("host.registry.check.output_bytes", policy.check_output_bytes(profile))),
         Error(Worker(Minimum(required, running))) => return Error(
             MinHirsel(take required, take running)),
-        Error(Worker(Rejected(_))) => return Error(CheckFailed),
-        Error(Worker(Unsupported(_))) => return Error(CheckFailed),
-        Error(Invalid) => return Error(Invalid),
+        Error(Worker(Rejected(reason))) => return Error(
+            CheckFailed(admit.worker_rejection(reason, origin))),
+        Error(Worker(Unsupported(_))) => return Error(
+            CheckFailed("the compiler does not support the package format or a required feature")),
         Error(Worker(Internal(_))) => return Error(Internal),
-        Error(_) => return Error(Unavailable),
+        Error(take e) => return Error(admit_error(take e)),
     }
 }
 
 pub fn compile(worker: admit.CheckLibrary, objects: s3.Opener, profile: policy.Bound, s: Submission,
     deadline: u64) -> Result[Checked, Error] waits {
     let Publish(p) = view s.intent.action else {
-        return Error(Invalid)
+        return Error(Invalid("intent.action must be publish to check a package"))
     }
-    check_result(profile, admit.check_queued(worker, objects, profile, p, s.frames, s.intent.origin,
-        s.children, deadline))
+    check_result(profile, s.intent.origin, admit.check_queued(worker, objects, profile, p, s.frames,
+        s.intent.origin, s.children, deadline))
 }
 
 fn check_label(seq: commit.Sequencer, p: registry_auth.Publication) -> Result[(), Error] {
@@ -817,8 +871,9 @@ pub fn commit_error(take e: commit.Error) -> Error noalloc {
         TakenDown => LabelConflict,
         PredecessorConflict => Predecessor,
         TerminalStatus => Predecessor,
-        InvalidInput => Invalid,
-        UnknownRoot => Invalid,
+        InvalidInput => Invalid(
+            "the submission does not match the release or status entry it would commit"),
+        UnknownRoot => Invalid("intent.root does not name a published release"),
         _ => Unavailable,
     }
 }
@@ -839,7 +894,7 @@ fn rebind(mut seq: commit.Sequencer, mut client: s3.Client, i: registry_auth.Int
         return Error(Unavailable)
     }
     let Ok(set) = registry_auth.grant_set(next.grants) else {
-        return Error(Invalid)
+        return Error(Invalid("rebind grants must form a valid grant set"))
     }
     let mut fields: List[String] = list.new()
     list.push(mut fields, pending.quoted("scope-rebind"))
@@ -867,7 +922,7 @@ fn change_status(mut seq: commit.Sequencer, mut client: s3.Client, i: registry_a
     u64) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[commit.Receipt,
     Error] waits {
     let ChangeStatus(root, prev, op) = view i.action else {
-        return Error(Invalid)
+        return Error(Invalid("intent.action must name a status change"))
     }
     let wire = parts(a.intent)?
     let body = parts(wire[6u64])?
@@ -885,7 +940,7 @@ fn change_status(mut seq: commit.Sequencer, mut client: s3.Client, i: registry_a
     let digest = public_sidecar(mut evidence, string.into_bytes(clone(a.intent)))
     if let Advise(id, hash) = op {
         let Some(data) = view osv else {
-            return Error(Invalid)
+            return Error(Invalid("intent.advise requires an OSV sidecar"))
         }
         let _ = status.advisory(data, id, hash, release)?
         let _ = public_sidecar(mut evidence, clone(data))
@@ -1067,10 +1122,18 @@ pub opaque type Plan: send {
     repeated: bool,
     state: registry_auth.ScopeState,
     room: Option[ReleaseRoom],
+    unlogged_frame: Option[u64],
 }
 
 pub fn planned_repeat(p: Plan) -> bool {
     p.repeated
+}
+
+pub fn check_unlogged_frame(p: Plan, s: Submission, profile: policy.Bound) -> Result[(), Error] {
+    if let Some(i) = p.unlogged_frame {
+        return Error(admit_error(admit.unlogged_frame(profile, s.frames[i], s.intent.origin)))
+    }
+    Ok(())
 }
 
 pub fn needs_enrollment(p: Plan) -> bool {
@@ -1099,7 +1162,7 @@ fn status_target(seq: commit.Sequencer, i: registry_auth.Intent) -> Result[(Opti
         return Ok((None, None))
     }
     let Some(record) = commit.release_for_root(seq, root) else {
-        return Error(Invalid)
+        return Error(Invalid("intent.root sha256:\(root) does not name a published release"))
     }
     let last: Option[String] = match commit.root_status(seq, root) {
         Some(st) => Some(clone(st.last_leaf_hash)),
@@ -1126,19 +1189,19 @@ pub fn plan(mut seq: commit.Sequencer, mut client: s3.Client, cfg: Config, s: Su
     let wire = registry_auth.intent_wire(s.intent) ?=> |e| auth_error(take e)
     let digest = registry_auth.digest(wire)
     if let Some(_) = repeat(seq, s.intent, s.subject, digest, release.wire, status.wire) {
-        return Ok(Plan(repeated: true, state: Unclaimed, room: None))
+        return Ok(Plan(repeated: true, state: Unclaimed, room: None, unlogged_frame: None))
     }
     token_unspent(seq, registry_auth.fixed_audience_digest(v), digest)?
     let state = scope_state(seq, s.intent)
     let q = scope_quota(seq.profile, cfg.quota_overrides, s.intent.scope)
-    for root in roots {
+    let mut unlogged_frame: Option[u64] = None
+    for i in 0u64 .. list.len(roots) {
+        let root = view roots[i]
         if commit.lookup_takedown(seq, root) != None {
             return Error(LabelConflict)
         }
-        if let Publish(p) = view s.intent.action {
-            if root != p.root && !map.contains(seq.folded.roots, root) {
-                return Error(Invalid)
-            }
+        if i != 0 && unlogged_frame == None && !map.contains(seq.folded.roots, root) {
+            unlogged_frame = Some(i)
         }
     }
     let (head, _) = status_target(seq, s.intent)?
@@ -1155,15 +1218,9 @@ pub fn plan(mut seq: commit.Sequencer, mut client: s3.Client, cfg: Config, s: Su
         if !checkpoint.cosignatures_fresh(seq.logs.release.cfg, release.head, now) {
             return Error(Unavailable)
         }
-        admit.validate_history(seq, p, s.children, cfg.namespaces) ?=> |e| {
-            match e {
-                TooLarge(key, limit) => TooLarge(clone(key), limit),
-                Invalid => Invalid,
-                _ => Unavailable,
-            }
-        }
+        admit.validate_history(seq, p, s.children, cfg.namespaces) ?=> |e| admit_error(take e)
     }
-    Ok(Plan(repeated: false, state: take state, room: take room))
+    Ok(Plan(repeated: false, state: take state, room: take room, unlogged_frame: unlogged_frame))
 }
 
 pub type Prepared: send {
@@ -1224,9 +1281,7 @@ fn apply_verified(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut cli
         let Ok(Some(rp)) = commit.sync_release(mut seq, mut client, deadline) else {
             return Error(Unavailable)
         }
-        let Ok(intent_wire) = registry_auth.intent_wire(s.intent) else {
-            return Error(Invalid)
-        }
+        let intent_wire = registry_auth.intent_wire(s.intent) ?=> |e| auth_error(take e)
         let digest = registry_auth.digest(intent_wire)
         if let Some(receipt) = repeat(seq, s.intent, s.subject, digest, rp.wire, sp.wire) {
             if let Enroll(_) = view s.intent.action {
@@ -1300,7 +1355,8 @@ fn apply_verified(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut cli
             Publish(p) => {
                 for frame in s.frames {
                     if frame.root != p.root && !map.contains(seq.folded.roots, frame.root) {
-                        return Error(Invalid)
+                        return Error(
+                            admit_error(admit.unlogged_frame(seq.profile, frame, s.intent.origin)))
                     }
                 }
                 for hint in s.children {
@@ -1315,8 +1371,9 @@ fn apply_verified(worker: admit.CheckLibrary, mut seq: commit.Sequencer, mut cli
                     clone(value)
                 } else {
                     check_label(seq, p)?
-                    check_result(seq.profile, admit.check(worker, mut seq, mut client, p, s.frames,
-                        s.children, cfg.namespaces, now_seconds(), deadline))?
+                    check_result(seq.profile, s.intent.origin, admit.check(worker, mut seq,
+                        mut client, p, s.frames, s.children, cfg.namespaces, now_seconds(),
+                        deadline))?
                 }
                 publish(compiled, mut seq, mut client, s, p, a, recheck, random, deadline,
                     now_seconds, post)

@@ -32,7 +32,7 @@ fn dispatch(front: Front, deadline: u64, take path: String, take if_none_match: 
 fn read_route(req: std.http.Request, r: Region, mut body: std.http.Responder, front: Front) ->
     Result[std.http.Outcome, std.http.HandlerError] waits {
     let Ok(path) = string.from_utf8(clone(std.http.path(req))) else {
-        return Ok(Reply(static.to_http_response(refusal(Invalid))?))
+        return Ok(Reply(static.to_http_response(refusal(Invalid("request path must be UTF-8")))?))
     }
     if std.http.target(req) != std.http.path(req) {
         return Ok(Reply(static.to_http_response(static.StaticResponse(status: 400,
@@ -145,7 +145,7 @@ fn log_config(profile: policy.Bound, kind: checkpoint.LogKind, host: String, key
     string.push(mut origin, "/")
     string.push(mut origin, checkpoint.log_prefix(kind))
     let Ok(vkey) = tlog.note.verifier_key(key) else {
-        return Error(Invalid)
+        return Error(Invalid("log verifier key must be canonical"))
     }
     Ok(checkpoint.LogConfig(witness_fresh_s: policy.witness_fresh_s(profile), kind: kind,
         origin: take origin, log_key: take vkey, signing_key: secret.share(signer),
@@ -155,10 +155,12 @@ fn log_config(profile: policy.Bound, kind: checkpoint.LogKind, host: String, key
 fn settings(profile: policy.Bound, deploy: deploy_config.RegistryDeploy, release: Secret,
     status_key: Secret, config: Dir) -> Result[Settings, submit.Error] waits {
     let trust = view deploy.trust
-    let host = deploy_config.host_name(trust.origin) ?=> |_| Invalid
-    let legal = deploy_config.legal_key(trust) ?=> |_| Invalid
+    let host = deploy_config.host_name(trust.origin) ?=> |_| Invalid(
+        "registry origin must be canonical")
+    let legal = deploy_config.legal_key(trust) ?=> |_| Invalid("legal key must be canonical")
     let mut urls: List[String] = list.new()
-    let pins = deploy_config.witness_pins(trust.witness) ?=> |_| Invalid
+    let pins = deploy_config.witness_pins(trust.witness) ?=> |_| Invalid(
+        "witness pins must be valid")
     let witnesses: checkpoint.WitnessSet[checkpoint.WitnessConfig] = match take pins {
         Preview => Preview,
         Witnessed(pair) => {
@@ -178,19 +180,21 @@ fn settings(profile: policy.Bound, deploy: deploy_config.RegistryDeploy, release
             "github" => Github,
             "gitlab" => Gitlab,
             "forgejo" => Forgejo,
-            _ => return Error(Invalid),
+            _ => return Error(Invalid("forge kind must be supported")),
         }
         let alg = match row.algorithm {
             "RS256" => std.jwt.allow(Rs256),
             "EdDSA" => std.jwt.allow(EdDsa),
-            _ => return Error(Invalid),
+            _ => return Error(Invalid("forge algorithm must be RS256 or EdDSA")),
         }
         let credential = match row.org_credential {
             None => None,
             Some(path) => {
                 let mut token: Bytes = list.new()
-                std.file.read_bounded(config, mut token, path, 16384) ?=> |_| Invalid
-                Some(registry_auth.org_credential(row.api_base, take token) ?=> |_| Invalid)
+                std.file.read_bounded(config, mut token, path, 16384) ?=> |_| Invalid(
+                    "organization credential could not be read")
+                Some(registry_auth.org_credential(row.api_base, take token) ?=> |_| Invalid(
+                    "organization credential does not match the forge API"))
             },
         }
         list.push(mut forges, registry_auth.Forge(kind: kind, issuer: clone(row.issuer),
@@ -203,20 +207,20 @@ fn settings(profile: policy.Bound, deploy: deploy_config.RegistryDeploy, release
     }
     for value in deploy.namespaces {
         if value != "*" && !std.string.ends_with(value, "/*") {
-            return Error(Invalid)
+            return Error(Invalid("namespace must be * or a host prefix ending in /*"))
         }
     }
     if list.len(deploy.namespaces) == 0 {
-        return Error(Invalid)
+        return Error(Invalid("namespaces must include at least one entry"))
     }
     let resolvers = view deploy.resolvers
     if list.len(resolvers) != 2 || resolvers[0u64] == resolvers[1u64] {
-        return Error(Invalid)
+        return Error(Invalid("resolvers must contain two distinct entries"))
     }
     let mut overrides: Map[String, submit.ScopeQuota] = map.new()
     for row in deploy.quota_overrides {
         if !registry_auth.valid_scope(row.scope) || map.contains(overrides, row.scope) {
-            return Error(Invalid)
+            return Error(Invalid("quota overrides must have distinct canonical scopes"))
         }
         map.insert(mut overrides, clone(row.scope), clone(row.quota))
     }
@@ -365,10 +369,10 @@ fn start(c: Compiler, n: Net, clock: Clock, random: Random, tasks: Tasks, err: S
 fn deny_version(live: Latest[submit.DenySnapshot], settled_policy: u64, requested: String) ->
     static.StaticResponse {
     let Some(version) = tlog.note.parse_size(requested) else {
-        return refusal(Invalid)
+        return refusal(Invalid("deny policy version must be a canonical decimal"))
     }
     if version == 0 {
-        return refusal(Invalid)
+        return refusal(Invalid("deny policy version must be positive"))
     }
     let snapshot = latest.read(live)
     if snapshot.version != version || settled_policy != version {

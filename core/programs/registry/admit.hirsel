@@ -6,17 +6,17 @@ pub type Child: send {
     index: u64
 }
 
-pub type Error = Invalid | TooLarge(String, u64) | NotReady | Worker(compiler.Refusal)
+pub type Error = Invalid(String) | TooLarge(String, u64) | NotReady | Worker(compiler.Refusal)
 
 fn expand(profile: policy.Bound, frame: commit.FrameInput, mut total: u64, mut compressed: u64) ->
     Result[Bytes, Error] {
     if list.len(frame.compressed) > policy.upload_total_bytes(profile) - compressed {
-        return Error(TooLarge("host.registry.upload.total_bytes", policy.upload_total_bytes(
-            profile)))
+        return Error(
+            TooLarge("host.registry.upload.total_bytes", policy.upload_total_bytes(profile)))
     }
     if list.len(frame.compressed) > policy.upload_frame_bytes(profile) {
-        return Error(TooLarge("host.registry.upload.frame_bytes", policy.upload_frame_bytes(
-            profile)))
+        return Error(
+            TooLarge("host.registry.upload.frame_bytes", policy.upload_frame_bytes(profile)))
     }
     compressed += list.len(frame.compressed)
     let room = policy.check_total_bytes(profile) - total
@@ -28,7 +28,10 @@ fn expand(profile: policy.Bound, frame: commit.FrameInput, mut total: u64, mut c
         } else {
             TooLarge("host.registry.check.total_bytes", policy.check_total_bytes(profile))
         }),
-        Error(_) => return Error(Invalid),
+        Error(RootMismatch(actual)) => return Error(Invalid(
+            "frame expects root sha256:\(frame.root), but expands to sha256:\(actual)")),
+        Error(_) => return Error(Invalid(
+            "frame for sha256:\(frame.root) must be one valid Zstandard frame")),
     }
     total += list.len(content)
     Ok(take content)
@@ -53,29 +56,195 @@ pub fn owns(namespaces: List[String], scope: String) -> bool {
     false
 }
 
+// Packages §2 encodes the header's unsigned integers as canonical ULEB128.
+// The identity prefix is read only to describe a verified but unlogged frame.
+fn header_number(content: Bytes, mut at: u64) -> Option[u64] {
+    let mut value = 0u64
+    let mut place = 1u64
+    for i in 0u64 .. 5 {
+        if at == list.len(content) {
+            return None
+        }
+        let b: u64 = int.widen(content[at])
+        at += 1
+        value += (b % 128) * place
+        if b < 128 {
+            if (i != 0 && b == 0) || value > 4294967295 {
+                return None
+            }
+            return Some(value)
+        }
+        place *= 128
+    }
+    None
+}
+
+fn frame_identity(content: Bytes) -> Option[String] {
+    let mut at = 0u64
+    if header_number(content, mut at) != Some(5) {
+        return None
+    }
+    for _ in 0u64 .. 3 {
+        if header_number(content, mut at) == None {
+            return None
+        }
+    }
+    let Some(length) = header_number(content, mut at) else {
+        return None
+    }
+    if length > 255 || length > list.len(content) - at {
+        return None
+    }
+    let Ok(name) = string.from_utf8(clone(list.slice(content, at, at + length))) else {
+        return None
+    }
+    at += length
+    let Some(major) = header_number(content, mut at) else {
+        return None
+    }
+    let identity = "\(name)@\(pending.decimal(major))"
+    if !registry_auth.registry_identity(identity) {
+        return None
+    }
+    Some(take identity)
+}
+
+pub fn unlogged_frame(profile: policy.Bound, frame: commit.FrameInput, origin: String) -> Error {
+    let mut total = 0u64
+    let mut compressed = 0u64
+    let content = match expand(profile, frame, mut total, mut compressed) {
+        Ok(take content) => take content,
+        Error(take error) => return take error,
+    }
+    if let Some(identity) = frame_identity(content) {
+        return Invalid(
+            "dependency \(identity) (sha256:\(frame.root)) is not published on \(origin)")
+    }
+    Invalid("the dependency frame sha256:\(frame.root) is not published on \(origin)")
+}
+
 // Only a leaf in this namespace's authenticated tree may supply a history row.
 // A future upstream verifier can provide the same tuple after checking its route.
-fn logged_child(log: tlog.Log, namespaces: List[String], hint: Child) -> Result[(), Error] {
+fn logged_child(seq: commit.Sequencer, namespaces: List[String], hint: Child) -> Result[(), Error] {
     let Some(scope) = registry_auth.scope_of_identity(hint.identity) else {
-        return Error(Invalid)
+        return Error(Invalid("child_releases identity must be a scoped package identity"))
     }
     if !owns(namespaces, scope) {
-        return Error(Invalid)
+        return Error(Invalid(
+            "dependency \(hint.identity) version \(hint.version) (sha256:\(hint.root)) has no verified route on \(seq.registry_origin)"))
     }
-    let Some(raw) = tlog.entry_at(log, hint.index) else {
-        return Error(Invalid)
+    if let Some(raw) = tlog.entry_at(seq.logs.release.log, hint.index) {
+        if let Ok(Release(row)) = pending.decode_release_entry(raw) {
+            if row.identity == hint.identity && row.version == hint.version && row.root ==
+                hint.root {
+                return Ok(())
+            }
+            if row.identity == hint.identity && row.version != hint.version {
+                return Error(Invalid(
+                    "dependency \(hint.identity) version \(hint.version) (sha256:\(hint.root)) has release index \(pending.decimal(hint.index)), but that entry publishes version \(row.version)"))
+            }
+        }
     }
-    let Ok(Release(row)) = pending.decode_release_entry(raw) else {
-        return Error(Invalid)
+    let dependency = "dependency \(hint.identity) version \(hint.version)"
+    let label = pending.label_key_str(hint.identity, hint.version)
+    if let Some(record) = map.get(seq.folded.labels, label) {
+        if record.root != hint.root {
+            return Error(Invalid(
+                "\(dependency) expects root sha256:\(hint.root), but the release log has sha256:\(record.root)"))
+        }
+        return Error(Invalid(
+            "child_releases has release index \(pending.decimal(hint.index)) for \(dependency) (sha256:\(hint.root)), but the release log has index \(pending.decimal(record.leaf_index))"))
     }
-    if row.root != hint.root || row.identity != hint.identity || row.version != hint.version {
-        return Error(Invalid)
-    }
-    Ok(())
+    Error(Invalid(
+        "\(dependency) (sha256:\(hint.root)) is not published on \(seq.registry_origin) at release index \(pending.decimal(hint.index))"))
 }
 
 pub type CheckLibrary = scoped fn(compiler.CheckLibrary) -> Result[compiler.CheckedLibrary,
     compiler.Refusal] waits
+
+fn sha256_root(root: String) -> bool {
+    let Some(hex) = std.string.strip_prefix(root, "sha256:") else {
+        return false
+    }
+    pending.lower_hex(hex, 64)
+}
+
+fn missing_closure(reason: String, origin: String) -> Option[String] {
+    let Some(rest) = std.string.strip_prefix(reason, "closure lacks ") else {
+        return None
+    }
+    let Some((root, edge)) = std.string.split_once(rest, ", which ") else {
+        return None
+    }
+    let Some((parent, identity)) = std.string.split_once(edge, " binds as ") else {
+        return None
+    }
+    if !sha256_root(root) || !registry_auth.registry_identity(parent) ||
+        !registry_auth.registry_identity(identity) {
+        return None
+    }
+    Some(
+        "dependency \(identity) (\(root)) is missing a verified release hint or frame for \(origin)")
+}
+
+fn floor_refusal(reason: String) -> Option[String] {
+    let Some((parent, rest)) = std.string.split_once(reason, ": floor binding ") else {
+        return None
+    }
+    let Some((alias, detail)) = std.string.split_once(rest, " = ") else {
+        return None
+    }
+    if !registry_auth.registry_identity(parent) || !registry_auth.binding_alias(alias) {
+        return None
+    }
+    if let Some((identity, versions)) = std.string.split_once(detail, " requires tested version ") {
+        let Some((required, actual)) = std.string.split_once(versions,
+            ", but child header declares ") else {
+            return None
+        }
+        if registry_auth.registry_identity(identity) && registry_auth.hirsel_core(required) {
+            if let Ok(_) = registry_auth.semver.parse(actual) {
+                return Some(
+                    "floor binding \(alias) in \(parent) requires \(identity) at tested version \(required), but the package header declares \(actual)")
+            }
+        }
+        return None
+    }
+    let Some(edge) = std.string.strip_suffix(detail, ") is missing verified release history") else {
+        return None
+    }
+    let Some((identity, root)) = std.string.split_once(edge, " (") else {
+        return None
+    }
+    if !registry_auth.registry_identity(identity) || !sha256_root(root) {
+        return None
+    }
+    Some(
+        "floor binding \(alias) in \(parent) requires verified release history for \(identity) (\(root))")
+}
+
+// The worker also reports source and driver errors. Only reconstruct messages whose
+// entire payload consists of validated public package metadata.
+pub fn worker_rejection(diagnostic: String, origin: String) -> String {
+    let reason = match std.string.strip_suffix(diagnostic, "\n") {
+        Some(line) => string.from(line),
+        None => clone(diagnostic),
+    }
+    if let Some(message) = floor_refusal(reason) {
+        return take message
+    }
+    if let Some(message) = missing_closure(reason, origin) {
+        return take message
+    }
+    if let Some(rest) = std.string.strip_prefix(reason, "content ") {
+        if let Some((root, _)) = std.string.split_once(rest, ": ") {
+            if sha256_root(root) {
+                return "package content at \(root) fails the archive encoding or header rules"
+            }
+        }
+    }
+    "the compiler rejected the package content or its dependency closure"
+}
 
 pub fn validate_history(seq: commit.Sequencer, publication: registry_auth.Publication, hints: List[
     Child], namespaces: List[String]) -> Result[(), Error] {
@@ -84,22 +253,26 @@ pub fn validate_history(seq: commit.Sequencer, publication: registry_auth.Public
     }
     for i in 0u64 .. list.len(hints) {
         let hint = view hints[i]
-        if hint.root == publication.root || (i > 0 && hints[i - 1].root >= hint.root) ||
-            commit.lookup_takedown(seq, hint.root) != None {
-            return Error(Invalid)
+        if hint.root == publication.root || (i > 0 && hints[i - 1].root >= hint.root) {
+            return Error(Invalid(
+                "child_releases must list distinct dependency roots in root order and exclude the head"))
         }
-        logged_child(seq.logs.release.log, namespaces, hint)?
+        if commit.lookup_takedown(seq, hint.root) != None {
+            return Error(Invalid(
+                "dependency \(hint.identity) (sha256:\(hint.root)) was taken down"))
+        }
+        logged_child(seq, namespaces, hint)?
     }
     Ok(())
 }
 
-type FetchFrame = scoped fn(String) -> Result[Bytes, Error] waits
+type FetchFrame = scoped fn(compiler.HistoryRow) -> Result[Bytes, Error] waits
 
 fn check_with_history(worker: CheckLibrary, profile: policy.Bound,
     publication: registry_auth.Publication, frames: List[commit.FrameInput], take history: List[
     compiler.HistoryRow], fetch: FetchFrame) -> Result[compiler.CheckedLibrary, Error] waits {
     if list.len(frames) == 0 || frames[0u64].root != publication.root {
-        return Error(Invalid)
+        return Error(Invalid("the first frame must match intent.root"))
     }
     if list.len(frames) > policy.check_packages(profile) {
         return Error(TooLarge("host.registry.check.packages", policy.check_packages(profile)))
@@ -112,32 +285,43 @@ fn check_with_history(worker: CheckLibrary, profile: policy.Bound,
     for i in 1u64 .. list.len(frames) {
         let frame = view frames[i]
         if frame.root == publication.root || (i > 1 && frames[i - 1].root >= frame.root) {
-            return Error(Invalid)
+            return Error(
+                Invalid("dependency frames must be distinct and in root order, excluding the head"))
         }
-        list.push(mut closure, compiler.LibraryEntry(root: clone(frame.root), content: expand(
-            profile, frame, mut total, mut compressed)?))
+        list.push(mut closure, compiler.LibraryEntry(root: clone(frame.root),
+            content: expand(profile, frame, mut total, mut compressed)?))
         map.insert(mut supplied, clone(frame.root), true)
     }
     for hint in history {
         if !map.contains(supplied, hint.root) {
             if list.len(closure) >= policy.check_packages(profile) - 1 {
-                return Error(TooLarge("host.registry.check.packages", policy.check_packages(
-                    profile)))
+                return Error(
+                    TooLarge("host.registry.check.packages", policy.check_packages(profile)))
             }
-            let body = fetch(hint.root)?
+            let body = fetch(hint)?
             let frame = commit.FrameInput(root: clone(hint.root), compressed: take body)
-            list.push(mut closure, compiler.LibraryEntry(root: clone(hint.root), content: expand(
-                profile, frame, mut total, mut compressed)?))
+            list.push(mut closure, compiler.LibraryEntry(root: clone(hint.root),
+                content: expand(profile, frame, mut total, mut compressed)?))
         }
     }
     let request = compiler.CheckLibrary(root: clone(publication.root), content: take content,
         closure: take closure, history: take history)
     match worker(request) {
         Ok(value) => {
-            if value.header.identity != publication.identity || value.header.version !=
-                publication.version || value.header.min_hirsel != publication.min_hirsel ||
-                value.root != publication.root {
-                return Error(Invalid)
+            if value.header.identity != publication.identity {
+                return Error(Invalid("intent.identity must match the package header identity"))
+            }
+            if value.header.version != publication.version {
+                return Error(Invalid(
+                    "intent.version \(publication.version) does not match package header version \(value.header.version)"))
+            }
+            if value.header.min_hirsel != publication.min_hirsel {
+                return Error(Invalid(
+                    "intent.min_hirsel \(publication.min_hirsel) does not match package header minimum \(value.header.min_hirsel)"))
+            }
+            if value.root != publication.root {
+                return Error(Invalid(
+                    "intent.root expects sha256:\(publication.root), but the checked package has sha256:\(value.root)"))
             }
             let ceilings = view publication.ceilings
             let mut at = 0u64
@@ -148,12 +332,14 @@ fn check_with_history(worker: CheckLibrary, profile: policy.Bound,
                     Toolchain(..) => continue,
                 }
                 if at >= list.len(ceilings) || ceilings[at].0 != alias {
-                    return Error(Invalid)
+                    return Error(Invalid(
+                        "intent.ceilings must declare the authority ceiling for dependency alias \(alias) in binding order"))
                 }
                 at += 1
             }
             if at != list.len(ceilings) {
-                return Error(Invalid)
+                return Error(Invalid(
+                    "intent.ceilings includes an alias with no matching dependency binding"))
             }
             Ok(take value)
         },
@@ -167,22 +353,24 @@ pub fn check_queued(worker: CheckLibrary, objects: s3.Opener, profile: policy.Bo
     // At inspection each hint matched its witnessed leaf at the captured release parent.
     let mut history: List[compiler.HistoryRow] = list.with_capacity(list.len(hints))
     for hint in hints {
-        list.push(mut history, compiler.HistoryRow(origin: clone(origin), identity: clone(
-            hint.identity), version: clone(hint.version), root: clone(hint.root)))
+        list.push(mut history, compiler.HistoryRow(origin: clone(origin),
+            identity: clone(hint.identity), version: clone(hint.version), root: clone(hint.root)))
     }
     check_with_history(worker, profile, publication, frames, take history, scoped fn(
-        root: String) -> Result[Bytes, Error] waits {
-        let (part, take upstream) = match s3.open(objects, "c/\(root).zst", Whole, deadline) {
+        hint: compiler.HistoryRow) -> Result[Bytes, Error] waits {
+        let (part, take upstream) = match s3.open(objects, "c/\(hint.root).zst", Whole, deadline) {
             Ok(Ready(part, take upstream)) => (part, take upstream),
-            Error(NotFound) => return Error(Invalid),
+            Error(NotFound) => return Error(Invalid(
+                "the frame for published dependency \(hint.identity) (sha256:\(hint.root)) is missing on \(origin)")),
             _ => return Error(NotReady),
         }
         if part.size == 0 {
-            return Error(Invalid)
+            return Error(Invalid(
+                "the frame for dependency \(hint.identity) (sha256:\(hint.root)) has been withdrawn on \(origin)"))
         }
         if part.size > policy.upload_frame_bytes(profile) {
-            return Error(TooLarge("host.registry.upload.frame_bytes", policy.upload_frame_bytes(
-                profile)))
+            return Error(
+                TooLarge("host.registry.upload.frame_bytes", policy.upload_frame_bytes(profile)))
         }
         let mut data: Bytes = list.with_capacity(part.size)
         let mut conn = box.unbox(take upstream)

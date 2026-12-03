@@ -557,6 +557,48 @@ fn g14_refusal_drain_bounded(tasks: Tasks, random: Random) -> Result[(), String]
     Ok(())
 }
 
+fn refusal_detail(mut failures: List[String], code: u16, take body: Bytes, wanted: String) {
+    if code != 422 || body != string.as_bytes(wanted) {
+        let actual = result.unwrap(string.from_utf8(take body))
+        list.push(mut failures,
+            "expected \(wanted), got HTTP \(pending.decimal(int.widen(code))) \(actual)")
+    }
+}
+
+fn publish_refusal_details(client: std.http_client.Client, take unpublished: (u16, Bytes)) ->
+    Result[(), String] waits {
+    let rows = result.unwrap(submit.parts(CHILD_META))
+    let prefix = "[\(rows[0]),\(rows[1]),\(rows[2])"
+    let wrong = "[[\"acme.dev/leaf@1\",\"1.0.0\",\"\(ADMIN_EXTRA_ROOT)\",\"1\"]]"
+    let mut floor_frames = blob(CHILD_C)
+    list.push(mut floor_frames, clone(blob(FIRST_C)[0]))
+    let cases: List[(String, List[Bytes], String)] = [
+        ("\(prefix),\(rows[3]),\(wrong)]", blob(CHILD_C),
+            "[\"invalid\",\"dependency acme.dev/leaf@1 version 1.0.0 expects root sha256:\(ADMIN_EXTRA_ROOT), but the release log has sha256:\(FIRST_ROOT)\"]"),
+        ("\(prefix),[\"\(CHILD_ROOT)\",\"\(FIRST_ROOT)\"],[]]", take floor_frames,
+            "[\"check-failed\",\"floor binding dep in acme.dev/consumer@1 requires verified release history for acme.dev/leaf@1 (sha256:\(FIRST_ROOT))\"]"),
+        (WRONG_FLOOR_META, blob(WRONG_FLOOR_C),
+            "[\"check-failed\",\"floor binding dep in acme.dev/consumer@1 requires acme.dev/leaf@1 at tested version 1.1.0, but the package header declares 1.0.0\"]"),
+        ("\(prefix),\(rows[3]),[]]", blob(CHILD_C),
+            "[\"check-failed\",\"dependency acme.dev/leaf@1 (sha256:\(FIRST_ROOT)) is missing a verified release hint or frame for https://pkg.example\"]"),
+        (CHILD_META, blob(FIRST_C),
+            "[\"invalid\",\"frame expects root sha256:\(CHILD_ROOT), but expands to sha256:\(FIRST_ROOT)\"]"),
+        ("[\(rows[0]),\(rows[1]),{\"private-proof-fixture\":true},\(rows[3]),\(rows[4])]",
+            list.new(), "[\"invalid\",\"proof must be a canonical JSON string\"]"),
+    ]
+    let mut failures: List[String] = list.new()
+    let (missing_code, missing_body) = take unpublished
+    refusal_detail(mut failures, missing_code, take missing_body,
+        "[\"invalid\",\"dependency acme.dev/leaf@1 version 1.0.0 (sha256:\(FIRST_ROOT)) is not published on https://pkg.example at release index 1\"]")
+    for (meta, frames, wanted) in cases {
+        let (code, body) = exchange(client, "POST", "/v1/submit", packet(meta, clone(frames)))?
+        refusal_detail(mut failures, code, take body, wanted)
+    }
+    let mut message = string.new()
+    std.string.join(mut message, failures, "\n")
+    require(list.len(failures) == 0, message)
+}
+
 @test
 fn g14_exact_dep_frame_takedown(tasks: Tasks, random: Random) -> Result[(), String] waits {
     let bucket = start_bucket(tasks, 30167, list.new())
@@ -568,8 +610,9 @@ fn g14_exact_dep_frame_takedown(tasks: Tasks, random: Random) -> Result[(), Stri
     seq.profile = result.unwrap(policy.resolve(budget))
     let mut w = new_witness_pair(1369353600)
     do_init_pair(mut seq, mut store, mut w, random)
-    let seed = build_publish_req("acme.dev", "acme.dev/seed@1", "1.0.0", "seed", 0,
+    let mut seed = build_publish_req("acme.dev", "acme.dev/seed@1", "1.0.0", "seed", 0,
         Some(subjects_one(SUB_A)), SUB_A, false)
+    date_seed(mut seed, host.wall_ms(bucket.clock) / 1000)
     let _ = result.unwrap(do_pub(mut seq, mut store, mut w, clone(seed), None, random))
     let (events, inbox): (Sender[EdgeEvent], Receiver[EdgeEvent]) = channel.new(8)
     let child_path = "/c/\(seed.root).zst"
@@ -585,8 +628,7 @@ fn g14_exact_dep_frame_takedown(tasks: Tasks, random: Random) -> Result[(), Stri
     let serving = task.spawn(tasks, bytes 100663296, WithdrawalOrigin(site: take site,
         endpoint: clone(bucket.endpoint), network, clock: bucket.clock, random, tasks,
         seq: take seq, witnesses: take w), withdrawal_origin)
-    // Uploading a publish carrying an unlogged Exact dependency frame in frames[1..] must refuse
-    // with 422 Invalid and never persist or serve c/<unlogged_child>.zst.
+    // An unlogged child frame must be refused and must never be persisted or served.
     let intent =
         "[\"hirsel-intent-v1\",\"https://pkg.example\",\"publish\",\"acme.dev\",\"1\",\"\(FIRST_ROOT)\",[\"publish-v3\",\"acme.dev/app@1\",\"1.0.0\",\"0.4.4\",\"unlogged dep\",null,null,[]]]"
     let key = ed25519_secret(RELEASE_PKCS8)
@@ -602,8 +644,11 @@ fn g14_exact_dep_frame_takedown(tasks: Tasks, random: Random) -> Result[(), Stri
     list.push(mut frames, clone(head_blob[0u64]))
     list.push(mut frames, clone(child_blob[0u64]))
     let (bad_code, bad_body) = exchange(client, "POST", "/v1/submit", packet(meta, take frames))?
-    require(bad_code == 422 && coded_body(take bad_body) == Some("invalid"),
-        "uploading an unlogged exact dependency frame must refuse with 422")?
+    let expected =
+        "[\"invalid\",\"dependency acme.dev/consumer@1 (sha256:\(CHILD_ROOT)) is not published on https://pkg.example\"]"
+    let actual = result.unwrap(string.from_utf8(take bad_body))
+    require(bad_code == 422 && actual == expected,
+        "expected \(expected), got HTTP \(pending.decimal(int.widen(bad_code))) \(actual)")?
     let (unlogged_get, _) = exchange(client, "GET", "/c/\(CHILD_ROOT).zst", list.new())?
     require(unlogged_get == 404, "an unlogged child frame root is never served")?
     // A committed release root (eligible as an Exact dep) IS indexed, cached, and purged on

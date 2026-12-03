@@ -58,6 +58,7 @@ pub type Intent: shareable + send {
 
 pub type Refusal: key + send =
     InvalidIntent
+    | InvalidIntentField(String)
     | InvalidGrants
     | NoOwner
     | OwnerMustBeKey
@@ -464,14 +465,19 @@ fn status_payload(s: Status) -> Result[String, Refusal] {
     match s {
         Retire(reason, message) => {
             if !retire_reason(reason) {
-                return Error(InvalidIntent)
+                return Error(
+                    InvalidIntentField("intent.retire.reason must be a defined retirement reason"))
             }
             Ok(pair(quoted(reason), quoted(message)))
         },
         Reinstate(message) => Ok("[\(quoted(message))]"),
         Advise(id, hash) => {
-            if id == "" || !lower_hex(hash, 64) {
-                return Error(InvalidIntent)
+            if id == "" {
+                return Error(InvalidIntentField("intent.advise.id must be nonempty"))
+            }
+            if !lower_hex(hash, 64) {
+                return Error(InvalidIntentField(
+                    "intent.advise.hash must be a 64-digit lowercase hexadecimal hash"))
             }
             Ok(pair(quoted(id), quoted(hash)))
         },
@@ -557,7 +563,7 @@ pub fn registry_identity(identity: String) -> bool {
 }
 
 pub fn authority_kind(kind: String) -> bool {
-    for known in["Dir", "Net", "Clock", "Random", "Stdout", "Stderr", "Stdin", "Env", "Process",
+    for known in ["Dir", "Net", "Clock", "Random", "Stdout", "Stderr", "Stdin", "Env", "Process",
         "Tasks", "Args", "Secret", "Foreign", "Exec", "Cred", "Compiler", "Loader", "Telemetry"] {
         if kind == known {
             return true
@@ -566,10 +572,7 @@ pub fn authority_kind(kind: String) -> bool {
     false
 }
 
-fn package_label(scope: String, identity: String, version: String) -> bool {
-    if !scoped_identity(scope, identity) {
-        return false
-    }
+pub fn label_version(identity: String, version: String) -> bool {
     let Some((_, major)) = std.string.split_once(identity, "@") else {
         return false
     }
@@ -601,14 +604,16 @@ fn ceiling_wire(ceilings: Ceilings) -> Result[String, Refusal] {
     let mut previous = string.new()
     for (alias, kinds) in ceilings {
         if !binding_alias(alias) || previous >= alias {
-            return Error(InvalidIntent)
+            return Error(
+                InvalidIntentField("intent.ceilings aliases must be valid, distinct and ordered"))
         }
         previous = clone(alias)
         let mut names: List[String] = list.new()
         let mut last = string.new()
         for kind in kinds {
             if !authority_kind(kind) || last >= kind {
-                return Error(InvalidIntent)
+                return Error(InvalidIntentField(
+                    "intent.ceilings authority kinds must be known, distinct and ordered"))
             }
             last = clone(kind)
             list.push(mut names, quoted(kind))
@@ -621,13 +626,25 @@ fn ceiling_wire(ceilings: Ceilings) -> Result[String, Refusal] {
 fn action_fields(i: Intent) -> Result[(String, Option[String], String), Refusal] {
     match i.action {
         Publish(p) => {
-            if !package_label(i.scope, p.identity, p.version) || !hirsel_core(p.min_hirsel) ||
-                !lower_hex(p.root, 64) {
-                return Error(InvalidIntent)
+            if !scoped_identity(i.scope, p.identity) {
+                return Error(InvalidIntentField(
+                    "intent.identity must be a package identity within intent.scope"))
+            }
+            if !label_version(p.identity, p.version) {
+                return Error(InvalidIntentField(
+                    "intent.version must be a canonical version with the major in intent.identity"))
+            }
+            if !hirsel_core(p.min_hirsel) {
+                return Error(InvalidIntentField("intent.min_hirsel must be a Hirsel core version"))
+            }
+            if !lower_hex(p.root, 64) {
+                return Error(
+                    InvalidIntentField("intent.root must be a 64-digit lowercase hexadecimal root"))
             }
             if let Some(commit) = p.source_commit {
                 if !lower_hex(commit, 40) && !lower_hex(commit, 64) {
-                    return Error(InvalidIntent)
+                    return Error(InvalidIntentField(
+                        "intent.source_commit must be a 40- or 64-digit lowercase hexadecimal hash"))
                 }
             }
             let enrollment = match p.enrollment {
@@ -654,11 +671,13 @@ fn action_fields(i: Intent) -> Result[(String, Option[String], String), Refusal]
         Rebind(next) => Ok((string.from("scope-rebind"), None, grant_set(next)?)),
         ChangeStatus(root, prev, status) => {
             if !lower_hex(root, 64) {
-                return Error(InvalidIntent)
+                return Error(
+                    InvalidIntentField("intent.root must be a 64-digit lowercase hexadecimal root"))
             }
             if let Some(p) = prev {
                 if !lower_hex(p, 64) {
-                    return Error(InvalidIntent)
+                    return Error(InvalidIntentField(
+                        "intent.predecessor must be null or a 64-digit lowercase hexadecimal hash"))
                 }
             }
             Ok((status_tag(status), Some(clone(root)), pair(nullable(prev), status_payload(
@@ -668,8 +687,11 @@ fn action_fields(i: Intent) -> Result[(String, Option[String], String), Refusal]
 }
 
 pub fn intent_wire(i: Intent) -> Result[String, Refusal] {
-    if !valid_origin(i.origin) || !valid_scope(i.scope) {
-        return Error(InvalidIntent)
+    if !valid_origin(i.origin) {
+        return Error(InvalidIntentField("intent.origin must be a canonical HTTPS origin"))
+    }
+    if !valid_scope(i.scope) {
+        return Error(InvalidIntentField("intent.scope must be a canonical registry scope"))
     }
     let (tag, root, body) = action_fields(i)?
     let mut out = string.from("[\"hirsel-intent-v1\"")
@@ -979,8 +1001,8 @@ pub fn advisory(data: Bytes, id: String, expected_digest: String, identity: Stri
             continue
         }
         let p = record(pkg)?
-        if text_value(json_member(p, "ecosystem")?)? != "Hirsel" || text_value(json_member(p,
-            "name")?)? != name {
+        if text_value(json_member(p, "ecosystem")?)? != "Hirsel" || text_value(
+            json_member(p, "name")?)? != name {
             continue
         }
         if let Some(values) = map.get(item, "versions") {
@@ -993,8 +1015,8 @@ pub fn advisory(data: Bytes, id: String, expected_digest: String, identity: Stri
         if let Some(ranges) = map.get(item, "ranges") {
             for r in array_items(ranges)? {
                 let fields = record(r)?
-                if text_value(json_member(fields, "type")?)? == "SEMVER" && covered(json_member(
-                    fields, "events")?, version)? {
+                if text_value(json_member(fields, "type")?)? == "SEMVER" && covered(
+                    json_member(fields, "events")?, version)? {
                     applies = true
                 }
             }

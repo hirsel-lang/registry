@@ -540,6 +540,12 @@ fn run_refresh(take job: RefreshJob) waits {
     }
 }
 
+/// The projection writer task needs enough memory budget to open and hold the
+/// Directory Store funded by `projection_bytes`, with a 1 GiB floor for small projections.
+pub fn refresh_task_bytes(projection_bytes: u64) -> u64 {
+    order.max(1073741824u64, projection_bytes)
+}
+
 pub fn main(argv: Args, c: Compiler, n: Net, clock: Clock, tasks: Tasks, random: Random,
     config: Dir, projection: Dir, err: Stderr) -> Result[(), Exit] waits {
     let values = policy.arguments(argv, 0) ?=> |reason| policy.report(err, reason)
@@ -570,9 +576,9 @@ pub fn main(argv: Args, c: Compiler, n: Net, clock: Clock, tasks: Tasks, random:
     let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
         channel.new(32)
     let (wake, urgent): (Sender[()], Receiver[()]) = channel.new(1)
-    let refresh_job = task.spawn(tasks, bytes 1073741824, RefreshJob(
-        projection_bytes: cfg.runtime.projection_bytes, projection, compiler: c, profile, clock,
-        tasks, random, origin: writer_origin(cfg), pins: clone(pins),
+    let refresh_job = task.spawn(tasks, bytes refresh_task_bytes(cfg.runtime.projection_bytes),
+        RefreshJob(projection_bytes: cfg.runtime.projection_bytes, projection, compiler: c, profile,
+        clock, tasks, random, origin: writer_origin(cfg), pins: clone(pins),
         client: std.http_client.handle(pool), events: channel.sender(to), urgent: take urgent, err),
         run_refresh)
     let mcp_job = task.spawn(tasks, bytes 1073741824, ListenerJob(profile, errors: err,

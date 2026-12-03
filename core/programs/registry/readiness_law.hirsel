@@ -333,6 +333,21 @@ fn discovery_stderr_lines_terminated() -> Result[(), String] {
     require(discovery.format_error_line("") == "\n", "empty error line missing newline")
 }
 
+/// bug: Discovery capped its projection refresh task at 1 GiB even when `projection_bytes`
+/// funded a larger Store generation (e.g. 2.5-4 GiB loop image), failing `store.open` with
+/// `Full(Allocation)` after head-50 hydration.
+/// oracle: `refresh_task_bytes` keeps the 1 GiB floor for small projections and scales with
+/// `projection_bytes` above 1 GiB.
+@test
+fn discovery_refresh_task_scales_with_projection_bytes() -> Result[(), String] {
+    require(discovery.refresh_task_bytes(536870912u64) == 1073741824u64,
+        "small projection dropped below 1 GiB floor")?
+    require(discovery.refresh_task_bytes(2567249920u64) == 2567249920u64,
+        "2.5 GiB projection was capped below projection_bytes")?
+    require(discovery.refresh_task_bytes(4080218931u64) == 4080218931u64,
+        "4 GiB projection was capped below projection_bytes")
+}
+
 type LagUpstream: send {
     listener: Listener,
     clock: Clock,

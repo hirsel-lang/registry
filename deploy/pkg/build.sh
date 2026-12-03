@@ -28,24 +28,26 @@ chmod -R a+rX "$out/toolchain"
 build() {
     name=$1
     entry=$2
-    shift 2
+    root_limit=$3
+    shift 3
     "$driver" build core/programs/registry --libraries core --runtime "$runtime" --cc cc \
-        --entry "hirsel.ai/registry@1/$entry" --set build.root_limit=4294967296 --grant Compiler \
+        --entry "hirsel.ai/registry@1/$entry" --set "build.root_limit=$root_limit" --grant Compiler \
         --grant Stderr --grant Clock --grant Tasks --dir /etc/hirsel/registry \
         --output "$out/$name" "$@"
 }
-build writer main/static_main --grant Random \
+build writer main/static_main 4294967296 --grant Random \
     --grant "Net=Listen $writer_addr;Connect 0.0.0.0/0 1-65535 public;Connect ::/0 1-65535 public;Resolve *;Tls * 1-65535 System" \
     --grant 'Env=AWS_ACCESS_KEY_ID' --grant 'Secret:bucket_secret=env:AWS_SECRET_ACCESS_KEY kdf' \
     --grant 'Secret:release_signer=file:/run/registry-keys/log sign(ed25519)' \
     --grant 'Secret:status_signer=file:/run/registry-keys/status sign(ed25519)'
-build discovery discovery/main --dir /data/projection --grant Random \
+# Discovery reserves up to 4 GiB for the projection writer task plus HTTP/MCP listeners and readers.
+build discovery discovery/main 8589934592 --dir /data/projection --grant Random \
     --grant "Net=$discovery_listen;Connect $writer_addr;$public_reads"
-build discovery_cli discovery_cli/main --dir /data/projection --grant Stdout \
+build discovery_cli discovery_cli/main 4294967296 --dir /data/projection --grant Stdout \
     --grant "Net=Connect $writer_addr;$public_reads"
 # The writer's loopback port serves the guest; a release Machine reads the public origin.
 snapshots="Connect $writer_addr;$public_reads;Resolve *.$snapshot_host;Tls *.$snapshot_host 443-443 System"
-build prepare_directory directory_prepare/main --dir /data/projection --grant Random \
+build prepare_directory directory_prepare/main 4294967296 --dir /data/projection --grant Random \
     --grant "Net=$snapshots" \
     --grant 'Env=SNAPSHOT_ACCESS_KEY_ID' --grant 'Secret:snapshot_secret=env:SNAPSHOT_SECRET_ACCESS_KEY kdf'
 "$driver" build core/programs/registry --libraries core --runtime "$runtime" --cc cc \

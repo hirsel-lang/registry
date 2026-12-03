@@ -148,30 +148,38 @@ pub fn quota_for(p: Bound, self_certified: bool) -> QuotaLimits noalloc {
         scopes_self_certified: q.scopes_self_certified, scopes_external: q.scopes_external)
 }
 
-pub fn empty() -> Registry {
-    Registry(zstd_window_bytes: None, witness_fresh_s: None, cache_immutable_s: None, purge: None,
-        checkpoint_cache_s: None, mcp_source_bytes: None, http_slots: None, max_body: None,
-        pending_bytes: None, attempts_per_subject: None, upload: None, quota: None, check: None)
+pub fn empty() -> registry_policy.Registry {
+    registry_policy.Registry(zstd_window_bytes: None, witness_fresh_s: None,
+        cache_immutable_s: None, purge: None, checkpoint_cache_s: None, mcp_source_bytes: None,
+        http_slots: None, max_body: None, pending_bytes: None, attempts_per_subject: None,
+        upload: None, quota: None, check: None)
 }
 
 pub fn defaults() -> Bound {
-    Bound(zstd_window_bytes: DEFAULT_ZSTD_WINDOW_BYTES, witness_fresh_s: DEFAULT_WITNESS_FRESH_S,
-        cache_immutable_s: DEFAULT_CACHE_IMMUTABLE_S,
-        checkpoint_cache_s: DEFAULT_CHECKPOINT_CACHE_S, mcp_source_bytes: DEFAULT_MCP_SOURCE_BYTES,
-        http_slots: DEFAULT_HTTP_SLOTS, max_body: DEFAULT_MAX_BODY, pending_bytes: 2 *
-        DEFAULT_MAX_BODY, attempts_per_subject: DEFAULT_ATTEMPTS_PER_SUBJECT,
-        upload_frame_bytes: DEFAULT_UPLOAD_FRAME_BYTES,
-        upload_total_bytes: DEFAULT_UPLOAD_TOTAL_BYTES, check_raw_bytes: DEFAULT_CHECK_RAW_BYTES,
-        check_total_bytes: DEFAULT_CHECK_TOTAL_BYTES, check_packages: DEFAULT_CHECK_PACKAGES,
-        check_history_bytes: DEFAULT_CHECK_HISTORY_BYTES,
-        check_cpu_seconds: DEFAULT_CHECK_CPU_SECONDS,
-        check_memory_bytes: DEFAULT_CHECK_MEMORY_BYTES,
-        check_output_bytes: DEFAULT_CHECK_OUTPUT_BYTES, quota: QuotaLimits(
-        releases: DEFAULT_RELEASES_PER_DAY, bytes_day: DEFAULT_BYTES_PER_DAY,
-        bytes_total: DEFAULT_BYTES_TOTAL, frame: DEFAULT_SCOPE_FRAME,
-        scopes_subject: DEFAULT_SCOPES_PER_SUBJECT,
-        scopes_self_certified: DEFAULT_SCOPES_SELF_CERTIFIED,
-        scopes_external: DEFAULT_SCOPES_EXTERNAL))
+    Bound(zstd_window_bytes: registry_policy.DEFAULT_ZSTD_WINDOW_BYTES,
+        witness_fresh_s: registry_policy.DEFAULT_WITNESS_FRESH_S,
+        cache_immutable_s: registry_policy.DEFAULT_CACHE_IMMUTABLE_S,
+        checkpoint_cache_s: registry_policy.DEFAULT_CHECKPOINT_CACHE_S,
+        mcp_source_bytes: registry_policy.DEFAULT_MCP_SOURCE_BYTES,
+        http_slots: registry_policy.DEFAULT_HTTP_SLOTS, max_body: registry_policy.DEFAULT_MAX_BODY,
+        pending_bytes: 2 * registry_policy.DEFAULT_MAX_BODY,
+        attempts_per_subject: registry_policy.DEFAULT_ATTEMPTS_PER_SUBJECT,
+        upload_frame_bytes: registry_policy.DEFAULT_UPLOAD_FRAME_BYTES,
+        upload_total_bytes: registry_policy.DEFAULT_UPLOAD_TOTAL_BYTES,
+        check_raw_bytes: registry_policy.DEFAULT_CHECK_RAW_BYTES,
+        check_total_bytes: registry_policy.DEFAULT_CHECK_TOTAL_BYTES,
+        check_packages: registry_policy.DEFAULT_CHECK_PACKAGES,
+        check_history_bytes: registry_policy.DEFAULT_CHECK_HISTORY_BYTES,
+        check_cpu_seconds: registry_policy.DEFAULT_CHECK_CPU_SECONDS,
+        check_memory_bytes: registry_policy.DEFAULT_CHECK_MEMORY_BYTES,
+        check_output_bytes: registry_policy.DEFAULT_CHECK_OUTPUT_BYTES, quota: QuotaLimits(
+        releases: registry_policy.DEFAULT_RELEASES_PER_DAY,
+        bytes_day: registry_policy.DEFAULT_BYTES_PER_DAY,
+        bytes_total: registry_policy.DEFAULT_BYTES_TOTAL,
+        frame: registry_policy.DEFAULT_SCOPE_FRAME,
+        scopes_subject: registry_policy.DEFAULT_SCOPES_PER_SUBJECT,
+        scopes_self_certified: registry_policy.DEFAULT_SCOPES_SELF_CERTIFIED,
+        scopes_external: registry_policy.DEFAULT_SCOPES_EXTERNAL))
 }
 
 // The MCP request carries the id and source path within REQUEST_BYTES. JSON
@@ -190,7 +198,7 @@ pub fn fund_source(p: Bound) -> Result[(), String] {
     Ok(())
 }
 
-pub fn resolve(s: Registry) -> Result[Bound, String] {
+pub fn resolve(s: registry_policy.Registry) -> Result[Bound, String] {
     let mut p = defaults()
     if let Some(v) = s.zstd_window_bytes {
         p.zstd_window_bytes = v
@@ -225,12 +233,13 @@ pub fn resolve(s: Registry) -> Result[Bound, String] {
     }
     if let Some(q) = s.quota {
         p.quota = QuotaLimits(releases: default_quota(q.releases, p.quota.releases),
-            bytes_day: default_quota(q.bytes_day, p.quota.bytes_day), bytes_total: default_quota(
-            q.bytes_total, p.quota.bytes_total), frame: default_quota(q.frame, p.quota.frame),
+            bytes_day: default_quota(q.bytes_day, p.quota.bytes_day),
+            bytes_total: default_quota(q.bytes_total, p.quota.bytes_total),
+            frame: default_quota(q.frame, p.quota.frame),
             scopes_subject: default_quota(q.scopes_subject, p.quota.scopes_subject),
             scopes_self_certified: default_quota(q.scopes_self_certified,
-            p.quota.scopes_self_certified), scopes_external: default_quota(q.scopes_external,
-            p.quota.scopes_external))
+            p.quota.scopes_self_certified),
+            scopes_external: default_quota(q.scopes_external, p.quota.scopes_external))
     }
     if let Some(section) = s.check {
         if let Some(v) = section.raw_bytes {
@@ -264,8 +273,8 @@ pub fn resolve(s: Registry) -> Result[Bound, String] {
     if p.http_slots == 0 {
         return Error("host.registry.http_slots must be positive")
     }
-    if p.quota.scopes_self_certified > DEFAULT_SCOPES_SELF_CERTIFIED || p.quota.scopes_external >
-        DEFAULT_SCOPES_EXTERNAL {
+    if p.quota.scopes_self_certified > registry_policy.DEFAULT_SCOPES_SELF_CERTIFIED ||
+        p.quota.scopes_external > registry_policy.DEFAULT_SCOPES_EXTERNAL {
         return Error("host.registry.quota exceeds the proof channel's bind allocation")
     }
     if p.pending_bytes / 2 < p.max_body {
@@ -274,13 +283,14 @@ pub fn resolve(s: Registry) -> Result[Bound, String] {
     if p.max_body == 0 {
         return Error("host.registry.max_body must be positive")
     }
-    if let Some(message) = upload_frame_fault(p.upload_frame_bytes) {
+    if let Some(message) = registry_policy.upload_frame_fault(p.upload_frame_bytes) {
         return Error(message)
     }
-    if let Some(message) = upload_total_fault(p.upload_total_bytes) {
+    if let Some(message) = registry_policy.upload_total_fault(p.upload_total_bytes) {
         return Error(message)
     }
-    if let Some(message) = upload_order_fault(p.upload_frame_bytes, p.upload_total_bytes) {
+    if let Some(message) = registry_policy.upload_order_fault(p.upload_frame_bytes,
+        p.upload_total_bytes) {
         return Error(message)
     }
     if p.check_raw_bytes == 0 {
@@ -339,7 +349,7 @@ fn diagnostic(name: String, detail: String) -> String {
     take out
 }
 
-pub fn assign(mut r: Registry, assignment: String) -> Result[(), String] {
+pub fn assign(mut r: registry_policy.Registry, assignment: String) -> Result[(), String] {
     let Some((key, text)) = std.string.split_once(assignment, "=") else {
         return Error("expected a qualified setting=value")
     }
@@ -370,7 +380,7 @@ pub fn assign(mut r: Registry, assignment: String) -> Result[(), String] {
         "host.registry.upload.total_bytes" {
         let mut u = match r.upload {
             Some(upload) => upload,
-            None => Upload(frame_bytes: None, total_bytes: None),
+            None => registry_policy.Upload(frame_bytes: None, total_bytes: None),
         }
         if key == "host.registry.upload.frame_bytes" {
             u.frame_bytes = merge(u.frame_bytes)?
@@ -399,12 +409,13 @@ pub fn read(config: Dir, c: Compiler, values: List[String]) -> Result[Bound, Str
 
 /// The registry writer also binds the purge target. Other registry programs never purge.
 pub fn read_with_purge(config: Dir, c: Compiler, values: List[String]) -> Result[(Bound, Option[
-    Purge]), String] waits {
+    registry_policy.Purge]), String] waits {
     let grant = compiler.limits(c)?
     let mut data: Bytes = list.new()
     let s = match std.file.read_bounded(config, mut data, "settings.hcfg", 65536) {
         Ok(()) => decode(data)?,
-        Error(ReadError(Io(NotFound))) => Settings(host: Host(registry: None, compiler: None)),
+        Error(ReadError(Io(NotFound))) => registry_policy.Settings(
+            host: registry_policy.Host(registry: None, compiler: None)),
         Error(_) => return Error("cannot read registry settings.hcfg"),
     }
     if let Some(pool) = s.host.compiler {
@@ -419,7 +430,8 @@ pub fn read_with_purge(config: Dir, c: Compiler, values: List[String]) -> Result
             }
         }
     }
-    let Settings(host: Host(registry: take found, compiler: _)) = take s
+    let registry_policy.Settings(host: registry_policy.Host(registry: take found, compiler: _)) =
+        take s
     let mut r = match take found {
         Some(take registry) => take registry,
         None => empty(),
@@ -432,8 +444,8 @@ pub fn read_with_purge(config: Dir, c: Compiler, values: List[String]) -> Result
 }
 
 /// The settings file, checked by its document rules.
-pub fn decode(input: Bytes) -> Result[Settings, String] {
-    let witness: std.data.Witness[Settings] = std.data.witness("registry")
+pub fn decode(input: Bytes) -> Result[registry_policy.Settings, String] {
+    let witness = registry_policy.settings_witness()
     let limits = std.data.Limits(input_bytes: 65536, depth: 32, nodes: 4096, collection: 256,
         decoded_bytes: 65536, comparison_bytes: 65536, diagnostics: 4, validation_steps: 65536,
         validation_bytes: 65536)
@@ -447,7 +459,7 @@ pub fn decode(input: Bytes) -> Result[Settings, String] {
     }
 }
 
-fn with_grant(s: Registry, grant: compiler.Limits) -> Result[Bound, String] {
+fn with_grant(s: registry_policy.Registry, grant: compiler.Limits) -> Result[Bound, String] {
     if let Some(check) = s.check {
         if let Some(n) = check.raw_bytes {
             if n != grant.raw_bytes {
@@ -501,11 +513,12 @@ fn with_grant(s: Registry, grant: compiler.Limits) -> Result[Bound, String] {
             }
         }
     }
-    let mut effective: Registry = clone(s)
-    effective.check = Some(Check(cpu_seconds: Some(grant.cpu_seconds), memory_bytes: Some(
-        grant.memory_bytes), wall_ms: Some(grant.wall_ms), history_bytes: Some(grant.history_bytes),
-        output_bytes: Some(grant.output_bytes), diagnostics_bytes: Some(grant.diagnostics_bytes),
-        raw_bytes: Some(grant.raw_bytes), total_bytes: Some(grant.total_bytes), packages: Some(
-        grant.packages), images: None, image_bytes: None))
+    let mut effective: registry_policy.Registry = clone(s)
+    effective.check = Some(registry_policy.Check(cpu_seconds: Some(grant.cpu_seconds),
+        memory_bytes: Some(grant.memory_bytes), wall_ms: Some(grant.wall_ms),
+        history_bytes: Some(grant.history_bytes), output_bytes: Some(grant.output_bytes),
+        diagnostics_bytes: Some(grant.diagnostics_bytes), raw_bytes: Some(grant.raw_bytes),
+        total_bytes: Some(grant.total_bytes), packages: Some(grant.packages), images: None,
+        image_bytes: None))
     resolve(effective)
 }

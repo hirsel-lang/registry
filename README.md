@@ -6,7 +6,7 @@ The workspace keeps the identities `hirsel.ai/registry@1`, `hirsel.ai/registry_a
 
 ## Local split candidate
 
-The registry settings declaration still belongs to the Hirsel checkout. To qualify this candidate locally, copy its `core/programs/registry/policy-schema.hirsel` into this checkout at `policy-schema.hirsel`. Treat that file as temporary test input. The released toolchain gate needs a shared settings schema contract before a fresh checkout can build.
+The registry reads `registry.Settings` through the `registry_policy@1` package shipped with Hirsel. Use a toolchain that includes `core-packages/registry_policy-1.hpkg`.
 
 With an installed toolchain on PATH, run:
 

@@ -78,7 +78,8 @@ def verifier(name, key):
 def prepare(args):
     w = args.work
     w.mkdir(parents=True, exist_ok=True)
-    subprocess.run([args.package_layer, 'registry-fixture', w, REPO / 'core/std'], check=True)
+    if not args.budget_only:
+        subprocess.run([args.package_layer, 'registry-fixture', w, REPO / 'core/std'], check=True)
     for name in ['release', 'status', 'publisher', 'legal']:
         k = Ed25519PrivateKey.generate()
         (w / (name + '.der')).write_bytes(k.private_bytes(
@@ -94,7 +95,9 @@ def prepare(args):
     (w / 'document').write_bytes(b'hirsel-enroll=' + digest.encode() + b'\n')
     # Both DoH resolvers are the isolated peer; its empty answers send genesis to HTTPS.
     resolvers = [f'https://{PUBLISHER}/dns-query', f'https://{PUBLISHER}/dns-query-2']
-    (w / 'registry.json').write_bytes(compact({
+    registry_config = w / 'registry-config'
+    registry_config.mkdir()
+    (registry_config / 'registry.json').write_bytes(compact({
         'trust': {'origin': ORIGIN, 'legal_key': legal, 'release_key': release, 'status_key': status,
                   'witness': 'Preview'},
         'storage': {'endpoint': 'https://s3.test:8112', 'aws_region': 'us-east-1', 'prefix': '',
@@ -121,14 +124,15 @@ def prepare(args):
          '-CAcreateserial', '-out', 'tls.pem', '-days', '2', '-extfile', 'san'],
     ]:
         subprocess.run(['openssl', *cmd], cwd=w, check=True)
-    grants = ['Compiler', 'Clock', 'Tasks', 'Random',
+    grants = ['Compiler', 'Clock', 'Tasks', 'Random', 'Stderr',
               'Net=Listen 127.0.0.1/32 8111-8111;Connect 127.0.0.1/32 8112-8112;'
               'Connect 0.0.0.0/0 1-65535 public;Connect ::/0 1-65535 public;Resolve *;Tls * 1-65535 System',
               'Cred:aws=imds:127.0.0.1:8113 kdf']
     for name in ['release', 'status']:
         grants.append(f'Secret:{name}_signer=file:{w}/{name}.der sign(ed25519)')
     subprocess.run([args.driver, 'build', REPO / 'core/programs/registry', '--libraries', REPO / 'core',
-                    '--runtime', args.runtime, '--cc', 'cc', '--dir', w, '--set', 'build.root_limit=4294967296',
+                    '--runtime', args.runtime, '--cc', 'cc', '--dir', registry_config,
+                    '--set', 'build.root_limit=4294967296',
                     '--output', w / 'registry', *(v for grant in grants for v in ['--grant', grant])],
                    env=os.environ | scratch_xdg(w / 'build-cache', w / 'build-state'), check=True)
 
@@ -350,9 +354,11 @@ def lock_roots(app, driver, publisher=PUBLISHER):
             if package.startswith(publisher + '/') and row['kind']['case'] == 'Published'}
 
 
-def cli(args, cwd, store, *command, expected=0, trace=None, pin=False):
+def cli(args, cwd, store, *command, expected=0, trace=None, pin=False, work=None):
     env = dict(os.environ, XDG_CONFIG_HOME=str(args.work / 'config'), SSL_CERT_FILE=str(args.work / 'ca.pem'),
                **scratch_xdg(store.parent / 'cache', store.parent / 'state'))
+    if work is not None:
+        env['HIRSEL_TRACE_PACKAGE_WORK'] = '1'
     for k in list(env):
         if k.lower().endswith('_proxy'):
             del env[k]
@@ -363,6 +369,10 @@ def cli(args, cwd, store, *command, expected=0, trace=None, pin=False):
     run = subprocess.run([*prefix, args.driver, *command, '--package-store', store, *libraries],
                          env=env, cwd=cwd, capture_output=True, text=True)
     check(run.returncode == expected, f'{command}: exit {run.returncode}\n{run.stdout}{run.stderr}')
+    if work is not None:
+        marker = 'hirsel-package-work '
+        work.extend(json.loads(line.removeprefix(marker)) for line in run.stderr.splitlines()
+                    if line.startswith(marker))
     return run.stdout if '--json' in command else run.stdout + run.stderr
 
 
@@ -416,15 +426,117 @@ def status(work, action, root):
                  [None, [reason, 'qualification']])
 
 
+def budget_package(directory, name, dependencies, source):
+    directory.mkdir()
+    (directory / 'hirsel.hcfg').write_text(f"""pkg_v1.Package(
+    name: "{name}", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1,
+    sources: [("main.hirsel", "main")], dependencies: [{', '.join(dependencies)}],
+)
+""")
+    (directory / 'main.hirsel').write_text(source)
+
+
+def first_resolution_and_warm_audit_work(args, proxy, scratch, publish):
+    def counted(events, field):
+        return sum(row.get(field, 0) for row in events)
+
+    for parents in (2, 16):
+        tag = f'budget{parents}'
+        leaf = f'{tag}_leaf'
+        root = f'{tag}_root'
+        middles = [f'{tag}_p{i}' for i in range(parents)]
+        producer = scratch / f'{tag}-producer'
+        producer.mkdir()
+        (producer / 'hirsel.hcfg').write_text(
+            f'pkg_v1.Workspace(members: {json.dumps([root, leaf, *middles])})\n')
+
+        def package(name):
+            return f'{PUBLISHER}/{name}'
+
+        def edge(alias, name):
+            return (f'("{alias}", Path(package: "{package(name)}", major: 1, '
+                    f'path: "../{name}", authority: []))')
+
+        budget_package(producer / leaf, package(leaf), [], 'pub fn value() -> u64 { 7u64 }\n')
+        for middle in middles:
+            budget_package(producer / middle, package(middle), [edge('leaf', leaf)],
+                           'pub fn value() -> u64 { leaf.main.value() }\n')
+        terms = ' + '.join(f'p{i}.main.value()' for i in range(parents))
+        budget_package(producer / root, package(root),
+                       [edge(f'p{i}', middle) for i, middle in enumerate(middles)],
+                       f'pub fn value() -> u64 {{ {terms} }}\n')
+        published = json.loads(cli(args, producer, scratch / f'{tag}-publish-store',
+                                   *publish, '--workspace'))
+        roots = {item['name'] + '@1': item['root'] for item in published['members']}
+        check(len(roots) == parents + 2, roots)
+        leaf_id = package(leaf) + '@1'
+        leaf_path = f'/c/{roots[leaf_id].removeprefix("sha256:")}.zst'
+
+        app = scratch / f'{tag}-consumer'
+        main = 'pub fn main() -> Result[(), Exit] { Ok(()) }\n'
+        budget_package(app, 'local/budget', [], main)
+        store = app / 'store'
+        start = len(proxy.rows)
+        cold = []
+        cli(args, app, store, 'add', package(root) + '@1.0.0', work=cold)
+        check(lock_roots(app, args.driver) == roots, roots)
+        check(sum(path == leaf_path and code == 200 for path, code, _, _ in proxy.rows[start:]) == 1,
+              f'{tag}: shared leaf wire transfers')
+        replays = Counter()
+        for row in cold:
+            if row.get('status_replays'):
+                replays[row['origin']] += row['status_replays']
+        check(replays == {ORIGIN: 1}, replays)
+
+        lock = app / 'hirsel.lock'
+        check(counted(cold, 'lock_payload_bytes') == lock.stat().st_size, cold)
+        for field in ('lock_file_syncs', 'lock_directory_syncs', 'lock_replacements'):
+            check(counted(cold, field) == 1, cold)
+
+        # Preview requires online freshness. An unchanged head reuses the saved replay.
+        audit = ('audit', '--locked', '--json')
+        cli(args, app, store, *audit)
+        before = len(proxy.rows)
+
+        def lock_signature():
+            stat = lock.stat()
+            return stat.st_ino, stat.st_mtime_ns, lock.read_bytes()
+
+        original = lock_signature()
+        warm = []
+        report = json.loads(cli(args, app, store, *audit, work=warm))
+        check(any(row['id'] == leaf_id for row in report['packages']), report)
+        check(counted(warm, 'authority_cache_hits') == 1, warm)
+        check(counted(warm, 'cached_status_reads') == 1, warm)
+        for field in ('authority_checks', 'status_replays', 'lock_payload_bytes',
+                      'lock_file_syncs', 'lock_directory_syncs', 'lock_replacements'):
+            check(counted(warm, field) == 0, warm)
+        check(not any(path.startswith('/c/') for path, _, _, _ in proxy.rows[before:]),
+              f'{tag}: warm audit fetched a package')
+        check(lock_signature() == original, f'{tag}: audit changed the lock')
+
+        (app / 'main.hirsel').write_text(
+            main + 'pub fn needs_clock(clock: Clock) -> u64 { host.mono_ns(clock) }\n')
+        changed = []
+        cli(args, app, store, *audit, work=changed)
+        check(counted(changed, 'authority_checks') == 1
+              and counted(changed, 'authority_cache_hits') == 0, changed)
+        print(json.dumps(dict(fixture='first_resolution_and_warm_audit_work', parents=parents,
+                              cold=cold, warm=warm, changed=changed)), flush=True)
+
+
 def qualify(args, proxy, scratch):
     w = args.work
-    producer, store = scratch / 'producer', scratch / 'publish-store'
-    shutil.copytree(w / 'producer', producer, ignore=shutil.ignore_patterns('.hirsel-core', 'hirsel.lock'))
     # The measured status operations use the fixture's owner. Bind that owner
     # once before publishing the workspace with the public CLI.
     grants = [['owner', ['ed25519', b64(public(key(w, 'publisher')))]]]
     admin_submit(w, 'publisher', 'enroll', None, '0', grants)
     publish = ('publish', '--key', w / 'publisher.pem', '--json')
+    if args.budget_only:
+        first_resolution_and_warm_audit_work(args, proxy, scratch, publish)
+        return 0
+    producer, store = scratch / 'producer', scratch / 'publish-store'
+    shutil.copytree(w / 'producer', producer, ignore=shutil.ignore_patterns('.hirsel-core', 'hirsel.lock'))
     receipt = json.loads(cli(args, producer, store, *publish, '--workspace'))
     receipts = {item['name'].rsplit('/', 1)[1]: item['root'].removeprefix('sha256:')
                 for item in receipt['members']}
@@ -495,6 +607,7 @@ def qualify(args, proxy, scratch):
     check('taken down' in refused.lower() or 'takedown' in refused.lower(), refused)
     check(all(path != f'/c/{updated}.zst' for path, _, _, _ in proxy.rows[start:]), refused)
     print('Frozen check, cooldown, exact update, audit and fresh takedown refusal passed.', flush=True)
+    first_resolution_and_warm_audit_work(args, proxy, scratch, publish)
     passed = True
     for gate, (max_ns, max_bytes) in BARS.items():
         rows = [row for row in results if row['gate'] == gate]
@@ -542,7 +655,7 @@ def run(args):
             finally:
                 if service.poll() is None:
                     comm = subprocess.check_output(['ps', '-o', 'comm=', '-p', str(service.pid)], text=True).strip()
-                    check(comm == 'registry', f'unexpected service {comm}')
+                    check(comm in (args.driver.name, 'registry'), f'unexpected service {comm}')
                     service.terminate()
 
 
@@ -552,6 +665,8 @@ def main():
     for arg in ('work', 'driver', 'runtime', 'package-layer'):
         parser.add_argument('--' + arg, type=lambda s: Path(s).resolve())
     parser.add_argument('--samples', type=int, default=5)
+    parser.add_argument('--budget-only', action='store_true',
+                        help='run the signed resolution and audit work budgets')
     args = parser.parse_args()
     if args.action == 'smoke':
         setup = 'set -eu; ip link set lo up mtu 1500\n' + SHAPE + """
@@ -574,15 +689,16 @@ exec setpriv --reuid "$SUDO_UID" --regid "$SUDO_GID" --init-groups -- "$@"
     if not args.work or not args.driver or args.samples <= 0:
         parser.error('pass --work, --driver and a positive sample count')
     if args.action == 'prepare':
-        if not args.runtime or not args.package_layer:
-            parser.error('prepare requires --runtime and --package-layer')
+        if not args.runtime or (not args.package_layer and not args.budget_only):
+            parser.error('prepare requires --runtime and, for timing samples, --package-layer')
         prepare(args)
     elif args.action == 'inside':
         return run(args)
     else:
         return subprocess.call(['sudo', '-n', 'unshare', '--mount', '--net', '--propagation', 'private',
             'bash', '-eo', 'pipefail', '-c', NAMESPACE, 'fixture', args.work / 'hosts', sys.executable, Path(__file__).resolve(),
-            'inside', '--work', args.work, '--driver', args.driver, '--samples', str(args.samples)])
+            'inside', '--work', args.work, '--driver', args.driver, '--samples', str(args.samples),
+            *(['--budget-only'] if args.budget_only else [])])
     return 0
 
 

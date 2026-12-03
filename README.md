@@ -13,7 +13,7 @@ With an installed toolchain on PATH, run:
 ```sh
 hirsel lock . --frozen --package-store core/vendor
 hirsel check . --frozen --package-store core/vendor
-hirsel test . --frozen --package-store core/vendor --rerun --test-timeout 300 -j 2 --backend cranelift,llvm
+hirsel test --workspace . --frozen --package-store core/vendor --rerun --test-timeout 300 -j 2 --backend cranelift,llvm
 ```
 
 See the [deployment runbook](deploy/README.md) and [qualification runbook](deploy/QUALIFY.md). The fixture generator needs the Hirsel [ML-DSA-65 ACVP vector directory](https://github.com/hirsel-lang/hirsel/tree/main/core/core/tests/vectors/mldsa65/acvp):

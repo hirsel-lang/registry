@@ -5,6 +5,8 @@ fn readiness_answers(take lane: discovery.Lane) waits {
     }, fixture_extract, no_deny_rows, scoped fn(_deadline: u64) -> Result[directory_graph.Head,
         String] {
         Ok(directory_graph.empty_head())
+    }, scoped fn(_deadline: u64) -> Result[directory_graph.Head, String] {
+        Error("release checkpoint unused")
     }, scoped fn() {})
 }
 
@@ -197,6 +199,8 @@ fn checkpoint_answers(take job: (discovery.Lane, discovery.Status)) waits {
     }, fixture_extract, no_deny_rows, scoped fn(deadline: u64) -> Result[directory_graph.Head,
         String] waits {
         discovery.current_status(status, deadline)
+    }, scoped fn(deadline: u64) -> Result[directory_graph.Head, String] waits {
+        discovery.current_release(status, deadline)
     }, scoped fn() {})
 }
 
@@ -315,4 +319,225 @@ fn discovery_checkpoint_single_flight(net: Net, parent: Dir, clock: Clock, tasks
     random: Random) -> Result[(), String] waits {
     checkpoint_concurrency(net, parent, clock, tasks, random, false, false)?
     checkpoint_concurrency(net, parent, clock, tasks, random, false, true)
+}
+
+/// bug: Discovery writes refresh/replay errors to stderr without a trailing newline, so
+/// line-buffered container log collectors hide Discovery failures after boot.
+/// oracle: every formatted error line ends with a single newline.
+@test
+fn discovery_stderr_lines_terminated() -> Result[(), String] {
+    require(discovery.format_error_line("directory replay failed") == "directory replay failed\n",
+        "error line missing trailing newline")?
+    require(discovery.format_error_line("already terminated\n") == "already terminated\n",
+        "error line duplicated trailing newline")?
+    require(discovery.format_error_line("") == "\n", "empty error line missing newline")
+}
+
+type LagUpstream: send {
+    listener: Listener,
+    clock: Clock,
+    tasks: Tasks,
+    status_note: Bytes,
+    release_note: Bytes,
+    stop: Receiver[u64]
+}
+
+fn serve_lag_upstream(take job: LagUpstream) -> Result[(), std.http.ServeError] waits {
+    let LagUpstream(listener: take listener, clock, tasks, status_note: take status_note,
+        release_note: take release_note, stop: take stop) = take job
+    let (budget_log, _) = provide.stderr(bytes 0, None)
+    let mut listeners: List[Listener] = list.new()
+    list.push(mut listeners, take listener)
+    let mut routes: std.router.Builder[(Bytes, Bytes)] = std.router.builder()
+    result.unwrap(std.router.add(mut routes, "GET", "/status/checkpoint", std.router.raw(fn(
+        _req: std.http.Request, _r: Region, mut _res: std.http.Responder, notes: (Bytes, Bytes)) ->
+        Result[std.http.Outcome, std.http.HandlerError] {
+        let mut reply = std.http.response(200, clone(notes.0), false)?
+        std.http.header(mut reply, b"Cache-Control", b"no-store")?
+        Ok(Reply(take reply))
+    })))
+    result.unwrap(std.router.add(mut routes, "GET", "/log/checkpoint", std.router.raw(fn(
+        _req: std.http.Request, _r: Region, mut _res: std.http.Responder, notes: (Bytes, Bytes)) ->
+        Result[std.http.Outcome, std.http.HandlerError] {
+        let mut reply = std.http.response(200, clone(notes.1), false)?
+        std.http.header(mut reply, b"Cache-Control", b"public, max-age=5, must-revalidate")?
+        Ok(Reply(take reply))
+    })))
+    let mut config = std.http.defaults()
+    config.sockets_max = 4
+    config.conns_max = 4
+    config.http_max = 4
+    config.ip_sockets_max = 4
+    config.refuse_max = 1
+    std.http.serve_with_stop(Listeners(take listeners), clock, tasks, budget_log, take config,
+        result.unwrap(std.router.build(take routes)), (take status_note, take release_note),
+        take stop)
+}
+
+type LagDispatch: send {
+    calls: Receiver[directory_service.Call],
+    clock: Clock,
+    client: std.http_client.Client,
+    tasks: Tasks,
+    cfg: discovery.Settings,
+    wake: Sender[()]
+}
+
+fn lag_answers(take job: (discovery.Lane, discovery.Status, Sender[()])) waits {
+    let (take lane, take status, take wake) = take job
+    discovery.answers(take lane, policy.defaults(), scoped fn(_root: String) -> Result[Bytes,
+        String] {
+        Error("unexpected frame read")
+    }, fixture_extract, no_deny_rows, scoped fn(deadline: u64) -> Result[directory_graph.Head,
+        String] waits {
+        discovery.current_status(status, deadline)
+    }, scoped fn(deadline: u64) -> Result[directory_graph.Head, String] waits {
+        discovery.current_release(status, deadline)
+    }, scoped fn() {
+        let _ = channel.try_send(wake, ())
+    })
+}
+
+fn lag_dispatch(take job: LagDispatch) waits {
+    let LagDispatch(calls: take calls, clock, client: take client, tasks, cfg: take cfg,
+        wake: take wake) = take job
+    let pins = result.unwrap(discovery.trust(policy.defaults(), cfg.trust))
+    let (status, verifier) = discovery.start_status(2, tasks, clock, take client, take cfg,
+        take pins)
+    discovery.dispatch(take calls, clock, 1, scoped fn(take lane: discovery.Lane) -> Task[()] {
+        task.spawn(tasks, bytes 50331648, (take lane, discovery.status_handle(status),
+            channel.sender(wake)), lag_answers)
+    })
+    let _ = take status
+    result.unwrap(task.join(take verifier))
+}
+
+fn probe_ready_headers(client: std.http_client.Client, base: String, clock: Clock) -> Result[(u16,
+    String, String, String, String), String] waits {
+    let req = std.http_client.Fetch(method: "GET", url: cat2(base, "/v1/discovery/ready"),
+        headers: list.new(), body: list.new())
+    let mut body: Bytes = list.new()
+    let head = std.http_client.fetch_all(client, mut body, req,
+        std.clock.deadline_after_ms(host.mono_ns(clock),
+        5000)) ?=> |_| "readiness probe unavailable"
+    let mut served = string.new()
+    let mut upstream = string.new()
+    let mut lag = string.new()
+    for i in 0u64 .. std.http_client.field_count(head) {
+        let (name, value) = option.unwrap(std.http_client.field_at(head, i))
+        if std.http1.equal_ascii(name, b"hirsel-release-head") {
+            if let Some(s) = string.view_utf8(value) {
+                served = string.from(s)
+            }
+        } else if std.http1.equal_ascii(name, b"hirsel-upstream-release-head") {
+            if let Some(s) = string.view_utf8(value) {
+                upstream = string.from(s)
+            }
+        } else if std.http1.equal_ascii(name, b"hirsel-release-lag") {
+            if let Some(s) = string.view_utf8(value) {
+                lag = string.from(s)
+            }
+        }
+    }
+    Ok((std.http_client.status(head), string.from_utf8(take body) ?=> |_| "invalid UTF-8",
+        take served, take upstream, take lag))
+}
+
+/// bug: /v1/discovery/ready checks only /status/checkpoint and omits release-head lag visibility,
+/// so a projection stuck behind the writer's signed release head looks completely healthy.
+/// oracle: serve a projection pinned at release size 2 while the writer's signed /log/checkpoint
+/// is at size 3; /v1/discovery/ready must preserve 200 "true" while reporting Hirsel-Release-Head,
+/// Hirsel-Upstream-Release-Head, Hirsel-Release-Lag: 1 and waking refresh; once the projection
+/// catches up to size 3, Hirsel-Release-Lag returns 0 without waking refresh; diverged upstream
+/// heads report Hirsel-Release-Lag: diverged.
+@test
+fn discovery_readiness_surfaces_release_lag(compiler: Compiler, net: Net, parent: Dir, clock: Clock,
+    tasks: Tasks, random: Random) -> Result[(), String] waits {
+    let fixture = catchup_fixture(compiler, 2)?
+    let mut name = string.from("registry-lag-")
+    string.reserve(mut name, host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(parent, mut name))
+    let mut db = result.unwrap(store.open(tasks, dir, clock, random, directory.opening(536870912)))
+    let tables = result.unwrap(store.bind_declaration(mut db, Migrate, directory.schema))
+    let mut history = directory_log.empty()
+    let mut observed = 2u64
+    let full = tlog.size(fixture.log)
+    let state_cfg = make_log_config(Status)
+    let release_cfg = make_log_config(Release)
+    let status_note = result.unwrap(tlog.note.sign(state_cfg.origin, 0, tlog.empty_root(),
+        state_cfg.log_key, state_cfg.signing_key, random))
+    let upstream_root = option.unwrap(tlog.root_at(fixture.log, full))
+    let release_note = result.unwrap(tlog.note.sign(release_cfg.origin, full, upstream_root,
+        release_cfg.log_key, release_cfg.signing_key, random))
+    let upstream_head = cat3(pending.decimal(full), " ", pending.hash_to_hex(upstream_root))
+    let (upstream_listener, writer) = result.unwrap(host.listen(net, std.net.localhost(0), 8))
+    let (stop_upstream, upstream_stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let upstream_server = task.spawn(tasks, bytes 33554432, LagUpstream(
+        listener: take upstream_listener, clock, tasks,
+        status_note: clone(string.as_bytes(tlog.note.envelope(status_note))),
+        release_note: clone(string.as_bytes(tlog.note.envelope(release_note))),
+        stop: take upstream_stopping), serve_lag_upstream)
+    let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
+        channel.new(8)
+    let (wake_tx, wake_rx): (Sender[()], Receiver[()]) = channel.new(4)
+    let pool = result.unwrap(
+        std.http_client.pool(net, clock, tasks, System, std.http_client.limits(1048576)))
+    let dispatcher = task.spawn(tasks, bytes 268435456, LagDispatch(calls: take from, clock,
+        client: std.http_client.handle(pool), tasks, cfg: fixture_settings(writer.port),
+        wake: take wake_tx), lag_dispatch)
+    let (site, addr) = result.unwrap(host.listen(net, std.net.localhost(0), 8))
+    let (stop, stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let server = task.spawn(tasks, bytes 536870912, DiscoveryListener(site: take site,
+        requests: channel.sender(to), stop: take stopping, clock, tasks, random), serve_test_json)
+    let client = std.http_client.handle(pool)
+    let base = loopback(addr)
+    let mut sent: Option[u64] = None
+    let run = scoped fn() -> Result[(), String] waits {
+        // Publish a projection at release size 2 while upstream /log/checkpoint is at size 3.
+        replay_catchup(tasks, compiler, mut db, tables, mut history, fixture, 2, mut observed,
+            random, directory.uninterrupted)?
+        discovery.announce(1, to, db, tables, fixture.log, 2, mut sent)?
+        let stale_head = cat3("2 ", pending.hash_to_hex(option.unwrap(tlog.root_at(fixture.log,
+            2))), "")
+        let (code1, body1, served1, up1, lag1) = probe_ready_headers(client, base, clock)?
+        require(code1 == 200 && body1 == "true", "stale readiness broke 200 true contract")?
+        require(served1 == stale_head, "readiness omitted served Hirsel-Release-Head")?
+        require(up1 == upstream_head, "readiness omitted Hirsel-Upstream-Release-Head")?
+        require(lag1 == "1", cat2("expected Hirsel-Release-Lag 1, got ", lag1))?
+        match channel.try_receive(wake_rx) {
+            Ok(()) => {},
+            Error(_) => return Error("stale release head did not wake refresh loop"),
+        }
+        // Catch up the projection to size 3; lag drops to 0 and refresh is not woken.
+        replay_catchup(tasks, compiler, mut db, tables, mut history, fixture, full, mut observed,
+            random, directory.uninterrupted)?
+        discovery.announce(1, to, db, tables, fixture.log, full, mut sent)?
+        let (code2, body2, served2, up2, lag2) = probe_ready_headers(client, base, clock)?
+        require(code2 == 200 && body2 == "true", "caught-up readiness failed")?
+        require(served2 == upstream_head && up2 == upstream_head,
+            "caught-up readiness heads disagreed")?
+        require(lag2 == "0", cat2("expected Hirsel-Release-Lag 0, got ", lag2))?
+        match channel.try_receive(wake_rx) {
+            Error(_) => {},
+            Ok(()) => return Error("caught-up readiness woke refresh loop"),
+        }
+        // Verify diverged classification directly on directory_service.release_freshness.
+        let served_obj = directory_graph.Head(size: 3, hash: pending.hash_to_hex(upstream_root))
+        let older_obj = directory_graph.Head(size: 2,
+            hash: pending.hash_to_hex(option.unwrap(tlog.root_at(fixture.log, 2))))
+        match directory_service.release_freshness(served_obj, take older_obj) {
+            Diverged(..) => Ok(()),
+            _ => Error("smaller upstream release head was not classified as diverged"),
+        }
+    }
+    let checked = run()
+    let _ = channel.try_send(stop, 1u64)
+    let _ = task.join(take server)
+    let _ = channel.send(to, ClosedListener)
+    let _ = task.join(take dispatcher)
+    let _ = channel.try_send(stop_upstream, 1u64)
+    let _ = task.join(take upstream_server)
+    result.unwrap(store.close(take db))
+    result.unwrap(std.dir.remove_all(parent, name))
+    take checked
 }

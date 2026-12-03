@@ -8,9 +8,15 @@ pub type Request: send =
 
 pub type Answer: send = Data(Result[String, mcp_hub.Error]) | View(directory_html.Html)
 
+pub type ReleaseFreshness: send =
+    Current(directory_graph.Head)
+    | Behind(entries: u64, head: directory_graph.Head)
+    | Diverged(head: directory_graph.Head)
+
 pub type Response: send {
     answer: Answer,
-    head: Option[directory_graph.Head]
+    head: Option[directory_graph.Head],
+    release_freshness: Option[ReleaseFreshness]
 }
 
 pub type Pin: shareable + send {
@@ -27,6 +33,7 @@ pub type Ready: send {
 pub type Call: send =
     Call(request: Request, deadline: u64, reply: Sender[Response])
     | Projection(Ready)
+    | ObservedRelease(directory_graph.Head)
     | ClosedListener
 
 pub type Ctx: send {
@@ -185,6 +192,37 @@ pub fn fenced(reader: store.Reader, snapshot: store.Snapshot, tables: directory.
     }
 }
 
+pub fn release_freshness(served: directory_graph.Head, take observed: directory_graph.Head) ->
+    ReleaseFreshness {
+    if served == observed {
+        Current(take observed)
+    } else if observed.size > served.size {
+        Behind(entries: observed.size - served.size, head: take observed)
+    } else {
+        Diverged(head: take observed)
+    }
+}
+
+/// Compares the snapshot's served release head against the latest verified release head
+/// observed from the writer. Stale or diverged release heads wake the refresh loop without
+/// refusing reads from the previous pinned snapshot.
+pub fn check_release_freshness(reader: store.Reader, snapshot: store.Snapshot,
+    tables: directory.Tables, take observed: Option[directory_graph.Head], refresh: scoped fn()) ->
+    Option[ReleaseFreshness] waits {
+    let Some(take upstream) = take observed else {
+        return None
+    }
+    let Ok(served) = release_head(reader, snapshot, tables) else {
+        return None
+    }
+    let freshness = release_freshness(served, take upstream)
+    match view freshness {
+        Current(_) => {},
+        _ => refresh(),
+    }
+    Some(take freshness)
+}
+
 pub fn release_head(reader: store.Reader, snapshot: store.Snapshot, tables: directory.Tables) ->
     Result[directory_graph.Head, store.Error] waits {
     match store.get(reader, snapshot, tables.heads, Release)? {
@@ -237,7 +275,7 @@ pub fn tool_call(ctx: Ctx, take query: Request, clock: Clock) -> Result[(String,
     directory_graph.Head]), mcp_hub.Error] waits {
     let response = call(ctx, take query, clock)?
     match take response {
-        Response(answer: Data(data), head: take head) => Ok(((take data)?, take head)),
+        Response(answer: Data(data), head: take head, ..) => Ok(((take data)?, take head)),
         _ => Error(Internal),
     }
 }
@@ -246,7 +284,7 @@ pub fn tool_call_until(ctx: Ctx, take query: Request, clock: Clock, deadline: u6
     String, Option[directory_graph.Head]), mcp_hub.Error] waits {
     let response = call_until(ctx, take query, clock, deadline)?
     match take response {
-        Response(answer: Data(data), head: take head) => Ok(((take data)?, take head)),
+        Response(answer: Data(data), head: take head, ..) => Ok(((take data)?, take head)),
         _ => Error(Internal),
     }
 }
@@ -254,7 +292,7 @@ pub fn tool_call_until(ctx: Ctx, take query: Request, clock: Clock, deadline: u6
 pub fn render(ctx: Ctx, take wanted: directory_web.Page, site: directory_web.Site, clock: Clock) ->
     (directory_html.Html, Option[directory_graph.Head]) waits {
     match call(ctx, Page(take wanted, clone(site)), clock) {
-        Ok(Response(answer: View(take html), head: take head)) => (take html, take head),
+        Ok(Response(answer: View(take html), head: take head, ..)) => (take html, take head),
         _ => (directory_web.unavailable(), None),
     }
 }
@@ -262,7 +300,7 @@ pub fn render(ctx: Ctx, take wanted: directory_web.Page, site: directory_web.Sit
 pub fn render_until(ctx: Ctx, take wanted: directory_web.Page, site: directory_web.Site,
     clock: Clock, deadline: u64) -> (directory_html.Html, Option[directory_graph.Head]) waits {
     match call_until(ctx, Page(take wanted, clone(site)), clock, deadline) {
-        Ok(Response(answer: View(take html), head: take head)) => (take html, take head),
+        Ok(Response(answer: View(take html), head: take head, ..)) => (take html, take head),
         _ => (directory_web.unavailable(), None),
     }
 }
@@ -270,7 +308,7 @@ pub fn render_until(ctx: Ctx, take wanted: directory_web.Page, site: directory_w
 pub fn render_fragment_until(ctx: Ctx, take wanted: directory_web.Page, site: directory_web.Site,
     clock: Clock, deadline: u64) -> (directory_html.Html, Option[directory_graph.Head]) waits {
     match call_until(ctx, Fragment(take wanted, clone(site)), clock, deadline) {
-        Ok(Response(answer: View(take html), head: take head)) => (take html, take head),
+        Ok(Response(answer: View(take html), head: take head, ..)) => (take html, take head),
         _ => (directory_web.unavailable_fragment(), None),
     }
 }

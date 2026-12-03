@@ -186,6 +186,24 @@ pub fn writer_origin(cfg: Settings) -> String {
 
 const STATUS_TIMEOUT_MS: u64 = 2000
 
+fn read_checkpoint_body(mut response: std.http_client.Response, kind: checkpoint.LogKind,
+    pins: directory_log.Trust, clock: Clock, unavailable: String, oversized: String) ->
+    HeadResult waits {
+    let mut raw: Bytes = list.with_capacity(tlog.note.MAX_NOTE_BYTES + 1)
+    loop {
+        let n = std.http_client.fetch_read(mut response, mut raw) ?=> |_| clone(unavailable)
+        if list.len(raw) > tlog.note.MAX_NOTE_BYTES {
+            return Error(clone(oversized))
+        }
+        if n == 0 {
+            break
+        }
+    }
+    let verified = directory_log.verified_head(pins, kind, host.wall_ms(clock) / 1000, take raw)?
+    Ok(directory_graph.Head(size: tlog.note.tree_size(verified),
+        hash: pending.hash_to_hex(tlog.note.tree_root(verified))))
+}
+
 pub fn fresh_status(cl: std.http_client.Client, cfg: Settings, pins: directory_log.Trust,
     clock: Clock) -> Result[directory_graph.Head, String] waits {
     let mut url = writer_origin(cfg)
@@ -218,20 +236,30 @@ pub fn fresh_status(cl: std.http_client.Client, cfg: Settings, pins: directory_l
             return Error("status checkpoint freshness unavailable")
         }
     }
-    let mut raw: Bytes = list.with_capacity(tlog.note.MAX_NOTE_BYTES + 1)
-    loop {
-        let n = std.http_client.fetch_read(mut response,
-            mut raw) ?=> |_| "status checkpoint unavailable"
-        if list.len(raw) > tlog.note.MAX_NOTE_BYTES {
-            return Error("oversized status checkpoint")
-        }
-        if n == 0 {
-            break
+    read_checkpoint_body(mut response, Status, pins, clock, "status checkpoint unavailable",
+        "oversized status checkpoint")
+}
+
+pub fn fresh_release(cl: std.http_client.Client, cfg: Settings, pins: directory_log.Trust,
+    clock: Clock) -> HeadResult waits {
+    let mut url = writer_origin(cfg)
+    string.push(mut url, "/log/checkpoint")
+    let mut headers: List[std.http_client.Header] = list.new()
+    list.push(mut headers,
+        std.http_client.Header(name: "Cache-Control", value: Public(b"no-cache, no-store")))
+    let request = std.http_client.Fetch(method: "GET", url: take url, headers: take headers,
+        body: list.new())
+    let mut response = std.http_client.fetch(cl, request,
+        std.clock.deadline_after_ms(host.mono_ns(clock),
+        STATUS_TIMEOUT_MS)) ?=> |_| "release checkpoint unavailable"
+    {
+        let head = std.http_client.fetch_head(response)
+        if std.http_client.status(head) != 200 {
+            return Error("release checkpoint unavailable")
         }
     }
-    let verified = directory_log.verified_head(pins, Status, host.wall_ms(clock) / 1000, take raw)?
-    Ok(directory_graph.Head(size: tlog.note.tree_size(verified),
-        hash: pending.hash_to_hex(tlog.note.tree_root(verified))))
+    read_checkpoint_body(mut response, Release, pins, clock, "release checkpoint unavailable",
+        "oversized release checkpoint")
 }
 
 pub fn refresh(tasks: Tasks, profile: policy.Bound, c: Compiler, mut db: store.Db,
@@ -390,6 +418,18 @@ pub fn announce(slots: u64, events: Sender[directory_service.Call], db: store.Db
     Ok(())
 }
 
+pub fn format_error_line(message: String) -> String {
+    let mut line = string.from(message)
+    if !std.string.ends_with(line, "\n") {
+        string.push(mut line, "\n")
+    }
+    take line
+}
+
+fn write_error(err: Stderr, message: String) waits {
+    let _ = stderr.write(err, format_error_line(message))
+}
+
 fn wait_for_refresh(job: RefreshJob, mut db: store.Db, maintain: bool) -> bool waits {
     let due = std.clock.deadline_after_ms(host.mono_ns(job.clock), 5000)
     if maintain {
@@ -403,7 +443,7 @@ fn wait_for_refresh(job: RefreshJob, mut db: store.Db, maintain: bool) -> bool w
                 Ok(true) => {},
                 Ok(false) => break,
                 Error(e) => {
-                    let _ = stderr.write(job.err, replay_error(take e))
+                    write_error(job.err, replay_error(take e))
                     break
                 },
             }
@@ -447,9 +487,14 @@ fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
         let mut superseded = false
         match take advanced {
             Ok(()) => {
+                let release_size = tlog.size(history.logs.release)
+                if let Some(root) = tlog.root_at(history.logs.release, release_size) {
+                    let _ = channel.try_send(job.events, ObservedRelease(
+                        directory_graph.Head(size: release_size, hash: pending.hash_to_hex(root))))
+                }
                 let boot = match floor {
                     Some(size) => size,
-                    None => tlog.size(history.logs.release),
+                    None => release_size,
                 }
                 floor = Some(boot)
                 if sent == None {
@@ -472,13 +517,13 @@ fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
                                 history.logs.release, boot, mut sent)?
                         },
                         Error(e) => if !superseded {
-                            let _ = stderr.write(job.err, e)
+                            write_error(job.err, e)
                         },
                     }
                 }
             },
             Error(e) => {
-                let _ = stderr.write(job.err, e)
+                write_error(job.err, e)
             },
         }
         if !superseded && !wait_for_refresh(job, mut db, !pending_work) {
@@ -491,7 +536,7 @@ fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
 
 fn run_refresh(take job: RefreshJob) waits {
     if let Error(e) = refresh_loop(job) {
-        let _ = stderr.write(job.err, e)
+        write_error(job.err, e)
     }
 }
 
@@ -557,6 +602,7 @@ pub fn main(argv: Args, c: Compiler, n: Net, clock: Clock, tasks: Tasks, random:
 pub type HeadResult = Result[directory_graph.Head, String]
 
 type HeadCheck: send {
+    kind: checkpoint.LogKind,
     deadline: u64,
     reply: Sender[HeadResult]
 }
@@ -579,21 +625,29 @@ pub fn status_handle(heads: Status) -> Status {
     Status(requests: channel.sender(heads.requests), clock: heads.clock)
 }
 
-pub fn current_status(heads: Status, deadline: u64) -> HeadResult waits {
+fn current_head(heads: Status, kind: checkpoint.LogKind, deadline: u64) -> HeadResult waits {
     let now = host.mono_ns(heads.clock)
     if now >= deadline {
-        return Error("status checkpoint timed out")
+        return Error("checkpoint timed out")
     }
     let due = order.min(deadline, std.clock.deadline_after_ms(now, STATUS_TIMEOUT_MS))
     let (to, from): (Sender[HeadResult], Receiver[HeadResult]) = channel.new(1)
-    channel.try_send(heads.requests, HeadCheck(deadline: due,
-        reply: take to)) ?=> |_| "status checkpoint busy"
+    channel.try_send(heads.requests, HeadCheck(kind, deadline: due,
+        reply: take to)) ?=> |_| "checkpoint busy"
     let observed = channel.receive_until(from, At(heads.clock,
-        due)) ?=> |_| "status checkpoint unavailable"
+        due)) ?=> |_| "checkpoint unavailable"
     if host.mono_ns(heads.clock) >= due {
-        return Error("status checkpoint timed out")
+        return Error("checkpoint timed out")
     }
     take observed
+}
+
+pub fn current_status(heads: Status, deadline: u64) -> HeadResult waits {
+    current_head(heads, Status, deadline)
+}
+
+pub fn current_release(heads: Status, deadline: u64) -> HeadResult waits {
+    current_head(heads, Release, deadline)
 }
 
 type StatusWorker: send {
@@ -607,32 +661,54 @@ type StatusWorker: send {
 // One fetcher serves all callers. Its bounded inbox holds requests while the writer is busy.
 // Failures expire too. An unsuccessful refresh cannot fall back to an old verified head.
 fn verify_status(take job: StatusWorker) waits {
-    let mut expires = 0u64
-    let mut cached: HeadResult = Error("status checkpoint unavailable")
+    let mut status_expires = 0u64
+    let mut status_cached: HeadResult = Error("status checkpoint unavailable")
+    let mut release_expires = 0u64
+    let mut release_cached: HeadResult = Error("release checkpoint unavailable")
     while let Ok(check) = channel.receive(job.inbox) {
         let now = host.mono_ns(job.clock)
         if now >= check.deadline {
             continue
         }
-        if now >= expires {
-            let refreshed = bound bytes 8388608 {
-                fresh_status(job.client, job.cfg, job.pins, job.clock)
-            }
-            cached = match take refreshed {
-                Ok(value) => take value,
-                Error(_) => Error("status checkpoint exceeded read budget"),
-            }
-            expires = std.clock.deadline_after_ms(host.mono_ns(job.clock),
-                policy.DISCOVERY_STATUS_CACHE_MS)
+        let reply: HeadResult = match check.kind {
+            Status => {
+                if now >= status_expires {
+                    let refreshed = bound bytes 8388608 {
+                        fresh_status(job.client, job.cfg, job.pins, job.clock)
+                    }
+                    status_cached = match take refreshed {
+                        Ok(value) => take value,
+                        Error(_) => Error("status checkpoint exceeded read budget"),
+                    }
+                    status_expires = std.clock.deadline_after_ms(host.mono_ns(job.clock),
+                        policy.DISCOVERY_STATUS_CACHE_MS)
+                }
+                clone(status_cached)
+            },
+            Release => {
+                if now >= release_expires {
+                    let refreshed = bound bytes 8388608 {
+                        fresh_release(job.client, job.cfg, job.pins, job.clock)
+                    }
+                    release_cached = match take refreshed {
+                        Ok(value) => take value,
+                        Error(_) => Error("release checkpoint exceeded read budget"),
+                    }
+                    release_expires = std.clock.deadline_after_ms(host.mono_ns(job.clock),
+                        policy.DISCOVERY_STATUS_CACHE_MS)
+                }
+                clone(release_cached)
+            },
         }
         if host.mono_ns(job.clock) < check.deadline {
-            let _ = channel.try_send(check.reply, clone(cached))
+            let _ = channel.try_send(check.reply, take reply)
         }
     }
 }
 
 type Work: send {
     pin: Arc[directory_service.Pin],
+    observed_release: Option[directory_graph.Head],
     request: directory_service.Request,
     deadline: u64,
     reply: Sender[directory_service.Response]
@@ -668,6 +744,8 @@ fn serve_answers(take job: AnswerWorker) waits {
         deny_rows(client, origin, scope, clock)
     }, scoped fn(deadline: u64) -> HeadResult waits {
         current_status(heads, deadline)
+    }, scoped fn(deadline: u64) -> HeadResult waits {
+        current_release(heads, deadline)
     }, scoped fn() {
         let _ = channel.try_send(wake, ())
     })
@@ -675,20 +753,40 @@ fn serve_answers(take job: AnswerWorker) waits {
 
 pub fn answers(take lane: Lane, profile: policy.Bound, frame_read: scoped fn(String) -> Result[
     Bytes, String] waits, extract: mcp_hub.SourceExtractor, denials: directory_service.DenialReader,
-    fresh: scoped fn(u64) -> HeadResult waits, refresh_needed: scoped fn()) waits {
+    fresh: scoped fn(u64) -> HeadResult waits, release_check: scoped fn(u64) -> HeadResult waits,
+    refresh_needed: scoped fn()) waits {
     while let Ok(job) = channel.receive(lane.inbox) {
         if host.mono_ns(lane.clock) >= job.deadline {
             let _ = channel.try_send(lane.available, lane.index)
             continue
         }
         let pin = view job.pin
+        let is_readiness = match view job.request {
+            Readiness => true,
+            _ => false,
+        }
         let prepared = directory_service.answer(profile, lane.reader, pin.snapshot, pin.tables,
             job.request, frame_read, extract, denials)
         let answer = directory_service.fenced(lane.reader, pin.snapshot, pin.tables, take prepared,
             scoped fn() -> HeadResult waits {
             fresh(job.deadline)
         }, refresh_needed)
-        let response = directory_service.Response(answer: take answer, head: Some(clone(pin.head)))
+        let release_freshness = if is_readiness {
+            if let Data(Ok(_)) = view answer {
+                let observed = match release_check(job.deadline) {
+                    Ok(take head) => Some(take head),
+                    Error(_) => clone(job.observed_release),
+                }
+                directory_service.check_release_freshness(lane.reader, pin.snapshot, pin.tables,
+                    take observed, refresh_needed)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+        let response = directory_service.Response(answer: take answer, head: Some(clone(pin.head)),
+            release_freshness: take release_freshness)
         let _ = channel.try_send(lane.available, lane.index)
         if host.mono_ns(lane.clock) < job.deadline {
             let _ = channel.try_send(job.reply, take response)
@@ -702,9 +800,13 @@ pub fn dispatch(take from: Receiver[directory_service.Call], clock: Clock, slots
     let mut workers: List[Task[()]] = list.new()
     let mut queues: List[Sender[Work]] = list.new()
     let mut active: Option[Arc[directory_service.Pin]] = None
+    let mut latest_release: Option[directory_graph.Head] = None
     while let Ok(msg) = channel.receive(from) {
         match take msg {
             ClosedListener => break,
+            ObservedRelease(take head) => {
+                latest_release = Some(take head)
+            },
             Projection(directory_service.Ready(readers: take readers, pin: take pin)) => {
                 for take reader in readers {
                     let index = list.len(queues)
@@ -726,7 +828,8 @@ pub fn dispatch(take from: Receiver[directory_service.Call], clock: Clock, slots
                 if let Some(pin) = view active {
                     if let Ok(index) = channel.try_receive(idle) {
                         let _ = channel.try_send(queues[index], Work(pin: arc.share(pin),
-                            request: take request, deadline, reply: take reply))
+                            observed_release: clone(latest_release), request: take request,
+                            deadline, reply: take reply))
                         continue
                     }
                 }
@@ -743,8 +846,8 @@ pub fn dispatch(take from: Receiver[directory_service.Call], clock: Clock, slots
                         "directory replay unavailable"
                     }))),
                 }
-                let _ = channel.try_send(reply,
-                    directory_service.Response(answer: take answer, head: None))
+                let _ = channel.try_send(reply, directory_service.Response(answer: take answer,
+                    head: None, release_freshness: None))
             },
         }
     }

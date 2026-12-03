@@ -16,14 +16,33 @@ fn response(code: u16, take wire: String) -> Result[std.http.Outcome, std.http.H
     Ok(Reply(take reply))
 }
 
+fn format_head(head: directory_graph.Head) -> String {
+    let mut value = pending.decimal(head.size)
+    string.push(mut value, " ")
+    string.push(mut value, head.hash)
+    take value
+}
+
 fn set_head(mut reply: std.http.Response, head: Option[directory_graph.Head]) -> Result[(),
     std.http.HandlerError] {
     if let Some(h) = head {
-        let mut value = pending.decimal(h.size)
-        string.push(mut value, " ")
-        string.push(mut value, h.hash)
-        std.http.header(mut reply, b"hirsel-release-head", string.into_bytes(take value))?
+        std.http.header(mut reply, b"hirsel-release-head", string.into_bytes(format_head(h)))?
     }
+    Ok(())
+}
+
+fn set_release_freshness(mut reply: std.http.Response, freshness: Option[
+    directory_service.ReleaseFreshness]) -> Result[(), std.http.HandlerError] {
+    let Some(state) = view freshness else {
+        return Ok(())
+    }
+    let (upstream, lag) = match state {
+        Current(h) => (format_head(h), string.from("0")),
+        Behind(entries, head: h) => (format_head(h), pending.decimal(entries)),
+        Diverged(head: h) => (format_head(h), string.from("diverged")),
+    }
+    std.http.header(mut reply, b"hirsel-upstream-release-head", string.into_bytes(take upstream))?
+    std.http.header(mut reply, b"hirsel-release-lag", string.into_bytes(take lag))?
     Ok(())
 }
 
@@ -115,9 +134,15 @@ fn query(req: std.http.Request, scratch: Region, mut responder: std.http.Respond
 fn readiness(req: std.http.Request, _scratch: Region, mut _responder: std.http.Responder,
     front: Front) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let deadline = request_deadline(req, front.clock)
-    match directory_service.tool_call_until(front.ctx, Readiness, front.clock, deadline) {
-        Ok((value, _)) => response(200, take value),
-        Error(_) => response(503, "false"),
+    match directory_service.call_until(front.ctx, Readiness, front.clock, deadline) {
+        Ok(directory_service.Response(answer: Data(Ok(take value)), head, release_freshness)) => {
+            let mut reply = json_reply(200, take value)?
+            set_head(mut reply, head)?
+            set_release_freshness(mut reply, release_freshness)?
+            std.http.header(mut reply, b"cache-control", b"no-store")?
+            Ok(Reply(take reply))
+        },
+        _ => response(503, "false"),
     }
 }
 

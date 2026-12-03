@@ -31,7 +31,7 @@ pub type Ready: send {
 }
 
 pub type Call: send =
-    Call(request: Request, deadline: u64, reply: Sender[Response])
+    Call(request: Request, deadline: u64, started: Option[u64], reply: Sender[Response])
     | Projection(Ready)
     | ObservedRelease(directory_graph.Head)
     | ClosedListener
@@ -238,9 +238,19 @@ pub fn call(ctx: Ctx, take request: Request, clock: Clock) -> Result[Response,
 
 pub fn call_until(ctx: Ctx, take request: Request, clock: Clock, deadline: u64) -> Result[Response,
     mcp_hub.Error] waits {
+    submit(ctx, take request, clock, deadline, None)
+}
+
+pub fn readiness_until(ctx: Ctx, clock: Clock, deadline: u64, started: Option[u64]) -> Result[
+    Response, mcp_hub.Error] waits {
+    submit(ctx, Readiness, clock, deadline, started)
+}
+
+fn submit(ctx: Ctx, take request: Request, clock: Clock, deadline: u64, started: Option[u64]) ->
+    Result[Response, mcp_hub.Error] waits {
     let (to, from): (Sender[Response], Receiver[Response]) = channel.new(1)
     if let Error(_) = channel.try_send(ctx.requests,
-        Call(request: take request, deadline, reply: take to)) {
+        Call(request: take request, deadline, started, reply: take to)) {
         return Error(Temporary("directory busy"))
     }
     match channel.receive_until(from, At(clock, deadline)) {

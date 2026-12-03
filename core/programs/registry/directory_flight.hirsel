@@ -1,0 +1,182 @@
+/// The readiness route's start at the HTTP handler and progress through the Directory.
+pub type Stamps: send {
+    started: u64,
+    dispatched: u64,
+    worker: Option[u64],
+    checkpoint: Option[u64],
+    release_head: Option[u64],
+}
+
+pub type Terminal: send = Replied | Unavailable | QueueExpired | DeadlineMiss | ReplyClosed
+
+type Sample: send {
+    stamps: Stamps,
+    finished: u64,
+    terminal: Terminal,
+    lost: u64,
+}
+
+pub opaque type Recorder: send {
+    samples: Sender[Sample],
+}
+
+pub opaque type Settings {
+    threshold_ns: u64,
+    memory_bytes: u64,
+    interval_ns: u64,
+}
+
+const WRITER_BYTES: u64 = 4096
+
+// Covers inline stamps in the existing 32-call inbox, three worker inboxes and
+// their producers, plus the 16 HTTP sockets' start stamps. These never grow.
+const ACTIVE_BYTES: u64 = 3584
+
+pub fn settings(threshold_ms: u64, memory_bytes: u64, interval_ms: u64) -> Result[Settings,
+    String] {
+    if threshold_ms == 0 || threshold_ms > 18446744073709 {
+        return Error("registry_readiness.threshold_ms must fit positive monotonic nanoseconds")
+    }
+    if memory_bytes < 8192 {
+        return Error("registry_readiness.memory_bytes must be at least 8192")
+    }
+    if interval_ms < 60000 || interval_ms > 18446744073709 {
+        return Error(
+            "registry_readiness.interval_ms must be at least 60000 and fit monotonic nanoseconds")
+    }
+    Ok(Settings(threshold_ns: threshold_ms * 1000000, memory_bytes, interval_ns: interval_ms *
+        1000000))
+}
+
+pub fn arguments(argv: Args) -> Result[(Option[Settings], u64), String] {
+    let Some(word) = args.get(argv, 0) else {
+        return Ok((None, 0))
+    }
+    let Some((flag, data)) = std.string.split_once(word, "=") else {
+        return Ok((None, 0))
+    }
+    if flag != "--registry-readiness-flight" {
+        return Ok((None, 0))
+    }
+    let invalid = "invalid registry readiness launch settings"
+    let Some((threshold, remaining)) = std.string.split_once(data, ",") else {
+        return Error(invalid)
+    }
+    let Some((memory, interval)) = std.string.split_once(remaining, ",") else {
+        return Error(invalid)
+    }
+    let numbers: (Result[u64, ParseError], Result[u64, ParseError], Result[u64, ParseError]) = (
+        int.parse(threshold), int.parse(memory), int.parse(interval))
+    let (Ok(t), Ok(m), Ok(i)) = numbers else {
+        return Error(invalid)
+    }
+    Ok((Some(settings(t, m, i)?), 1))
+}
+
+pub fn share(recorder: Option[Recorder]) -> Option[Recorder] noalloc {
+    if let Some(record) = recorder {
+        Some(Recorder(samples: channel.sender(record.samples)))
+    } else {
+        None
+    }
+}
+
+/// A full mailbox cannot delay a request. Each producer carries its losses to its next
+/// accepted sample, where the writer can include them in a subsequent summary.
+pub fn complete(recorder: Option[Recorder], stamps: Stamps, finished: u64, terminal: Terminal,
+    mut lost: u64) noalloc {
+    if let Some(record) = recorder {
+        let sample = Sample(stamps, finished, terminal, lost)
+        if let Ok(()) = channel.try_send(record.samples, take sample) {
+            lost = 0
+        } else {
+            lost = int.saturating_add(lost, 1)
+        }
+    }
+}
+
+type Writer: send {
+    incoming: Receiver[Sample],
+    clock: Clock,
+    err: Stderr,
+    config: Settings,
+}
+
+fn elapsed(end: Option[u64], began: u64) -> String {
+    if let Some(at) = end {
+        pending.decimal(at - began)
+    } else {
+        "-"
+    }
+}
+
+fn line(s: Sample, observed: u64, suppressed: u64, lost: u64) -> String {
+    let terminal = match s.terminal {
+        Replied => "replied",
+        Unavailable => "unavailable",
+        QueueExpired => "queue_expired",
+        DeadlineMiss => "deadline_miss",
+        ReplyClosed => "reply_closed",
+    }
+    let stamps = s.stamps
+    let total = s.finished - stamps.started
+    let dispatch = stamps.dispatched - stamps.started
+    let worker = elapsed(stamps.worker, stamps.started)
+    let checkpoint = elapsed(stamps.checkpoint, stamps.started)
+    let release = elapsed(stamps.release_head, stamps.started)
+    let reply = elapsed(match s.terminal {
+        Replied => Some(s.finished),
+        Unavailable => Some(s.finished),
+        _ => None,
+    }, stamps.started)
+    "registry readiness terminal=\(terminal) dispatch_ns=\(dispatch) worker_ns=\(worker) checkpoint_ns=\(checkpoint) release_head_ns=\(release) reply_ns=\(reply) total_ns=\(total) observed=\(observed) suppressed=\(suppressed) lost=\(lost)\n"
+}
+
+fn write(take writer: Writer) waits {
+    let mut last: Option[u64] = None
+    let mut observed = 0u64
+    let mut suppressed = 0u64
+    let mut lost = 0u64
+    while let Ok(sample) = channel.receive(writer.incoming) {
+        observed = int.saturating_add(observed, 1)
+        lost = int.saturating_add(lost, sample.lost)
+        let missed = match sample.terminal {
+            QueueExpired => true,
+            DeadlineMiss => true,
+            _ => false,
+        }
+        if !missed && sample.finished - sample.stamps.started < writer.config.threshold_ns {
+            continue
+        }
+        let now = host.mono_ns(writer.clock)
+        if let Some(previous) = last {
+            if now - previous < writer.config.interval_ns {
+                suppressed = int.saturating_add(suppressed, 1)
+                continue
+            }
+        }
+        if let Ok(()) = stderr.write(writer.err, line(sample, observed, suppressed, lost)) {
+            observed = 0
+            suppressed = 0
+            lost = 0
+        } else {
+            lost = int.saturating_add(lost, 1)
+        }
+        last = Some(host.mono_ns(writer.clock))
+    }
+}
+
+/// The channel's allocation and the writer's allocation limit both come out of the cap.
+pub fn start(config: Option[Settings], tasks: Tasks, clock: Clock, err: Stderr) -> (Option[
+    Recorder], Option[Task[()]]) {
+    let Some(limits) = config else {
+        return (None, None)
+    }
+    let fixed = ACTIVE_BYTES + option.unwrap(charge.task(bytes[()], WRITER_BYTES)) + option.unwrap(
+        charge.channel(bytes[Sample], 0))
+    let slots = order.min(1024u64, (limits.memory_bytes - fixed) / bytes[Sample])
+    let (samples, incoming): (Sender[Sample], Receiver[Sample]) = channel.new(slots)
+    let writer = task.spawn(tasks, bytes WRITER_BYTES,
+        Writer(incoming: take incoming, clock, err, config: limits), write)
+    (Some(Recorder(samples: take samples)), Some(take writer))
+}

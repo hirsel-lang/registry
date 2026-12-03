@@ -199,7 +199,11 @@ def main():
         if status != 0:
             # Discovery replays whatever the projection lacks.
             print(f"directory_prepare exited with {status}", file=sys.stderr, flush=True)
-        services["discovery"] = launch("discovery", DISCOVERY, compiler)
+        host_settings = Path("/etc/hirsel/host.hcfg")
+        discovery = compiler + (
+            [f"--hirsel-registry-host-settings={host_settings}"] if host_settings.exists() else []
+        )
+        services["discovery"] = launch("discovery", DISCOVERY, discovery)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"discovery unavailable: {error}", file=sys.stderr, flush=True)
 

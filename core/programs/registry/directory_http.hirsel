@@ -1,6 +1,7 @@
 pub type Front: send {
     ctx: directory_service.Ctx,
     clock: Clock,
+    record_readiness: bool,
     site: Arc[directory_web.Site]
 }
 
@@ -133,8 +134,15 @@ fn query(req: std.http.Request, scratch: Region, mut responder: std.http.Respond
 
 fn readiness(req: std.http.Request, _scratch: Region, mut _responder: std.http.Responder,
     front: Front) -> Result[std.http.Outcome, std.http.HandlerError] waits {
-    let deadline = request_deadline(req, front.clock)
-    match directory_service.call_until(front.ctx, Readiness, front.clock, deadline) {
+    let now = host.mono_ns(front.clock)
+    let deadline = order.min(std.http.handler_deadline(req),
+        std.clock.deadline_after_ms(now, 30000))
+    let started = if front.record_readiness {
+        Some(now)
+    } else {
+        None
+    }
+    match directory_service.readiness_until(front.ctx, front.clock, deadline, started) {
         Ok(directory_service.Response(answer: Data(Ok(take value)), head, release_freshness)) => {
             let mut reply = json_reply(200, take value)?
             set_head(mut reply, head)?
@@ -266,8 +274,8 @@ pub fn routes() -> std.router.Router[Front] {
 
 pub fn serve(profile: policy.Bound, take listener: Listener, requests: Sender[
     directory_service.Call], clock: Clock, errors: Stderr, tasks: Tasks,
-    take site: directory_web.Site, take stop: Option[Receiver[u64]]) -> Result[(),
-    std.http.ServeError] waits {
+    take site: directory_web.Site, record_readiness: bool, take stop: Option[Receiver[u64]]) ->
+    Result[(), std.http.ServeError] waits {
     let mut listeners: List[Listener] = list.new()
     list.push(mut listeners, take listener)
     let mut config = policy.discovery_http(profile)
@@ -277,6 +285,6 @@ pub fn serve(profile: policy.Bound, take listener: Listener, requests: Sender[
     std.http.serve_with_factory(take listeners, clock, tasks, errors, take config, routes(), 256,
         scoped fn() -> Front {
         Front(ctx: directory_service.Ctx(requests: channel.sender(requests)), clock,
-            site: arc.share(shared))
+            record_readiness, site: arc.share(shared))
     }, take stop)
 }

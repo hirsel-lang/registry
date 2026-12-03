@@ -12,7 +12,8 @@ fn readiness_answers(take lane: discovery.Lane) waits {
 
 fn readiness_dispatch(take job: (Receiver[directory_service.Call], Clock, Tasks)) waits {
     let (take calls, clock, tasks) = take job
-    discovery.dispatch(take calls, clock, 1, scoped fn(take lane: discovery.Lane) -> Task[()] {
+    discovery.dispatch(take calls, clock, 1, None, scoped fn(take lane: discovery.Lane) -> Task[
+        ()] {
         task.spawn(tasks, bytes 50331648, take lane, readiness_answers)
     })
 }
@@ -183,7 +184,8 @@ fn checkpoint_dispatch(take job: CheckpointDispatch) waits {
     let pins = result.unwrap(discovery.trust(policy.defaults(), cfg.trust))
     let (status, verifier) = discovery.start_status(3, tasks, clock, take client, take cfg,
         take pins)
-    discovery.dispatch(take calls, clock, 3, scoped fn(take lane: discovery.Lane) -> Task[()] {
+    discovery.dispatch(take calls, clock, 3, None, scoped fn(take lane: discovery.Lane) -> Task[
+        ()] {
         task.spawn(tasks, bytes 50331648, (take lane, discovery.status_handle(status)),
             checkpoint_answers)
     })
@@ -419,7 +421,8 @@ fn lag_dispatch(take job: LagDispatch) waits {
     let pins = result.unwrap(discovery.trust(policy.defaults(), cfg.trust))
     let (status, verifier) = discovery.start_status(2, tasks, clock, take client, take cfg,
         take pins)
-    discovery.dispatch(take calls, clock, 1, scoped fn(take lane: discovery.Lane) -> Task[()] {
+    discovery.dispatch(take calls, clock, 1, None, scoped fn(take lane: discovery.Lane) -> Task[
+        ()] {
         task.spawn(tasks, bytes 50331648, (take lane, discovery.status_handle(status),
             channel.sender(wake)), lag_answers)
     })
@@ -555,4 +558,193 @@ fn discovery_readiness_surfaces_release_lag(compiler: Compiler, net: Net, parent
     result.unwrap(store.close(take db))
     result.unwrap(std.dir.remove_all(parent, name))
     take checked
+}
+
+type FlightWorker: send {
+    lane: discovery.Lane,
+    entered: Sender[()],
+    resume: Receiver[()],
+}
+
+fn flight_head(entered: Sender[()], resume: Receiver[()]) -> discovery.HeadResult waits {
+    result.unwrap(channel.send(entered, ()))
+    result.unwrap(channel.receive(resume))
+    Ok(directory_graph.empty_head())
+}
+
+fn flight_worker(take work: FlightWorker) waits {
+    let FlightWorker(lane: take lane, entered: take entered, resume: take resume) = take work
+    discovery.answers(take lane, policy.defaults(), scoped fn(_root: String) -> Result[Bytes,
+        String] {
+        Error("unexpected frame read")
+    }, fixture_extract, no_deny_rows, scoped fn(_deadline: u64) -> discovery.HeadResult waits {
+        flight_head(entered, resume)
+    }, scoped fn(_deadline: u64) -> discovery.HeadResult waits {
+        flight_head(entered, resume)
+    }, scoped fn() {})
+}
+
+type FlightDispatch: send {
+    calls: Receiver[directory_service.Call],
+    tasks: Tasks,
+    clock: Clock,
+    recorder: Option[directory_flight.Recorder],
+    entered: Sender[()],
+    resume: Receiver[()],
+}
+
+fn flight_dispatch(take job: FlightDispatch) waits {
+    let FlightDispatch(calls: take calls, tasks, clock, recorder: take recorder,
+        entered: take entered, resume: take resume) = take job
+    let mut receives = Some(take resume)
+    discovery.dispatch(take calls, clock, 1, take recorder, scoped fn(take lane: discovery.Lane) ->
+        Task[()] {
+        task.spawn(tasks, bytes 50331648, FlightWorker(lane: take lane,
+            entered: channel.sender(entered), resume: option.unwrap(replace(mut receives, None))),
+            flight_worker)
+    })
+}
+
+fn serve_flight_json(take input: (DiscoveryListener, bool)) -> Result[(),
+    std.http.ServeError] waits {
+    let (take job, enabled) = take input
+    let (budget_log, _) = provide.stderr(bytes 0, None)
+    let DiscoveryListener(site: take site, requests: take requests, stop: take stop, clock, tasks,
+        ..) = take job
+    directory_http.serve(policy.defaults(), take site, requests, clock, budget_log, tasks,
+        web_site(), enabled, Some(take stop))
+}
+
+fn flight_line(mut capture: Served[StreamOp]) -> Option[String] waits {
+    let Some(take call) = provide.next(mut capture) else {
+        return None
+    }
+    let Write(len: n) = provide.stream_op(call)
+    let mut data: Bytes = list.with_capacity(n)
+    provide.payload(call, 0, mut data)
+    result.unwrap(provide.reply(mut capture, take call, provide.stream_reply(Done)))
+    Some(result.unwrap(string.from_utf8(take data)))
+}
+
+fn readiness_flight_arm(net: Net, parent: Dir, wall: Clock, tasks: Tasks, random: Random,
+    enabled: bool, fast_requests: u64) -> Result[Option[String], String] waits {
+    let w = web_db(parent, wall, random, tasks, list.new())
+    let (virtual_time, take hand) = provide.clock(0, 0)
+    let mut time = take hand
+    let (log, take port) = provide.stderr(bytes 4096, None)
+    let mut capture = take port
+    let config = if enabled {
+        Some(result.unwrap(directory_flight.settings(1000, 65536, 60000)))
+    } else {
+        None
+    }
+    let budget = if enabled {
+        65536u64
+    } else {
+        0u64
+    }
+    let (take recorder, take writer) = result.unwrap(bound bytes budget {
+        directory_flight.start(config, tasks, virtual_time, log)
+    })
+    let (calls, incoming): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
+        channel.new(8)
+    let (seen, entered): (Sender[()], Receiver[()]) = channel.new(1)
+    let (resume, wait): (Sender[()], Receiver[()]) = channel.new(1)
+    result.unwrap(channel.send(calls, Projection(web_projection(w, 1))))
+    let dispatch = task.spawn(tasks, bytes 67108864, FlightDispatch(calls: take incoming, tasks,
+        clock: virtual_time, recorder: take recorder, entered: take seen, resume: take wait),
+        flight_dispatch)
+    let (site, addr) = result.unwrap(host.listen(net, std.net.localhost(0), 8))
+    let (stop, stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let server = task.spawn(tasks, bytes 536870912, (DiscoveryListener(site: take site,
+        requests: channel.sender(calls), stop: take stopping, clock: virtual_time, tasks, random),
+        enabled), serve_flight_json)
+    let pool = result.unwrap(
+        std.http_client.pool(net, wall, tasks, System, std.http_client.limits(1048576)))
+    let base = loopback(addr)
+    for i in 0u64 .. fast_requests + 1 {
+        let probe = task.spawn(tasks, bytes 1048576, (std.http_client.handle(pool), clone(base),
+            wall), ready_probe)
+        result.unwrap(channel.receive(entered))
+        if i == fast_requests {
+            clock.advance_to(mut time, 800000000)
+        }
+        result.unwrap(channel.send(resume, ()))
+        result.unwrap(channel.receive(entered))
+        if i == fast_requests {
+            clock.advance_to(mut time, 1300000000)
+        }
+        result.unwrap(channel.send(resume, ()))
+        require(result.unwrap(result.unwrap(task.join(take probe))) == (200u16, "true"),
+            "flight recorder changed the readiness response")?
+    }
+    result.unwrap(channel.send(stop, 1u64))
+    result.unwrap(result.unwrap(task.join(take server)))
+    result.unwrap(channel.send(calls, ClosedListener))
+    result.unwrap(task.join(take dispatch))
+    let _ = take pool
+    web_close(parent, take w)
+    let first = flight_line(mut capture)
+    require(flight_line(mut capture) == None, "more than one summary in a minute")?
+    if let Some(take sink) = take writer {
+        result.unwrap(task.join(take sink))
+    }
+    Ok(take first)
+}
+
+@test
+fn readiness_slow_request_keeps_stages(net: Net, parent: Dir, clock: Clock, tasks: Tasks,
+    random: Random) -> Result[(), String] waits {
+    let line = readiness_flight_arm(net, parent, clock, tasks, random, true, 1)?
+    require(line == Some(
+        "registry readiness terminal=replied dispatch_ns=0 worker_ns=0 checkpoint_ns=800000000 release_head_ns=1300000000 reply_ns=1300000000 total_ns=1300000000 observed=2 suppressed=0 lost=0\n"),
+        "slow readiness summary lost a stage or retained the fast request")
+}
+
+@test
+fn readiness_flight_recorder_paired_overhead(net: Net, parent: Dir, clock: Clock, tasks: Tasks,
+    random: Random) -> Result[(), String] waits {
+    let off = readiness_flight_arm(net, parent, clock, tasks, random, false, 32)?
+    let on = readiness_flight_arm(net, parent, clock, tasks, random, true, 32)?
+    require(off == None, "disabled recorder issued a diagnostic")?
+    let Some(line) = on else {
+        return Error("enabled recorder lost the slow request")
+    }
+    require(std.string.find(line, 0, "observed=33 suppressed=0 lost=0\n") != None,
+        "enabled recorder failed to account for the paired workload")
+}
+
+@test
+fn readiness_flight_recorder_bounds_loss_and_rate(tasks: Tasks) -> Result[(), String] waits {
+    let (virtual_time, take hand) = provide.clock(1000000000, 0)
+    let mut time = take hand
+    let (err, take port) = provide.stderr(bytes 4096, None)
+    let mut capture = take port
+    let config = result.unwrap(directory_flight.settings(1000, 8192, 60000))
+    let (take recorder, take writer) = result.unwrap(bound bytes 8192 {
+        directory_flight.start(Some(config), tasks, virtual_time, err)
+    })
+    let mut lost = 0u64
+    let slow = directory_flight.Stamps(started: 0, dispatched: 0, worker: Some(0),
+        checkpoint: Some(1000000000), release_head: Some(1000000000))
+    directory_flight.complete(recorder, slow, 1000000000, Replied, mut lost)
+    let Some(take held) = provide.next(mut capture) else {
+        return Error("the first slow request was not reported")
+    }
+    for _i in 0u64 .. 8 {
+        directory_flight.complete(recorder, slow, 1000000000, Replied, mut lost)
+    }
+    require(lost == 7, "the minimum cap did not hold exactly one pending sample")?
+    result.unwrap(provide.reply(mut capture, take held, provide.stream_reply(Done)))
+    require(flight_line(mut capture) == None, "published a second summary within the interval")?
+    clock.advance_to(mut time, 61000000000)
+    let expired = directory_flight.Stamps(started: 60999000000, dispatched: 61000000000,
+        worker: None, checkpoint: None, release_head: None)
+    directory_flight.complete(recorder, expired, 61000000000, QueueExpired, mut lost)
+    let line = flight_line(mut capture)
+    let _ = take recorder
+    result.unwrap(task.join(option.unwrap(take writer)))
+    require(line == Some(
+        "registry readiness terminal=queue_expired dispatch_ns=1000000 worker_ns=- checkpoint_ns=- release_head_ns=- reply_ns=- total_ns=1000000 observed=2 suppressed=1 lost=7\n"),
+        "the deadline miss did not report the suppressed and lost samples")
 }

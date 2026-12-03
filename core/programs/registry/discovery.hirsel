@@ -338,6 +338,7 @@ type ListenerJob: send {
     clock: Clock,
     tasks: Tasks,
     random: Random,
+    record_readiness: bool,
     origins: List[String],
     web: directory_web.Site
 }
@@ -353,9 +354,9 @@ fn serve_mcp(take job: ListenerJob) -> Result[(), std.http.ServeError] waits {
 
 fn serve_json(take job: ListenerJob) -> Result[(), std.http.ServeError] waits {
     let ListenerJob(profile, errors, site: take site, ctx: take ctx, clock, tasks, web: take web,
-        ..) = take job
+        record_readiness, ..) = take job
     let result = directory_http.serve(profile, take site, channel.sender(ctx.requests), clock,
-        errors, tasks, take web, None)
+        errors, tasks, take web, record_readiness, None)
     let _ = channel.send(ctx.requests, ClosedListener)
     take result
 }
@@ -548,7 +549,9 @@ pub fn refresh_task_bytes(projection_bytes: u64) -> u64 {
 
 pub fn main(argv: Args, c: Compiler, n: Net, clock: Clock, tasks: Tasks, random: Random,
     config: Dir, projection: Dir, err: Stderr) -> Result[(), Exit] waits {
-    let values = policy.arguments(argv, 0) ?=> |reason| policy.report(err, reason)
+    let (flight_settings, offset) = directory_flight.arguments(argv) ?=> |reason| policy.report(err,
+        reason)
+    let values = policy.arguments(argv, offset) ?=> |reason| policy.report(err, reason)
     let profile = policy.read(config, c, values) ?=> |reason| policy.report(err, reason)
     policy.fund_source(profile) ?=> |reason| policy.report(err, reason)
     let down = Exit(status: 1)
@@ -583,19 +586,28 @@ pub fn main(argv: Args, c: Compiler, n: Net, clock: Clock, tasks: Tasks, random:
         run_refresh)
     let mcp_job = task.spawn(tasks, bytes 1073741824, ListenerJob(profile, errors: err,
         site: take mcp_site, ctx: directory_service.Ctx(requests: channel.sender(to)), clock, tasks,
-        random, origins: clone(cfg.allowed_origins), web: clone(site)), serve_mcp)
+        random, record_readiness: false, origins: clone(cfg.allowed_origins), web: clone(site)),
+        serve_mcp)
     let json_job = task.spawn(tasks, bytes 1073741824, ListenerJob(profile, errors: err,
         site: take json_site, ctx: directory_service.Ctx(requests: take to), clock, tasks, random,
-        origins: list.new(), web: take site), serve_json)
+        record_readiness: match flight_settings {
+        Some(_) => true,
+        None => false,
+    }, origins: list.new(), web: take site), serve_json)
     let slots = policy.discovery_readers(profile)
     let (heads, verifier) = start_status(slots, tasks, clock, std.http_client.handle(pool),
         clone(cfg), take pins)
-    dispatch(take from, clock, slots, scoped fn(take lane: Lane) -> Task[()] {
+    let (take recorder, take flight_writer) = directory_flight.start(flight_settings, tasks, clock,
+        err)
+    dispatch(take from, clock, slots, take recorder, scoped fn(take lane: Lane) -> Task[()] {
         task.spawn(tasks, bytes policy.DISCOVERY_READER_BYTES, AnswerWorker(lane: take lane,
             profile, compiler: c, origin: writer_origin(cfg), clock,
             client: std.http_client.handle(pool), heads: status_handle(heads),
             wake: channel.sender(wake)), serve_answers)
     })
+    if let Some(take writer) = take flight_writer {
+        let _ = std.task.cancel_join(take writer)
+    }
     let _ = take heads
     let _ = task.join(take verifier)
     let _ = take wake
@@ -717,6 +729,7 @@ type Work: send {
     observed_release: Option[directory_graph.Head],
     request: directory_service.Request,
     deadline: u64,
+    stamps: Option[directory_flight.Stamps],
     reply: Sender[directory_service.Response]
 }
 
@@ -725,7 +738,8 @@ pub opaque type Lane: send {
     clock: Clock,
     inbox: Receiver[Work],
     available: Sender[u64],
-    index: u64
+    index: u64,
+    recorder: Option[directory_flight.Recorder],
 }
 
 type AnswerWorker: send {
@@ -761,10 +775,19 @@ pub fn answers(take lane: Lane, profile: policy.Bound, frame_read: scoped fn(Str
     Bytes, String] waits, extract: mcp_hub.SourceExtractor, denials: directory_service.DenialReader,
     fresh: scoped fn(u64) -> HeadResult waits, release_check: scoped fn(u64) -> HeadResult waits,
     refresh_needed: scoped fn()) waits {
+    let mut lost = 0u64
     while let Ok(job) = channel.receive(lane.inbox) {
-        if host.mono_ns(lane.clock) >= job.deadline {
+        let started = host.mono_ns(lane.clock)
+        let mut stamps = job.stamps
+        if started >= job.deadline {
             let _ = channel.try_send(lane.available, lane.index)
+            if let Some(trace) = stamps {
+                directory_flight.complete(lane.recorder, trace, started, QueueExpired, mut lost)
+            }
             continue
+        }
+        if let Some(mut trace) = stamps {
+            trace.worker = Some(started)
         }
         let pin = view job.pin
         let is_readiness = match view job.request {
@@ -777,14 +800,21 @@ pub fn answers(take lane: Lane, profile: policy.Bound, frame_read: scoped fn(Str
             scoped fn() -> HeadResult waits {
             fresh(job.deadline)
         }, refresh_needed)
+        if let Some(mut trace) = stamps {
+            trace.checkpoint = Some(host.mono_ns(lane.clock))
+        }
         let release_freshness = if is_readiness {
             if let Data(Ok(_)) = view answer {
                 let observed = match release_check(job.deadline) {
                     Ok(take head) => Some(take head),
                     Error(_) => clone(job.observed_release),
                 }
-                directory_service.check_release_freshness(lane.reader, pin.snapshot, pin.tables,
-                    take observed, refresh_needed)
+                let freshness = directory_service.check_release_freshness(lane.reader, pin.snapshot,
+                    pin.tables, take observed, refresh_needed)
+                if let Some(mut trace) = stamps {
+                    trace.release_head = Some(host.mono_ns(lane.clock))
+                }
+                take freshness
             } else {
                 None
             }
@@ -794,19 +824,30 @@ pub fn answers(take lane: Lane, profile: policy.Bound, frame_read: scoped fn(Str
         let response = directory_service.Response(answer: take answer, head: Some(clone(pin.head)),
             release_freshness: take release_freshness)
         let _ = channel.try_send(lane.available, lane.index)
-        if host.mono_ns(lane.clock) < job.deadline {
-            let _ = channel.try_send(job.reply, take response)
+        let finished = host.mono_ns(lane.clock)
+        let terminal: directory_flight.Terminal = if finished >= job.deadline {
+            DeadlineMiss
+        } else if let Ok(()) = channel.try_send(job.reply, take response) {
+            Replied
+        } else {
+            ReplyClosed
+        }
+        if let Some(trace) = stamps {
+            let replied = host.mono_ns(lane.clock)
+            directory_flight.complete(lane.recorder, trace, replied, terminal, mut lost)
         }
     }
 }
 
 pub fn dispatch(take from: Receiver[directory_service.Call], clock: Clock, slots: u64,
-    spawn: scoped fn(take Lane) -> Task[()]) waits {
+    take recorder: Option[directory_flight.Recorder], spawn: scoped fn(take Lane) -> Task[
+    ()]) waits {
     let (available, idle): (Sender[u64], Receiver[u64]) = channel.new(slots)
     let mut workers: List[Task[()]] = list.new()
     let mut queues: List[Sender[Work]] = list.new()
     let mut active: Option[Arc[directory_service.Pin]] = None
     let mut latest_release: Option[directory_graph.Head] = None
+    let mut lost = 0u64
     while let Ok(msg) = channel.receive(from) {
         match take msg {
             ClosedListener => break,
@@ -821,21 +862,33 @@ pub fn dispatch(take from: Receiver[directory_service.Call], clock: Clock, slots
                     }
                     let (to, inbox): (Sender[Work], Receiver[Work]) = channel.new(1)
                     list.push(mut workers, spawn(Lane(reader: take reader, clock, inbox: take inbox,
-                        available: channel.sender(available), index)))
+                        available: channel.sender(available), index,
+                        recorder: directory_flight.share(recorder))))
                     list.push(mut queues, take to)
                     result.unwrap(channel.try_send(available, index))
                 }
                 active = Some(arc.new(take pin))
             },
-            Call(request: take request, deadline, reply: take reply) => {
-                if host.mono_ns(clock) >= deadline {
+            Call(request: take request, deadline, started, reply: take reply) => {
+                let dispatched = host.mono_ns(clock)
+                let stamps = if let Some(at) = started {
+                    Some(directory_flight.Stamps(started: at, dispatched, worker: None,
+                        checkpoint: None, release_head: None))
+                } else {
+                    None
+                }
+                if dispatched >= deadline {
+                    if let Some(trace) = stamps {
+                        directory_flight.complete(recorder, trace, dispatched, QueueExpired,
+                            mut lost)
+                    }
                     continue
                 }
                 if let Some(pin) = view active {
                     if let Ok(index) = channel.try_receive(idle) {
                         let _ = channel.try_send(queues[index], Work(pin: arc.share(pin),
                             observed_release: clone(latest_release), request: take request,
-                            deadline, reply: take reply))
+                            deadline, stamps, reply: take reply))
                         continue
                     }
                 }
@@ -854,6 +907,10 @@ pub fn dispatch(take from: Receiver[directory_service.Call], clock: Clock, slots
                 }
                 let _ = channel.try_send(reply, directory_service.Response(answer: take answer,
                     head: None, release_freshness: None))
+                if let Some(trace) = stamps {
+                    directory_flight.complete(recorder, trace, host.mono_ns(clock), Unavailable,
+                        mut lost)
+                }
             },
         }
     }

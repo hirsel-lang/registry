@@ -35,7 +35,7 @@ fn read_calls(take job: DiscoveryReader) waits {
     let cfg = result.unwrap(discovery.settings(job.config))
     let pins = result.unwrap(discovery.trust(policy.defaults(), cfg.trust))
     while let Ok(call) = channel.receive(job.calls) {
-        let directory_service.Call(request: take request, deadline, reply: take reply) =
+        let directory_service.Call(request: take request, deadline, reply: take reply, ..) =
             take call else {
             return
         }
@@ -244,7 +244,7 @@ fn serve_test_json(take job: DiscoveryListener) -> Result[(), std.http.ServeErro
     let DiscoveryListener(site: take site, requests: take requests, stop: take stop, clock, tasks,
         ..) = take job
     directory_http.serve(policy.defaults(), take site, requests, clock, budget_log, tasks,
-        web_site(), Some(take stop))
+        web_site(), false, Some(take stop))
 }
 
 fn check_json_queries(n: Net, clock: Clock, tasks: Tasks, address: Addr, roots: SampleRoots,
@@ -478,8 +478,8 @@ fn deny_dispatch(take job: DenyDispatch) waits {
     let DenyDispatch(calls: take calls, clients: take clients, clock, writer_clock, cfg: take cfg,
         tasks, status: take status) = take job
     let mut handles = take clients
-    discovery.dispatch(take calls, clock, list.len(handles), scoped fn(take lane: discovery.Lane) ->
-        Task[()] {
+    discovery.dispatch(take calls, clock, list.len(handles), None, scoped fn(
+        take lane: discovery.Lane) -> Task[()] {
         task.spawn(tasks, bytes 50331648, (take lane, option.unwrap(list.pop(mut handles)),
             writer_clock, discovery.writer_origin(cfg), discovery.status_handle(status)),
             deny_answers)
@@ -601,25 +601,32 @@ fn check_deny_views(views: DenyViews, scope: String, expected: List[String], abs
 /// bug: an expired queued discovery call still reads the Store snapshot and fetches fresh status,
 /// wasting origin work for a caller that already timed out.
 /// oracle: enqueue one expired Call (deadline 0) before one live Readiness Call, and assert the
-/// status fence runs once (only for the live call) while the expired call produces no reply.
+/// status fence runs once for the live call. The expired call produces a terminal record.
 @test
 fn dispatch_skips_expired_calls(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[
     (), String] waits {
     let w = web_db(parent, clock, random, tasks, list.new())
+    let (time, take _hand) = provide.clock(10, 0)
+    let (log, take port) = provide.stderr(bytes 4096, None)
+    let mut capture = take port
+    let config = result.unwrap(directory_flight.settings(1000, 65536, 60000))
+    let (take recorder, take writer) = directory_flight.start(Some(config), tasks, time, log)
     let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
         channel.new(8)
     result.unwrap(channel.send(to, Projection(web_projection(w, 1))))
     let (exp_tx, exp_rx): (Sender[directory_service.Response], Receiver[
         directory_service.Response]) = channel.new(1)
-    result.unwrap(channel.send(to, Call(request: Readiness, deadline: 0u64, reply: take exp_tx)))
-    let live_deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 5000)
+    result.unwrap(channel.send(to,
+        Call(request: Readiness, deadline: 5, started: Some(0), reply: take exp_tx)))
+    let live_deadline = std.clock.deadline_after_ms(host.mono_ns(time), 5000)
     let (live_tx, live_rx): (Sender[directory_service.Response], Receiver[
         directory_service.Response]) = channel.new(1)
-    result.unwrap(
-        channel.send(to, Call(request: Readiness, deadline: live_deadline, reply: take live_tx)))
+    result.unwrap(channel.send(to,
+        Call(request: Readiness, deadline: live_deadline, started: None, reply: take live_tx)))
     result.unwrap(channel.send(to, ClosedListener))
     let (observed, checks): (Sender[()], Receiver[()]) = channel.new(2)
-    discovery.dispatch(take from, clock, 1, scoped fn(take lane: discovery.Lane) -> Task[()] {
+    discovery.dispatch(take from, time, 1, take recorder, scoped fn(take lane: discovery.Lane) ->
+        Task[()] {
         task.spawn(tasks, bytes 50331648, (take lane, channel.sender(observed)), fn(take job: (
             discovery.Lane, Sender[()])) waits {
             let (take worker, take calls) = take job
@@ -635,6 +642,8 @@ fn dispatch_skips_expired_calls(parent: Dir, clock: Clock, random: Random, tasks
             }, scoped fn() {})
         })
     })
+    let trace = flight_line(mut capture)
+    result.unwrap(task.join(option.unwrap(take writer)))
     let mut fence_calls = 0u64
     while let Ok(()) = channel.try_receive(checks) {
         fence_calls += 1
@@ -643,6 +652,9 @@ fn dispatch_skips_expired_calls(parent: Dir, clock: Clock, random: Random, tasks
     let live_result = channel.try_receive(live_rx)
     web_close(parent, take w)
     require(fence_calls == 1, "expired call still invoked the live status fence")?
+    require(trace == Some(
+        "registry readiness terminal=queue_expired dispatch_ns=10 worker_ns=- checkpoint_ns=- release_head_ns=- reply_ns=- total_ns=10 observed=1 suppressed=0 lost=0\n"),
+        "expired queued call did not record its terminal stage")?
     match expired_result {
         Error(_) => {},
         Ok(_) => return Error("expired call should not have been answered"),

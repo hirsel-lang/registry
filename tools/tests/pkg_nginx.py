@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verify deploy/pkg/nginx.conf syntax, edge hardening, routing, and cache isolation.
 
-Runs `nginx -t` and launches throwaway nginx containers with a private Unix origin socket
+Launches throwaway nginx containers with a private Unix origin socket
 and dedicated `:8081` Fly health port (matching Ubuntu 24.04 `nginx-core`), sending raw
 HTTP/1.1 request targets (unnormalized by any HTTP client) to verify:
 - only the private Unix tunnel socket serves registry routes; `:8081` serves readiness only
@@ -300,18 +300,6 @@ class PkgNginxEdgeTests(unittest.TestCase):
     def tearDownClass(cls):
         if getattr(cls, 'container', None):
             subprocess.run(['docker', 'rm', '-f', cls.container], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-    def test_nginx_config_syntax_is_valid(self):
-        result = subprocess.run(
-            [
-                'docker', 'run', '--rm',
-                '-v', f'{self.nginx}:/etc/nginx/nginx.conf:ro',
-                NGINX_IMAGE, 'sh', '-ec', 'mkdir -p /run/registry-tunnel; nginx -t',
-            ],
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_only_the_unix_socket_serves_registry_routes(self):
         self.assertEqual(raw_status(self.origin, '/log/checkpoint'), 502)

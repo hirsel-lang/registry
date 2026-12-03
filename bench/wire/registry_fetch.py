@@ -29,13 +29,14 @@ import sys
 import tempfile
 import threading
 import time
-import tomllib
 
 from cryptography.hazmat.primitives import serialization as ser
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'core/tools'))
+sys.path.insert(0, str(REPO / 'tools'))
+from lib import hcfg
 from scratch_xdg import scratch_xdg
 
 ORIGIN = 'https://registry.test:4443'
@@ -343,9 +344,10 @@ def smoke():
           and total > len(payload), 'link calibration failed')
 
 
-def lock_rows(app):
-    lock = tomllib.loads((app / 'hirsel.lock').read_text())
-    return {row['id']: row for row in lock['package'] if row['id'].startswith(PUBLISHER + '/')}
+def lock_roots(app, driver, publisher=PUBLISHER):
+    lock = hcfg.read(app / 'hirsel.lock', 'pkg_v1.Lock', compiler=driver)
+    return {package: row['kind']['fields']['root'] for package, row in lock['packages']
+            if package.startswith(publisher + '/') and row['kind']['case'] == 'Published'}
 
 
 def cli(args, cwd, store, *command, expected=0, trace=None, pin=False):
@@ -446,9 +448,9 @@ def qualify(args, proxy, scratch):
         apps.append(app)
         packages = app / 'store'
         result = measured(args, app, packages, proxy, 'G3', ['add', PUBLISHER + '/root@1.0.0'])
-        locked = lock_rows(app)
+        locked = lock_roots(app, args.driver)
         for name, digest in receipts.items():
-            check(locked[f'{PUBLISHER}/{name}@1']['root'] == 'sha256:' + digest, name)
+            check(locked[f'{PUBLISHER}/{name}@1'] == 'sha256:' + digest, name)
         check(len(locked) == 30 and result['requests']['blobs'] == 30, result)
         results.append(result)
 
@@ -472,9 +474,9 @@ def qualify(args, proxy, scratch):
     check('72 h' in refusal and 'base@1.0.1' in refusal, refusal)
     for app in apps:
         result = measured(args, app, app / 'store', proxy, 'G4', ['update', PUBLISHER + '/base@1.0.1'])
-        locked = lock_rows(app)
+        locked = lock_roots(app, args.driver)
         check(len(locked) == 30 and all(
-            locked[f'{PUBLISHER}/{name}@1']['root'] == 'sha256:' + (updated if name == 'base' else root)
+            locked[f'{PUBLISHER}/{name}@1'] == 'sha256:' + (updated if name == 'base' else root)
             for name, root in receipts.items()), locked)
         check(result['requests']['blobs'] == 1, result)
         results.append(result)

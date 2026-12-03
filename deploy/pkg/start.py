@@ -147,7 +147,9 @@ def prepare(compiler, *, public_reads):
     out, _ = probe.communicate()
     if probe.returncode != 0:
         raise OSError(f"snapshot_length exited with {probe.returncode}")
-    size = projection_volume.image_bytes(int(out))
+    snapshot = int(out)
+    size = projection_volume.image_bytes(snapshot)
+    print(f"projection volume: snapshot={snapshot} B, image={size} B", file=sys.stderr, flush=True)
     projection_volume.provision(IMAGE, PROJECTION, DISCOVERY, size)
     fs = os.statvfs(PROJECTION)
     write_runtime(fs.f_blocks * fs.f_frsize, public_reads)

@@ -7,6 +7,8 @@ import unittest
 
 
 QUALIFY = Path(__file__).with_name('qualify.py')
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import projection_volume
 
 
 class OffloadTest(unittest.TestCase):
@@ -229,6 +231,32 @@ class OffloadTest(unittest.TestCase):
             media = expected.get(asset.suffix)
             self.assertIsNotNone(media, f'unmapped asset extension in deploy/pkg/assets: {asset}')
             self.assertIn(media, nginx)
+
+
+class ProjectionVolumeTest(unittest.TestCase):
+    def test_zero_snapshot_uses_full_allowance(self):
+        self.assertEqual(projection_volume.image_bytes(0), projection_volume.MAX_BYTES)
+
+    def test_small_and_medium_zstd_snapshots_provision_headroom(self):
+        # Small compressed snapshots stay at the 2 GiB floor (well above 1 GiB head-36 ceiling).
+        self.assertEqual(projection_volume.image_bytes(10 << 20), 2 << 30)
+        self.assertEqual(projection_volume.image_bytes(50 << 20), 2 << 30)
+        # Head-36/50-range compressed snapshots (~80-150 MiB) get 3.25-4 GiB loop images.
+        size_80m = projection_volume.image_bytes(80 << 20)
+        self.assertEqual(size_80m % projection_volume.ALIGN, 0)
+        self.assertGreaterEqual(size_80m, 3 << 30)
+        self.assertLessEqual(size_80m, projection_volume.MAX_BYTES)
+        # Conservative expansion above MAX_BYTES clamps to MAX_BYTES rather than refusing early
+        # when the compressed snapshot itself still fits easily in 4 GiB.
+        self.assertEqual(projection_volume.image_bytes(150 << 20), projection_volume.MAX_BYTES)
+        self.assertEqual(projection_volume.image_bytes(500 << 20), projection_volume.MAX_BYTES)
+
+    def test_impossible_and_negative_snapshots_refuse(self):
+        with self.assertRaises(ValueError):
+            projection_volume.image_bytes(-1)
+        # A 2 GiB compressed snapshot cannot fit in a 4 GiB image even at 1:1 expansion.
+        with self.assertRaises(OSError):
+            projection_volume.image_bytes(2 << 30)
 
 
 if __name__ == '__main__':

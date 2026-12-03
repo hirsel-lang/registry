@@ -509,7 +509,7 @@ fn package_route(rest: String, query: Bytes, sse: bool) -> Result[Page, director
     string.push(mut identity, "@")
     string.push(mut identity, major_text)
     if !registry_auth.registry_identity(identity) {
-        return Error(missing_view(sse))
+        return Error(bad_package_major(name, major_text, sse))
     }
     let major = tlog.note.parse_size(major_text)
     if suffix == "" {
@@ -851,13 +851,18 @@ fn refusal_back(status: u16, title: String, lead: String, q: String, url: String
             html.p_text(mut div, scoped fn(mut a: html.Attrs) {
                 html.class(mut a, "lead")
             }, directory_html.sanitize(lead))
-            if url != "" {
+            if status == 503 || url != "" {
                 html.p(mut div, scoped fn(mut a: html.Attrs) {
                     html.class(mut a, "back")
                 }, scoped fn(mut p: html.Writer) {
-                    html.a_text(mut p, scoped fn(mut a: html.Attrs) {
-                        html.href(mut a, directory_html.safe_url(url))
-                    }, directory_html.sanitize(label))
+                    if status == 503 {
+                        directory_rocket.reload_button(mut p)
+                    }
+                    if url != "" {
+                        html.a_text(mut p, scoped fn(mut a: html.Attrs) {
+                            html.href(mut a, directory_html.safe_url(url))
+                        }, directory_html.sanitize(label))
+                    }
                 })
             }
             let f = blank_find(q)
@@ -893,7 +898,30 @@ fn bad_request_view(why: String, sse: bool) -> directory_html.Html {
 }
 
 fn missing_view(sse: bool) -> directory_html.Html {
-    refusal(404, "Not found", "No page here.", "", sse)
+    refusal_back(404, "Not found", "No page here.", "", "/", "Browse all packages", sse)
+}
+
+fn bad_package_major(name: String, major_text: String, sse: bool) -> directory_html.Html {
+    if let Some((maj, _)) = std.string.split_once(major_text, ".") {
+        let mut suggested = string.from(name)
+        string.push(mut suggested, "@")
+        string.push(mut suggested, maj)
+        if registry_auth.registry_identity(suggested) {
+            let mut lead = string.from("Package URLs use @MAJOR (for example /p/")
+            string.push(mut lead, suggested)
+            string.push(mut lead, "/")
+            string.push(mut lead, major_text)
+            string.push(mut lead, "), not @SEMVER.")
+            let mut label = string.from("View ")
+            string.push(mut label, suggested)
+            return refusal_back(404, "Not found", lead, leaf(name),
+                directory_graph.package_url(suggested, None), label, sse)
+        }
+    }
+    let mut lead = string.from("Package URLs use @MAJOR (for example /p/")
+    string.push(mut lead, name)
+    string.push(mut lead, "@1), where MAJOR is a non-negative integer.")
+    refusal_back(404, "Not found", lead, leaf(name), "/", "Browse all packages", sse)
 }
 
 pub fn bad_request(why: String) -> directory_html.Html {
@@ -948,15 +976,21 @@ fn source_unavailable(sse: bool) -> directory_html.Html {
 }
 
 pub fn catching_up() -> directory_html.Html {
-    refusal(503, "Catching up", "The directory is catching up with the log.", "", false)
+    refusal_back(503, "Catching up",
+        "The directory is catching up with the log. Reload in a few seconds, or return to the package index.",
+        "", "/", "Return to package index", false)
 }
 
 pub fn unavailable() -> directory_html.Html {
-    refusal(503, "Unavailable", "The directory is unavailable. Try again shortly.", "", false)
+    refusal_back(503, "Unavailable",
+        "The directory is unavailable. Reload in a few seconds, or return to the package index.",
+        "", "/", "Return to package index", false)
 }
 
 pub fn unavailable_fragment() -> directory_html.Html {
-    refusal(503, "Unavailable", "The directory is unavailable. Try again shortly.", "", true)
+    refusal_back(503, "Unavailable",
+        "The directory is unavailable. Reload in a few seconds, or return to the package index.",
+        "", "/", "Return to package index", true)
 }
 
 pub fn query_too_broad(wanted: Page) -> directory_html.Html {
@@ -1118,6 +1152,18 @@ fn home(tx: store.Tx, tables: directory.Tables, site: Site, sse: bool) -> Result
             html.p_text(mut hero, scoped fn(mut a: html.Attrs) {
                 html.class(mut a, "lead")
             }, LEAD)
+            html.p(mut hero, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "hero-actions")
+            }, scoped fn(mut p: html.Writer) {
+                html.a_text(mut p, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "cta")
+                    html.href(mut a, directory_html.safe_url("/enroll"))
+                }, "Publish a package")
+                html.a_text(mut p, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "cta-secondary")
+                    html.href(mut a, directory_html.safe_url("/policy"))
+                }, "Registry policy")
+            })
             tabs(mut hero, f)
             find(mut hero, f)
         })
@@ -1128,12 +1174,11 @@ fn home(tx: store.Tx, tables: directory.Tables, site: Site, sse: bool) -> Result
             html.p(mut h, scoped fn(mut a: html.Attrs) {
                 html.class(mut a, "hint")
             }, scoped fn(mut p: html.Writer) {
-                html.text(mut p, "The ")
+                html.text(mut p, "Follow the ")
                 html.a_text(mut p, scoped fn(mut a: html.Attrs) {
-                    html.href(mut a,
-                        directory_html.safe_url("https://hirsel.ai/docs/spec/registry/"))
-                }, "Registry spec")
-                html.text(mut p, " describes how to publish.")
+                    html.href(mut a, directory_html.safe_url("/enroll"))
+                }, "publish and enrollment guide")
+                html.text(mut p, " to ship the first package.")
             })
         } else {
             html.p_text(mut h, scoped fn(mut a: html.Attrs) {
@@ -1301,6 +1346,13 @@ fn package_results(tx: store.Tx, tables: directory.Tables, site: Site, f: Find, 
                 html.p_text(mut h, scoped fn(mut a: html.Attrs) {
                     html.class(mut a, "empty")
                 }, "No packages match these filters.")
+                html.p(mut h, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "hint")
+                }, scoped fn(mut p: html.Writer) {
+                    html.a_text(mut p, scoped fn(mut a: html.Attrs) {
+                        directory_rocket.live_href(mut a, "/")
+                    }, "Clear filters and see all packages")
+                })
             } else {
                 html.p(mut h, scoped fn(mut a: html.Attrs) {
                     html.class(mut a, "empty")

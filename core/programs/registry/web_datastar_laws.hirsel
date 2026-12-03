@@ -290,3 +290,106 @@ fn web_rocket_assets_and_zero_cdn(parent: Dir, net: Net, clock: Clock, random: R
     web_close(parent, take w)
     checked
 }
+
+fn check_social_head(label: String, reply: directory_web.Reply, canon_url: String) -> Result[(),
+    String] {
+    let head = between(reply.body, "<head>", "</head>")?
+    require(!std.string.contains(reply.body, "<meta name=\"canonical\""),
+        cat2(label, " must not emit invalid <meta name=\"canonical\">"))?
+    require(std.string.contains(head, cat3("<link rel=\"canonical\" href=\"", canon_url, "\">")) &&
+        field_value(reply, "link") == cat3("<", canon_url, ">; rel=\"canonical\""),
+        cat2(label, " canonical link tag and Link header must match"))?
+    require(std.string.contains(head, "<meta property=\"og:type\" content=\"website\">") &&
+        std.string.contains(head, "<meta property=\"og:title\" content=\"") && std.string.contains(
+        head, "<meta property=\"og:description\" content=\"") && std.string.contains(head,
+        cat3("<meta property=\"og:url\" content=\"", canon_url, "\">")) && std.string.contains(head,
+        "<meta name=\"twitter:card\" content=\"summary\">"),
+        cat2(label, " lacks required og:* or twitter:* metadata"))?
+    csp_matches(reply)?
+    inert(reply.body, label)
+}
+
+fn check_503_recovery(label: String, reply: directory_web.Reply) -> Result[(), String] {
+    require(reply.status == 503 && field_value(reply, "retry-after") == "5" && std.string.contains(
+        reply.body, "location.reload()") && std.string.contains(reply.body,
+        "href=\"/\">Return to package index</a>"),
+        cat2(label, " 503 page must include retry-after: 5, reload action, and home link"))?
+    csp_matches(reply)?
+    inert(reply.body, label)
+}
+
+/// bug: pkg.hirsel.ai hides /enroll and /policy from home/nav/footer, omits the install prereq
+/// and next steps on /enroll, emits invalid `<meta name="canonical">` or omits og:/twitter: tags,
+/// or leaves empty-filter / malformed-@semver 404 / 503 states as dead ends.
+/// oracle: WEB-SURFACE-UX-AUDIT findings #4, #6, #11, #12, #13, #14, #15 checked across real
+/// rendered pages (populated home, empty home, /enroll, /p/..., empty filter, malformed @semver
+/// 404, and 503 catching_up / unavailable) with CSP and inertness checks.
+@test
+fn web_onboarding_metadata_and_recovery(parent: Dir, clock: Clock, random: Random, tasks: Tasks) ->
+    Result[(), String] waits {
+    let mut rows: List[WebRow] = list.new()
+    list.push(mut rows, web_row(
+        web_doc("acme.dev/codec@1", "1.0.0", 0, Active, "Fast codec & parser"),
+        web_facts(list.new())))
+    let w = web_db(parent, clock, random, tasks, take rows)
+    let home = web_get(w, "/", "")
+    let enroll = web_get(w, "/enroll", "")
+    let pkg = web_get(w, "/p/acme.dev/codec@1", "")
+    let empty_filter = web_get(w, "/search", "authority=Exec")
+    let semver_404 = web_get(w, "/p/acme.dev/codec@1.0.0", "")
+    let bogus_major_404 = web_get(w, "/p/acme.dev/codec@bogus", "")
+    web_close(parent, take w)
+    let empty_db = web_db(parent, clock, random, tasks, list.new())
+    let empty_home = web_get(empty_db, "/", "")
+    web_close(parent, take empty_db)
+    // P0-4: Home CTA, nav & footer links to /enroll and /policy, and empty-state hint to /enroll.
+    require(home.status == 200 && std.string.contains(home.body,
+        "href=\"/enroll\">Publish a package</a>") && std.string.contains(home.body,
+        "href=\"/enroll\">Publish</a>") && std.string.contains(home.body,
+        "href=\"/enroll\">Enroll</a>") && std.string.contains(home.body,
+        "href=\"/policy\">Policy</a>"),
+        "home must link Publish CTA, nav /enroll, and footer /enroll + /policy")?
+    require(empty_home.status == 200 && std.string.contains(empty_home.body,
+        "href=\"/enroll\">publish and enrollment guide</a>") && !std.string.contains(
+        empty_home.body, "Registry spec</a> describes how to publish."),
+        "empty home hint must point authors to /enroll")?
+    // P1-6: /enroll install prerequisite, 3-line quickstart, docs link, and next-step links.
+    require(enroll.status == 200 && std.string.contains(enroll.body,
+        "curl -fsSL https://hirsel.ai/install.sh | sh") && std.string.contains(enroll.body,
+        "hirsel new github.com/you/json &amp;&amp; cd json") && std.string.contains(enroll.body,
+        "hirsel publish") && std.string.contains(enroll.body,
+        "href=\"https://hirsel.ai/docs/\">Hirsel docs</a>") && std.string.contains(enroll.body,
+        "href=\"/policy\">Read the registry policy</a>") && std.string.contains(enroll.body,
+        "href=\"/\">Browse published packages</a>"),
+        "/enroll must show install prereq, 3-line quickstart, docs link, and next steps")?
+    // P1-13 & P1-14: Valid <link rel="canonical"> + og:* / twitter:* tags, zero <meta name="canonical">.
+    check_social_head("home", home, "https://pkg.hirsel.ai/")?
+    check_social_head("enroll", enroll, "https://pkg.hirsel.ai/enroll")?
+    check_social_head("package", pkg, "https://pkg.hirsel.ai/p/acme.dev/codec@1")?
+    require(std.string.contains(pkg.body,
+        "<meta property=\"og:description\" content=\"Fast codec &amp; parser\">"),
+        "og:description must escape HTML entities")?
+    // P1-15: Empty-filter and malformed-@semver 404 recovery links.
+    require(empty_filter.status == 200 && std.string.contains(empty_filter.body,
+        "No packages match these filters.") && std.string.contains(empty_filter.body,
+        "<p class=\"hint\"><a href=\"/\"") && std.string.contains(empty_filter.body,
+        ">Clear filters and see all packages</a></p>"),
+        "empty filter state must offer a clear-filters link")?
+    require(semver_404.status == 404 && std.string.contains(semver_404.body, "@MAJOR") &&
+        std.string.contains(semver_404.body,
+        "href=\"/p/acme.dev/codec@1\">View acme.dev/codec@1</a>"),
+        "malformed @semver package URL must hint @MAJOR and link to @MAJOR page")?
+    require(bogus_major_404.status == 404 && std.string.contains(bogus_major_404.body, "@MAJOR") &&
+        std.string.contains(bogus_major_404.body, "href=\"/\">Browse all packages</a>"),
+        "malformed @major package URL must hint @MAJOR and link home")?
+    // P1-12: 503 Catching up / Unavailable recovery action + retry-after: 5.
+    let catching = directory_web.html_reply(directory_web.catching_up(), false, false)
+    let unavail = directory_web.html_reply(directory_web.unavailable(), false, false)
+    let unavail_sse = directory_web.sse_reply(directory_web.unavailable_fragment())
+    check_503_recovery("catching_up", catching)?
+    check_503_recovery("unavailable", unavail)?
+    require(unavail_sse.status == 503 && field_value(unavail_sse, "retry-after") == "5" &&
+        std.string.contains(unavail_sse.body, "location.reload()") && std.string.contains(
+        unavail_sse.body, "href=\"/\">Return to package index</a>"),
+        "503 SSE fragment must include retry-after: 5, reload action, and home link")
+}

@@ -164,6 +164,12 @@ pub const REGISTRY_CSS: String =
     #|.hero-doc{padding:0 0 28px;margin-bottom:32px;border-bottom:1px solid var(--rule)}
     #|.hero-doc h1{margin:0 0 12px;font-family:var(--display);font-weight:400;font-synthesis:none;font-size:clamp(34px,5vw,48px);line-height:1.02;letter-spacing:-.03em;color:var(--ink);overflow-wrap:anywhere}
     #|.hero-doc .lead{margin:0;font-size:17px;line-height:1.58;color:var(--body);max-width:58ch;text-wrap:pretty}
+    #|.hero-actions{display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px;margin:18px 0 0}
+    #|.cta{display:inline-flex;align-items:center;padding:8px 14px;border-radius:8px;background:var(--ink);color:var(--cream);font:500 14px/1.2 var(--sans);text-decoration:none;transition:background-color var(--t-state) var(--ease)}
+    #|.cta:hover,.cta:focus-visible{background:var(--red)}
+    #|.cta-secondary{font:500 14px/1.2 var(--sans);color:var(--ink);text-decoration:underline;text-decoration-color:rgb(var(--red-rgb) / .42);text-underline-offset:3px;text-decoration-thickness:1.5px}
+    #|.cta-secondary:hover,.cta-secondary:focus-visible{color:var(--red);text-decoration-color:var(--red)}
+    #|.retry-btn{margin-right:12px}
     #|.eyebrow{margin:0 0 12px;font:500 12px/1 var(--mono);color:var(--mute);overflow-wrap:anywhere}
     #|.facts{margin:14px 0 0;font-size:13.5px;color:var(--mute)}
     #|.mono,.ver,.n{font-family:var(--mono)}
@@ -373,6 +379,11 @@ fn csp() -> String {
     push_hash_bytes(mut s, string.as_bytes(THEME_BOOT))
     string.push(mut s, " ")
     push_hash_bytes(mut s, string.as_bytes(THEME_TOGGLE))
+    // 'unsafe-eval' is required by Datastar Rocket's expression evaluator (datastar-rocket.js
+    // compiles data-on:*, data-text, data-class, data-signals, and data-effect expressions via
+    // Function(...) unless per-request nonces are injected, which is incompatible with static
+    // cacheable guides and static hash-pinned CSP). All untrusted metadata is escaped before HTML
+    // emission and verified inert by web_hostile_fields_render_inert.
     string.push(mut s, " 'self' 'unsafe-eval'")
     take s
 }
@@ -391,8 +402,6 @@ const META_DESCRIPTION: html.Name = option.unwrap(html.name("description"))
 const META_THEME_COLOR: html.Name = option.unwrap(html.name("theme-color"))
 
 const META_COLOR_SCHEME: html.Name = option.unwrap(html.name("color-scheme"))
-
-const META_CANONICAL: html.Name = option.unwrap(html.name("canonical"))
 
 const ARIA_LABEL: html.Name = option.unwrap(html.name("label"))
 
@@ -749,6 +758,9 @@ fn site_header(mut h: html.Writer) {
                 html.aria(mut a, ARIA_CURRENT, "page")
             }, "Packages")
             html.a_text(mut n, scoped fn(mut a: html.Attrs) {
+                html.href(mut a, safe_url("/enroll"))
+            }, "Publish")
+            html.a_text(mut n, scoped fn(mut a: html.Attrs) {
                 html.href(mut a, safe_url("https://hirsel.ai/gallery/"))
             }, "Gallery")
             html.a_text(mut n, scoped fn(mut a: html.Attrs) {
@@ -796,6 +808,14 @@ fn site_footer(mut h: html.Writer, witness: deploy_config.WitnessPolicy, wide: b
             })
             html.span(mut inner, html.plain, scoped fn(mut s: html.Writer) {
                 html.a_text(mut s, scoped fn(mut a: html.Attrs) {
+                    html.href(mut a, safe_url("/enroll"))
+                }, "Enroll")
+                html.text(mut s, " · ")
+                html.a_text(mut s, scoped fn(mut a: html.Attrs) {
+                    html.href(mut a, safe_url("/policy"))
+                }, "Policy")
+                html.text(mut s, " · ")
+                html.a_text(mut s, scoped fn(mut a: html.Attrs) {
                     html.href(mut a, safe_url("https://hirsel.ai/"))
                 }, "hirsel.ai")
                 html.text(mut s, " · ")
@@ -817,6 +837,50 @@ fn full_canonical(origin: String, path: String) -> String {
     take url
 }
 
+// Hirsel gap: hirsel.ai/html@2 lacks LinkRel.Canonical, `<meta property="...">` (og:*), and
+// colon-separated `<meta name="...">` values (twitter:*). Emit those escaped head tags directly
+// before `</head>` using `text()` escaping until html@2 adds typed support.
+fn push_head_meta(mut out: String, attr: String, key: String, value: String) {
+    string.push(mut out, "<meta ")
+    string.push(mut out, attr)
+    string.push(mut out, "=\"")
+    string.push(mut out, key)
+    string.push(mut out, "\" content=\"")
+    text(mut out, value)
+    string.push(mut out, "\">")
+}
+
+fn social_and_canonical_head(title: String, desc: String, canon: String) -> String {
+    let mut tags = string.with_capacity(512)
+    if canon != "" {
+        string.push(mut tags, "<link rel=\"canonical\" href=\"")
+        text(mut tags, canon)
+        string.push(mut tags, "\">")
+    }
+    push_head_meta(mut tags, "property", "og:site_name", "Hirsel")
+    push_head_meta(mut tags, "property", "og:type", "website")
+    push_head_meta(mut tags, "property", "og:title", title)
+    push_head_meta(mut tags, "property", "og:description", desc)
+    if canon != "" {
+        push_head_meta(mut tags, "property", "og:url", canon)
+    }
+    push_head_meta(mut tags, "name", "twitter:card", "summary")
+    push_head_meta(mut tags, "name", "twitter:title", title)
+    push_head_meta(mut tags, "name", "twitter:description", desc)
+    take tags
+}
+
+fn inject_head_tags(doc: String, tags: String) -> String {
+    let Some(pos) = std.string.find(doc, 0, "</head>") else {
+        return string.from(doc)
+    }
+    let mut out = string.with_capacity(string.byte_len(doc) + string.byte_len(tags))
+    string.push(mut out, string.slice(doc, 0, pos))
+    string.push(mut out, tags)
+    string.push(mut out, string.slice(doc, pos, string.byte_len(doc)))
+    take out
+}
+
 /// Renders one complete registry HTML document via hirsel.ai/html + Datastar Rocket.
 pub fn page(code: u16, title: String, description: String, origin: String, canonical_path: String,
     witness: deploy_config.WitnessPolicy, wide: bool, content: scoped fn(mut html.Writer)) -> Html {
@@ -833,7 +897,6 @@ pub fn page(code: u16, title: String, description: String, origin: String, canon
         html.meta(mut head, META_DESCRIPTION, desc)
         html.meta(mut head, META_THEME_COLOR, "#FBF6EC")
         html.meta(mut head, META_COLOR_SCHEME, "light dark")
-        html.meta(mut head, META_CANONICAL, canon)
         html.script(mut head, THEME_BOOT_BYTES)
         html.link(mut head, Icon, favicon_url())
         html.style_block(mut head, REGISTRY_CSS_BYTES)
@@ -852,8 +915,9 @@ pub fn page(code: u16, title: String, description: String, origin: String, canon
         site_footer(mut body, witness, wide)
         html.script(mut body, THEME_TOGGLE_BYTES)
     }))
-    Html(status: code, body: result.unwrap(string.from_utf8(take out)), canonical: take canon,
-        request_only: false)
+    let raw_html = result.unwrap(string.from_utf8(take out))
+    let body = inject_head_tags(raw_html, social_and_canonical_head(full_title, desc, canon))
+    Html(status: code, body: take body, canonical: take canon, request_only: false)
 }
 
 /// Renders one Datastar SSE `datastar-patch-elements` event morphing `<main id="reg-main">`.

@@ -212,6 +212,24 @@ class OffloadTest(unittest.TestCase):
                 rows = {(row['phase'], row['population']): row for row in records if 'phase' in row}
                 self.assertFalse(rows['warm', 'cacheable_objects']['target_met'])
 
+    def test_nginx_maps_shipped_asset_mime_types_under_nosniff(self):
+        deploy = QUALIFY.parent
+        nginx = (deploy / 'nginx.conf').read_text()
+        self.assertIn('font/woff2 woff2;', nginx)
+        self.assertIn('image/svg+xml svg', nginx)
+        self.assertIn('add_header X-Content-Type-Options nosniff always;', nginx)
+        expected = {
+            '.woff2': 'font/woff2',
+            '.svg': 'image/svg+xml',
+            '.md': 'text/plain',
+        }
+        assets = [p for p in (deploy / 'assets').rglob('*') if p.is_file()]
+        self.assertTrue(assets, 'expected shipped static assets in deploy/pkg/assets')
+        for asset in assets:
+            media = expected.get(asset.suffix)
+            self.assertIsNotNone(media, f'unmapped asset extension in deploy/pkg/assets: {asset}')
+            self.assertIn(media, nginx)
+
 
 if __name__ == '__main__':
     unittest.main()

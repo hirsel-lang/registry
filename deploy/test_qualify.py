@@ -214,6 +214,13 @@ class OffloadTest(unittest.TestCase):
                 rows = {(row['phase'], row['population']): row for row in records if 'phase' in row}
                 self.assertFalse(rows['warm', 'cacheable_objects']['target_met'])
 
+    def test_dockerfile_pins_base_images(self):
+        path = Path(__file__).with_name('Dockerfile')
+        for line in path.read_text().splitlines():
+            fields = line.split()
+            if fields and fields[0].upper() == 'FROM' and fields[1] != 'scratch':
+                self.assertRegex(fields[1], r'@sha256:[0-9a-f]{64}$', line)
+
     def test_nginx_maps_shipped_asset_mime_types_under_nosniff(self):
         deploy = QUALIFY.parent
         nginx = (deploy / 'nginx.conf').read_text()
@@ -226,10 +233,10 @@ class OffloadTest(unittest.TestCase):
             '.md': 'text/plain',
         }
         assets = [p for p in (deploy / 'assets').rglob('*') if p.is_file()]
-        self.assertTrue(assets, 'expected shipped static assets in deploy/pkg/assets')
+        self.assertTrue(assets, 'expected shipped static assets in deploy/assets')
         for asset in assets:
             media = expected.get(asset.suffix)
-            self.assertIsNotNone(media, f'unmapped asset extension in deploy/pkg/assets: {asset}')
+            self.assertIsNotNone(media, f'unmapped asset extension in deploy/assets: {asset}')
             self.assertIn(media, nginx)
 
 

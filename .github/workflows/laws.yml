@@ -1,0 +1,47 @@
+name: Registry laws
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  HIRSEL_VERSION: v0.4.4-pre
+  HIRSEL_JOBS: "2"
+
+jobs:
+  laws:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        backend: [cranelift, llvm]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install Hirsel
+        env:
+          HIRSEL_INSTALL_DIR: ${{ runner.temp }}/hirsel
+        run: |
+          curl --proto '=https' --tlsv1.2 -fsSL https://hirsel.ai/install.sh -o "$RUNNER_TEMP/install-hirsel.sh"
+          sh "$RUNNER_TEMP/install-hirsel.sh" --no-modify-path
+          printf '%s\n' "$HIRSEL_INSTALL_DIR/bin" >> "$GITHUB_PATH"
+      - name: Check frozen package closure
+        run: |
+          hirsel lock . --frozen --package-store core/vendor
+          hirsel check . --frozen --package-store core/vendor
+      - name: Run package laws
+        run: hirsel test . --frozen --package-store core/vendor --rerun --test-timeout 300 -j 2 --backend ${{ matrix.backend }}
+
+  deploy:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s deploy -p test_qualify.py -v
+      - run: python3 tools/pkg_nginx.py -v
+      - run: node --test tools/edge.test.mjs

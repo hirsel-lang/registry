@@ -73,7 +73,7 @@ def grant_set(keys):
 def build(args):
     validate_staging(args)
     script = Path(__file__).with_name('build.sh')
-    subprocess.run(['sh', script, args.toolchain, args.runtime, args.image, args.host],
+    subprocess.run(['sh', script, args.toolchain, args.image, args.host],
                    stdout=sys.stderr, check=True)
     configure(args)
 
@@ -83,7 +83,7 @@ def validate_staging(args):
     if (not STAGING.fullmatch(host) or not RUN.fullmatch(args.run)
             or not re.fullmatch(r'hirsel-pkg-stage-[a-z0-9-]+', args.app)):
         raise ValueError('expected a staging app and a unique run ID')
-    if image.resolve().is_relative_to(Path(__file__).resolve().parents[2]):
+    if image.resolve().is_relative_to(Path(__file__).resolve().parents[1]):
         raise ValueError('use a staging image directory outside the checkout')
     if any(p.resolve().is_relative_to(image.resolve()) for p in (keys, client)):
         raise ValueError('keep keys and client state outside the image')
@@ -581,7 +581,6 @@ def main():
         stage = commands.add_parser(action.__name__)
         if action == build:
             stage.add_argument('toolchain', type=Path)
-            stage.add_argument('runtime', type=Path)
         else:
             stage.add_argument('hirsel', type=Path)
         for name in ('image', 'keys', 'client'):

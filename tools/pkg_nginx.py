@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify deploy/pkg/nginx.conf syntax, edge hardening, routing, and cache isolation.
+"""Verify deploy/nginx.conf syntax, edge hardening, routing, and cache isolation.
 
 Launches throwaway nginx containers with a private Unix origin socket
 and dedicated `:8081` Fly health port (matching Ubuntu 24.04 `nginx-core`), sending raw
@@ -33,9 +33,10 @@ import sys
 import tempfile
 import time
 import unittest
+import xml.etree.ElementTree as ET
 
-ROOT = Path(__file__).resolve().parents[2]
-DEPLOY = ROOT / 'deploy/pkg'
+ROOT = Path(__file__).resolve().parents[1]
+DEPLOY = ROOT / 'deploy'
 sys.path.insert(0, str(DEPLOY))
 import qualify
 import registry_config
@@ -275,7 +276,7 @@ class PkgNginxEdgeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         # A skipped run checks nothing; a host without docker fails this gate.
-        assert shutil.which('docker'), 'docker is required to test deploy/pkg/nginx.conf'
+        assert shutil.which('docker'), 'docker is required to test deploy/nginx.conf'
         directory = tempfile.TemporaryDirectory()
         cls.addClassCleanup(directory.cleanup)
         cls.origin = Path(directory.name) / 'origin.sock'
@@ -424,6 +425,8 @@ class PkgNginxEdgeTests(unittest.TestCase):
             '/search?q=ok&bogus=1',
             '/p/hirsel.ai/std@1?bogus=1',
             '/p/hirsel.ai/std@1?api=2&bogus=1',
+            '/p/hirsel.ai/std@1?api',
+            '/sitemap.xml?x=1',
         ]
         for target in stray_query_targets:
             with self.subTest(target=target):
@@ -436,12 +439,14 @@ class PkgNginxEdgeTests(unittest.TestCase):
 
     def test_allows_legitimate_registry_paths(self):
         allowed_cases = [
-            ('GET', '/', 200),
+            ('GET', '/', 503),
             ('GET', '/search', 503),
             ('GET', '/search?q=..', 503),
             ('GET', '/search?tab=code&q=open&page=2&pure=1&authority=Net&depends_on=a&in=b&datastar=%7B%7D', 503),
             ('GET', '/p/hirsel.ai/std@1.0.0', 503),
             ('GET', '/p/hirsel.ai/std@1?api=2&deps=abc&datastar=%7B%7D', 503),
+            ('GET', '/p/hirsel.ai/std@1?deps', 503),
+            ('GET', '/p/hirsel.ai/std@1?api=2&deps', 503),
             ('GET', '/p/hirsel.ai/std@1/src/lib.hirsel?from=1&files=20', 503),
             ('GET', '/p/hirsel.ai/std@1/dependents?after=x', 503),
             ('GET', '/p/datastar-rocket.js', 503),
@@ -466,6 +471,21 @@ class PkgNginxEdgeTests(unittest.TestCase):
                 length = 0 if method == 'POST' else None
                 self.assertEqual(raw_status(self.origin, target, method=method, length=length), expected)
 
+    def test_discovery_outage_returns_uncached_unavailable(self):
+        status, headers, body = raw_response(self.origin, '/')
+        self.assertEqual(status, 503)
+        self.assertEqual(headers['cache-control'], 'no-store')
+        self.assertIn(b'directory is temporarily unavailable', body)
+
+    def test_sitemap_carries_public_canonical_urls(self):
+        status, headers, body = raw_response(self.origin, '/sitemap.xml')
+        self.assertEqual(status, 200)
+        self.assertEqual(headers['content-type'], 'application/xml')
+        sitemap = ET.fromstring(body)
+        self.assertEqual([item.text for item in sitemap.findall('{*}url/{*}loc')],
+                         ['https://pkg.hirsel.ai/', 'https://pkg.hirsel.ai/enroll',
+                          'https://pkg.hirsel.ai/policy'])
+
     def test_submit_budget_is_per_client_and_discovery_has_its_own_budget(self):
         for _ in range(7):
             self.assertEqual(raw_status(self.origin, '/v1/submit', 'POST', 0, '192.0.2.1'), 502)
@@ -484,7 +504,7 @@ class PkgNginxEdgeTests(unittest.TestCase):
 class PkgNginxLiveUpstreamTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        assert shutil.which('docker'), 'docker is required to test deploy/pkg/nginx.conf'
+        assert shutil.which('docker'), 'docker is required to test deploy/nginx.conf'
         cls.tmpdir = tempfile.TemporaryDirectory()
         stub_path = Path(cls.tmpdir.name) / 'stub.conf'
         stub_path.write_text(rendered_nginx(STUB_UPSTREAM_CONF))

@@ -1,9 +1,9 @@
 # Qualify a staging registry
 
-Use a new `hirsel-pkg-stage-*` Fly app, a new `pkg-staging-*.hirsel.ai` hostname and a new run ID. Keep the staging image and throwaway keys in separate directories. Record the main SHA and build `//:hirsel-toolchain` and `//:core-driver-runtime-pic` on Buck2's `//tools/buck2:release` platform. Pass their outputs to the staging image builder from the repository root.
+Use a new `hirsel-pkg-stage-*` Fly app, a new `pkg-staging-*.hirsel.ai` hostname and a new run ID. Keep the staging image and throwaway keys in separate directories. Record the registry commit and the installed Linux toolchain version. Pass the directory containing the installed compiler and its toolchain manifest to the staging image builder.
 
 ```sh
-python3 deploy/pkg/qualify.py build "$toolchain" "$runtime" "$image" "$keys" "$client" \
+python3 deploy/qualify.py build "$toolchain" "$image" "$keys" "$client" \
   --app "$app" --host "$host" --run "$run"
 ```
 
@@ -18,8 +18,8 @@ Stage the dev Tigris key as both `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` a
 Deploy the copied image with `flyctl deploy --local-only --no-public-ips --skip-release-command -a "$app"` from the image directory. The first generation has no serving predecessor. Record the empty release and status checkpoints and the first ready response. The Fly configuration uses 2 GiB Machines. After initial readiness, run the signed enrollment and publish the staging catalog in dependency order.
 
 ```sh
-python3 deploy/pkg/qualify.py enroll "$keys" --host "$host"
-python3 deploy/pkg/qualify.py publish "$toolchain/hirsel" "$client" "$publish_work" "$catalog" "$keys" --host "$host"
+python3 deploy/qualify.py enroll "$keys" --host "$host"
+python3 deploy/qualify.py publish "$toolchain/hirsel" "$client" "$publish_work" "$catalog" "$keys" --host "$host"
 ```
 
 If the CLI reports that the covering head is missing, save the refusal and check the signed release head with `Cache-Control: no-cache`. A release can be committed while Cloudflare still serves the pre-submit checkpoint. To continue the replay and withdrawal checks in that case, add a temporary cache bypass for `/log/checkpoint` on the staging hostname, verify that it returns `DYNAMIC`, and publish the same fixtures from a fresh work directory. Remove the bypass before the offload run and report the original refusal.
@@ -27,7 +27,7 @@ If the CLI reports that the covering head is missing, save the refusal and check
 Delete only the run's `snapshots/` objects and restart the staging Machine. Reconcile the ready timestamp with the Fly start event and check the preparation log for `replayed from empty` and the populated snapshot head. Record `qualification prepare_seconds` and `child_peak_rss_kib` from the staging log. Read `VmHWM` in `/proc/<pid>/status` for the serving processes after readiness. Repeat with the populated snapshot still present to verify hydration. During replay verify the release and status checkpoints and the Directory view of the dependency. Install every exact release into its own empty store and confirm its content root and frozen check.
 
 ```sh
-python3 deploy/pkg/qualify.py install "$toolchain/hirsel" "$client" "$install_work" "$catalog" --host "$host"
+python3 deploy/qualify.py install "$toolchain/hirsel" "$client" "$install_work" "$catalog" --host "$host"
 ```
 
 After the staging origin serves the populated generation, redeploy with the default Fly release command. Confirm the release Machine used the public staging origin and exited successfully, then verify the next boot and ready check.
@@ -37,9 +37,9 @@ After the staging origin serves the populated generation, redeploy with the defa
 Generate a workload from the published catalog. Add `--extended-cache-rules` only when the staging hostname uses the expanded allowlist. Run the same mix from independent egresses and confirm at least three actual Cloudflare PoPs from `CF-Ray` for cacheable requests in each phase. Start the cold phase after purging the eligible staging URLs. Prime the same URLs on the measurement egresses under a separate run ID that does not start with the measurement run ID. Then collect enough warm rounds for at least 1,000 cacheable requests. Leave any new PoP, miss or revalidation in the measured sample. Record the request rate and egresses, since the five-second checkpoint, historical-head and version-hint TTLs can expire between visits. Start expiry at least 60 seconds after the last evidence fetch. The builder applies that TTL only to evidence so the withdrawal probe can check the default frame TTL.
 
 ```sh
-python3 deploy/pkg/qualify.py workload "$catalog" --host "$host" --extended-cache-rules > "$routes"
-python3 deploy/pkg/qualify.py probe "$routes" --host "$host" --run "$run" --phase cold > cold-fra.jsonl
-python3 deploy/pkg/qualify.py probe "$routes" --host "$host" --run "$run" --phase warm --rounds "$rounds" > warm-fra.jsonl
+python3 deploy/qualify.py workload "$catalog" --host "$host" --extended-cache-rules > "$routes"
+python3 deploy/qualify.py probe "$routes" --host "$host" --run "$run" --phase cold > cold-fra.jsonl
+python3 deploy/qualify.py probe "$routes" --host "$host" --run "$run" --phase warm --rounds "$rounds" > warm-fra.jsonl
 ```
 
 Copy staging nginx's `/var/log/nginx/qualification.jsonl` before every replacement and concatenate the origin logs. Summarize them with the client captures. Origin reads per 1,000 counts origin transactions, including revalidation and retries. Request offload counts client requests with no origin counterpart. Both rates exclude separately reported edge refusals. Bytes count HTTP response bodies on each side.
@@ -52,13 +52,13 @@ The Arm-3 warm gate requires a sample of at least 1,000 warm cacheable reads acr
 The warm row also reports those transactions by cache status and counts those whose URL and PoP pair was absent from the cold capture. Cold, expiry, all-read and aggregate rates describe the workload without a 99.9% target. The all-read population includes MCP search and other routes that require a fresh origin response.
 
 ```sh
-python3 deploy/pkg/qualify.py summarize "$origin_log" "$edge_logs"/*.jsonl --run "$run"
+python3 deploy/qualify.py summarize "$origin_log" "$edge_logs"/*.jsonl --run "$run"
 ```
 
 For withdrawal, use a route file containing only the `withdraw` frame and repeat the probe until it records a HIT at two of the PoPs. From inside the staging Machine, request the frame through nginx's Unix socket with `Host: $host`. Compare `Cache-Control` there and beyond Cloudflare, and capture `Cloudflare-CDN-Cache-Control` at nginx because Cloudflare consumes that header. Submit the real legal signature using the root from the catalog. Require a completed receipt and 410 from those same PoPs. Use the independent `repeat` frame for the failure case. Warm it while purge credentials are working, then deploy a rejected purge credential and resend the same signed takedown twice. Require both submits to withhold completion while purge fails. Restore a valid credential and record eventual 410. Save the two checkpoint heads and response receipts with the captures.
 
 ```sh
-python3 deploy/pkg/qualify.py takedown "$keys" "$withdraw_root" --host "$host"
+python3 deploy/qualify.py takedown "$keys" "$withdraw_root" --host "$host"
 ```
 
 Destroy the staging Fly app and any probe apps. Remove the staging DNS records, Tunnel and cache rules. Revoke the temporary purge token. Delete all objects under the run prefix and verify that the prefix lists empty. Remove the throwaway keys and client stores.

@@ -10,6 +10,7 @@ Not constant time and not for real keys.
 
 import hashlib
 import json
+import os
 import pathlib
 
 Q = 8380417
@@ -24,7 +25,7 @@ BETA = TAU * ETA
 OMEGA = 55
 C_TILDE = 48
 
-ACVP = pathlib.Path(__file__).resolve().parents[3] / "core/tests/vectors/mldsa65/acvp"
+ACVP = pathlib.Path(os.environ.get("HIRSEL_ACVP_DIR", "fixtures/acvp"))
 
 
 def _bit_reverse(i):

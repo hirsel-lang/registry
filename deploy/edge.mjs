@@ -10,7 +10,7 @@ const denial = /^\/deny\/[a-z0-9.-]+(?:\/[a-z0-9-]+)?\.json$/;
 const asset = /^\/assets\/[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)*$/;
 const staticFiles = new Set([
   '/log/checkpoint', '/status/checkpoint', '/p/datastar-rocket.js', '/p/register.js',
-  '/.well-known/hirsel-registry.json', '/enroll', '/policy',
+  '/.well-known/hirsel-registry.json', '/enroll', '/policy', '/sitemap.xml',
 ]);
 const staticPrefixes = [
   '/c/', '/e/', '/log/', '/status/', '/versions/', '/assets/', '/.well-known/',
@@ -48,6 +48,18 @@ function refuse(status, message, allow = []) {
   return new Response(message, { status, headers });
 }
 
+const notFoundPage = `<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Page not found | Hirsel Packages</title>
+<style>
+  body { margin: 4rem auto; max-width: 36rem; padding: 0 1.5rem; color: #24211d; background: #f9f6ef;
+         font: 1rem/1.6 system-ui, sans-serif; }
+  a { color: #7a351c; }
+</style>
+<main><h1>Page not found</h1><p>This address does not match a registry page.</p>
+<p><a href="/">Browse Hirsel packages</a></p></main>
+`;
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -65,7 +77,17 @@ export default {
     }
 
     const methods = staticRoute ? ['GET', 'HEAD'] : allowedMethods(path);
-    if (!methods.length) return refuse(404, 'Unknown registry route');
+    if (!methods.length) {
+      return new Response(request.method === 'HEAD' ? null : notFoundPage, {
+        status: 404,
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
+    }
     if (!methods.includes(request.method)) return refuse(405, 'Method not allowed', methods);
     if (host === env.CANARY_HOST && !['GET', 'HEAD'].includes(request.method)) {
       return refuse(405, 'Read-only canary', ['GET', 'HEAD']);

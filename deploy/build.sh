@@ -2,26 +2,23 @@
 # Build the registry writer, discovery service, read-only CLI and Directory preparation.
 set -eu
 toolchain=$(realpath "$1")
-runtime=$(realpath "$2")
-mkdir -p "$3"
-out=$(realpath "$3")
-repo=$(CDPATH='' cd -- "$(dirname "$0")/../.." && pwd)
+mkdir -p "$2"
+out=$(realpath "$2")
+repo=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
 driver="$toolchain/hirsel"
 cd "$repo"
-if [ "$#" -gt 3 ]; then
-    set -- --host "$4"
+if [ "$#" -gt 2 ]; then
+    set -- --host "$3"
 else
     set --
 fi
-config=$(python3 deploy/pkg/registry_config.py deploy/pkg "$out" "$@")
+config=$(python3 deploy/registry_config.py deploy "$out" "$@")
 read -r writer_port mcp_port json_port public_host snapshot_host <<EOF
 $config
 EOF
 writer_addr="127.0.0.1/32 $writer_port-$writer_port"
 discovery_listen="Listen 127.0.0.1/32 $mcp_port-$mcp_port;Listen 127.0.0.1/32 $json_port-$json_port"
 public_reads="Connect 0.0.0.0/0 443-443 public;Connect ::/0 443-443 public;Resolve $public_host;Tls $public_host 443-443 System"
-PATH="$repo/tools/buck2/toolchains/llvm-files/bin:$PATH"
-export PATH
 mkdir "$out/toolchain"
 cp -R "$toolchain"/. "$out/toolchain/"
 chmod -R a+rX "$out/toolchain"
@@ -30,7 +27,7 @@ build() {
     entry=$2
     root_limit=$3
     shift 3
-    "$driver" build core/programs/registry --libraries core --runtime "$runtime" --cc cc \
+    "$driver" build . --frozen --package-store core/vendor \
         --entry "hirsel.ai/registry@1/$entry" --set "build.root_limit=$root_limit" --grant Compiler \
         --grant Stderr --grant Clock --grant Tasks --dir /etc/hirsel/registry \
         --output "$out/$name" "$@"
@@ -50,10 +47,11 @@ snapshots="Connect $writer_addr;$public_reads;Resolve *.$snapshot_host;Tls *.$sn
 build prepare_directory directory_prepare/main 4294967296 --dir /data/projection --grant Random \
     --grant "Net=$snapshots" \
     --grant 'Env=SNAPSHOT_ACCESS_KEY_ID' --grant 'Secret:snapshot_secret=env:SNAPSHOT_SECRET_ACCESS_KEY kdf'
-"$driver" build core/programs/registry --libraries core --runtime "$runtime" --cc cc \
+"$driver" build . --frozen --package-store core/vendor \
     --entry hirsel.ai/registry@1/directory_prepare/length --set build.root_limit=4294967296 \
     --grant Stdout --grant Stderr --grant Clock --grant Tasks --grant Random --dir /etc/hirsel/registry \
     --grant "Net=$snapshots" \
     --grant 'Env=SNAPSHOT_ACCESS_KEY_ID' --grant 'Secret:snapshot_secret=env:SNAPSHOT_SECRET_ACCESS_KEY kdf' \
     --output "$out/snapshot_length"
-cp -r deploy/pkg/.dockerignore deploy/pkg/assets deploy/pkg/Dockerfile deploy/pkg/fly.toml deploy/pkg/settings.hcfg deploy/pkg/start.py deploy/pkg/projection_volume.py "$out/"
+cp deploy/settings.hcfg "$out/config/"
+cp -r deploy/.dockerignore deploy/assets deploy/Dockerfile deploy/fly.toml deploy/start.py deploy/projection_volume.py "$out/"

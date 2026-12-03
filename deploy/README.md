@@ -14,10 +14,10 @@ the discovery projection from a Directory snapshot in a second Tigris bucket.
 The public config pins the operator keys and selects zero witnesses. The
 enrollment document authorizes the publisher for `pkg.hirsel.ai`.
 
-From the repository root, prepare Buck2 and build `//:hirsel-toolchain` and `//:core-driver-runtime-pic` with `--show-output`. Pass the resulting toolchain directory and runtime archive paths to the build script. Use an empty image directory outside the checkout. The host bundle uses the release installation layout and supplies both services' compiler worker at `/opt/hirsel/hirsel`, beside the registration and all bundled packages.
+Install the signed Linux Hirsel toolchain. Pass the directory containing the installed compiler `hirsel` and its `hirsel-core-toolchain.json` to the build script. Get that directory from the receipt path in `hirsel version`. Use an empty image directory outside the checkout. The host bundle uses the release installation layout and supplies both services' compiler worker at `/opt/hirsel/hirsel`, beside the registration and all bundled packages.
 
 ```sh
-deploy/pkg/build.sh "$toolchain" "$runtime" "$image_dir"
+deploy/build.sh "$toolchain" "$image_dir"
 (cd "$image_dir" && fly deploy --local-only --no-public-ips)
 ```
 

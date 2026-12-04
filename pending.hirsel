@@ -279,8 +279,18 @@ pub fn verified_content(profile: policy.Bound, compressed: Bytes, expected_root:
 
 /// Checks one exact-length object through EOF while retaining only the decoder and two slabs.
 pub fn verify_stream(profile: policy.Bound, size: u64, expected_root: String, max_expanded: u64,
-    read: scoped fn(mut Bytes) -> Result[u64, PendingError] waits) -> Result[(),
+    read: scoped fn(mut Bytes) -> Result[u64, PendingError] waits) -> Result[u64,
     PendingError] waits {
+    expand_stream(profile, size, expected_root, max_expanded, read, scoped fn(_chunk: Bytes) ->
+        Result[(), PendingError] {
+        Ok(())
+    })
+}
+
+/// Expands one exact-length frame into bounded chunks and checks its authenticated root.
+pub fn expand_stream(profile: policy.Bound, size: u64, expected_root: String, max_expanded: u64,
+    read: scoped fn(mut Bytes) -> Result[u64, PendingError] waits, write: scoped fn(Bytes) ->
+    Result[(), PendingError] waits) -> Result[u64, PendingError] waits {
     let mut input: Bytes = list.with_capacity(65536)
     // The longest permitted header has 5 prefix, 1 window and 8 content-size bytes.
     let mut received: u64 = 0
@@ -301,6 +311,9 @@ pub fn verify_stream(profile: policy.Bound, size: u64, expected_root: String, ma
         list.clear(mut output)
         let step = decode_frame(mut frame, mut output, input, at)?
         at += step.consumed
+        if list.len(output) != 0 {
+            write(output)?
+        }
         match step.stop {
             Done => break,
             NeedOutput => (),
@@ -325,7 +338,8 @@ pub fn verify_stream(profile: policy.Bound, size: u64, expected_root: String, ma
     if read(mut input)? != 0 {
         return Error(FrameRead)
     }
-    finish_frame(frame, expected_root)
+    finish_frame(frame, expected_root)?
+    Ok(frame.declared)
 }
 
 /// Encodes ["hirsel-pending-v1",checkpoint_origin,N,parent_tree_hash,[base64(E),...]].

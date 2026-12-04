@@ -1,0 +1,459 @@
+type Route: key =
+    WriterRoute
+    | SubmitRoute
+    | StatusRoute
+    | DiscoveryRoute
+    | InternalReadyRoute
+    | ReadyRoute
+    | SearchRoute
+    | PageRoute
+    | IndexRoute
+    | ExactRoute
+    | ScriptRoute
+    | GuideRoute
+    | McpRoute
+    | AssetRoute
+    | EnrollmentRoute
+    | SitemapRoute
+    | MissingDiscoveryRoute
+    | DiscoveryToolRoute
+    | ScopeRoute
+    | LivenessRoute
+
+const DEFAULT_BODY: u64 = 1048576
+
+const DIRECTORY_BODY: u64 = 65536
+
+const SUBMISSION_BODY: u64 = 537919488
+
+const UNBOUNDED: u64 = 18446744073709551615
+
+type FrontSettings: codec {
+    host: String,
+    writer: u16,
+    mcp: u16,
+    discovery: u16,
+    qualification: bool,
+    ready_port: u16,
+}
+
+type Config: shareable + send {
+    host: String,
+    writer: u16,
+    discovery: u16,
+    mcp: u16,
+    assets: assets.Manifest,
+    asset_files: Dir,
+    enrollment: Arc[Bytes],
+    sitemap: Arc[Bytes],
+    qualification: bool,
+}
+
+type Front: send {
+    cfg: Arc[Config],
+    net: Net,
+    clock: Clock,
+    errors: Stderr,
+    intake: Sender[front_admission.Event],
+    request: Sender[Option[Sender[()]]],
+}
+
+fn decode_route(value: u64) -> Route noalloc {
+    match value {
+        2u64 => SubmitRoute,
+        3u64 => StatusRoute,
+        4u64 => DiscoveryRoute,
+        5u64 => InternalReadyRoute,
+        6u64 => ReadyRoute,
+        7u64 => SearchRoute,
+        8u64 => PageRoute,
+        9u64 => IndexRoute,
+        10u64 => ExactRoute,
+        11u64 => ScriptRoute,
+        12u64 => GuideRoute,
+        13u64 => McpRoute,
+        14u64 => AssetRoute,
+        15u64 => EnrollmentRoute,
+        16u64 => SitemapRoute,
+        17u64 => MissingDiscoveryRoute,
+        18u64 => DiscoveryToolRoute,
+        19u64 => ScopeRoute,
+        20u64 => LivenessRoute,
+        _ => WriterRoute,
+    }
+}
+
+fn encode_route(route: Route) -> u64 noalloc {
+    match route {
+        WriterRoute => 1,
+        SubmitRoute => 2,
+        StatusRoute => 3,
+        DiscoveryRoute => 4,
+        InternalReadyRoute => 5,
+        ReadyRoute => 6,
+        SearchRoute => 7,
+        PageRoute => 8,
+        IndexRoute => 9,
+        ExactRoute => 10,
+        ScriptRoute => 11,
+        GuideRoute => 12,
+        McpRoute => 13,
+        AssetRoute => 14,
+        EnrollmentRoute => 15,
+        SitemapRoute => 16,
+        MissingDiscoveryRoute => 17,
+        DiscoveryToolRoute => 18,
+        ScopeRoute => 19,
+        LivenessRoute => 20,
+    }
+}
+
+fn rules(tag: Route) -> front_policy.Query noalloc {
+    match tag {
+        SearchRoute => Search,
+        PageRoute => Package,
+        IndexRoute => Index,
+        _ => NoQuery,
+    }
+}
+
+fn budget(tag: Route) -> front_admission.Route noalloc {
+    match tag {
+        WriterRoute => Writer,
+        SubmitRoute => Submit,
+        StatusRoute => Status,
+        ReadyRoute => Ready,
+        MissingDiscoveryRoute => DirectoryMiss,
+        McpRoute => Mcp,
+        AssetRoute | EnrollmentRoute => Asset,
+        _ => Directory,
+    }
+}
+
+fn local_response(body: Arc[Bytes], media: Bytes, cache: Bytes) -> Result[std.http.Outcome,
+    std.http.HandlerError] {
+    let mut reply = std.http.response_shared(200, arc.share(body), false)?
+    std.http.header(mut reply, b"content-type", std.http.copy_bytes(media))?
+    std.http.header(mut reply, b"cache-control", std.http.copy_bytes(cache))?
+    std.http.header(mut reply, b"x-content-type-options", b"nosniff")?
+    Ok(Reply(take reply))
+}
+
+fn health_route(req: std.http.Request, _scratch: Region, mut body: std.http.Responder,
+    state: Front) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    if !front_policy.valid_query(req, NoQuery) {
+        return front_policy.reply(400, b"", false)
+    }
+    let endpoint = front_proxy.Backend(port: state.cfg.discovery, strip_cookie: true,
+        discover: true, gzip: false, response_max: DIRECTORY_BODY, deadline_ms: 10000,
+        qualification: false)
+    front_proxy.proxy(req, mut body, endpoint, state.net, state.clock, state.cfg.host, None)
+}
+
+/// Front liveness on the health port, answered without asking Discovery.
+fn liveness_route(req: std.http.Request, _scratch: Region, mut _body: std.http.Responder,
+    _state: Front) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    if !front_policy.valid_query(req, NoQuery) {
+        return front_policy.reply(400, b"", false)
+    }
+    front_policy.reply(200, b"ok\n", false)
+}
+
+fn allowed(tag: Route, method: Bytes) -> bool {
+    match tag {
+        SubmitRoute | DiscoveryToolRoute | MissingDiscoveryRoute => method == b"POST",
+        McpRoute => method == b"GET" || method == b"HEAD" || method == b"POST" || method ==
+            b"DELETE",
+        _ => method == b"GET" || method == b"HEAD",
+    }
+}
+
+fn asset_bytes(req: std.http.Request, status: u16, files: Dir) -> Option[u64] waits {
+    if status == 304 || std.http.method(req) == b"HEAD" {
+        return Some(0)
+    }
+    let Some(path) = string.view_utf8(std.http.path(req)) else {
+        return None
+    }
+    let name = std.string.strip_prefix(path, "/assets/")?
+    if status == 200 {
+        if let Ok(stat) = std.dir.stat(files, name) {
+            return Some(stat.size)
+        }
+    }
+    None
+}
+
+fn public_route(req: std.http.Request, _scratch: Region, mut body: std.http.Responder,
+    state: Front) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let host = string.as_bytes(state.cfg.host)
+    let Some(authority) = std.http.field(req, b"host") else {
+        return front_policy.reply(421, b"", false)
+    }
+    if !std.http1.equal_ascii(authority, host) {
+        return front_policy.reply(421, b"", false)
+    }
+    let selected = decode_route(std.http.route_tag(req))
+    let path = std.http.path(req)
+    let tag = if selected == PageRoute && option.is_some(directory_metadata.path(path)) {
+        ExactRoute
+    } else {
+        selected
+    }
+    if !front_policy.canonical(path) || !front_policy.valid_query(req, rules(tag)) {
+        return front_policy.reply(400, b"", false)
+    }
+    if !allowed(tag, std.http.method(req)) {
+        return front_policy.reply(405, b"", false)
+    }
+    if tag == SitemapRoute {
+        return local_response(state.cfg.sitemap, b"application/xml", b"no-store")
+    }
+    let Ok(ip) = front_policy.visitor(req) else {
+        return front_policy.reply(400, b"", false)
+    }
+    let Some(take ticket) = front_admission.request(state.intake, budget(tag), ip) else {
+        return front_policy.reply(429, b"", false)
+    }
+    if let Error(_) = channel.send(state.request, Some(take ticket)) {
+        return front_policy.reply(503, b"", false)
+    }
+    let cache = if std.http.field(req, b"authorization") != None || std.http.field(req,
+        b"mcp-session-id") != None {
+        b"no-store"
+    } else {
+        b"public, max-age=60, must-revalidate"
+    }
+    let access = if state.cfg.qualification {
+        front_proxy.log_access(req, state.errors)
+    } else {
+        None
+    }
+    match tag {
+        AssetRoute => {
+            let mut answer = assets.respond(req, state.cfg.assets)?
+            if option.is_some(access) {
+                let status = std.http.response_status(answer)
+                front_proxy.record(access, status, asset_bytes(req, status, state.cfg.asset_files))
+            }
+            if cache == b"no-store" {
+                std.http.header(mut answer, b"cache-control", b"no-store")?
+                std.http.header(mut answer, b"cloudflare-cdn-cache-control", b"no-store")?
+            }
+            Ok(Reply(take answer))
+        },
+        EnrollmentRoute => {
+            let size: u64 = if std.http.method(req) == b"HEAD" {
+                0
+            } else {
+                list.len(state.cfg.enrollment)
+            }
+            front_proxy.record(access, 200, Some(size))
+            local_response(state.cfg.enrollment, b"application/json", cache)
+        },
+        MissingDiscoveryRoute => front_policy.reply(404, b"", false),
+        _ => {
+            let discovery = tag != WriterRoute && tag != StatusRoute && tag != SubmitRoute
+            let port = match tag {
+                WriterRoute | StatusRoute | SubmitRoute => state.cfg.writer,
+                McpRoute => state.cfg.mcp,
+                _ => state.cfg.discovery,
+            }
+            let strip = tag == WriterRoute || tag == StatusRoute || tag == ReadyRoute || tag ==
+                ScriptRoute || tag == GuideRoute || tag == ScopeRoute
+            let gzip = tag == DiscoveryRoute || tag == SearchRoute || tag == PageRoute || tag ==
+                ScopeRoute || tag == ScriptRoute || tag == GuideRoute
+            let max = match tag {
+                IndexRoute => DIRECTORY_BODY,
+                ExactRoute => 262144,
+                _ => UNBOUNDED,
+            }
+            let endpoint = front_proxy.Backend(port, strip_cookie: strip, discover: discovery, gzip,
+                response_max: max, deadline_ms: if tag == IndexRoute || tag == ExactRoute {
+                5000
+            } else {
+                60000
+            }, qualification: state.cfg.qualification)
+            front_proxy.proxy(req, mut body, endpoint, state.net, state.clock, state.cfg.host,
+                take access)
+        },
+    }
+}
+
+fn routes(health: bool) -> std.router.Router[Front] {
+    let mut builder: std.router.Builder[Front] = std.router.builder()
+    if health {
+        result.unwrap(std.router.add_tagged(mut builder, "GET", "/v1/discovery/ready",
+            encode_route(InternalReadyRoute), std.router.Route(handler: health_route,
+            body_max: Some(DIRECTORY_BODY), upgrade_bytes: None,
+            stream_bytes: Some(front_proxy.STREAM_BYTES), steps: None)))
+        result.unwrap(std.router.add_tagged(mut builder, "GET", "/healthz",
+            encode_route(LivenessRoute), std.router.Route(handler: liveness_route,
+            body_max: Some(DIRECTORY_BODY), upgrade_bytes: None, stream_bytes: None,
+            steps: None)))
+        return result.unwrap(std.router.build(take builder))
+    }
+    let patterns = [
+        ("/", DiscoveryRoute, DIRECTORY_BODY),
+        ("/search", SearchRoute, DIRECTORY_BODY),
+        ("/index.json", IndexRoute, DIRECTORY_BODY),
+        ("/v1/discovery/ready", ReadyRoute, DIRECTORY_BODY),
+        ("/v1/discovery/{tool}", DiscoveryToolRoute, DIRECTORY_BODY),
+        ("/v1/discovery/{more...}", MissingDiscoveryRoute, DIRECTORY_BODY),
+        ("/p/datastar-rocket.js", ScriptRoute, DIRECTORY_BODY),
+        ("/p/register.js", ScriptRoute, DIRECTORY_BODY),
+        ("/enroll", GuideRoute, DIRECTORY_BODY),
+        ("/policy", GuideRoute, DIRECTORY_BODY),
+        ("/p/{path...}", PageRoute, DIRECTORY_BODY),
+        ("/s/{path...}", ScopeRoute, DIRECTORY_BODY),
+        ("/assets/{path...}", AssetRoute, DEFAULT_BODY),
+        ("/.well-known/hirsel-registry.json", EnrollmentRoute, DEFAULT_BODY),
+        ("/sitemap.xml", SitemapRoute, DEFAULT_BODY),
+        ("/mcp", McpRoute, DIRECTORY_BODY),
+        ("/v1/submit", SubmitRoute, SUBMISSION_BODY),
+        ("/status/checkpoint", StatusRoute, DEFAULT_BODY),
+        ("/{path...}", WriterRoute, DEFAULT_BODY),
+    ]
+    for (pattern, route, body_max) in patterns {
+        // Register these together so a GET cannot fall through to a broader
+        // read-only route where the same path has a narrower POST endpoint.
+        for method in ["GET", "POST", "DELETE"] {
+            result.unwrap(std.router.add_tagged(mut builder, method, pattern, encode_route(route),
+                std.router.Route(handler: public_route, body_max: Some(body_max),
+                upgrade_bytes: None, stream_bytes: Some(front_proxy.STREAM_BYTES), steps: None)))
+        }
+    }
+    result.unwrap(std.router.build(take builder))
+}
+
+fn request_done(state: Front, ending: std.http.RequestEnd) {
+    if let Transferred = ending {
+        return
+    }
+    let _ = channel.try_send(state.request, None)
+}
+
+fn serve(take ingress: std.http.Ingress, net: Net, clock: Clock, tasks: Tasks, errors: Stderr,
+    config: Arc[Config], intake: Sender[front_admission.Event], health: bool) -> Result[(),
+    std.http.ServeError] waits {
+    let plan: scoped[view] fn() -> std.http.ConnectionPlan[Front, Sender[Option[Sender[()]]]] =
+        fn() -> std.http.ConnectionPlan[Front, Sender[Option[Sender[()]]]] {
+        let (take complete, take events): (Sender[Option[Sender[()]]], Receiver[Option[Sender[
+            ()]]]) = channel.new(2)
+        if !health {
+            let _ = channel.try_send(intake, Track(take events))
+        }
+        let state = Front(cfg: arc.share(config), net, clock, errors, intake: channel.sender(
+            intake), request: channel.sender(complete))
+        std.http.ConnectionPlan(state: take state, retire: Some(take complete))
+    }
+    let mut cfg = std.http.defaults()
+    cfg.sockets_max = if health {
+        16
+    } else {
+        256
+    }
+    cfg.http_max = cfg.sockets_max
+    cfg.conns_max = cfg.sockets_max
+    cfg.ip_sockets_max = if health {
+        16
+    } else {
+        64
+    }
+    cfg.body_max = if health {
+        DIRECTORY_BODY
+    } else {
+        SUBMISSION_BODY
+    }
+    cfg.body_ms = 30000
+    cfg.handler_ms = if health {
+        10000
+    } else {
+        60000
+    }
+    cfg.handler_bytes = if health {
+        131072
+    } else {
+        4194304
+    }
+    cfg.streams_max = if health {
+        4
+    } else {
+        60
+    }
+    std.http.serve_connection_ingress(take ingress, clock, tasks, errors, take cfg, routes(health),
+        4096, plan, request_done, fn(_owner: Sender[Option[Sender[()]]]) -> bool {
+        false
+    }, fn(take _owner: Sender[Option[Sender[()]]]) {}, std.upgrade.no_session, None)
+}
+
+type Health: send {
+    listeners: List[Listener],
+    net: Net,
+    clock: Clock,
+    tasks: Tasks,
+    errors: Stderr,
+    cfg: Arc[Config],
+    intake: Sender[front_admission.Event],
+}
+
+fn run_health(take task: Health) waits {
+    let Health(listeners: take listeners, net, clock, tasks, errors, cfg: take cfg,
+        intake: take intake) = take task
+    result.unwrap(
+        serve(Listeners(take listeners, None), net, clock, tasks, errors, cfg, intake, true))
+}
+
+fn sitemap(host: String) -> Bytes {
+    let mut xml = string.from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">")
+    for path in ["/", "/enroll", "/policy"] {
+        string.push(mut xml, "<url><loc>https://")
+        string.push(mut xml, host)
+        string.push(mut xml, path)
+        string.push(mut xml, "</loc></url>")
+    }
+    string.push(mut xml, "</urlset>")
+    string.into_bytes(take xml)
+}
+
+pub fn main(net: Net, clock: Clock, tasks: Tasks, errors: Stderr, conf: Dir, files: Dir) -> Result[
+    (), String] waits {
+    let mut raw = string.new()
+    std.file.read_string_bounded(conf, mut raw, "front.json",
+        DIRECTORY_BODY) ?=> |_| "cannot read front.json"
+    let format: std.json.Format[FrontSettings] = result.unwrap(std.json.typed())
+    let settings = std.json.from_string(format, raw,
+        DIRECTORY_BODY) ?=> |_| "invalid Registry front settings"
+    let mut enrollment: Bytes = list.new()
+    std.file.read_bounded(conf, mut enrollment, "enrollment.json",
+        DEFAULT_BODY) ?=> |_| "cannot read enrollment.json"
+    let mut mount: List[String] = list.with_capacity(1)
+    list.push(mut mount, string.from("assets"))
+    let manifest = assets.from_dir(files, take mount) ?=> |_| "cannot read Registry assets"
+    let map = sitemap(settings.host)
+    let FrontSettings(host: take name, writer, discovery, mcp, qualification, ready_port) =
+        take settings
+    let cfg = arc.new(Config(host: take name, writer, discovery, mcp, assets: take manifest,
+        asset_files: files, enrollment: arc.new(take enrollment), sitemap: arc.new(take map),
+        qualification))
+    let public = host.listen_unix(net, "tunnel", "origin.sock",
+        256) ?=> |_| "cannot bind Registry tunnel origin"
+    let (take v6, _) = host.listen(net, Addr(ip: V6(0, 0, 0, 0, 0, 0, 0, 0), port: ready_port),
+        16) ?=> |_| "cannot bind IPv6 Registry readiness"
+    let (take v4, _) = host.listen(net, Addr(ip: V4(0, 0, 0, 0), port: ready_port),
+        16) ?=> |_| "cannot bind IPv4 Registry readiness"
+    let mut listeners: List[Listener] = list.with_capacity(2)
+    list.push(mut listeners, take v4)
+    list.push(mut listeners, take v6)
+    let (take gate, take requests): (Sender[front_admission.Event], Receiver[
+        front_admission.Event]) = channel.new(256)
+    let _admit = task.spawn(tasks, bytes 67108864, (take requests, clock), front_admission.serve)
+    let _health = task.spawn(tasks, bytes 8388608, Health(listeners: take listeners, net, clock,
+        tasks, errors, cfg: arc.share(cfg), intake: channel.sender(gate)), run_health)
+    let source = arc.new(std.http.SourcePolicy(prefixes: list.new(), trusted_pre_head_max: Some(64),
+        resolve: front_policy.resolve))
+    serve(UnixIngress(take public, take source), net, clock, tasks, errors, cfg, gate,
+        false) ?=> |_| "Registry HTTP front stopped"
+    Ok(())
+}

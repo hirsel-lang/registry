@@ -3,9 +3,11 @@
 Cloudflare terminates public TLS. An authenticated Cloudflare Tunnel connects to
 cloudflared on the Fly Machine. It forwards `pkg.hirsel.ai` to
 `unix:/run/registry-tunnel/origin.sock`. The origin socket's
-parent directory is accessible to the connector UID and root. nginx uses
-`CF-Connecting-IP` on this listener for visitor limits and strips proxy identity
-headers before forwarding to the loopback services. The Fly app has no public IPs
+parent directory lets the Registry front UID create the socket and the connector
+group traverse the directory. The front uses `CF-Connecting-IP` on this listener
+for visitor limits and strips proxy identity headers before forwarding to the
+loopback services. The front reserves pending Unix request heads independently
+of its per-client connection limit. The Fly app has no public IPs
 or service listeners. The only TCP listener outside loopback is the private Fly
 readiness check on port 8081.
 
@@ -23,8 +25,9 @@ deploy/build.sh "$toolchain" "$image_dir"
 
 `config/registry.json` holds the deployment's trust pins, listener ports, enrollment keys
 and storage generation. The writer and Directory tools read it directly. The image build
-uses `registry_config.py` to project the nginx listeners, the built-in route for the
-Directory's install instructions, and the static enrollment document. The two buckets
+uses `registry_config.py` to write the front's host and loopback ports,
+the built-in route for the Directory's install instructions, and the static
+enrollment document. The two buckets
 share `storage.prefix`. If both use
 the same physical bucket, the writer and snapshot tool append `registry/` and `snapshots/`
 respectively.
@@ -44,12 +47,12 @@ current generation's snapshot and replay its tail, or replay from empty when the
 no usable snapshot, then publish the snapshot and advance `directory/<generation>/head`. A failed
 release command stops the deploy before any new Machine boots.
 
-At every boot the supervisor starts the writer and nginx, waits for the writer's loopback port,
-then runs `prepare_directory` the same way against the writer, so the Machine replays only the
+At every boot the supervisor starts the Hirsel front, writer and Tunnel. It
+waits for the writer's loopback port, then runs `prepare_directory` the same way against the writer, so the Machine replays only the
 tail since the last published snapshot. Discovery starts afterwards whether or not preparation
 succeeded, and replays whatever the projection lacks.
 
-Fly checks nginx's own `GET /healthz` on the private `:8081` listener, so a slow or failing
+Fly checks the front's own `GET /healthz` on the private `:8081` listener, so a slow or failing
 projection never restarts the Machine. Operators read Discovery readiness at
 `GET /v1/discovery/ready` on the same listener. Discovery reads the writer on loopback during
 startup, verifies the pin's release prefix, and stays unready until its pin reaches the release
@@ -84,7 +87,7 @@ Run `cloudflare.py upload-worker`, `cloudflare.py route-worker`,
 `cloudflare.py apply-rules` and `cloudflare.py tiered` after verifying the
 origin. The Worker validates request targets, redirects HTTP to HTTPS and removes
 cookies from anonymous static reads. Cloudflare cache rules leave the HTTPS URL as the cache key
-and apply origin freshness and validators. nginx sends the long TTL for
+and apply origin freshness and validators. The front sends the long TTL for
 positional tiles and frames only to Cloudflare. Other recipients revalidate
 these URLs immediately.
 
@@ -98,7 +101,12 @@ install a package with the intended pins. Run `cloudflare.py resume-genesis`
 to restore caching. Cloudflare cannot recall a year-long tile cached by a
 browser before the origin began requiring revalidation.
 
-Browsers get a read-only view of the Directory. Discovery's JSON listener on port 8113 answers `GET /` with HTML when the `Accept` field names `text/html`, and with the preview text otherwise. It also answers `/search` and `/p/<name>@<major>[/<version>]`. nginx serves `/assets/` from the image: the Inter and Archivo Black fonts (SIL Open Font License 1.1, copied from hirsel-site) and the favicon. If discovery is down, `/` falls back to the preview text.
+Browsers get a read-only view of the Directory. Discovery's JSON listener on port 8113 answers `GET /` with HTML when the `Accept` field names `text/html`, and with the preview text otherwise. It also answers `/search`, `/p/<name>@<major>[/<version>]`, and the uncached
+machine reads at `/index.json` and the exact-version `metadata.json` and
+`overview.md` paths. Assets serves `/assets/` from the image, including the
+Inter and Archivo Black fonts (SIL Open Font License 1.1) and the favicon.
+If discovery is unavailable, the front answers `GET` and `HEAD` on `/`
+with 503, `Retry-After` and `Cache-Control: no-store`.
 
 The single-container Fly guest starts with memory and PID controls on cgroup v1. The launcher checks that both guest hierarchies are empty and unlimited before moving their controllers to v2. It delegates a separate subtree to each service UID so the existing compiler worker can enforce its memory, swap and process limits. Fly continues to enforce the Machine's allocation outside the guest.
 
@@ -118,7 +126,7 @@ image takes the 4 GiB maximum, half of Fly's 8 GB root filesystem. The launcher 
 the mounted volume capacity as the snapshot unpack limit. It separately funds the
 Store writer, preparation and CLI with a 1.5 GiB Store share. Discovery adds 256 MiB
 for replay and indexing work alongside its Store. The guest needs ext4 and
-loop-device support. If the reservation or mount fails, the writer and nginx continue
+loop-device support. If the reservation or mount fails, the writer and front continue
 serving and the discovery routes return 503. The image is created with its inode tables
 and journal initialized, because lazy initialization would punch holes in the reservation
 through the loop device.

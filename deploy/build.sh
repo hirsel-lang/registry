@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the registry writer, discovery service, read-only CLI and Directory preparation.
+# Build the Registry front, writer, discovery service, read-only CLI and Directory preparation.
 set -eu
 toolchain=$(realpath "$1")
 mkdir -p "$2"
@@ -32,6 +32,12 @@ build() {
         --grant Stderr --grant Clock --grant Tasks --dir /etc/hirsel/registry \
         --output "$out/$name" "$@"
 }
+"$driver" build . --frozen --package-store core/vendor \
+    --entry hirsel.ai/registry@1/front/main --set build.root_limit=2147483648 \
+    --grant Stderr --grant Clock --grant Tasks \
+    --grant ReadOnlyDir=/etc/hirsel/registry-front --grant ReadOnlyDir=/opt/registry/assets \
+    --grant "Net=UnixRoot tunnel /run/registry-tunnel;UnixListen tunnel origin.sock;Listen 0.0.0.0/0 8081-8081;Listen ::/0 8081-8081;Connect $writer_addr;Connect 127.0.0.1/32 $mcp_port-$mcp_port;Connect 127.0.0.1/32 $json_port-$json_port" \
+    --output "$out/registry_front"
 build writer main/static_main 4294967296 --grant Random \
     --grant "Net=Listen $writer_addr;Connect 0.0.0.0/0 1-65535 public;Connect ::/0 1-65535 public;Resolve *;Tls * 1-65535 System" \
     --grant 'Env=AWS_ACCESS_KEY_ID' --grant 'Secret:bucket_secret=env:AWS_SECRET_ACCESS_KEY kdf' \

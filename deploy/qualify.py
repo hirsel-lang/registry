@@ -34,12 +34,6 @@ IMMUTABLE_PATH = re.compile(r'/c/[0-9a-f]{64}\.zst|/(?:log|status)/tile/.+')
 WARM_MIN_READS = 1000
 MIN_POPS = 3
 MCP_VERSION = '2026-07-28'
-LOG_FORMAT = r'''    log_format qualify escape=json '{"ray":"$http_cf_ray","id":"$http_x_hirsel_qualification_id","status":$status,"bytes":$body_bytes_sent}';
-    map $http_x_hirsel_qualification_id $qualification_request {
-        "" 0;
-        default 1;
-    }
-    access_log /var/log/nginx/qualification.jsonl qualify if=$qualification_request;'''
 
 
 def canonical(value):
@@ -111,7 +105,6 @@ def configure(args):
     prefix = f'or-qualify-5198/{args.run}/'
     config = image / 'config'
     registry = registry_config.read(config)
-    public_host = registry_config.hostname(registry['trust']['origin'])
     registry['trust'] = dict(origin=origin, release_key=log, status_key=status, legal_key=legal,
                              witness='Preview')
     registry['storage'].update(registry_bucket=BUCKET, snapshot_bucket=BUCKET, prefix=prefix)
@@ -124,7 +117,7 @@ def configure(args):
         {'Owner': {'MlDsa65': owner}},
     ]}
     (config / 'registry.json').write_text(json.dumps(registry, indent=2) + '\n')
-    enrollment = registry_config.write_enrollment(config, registry)
+    enrollment = registry_config.write_front(image / 'front_config', registry, qualification=True)
     (keys / 'grants.json').write_bytes(canonical(registry_config.enrollment_grants(
         registry['enrollment'])))
     config_path = client / 'hirsel' / 'config.hcfg'
@@ -142,17 +135,6 @@ def configure(args):
     text = re.sub(r'\n\[\[files\]\]\nguest_path = "[^"\n]+/github-read-token"\n'
                   r'secret_name = "REGISTRY_GITHUB_READ_TOKEN"\n', '\n', text)
     fly.write_text(text)
-    nginx = image / 'nginx.conf'
-    text = nginx.read_text().replace(public_host, host)
-    access_log = '    access_log off;'
-    edge = '    map "$uri|$registry_public_cache" $registry_public_edge_cache {'
-    if access_log not in text or edge not in text:
-        raise ValueError('the staging nginx instrumentation needs the current cache maps')
-    text = text.replace(access_log, LOG_FORMAT, 1)
-    evidence = (f'\n        "~^/e/[0-9a-f]{{64}}\\|" '
-                f'"public, max-age={EVIDENCE_TTL_SECONDS}, must-revalidate";')
-    text = text.replace(edge, edge + evidence, 1)
-    nginx.write_text(text)
     startup = image / 'start.py'
     instrumented = startup.read_text().replace('import os\n', 'import os\nimport resource\n', 1)
     wait = '    return launch("prepare_directory", DISCOVERY, compiler, snapshot_env()).wait()'
@@ -414,6 +396,11 @@ def pop_warm_windows(edge_files):
     return windows
 
 
+def origin_bytes(rows):
+    counts = [row['bytes'] for row in rows]
+    return None if None in counts else sum(counts)
+
+
 def summarize(args):
     edge_files = [rows(file) for file in args.edge]
     edge = [row for file_rows in edge_files for row in file_rows]
@@ -443,7 +430,7 @@ def summarize(args):
     failures = [row['id'] for row in edge if (not 200 <= row['status'] < 400 or row['rpc_failed'])
                 and row['id'] not in refused_ids]
     print(json.dumps({
-        'origin_reads': len(origin), 'origin_bytes': sum(row['bytes'] for row in origin),
+        'origin_reads': len(origin), 'origin_bytes': origin_bytes(origin),
         'edge_refusals': len(refusals), 'orphaned_origin_ids': orphaned,
         'unmatched_edge_ids': unmatched, 'origin_missing_ray_ids': origin_missing_ray,
         'ray_differences': ray_differences, 'failed_reads': failures,
@@ -466,14 +453,14 @@ def summarize(args):
             per_1000 = len(reached_requests) * 1000 / len(ids) if ids else None
             pops = sorted({row['pop'] for row in selected if row['pop']})
             response_bytes = sum(row['bytes'] for row in selected)
-            origin_bytes = sum(row['bytes'] for row in reached_requests)
+            recorded_bytes = origin_bytes(reached_requests)
             summary = {
                 'phase': phase, 'population': population, 'pops': pops,
                 'reads': len(selected), 'edge_refusals': len(selected) - len(ids),
                 'origin_reads': len(reached_requests), 'origin_reads_per_1000': per_1000,
                 'offload_pct': 100 * (1 - len(reached) / len(ids)) if ids else None,
                 'response_bytes': response_bytes,
-                'origin_bytes': origin_bytes,
+                'origin_bytes': recorded_bytes,
             }
             if population == 'cacheable_objects' and phase in ('cold', 'warm', 'expiry'):
                 passed &= len(pops) >= MIN_POPS
@@ -502,13 +489,14 @@ def summarize(args):
                     and len(immutable_origin) * 1000 <= len(immutable_ids)
                     and immutable_misses == 0
                     and immutable_full_reads == 0
+                    and origin_bytes(immutable_origin) is not None
                 )
                 short_misses = sum(by_id[row['id']]['cache'] != 'REVALIDATED'
                                    for row in short_origin)
-                short_full_reads = sum(row.get('status') == 200 or row['bytes'] > 0
+                short_full_reads = sum(row.get('status') == 200 or row['bytes'] is None or row['bytes'] > 0
                                        for row in short_origin)
                 short_response_bytes = sum(row['bytes'] for row in short_rows)
-                short_origin_bytes = sum(row['bytes'] for row in short_origin)
+                short_origin_bytes = origin_bytes(short_origin)
                 short_reads_by_key = Counter((row['path'], row['pop']) for row in short_rows)
                 short_origin_by_key = Counter(
                     (by_id[row['id']]['path'], by_id[row['id']]['pop']) for row in short_origin
@@ -533,7 +521,8 @@ def summarize(args):
                     and not short_over_budget
                 )
                 summary.update(
-                    byte_offload_pct=(100 * (1 - origin_bytes / response_bytes)
+                    byte_offload_pct=(None if recorded_bytes is None else
+                                      100 * (1 - recorded_bytes / response_bytes)
                                       if response_bytes else 100.0),
                     origin_reads_by_cache=dict(Counter(row['cache'] or 'unknown'
                                                        for row in origin_edge)),
@@ -549,7 +538,7 @@ def summarize(args):
                                         if immutable_ids else None),
                         'misses': immutable_misses,
                         'full_origin_reads': immutable_full_reads,
-                        'origin_bytes': sum(row['bytes'] for row in immutable_origin),
+                        'origin_bytes': origin_bytes(immutable_origin),
                         'target_met': immutable_target_met,
                     },
                     short_ttl={
@@ -561,7 +550,8 @@ def summarize(args):
                         'full_origin_reads': short_full_reads,
                         'response_bytes': short_response_bytes,
                         'origin_bytes': short_origin_bytes,
-                        'byte_offload_pct': (100 * (1 - short_origin_bytes / short_response_bytes)
+                        'byte_offload_pct': (None if short_origin_bytes is None else
+                                             100 * (1 - short_origin_bytes / short_response_bytes)
                                              if short_response_bytes else 100.0),
                         'pop_windows_s': warm_windows,
                         'over_budget': short_over_budget,

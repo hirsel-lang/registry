@@ -9,7 +9,7 @@ python3 deploy/qualify.py build "$toolchain" "$image" "$keys" "$client" \
 
 The builder copies the deployment templates, substitutes the staging hostname in the HTTP origin and TLS grants, and sets new trust pins and distinct object prefixes under `divine-glitter-523/or-qualify-5198/<run>/`. The app serves only the staging namespace. The grant set has a throwaway ML-DSA-65 owner and an Ed25519 publisher that signs the enrollment and releases. Add the emitted `enrollment_txt` as a TXT record at `_hirsel.$host` and verify it through both configured DoH resolvers before enrollment. Create a separate Cloudflare Tunnel with ingress for `$host` at `unix:/run/registry-tunnel/origin.sock` and a final `http_status:404` fallback. Point a proxied staging CNAME at that Tunnel. The Fly app uses private readiness and needs no public IPs or services.
 
-Copy the production cache rules to staging-specific rules that match only `$host`. Include provider `PURGE` in the eligible rule so Cloudflare invalidates the same key used by GET and HEAD. For a v7 comparison, cache only frames and evidence with origin TTL and bypass other staging requests. The production Worker routes only the public registry and its read-only canary. Staging submits go through its own Tunnel to nginx.
+Copy the production cache rules to staging-specific rules that match only `$host`. Include provider `PURGE` in the eligible rule so Cloudflare invalidates the same key used by GET and HEAD. For a v7 comparison, cache only frames and evidence with origin TTL and bypass other staging requests. The production Worker routes only the public registry and its read-only canary. Staging submits go through its own Tunnel to the Registry front.
 
 Stage the dev Tigris key as both `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` and `SNAPSHOT_ACCESS_KEY_ID` / `SNAPSHOT_SECRET_ACCESS_KEY`. Import the Ed25519 log and status signers as `REGISTRY_LOG_DER` and `REGISTRY_STATUS_DER`, using base64 of `openssl pkey -outform DER` for each corresponding throwaway PEM. Stage the staging Tunnel connector credential as `REGISTRY_TUNNEL_TOKEN`. Use a staging purge token as `REGISTRY_PURGE_TOKEN` with Fly's base64 file encoding. Pipe all secrets to `flyctl secrets import --stage -a "$app"` over stdin. Source `cloudflare.env` only in a subshell.
 
@@ -42,7 +42,10 @@ python3 deploy/qualify.py probe "$routes" --host "$host" --run "$run" --phase co
 python3 deploy/qualify.py probe "$routes" --host "$host" --run "$run" --phase warm --rounds "$rounds" > warm-fra.jsonl
 ```
 
-Copy staging nginx's `/var/log/nginx/qualification.jsonl` before every replacement and concatenate the origin logs. Summarize them with the client captures. Origin reads per 1,000 counts origin transactions, including revalidation and retries. Request offload counts client requests with no origin counterpart. Both rates exclude separately reported edge refusals. Bytes count HTTP response bodies on each side.
+Save the staging front's JSON response receipts from Fly logs before each replacement. Concatenate the rows with `ray`, `id`, `status`, and `bytes` fields. Summarize them with the client captures. Origin reads per 1,000 counts origin transactions, including revalidation and retries. Request offload counts client requests with no origin counterpart. Both rates exclude separately reported edge refusals. The front records the response body size after buffering or from the declared
+length for a streamed response. A chunked response with no declared size has
+`bytes: null`. A cacheable origin response with an unknown size fails the
+warm gate.
 
 The Arm-3 warm gate requires a sample of at least 1,000 warm cacheable reads across at least three PoPs, and evaluates immutable/long-TTL routes separately from short-TTL routes:
 
@@ -55,7 +58,7 @@ The warm row also reports those transactions by cache status and counts those wh
 python3 deploy/qualify.py summarize "$origin_log" "$edge_logs"/*.jsonl --run "$run"
 ```
 
-For withdrawal, use a route file containing only the `withdraw` frame and repeat the probe until it records a HIT at two of the PoPs. From inside the staging Machine, request the frame through nginx's Unix socket with `Host: $host`. Compare `Cache-Control` there and beyond Cloudflare, and capture `Cloudflare-CDN-Cache-Control` at nginx because Cloudflare consumes that header. Submit the real legal signature using the root from the catalog. Require a completed receipt and 410 from those same PoPs. Use the independent `repeat` frame for the failure case. Warm it while purge credentials are working, then deploy a rejected purge credential and resend the same signed takedown twice. Require both submits to withhold completion while purge fails. Restore a valid credential and record eventual 410. Save the two checkpoint heads and response receipts with the captures.
+For withdrawal, use a route file containing only the `withdraw` frame and repeat the probe until it records a HIT at two of the PoPs. From inside the staging Machine, request the frame through the restricted origin socket with `Host: $host` and a test `CF-Connecting-IP`. Compare `Cache-Control` there and beyond Cloudflare, and capture `Cloudflare-CDN-Cache-Control` at the origin because Cloudflare consumes that header. Submit the real legal signature using the root from the catalog. Require a completed receipt and 410 from those same PoPs. Use the independent `repeat` frame for the failure case. Warm it while purge credentials are working, then deploy a rejected purge credential and resend the same signed takedown twice. Require both submits to withhold completion while purge fails. Restore a valid credential and record eventual 410. Save the two checkpoint heads and response receipts with the captures.
 
 ```sh
 python3 deploy/qualify.py takedown "$keys" "$withdraw_root" --host "$host"

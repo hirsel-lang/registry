@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -15,6 +16,8 @@ import projection_volume
 WRITER = 11001
 DISCOVERY = 11002
 CLOUDFLARED = 11003
+FRONT = 11004
+TUNNEL_DIRECTORY = Path("/run/registry-tunnel")
 HIRSEL = "/opt/hirsel/hirsel"
 BASE_ENV = {"PATH": os.defpath, "LANG": "C.UTF-8"}
 CONFIG = Path("/etc/hirsel/registry/registry.json")
@@ -172,6 +175,43 @@ def compiler_settings():
     return [f"--hirsel-compiler-settings={settings}"] if settings.exists() else []
 
 
+
+def retire_origin_socket(directory, uid, gid):
+    """Retire only a stopped Registry front's socket in its private directory."""
+    path = directory / "origin.sock"
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != uid or info.st_gid != gid:
+        raise RuntimeError(f"refusing to retire unexpected tunnel origin: {path}")
+    with socket.socket(socket.AF_UNIX) as probe:
+        probe.settimeout(1)
+        try:
+            probe.connect(str(path))
+        except ConnectionRefusedError:
+            path.unlink()
+        else:
+            raise RuntimeError(f"tunnel origin is still listening: {path}")
+
+
+def launch_front():
+    work = Path("/tmp/registry-front")
+    private_dir(work, FRONT)
+    TUNNEL_DIRECTORY.mkdir(mode=0o700, exist_ok=True)
+    if not stat.S_ISDIR(TUNNEL_DIRECTORY.lstat().st_mode):
+        raise RuntimeError("expected a Registry tunnel directory")
+    # The connector may traverse the directory and connect to the socket.
+    # Only the front can create an entry. Setgid gives the socket the connector group.
+    os.chown(TUNNEL_DIRECTORY, FRONT, CLOUDFLARED)
+    TUNNEL_DIRECTORY.chmod(0o2710)
+    retire_origin_socket(TUNNEL_DIRECTORY, FRONT, CLOUDFLARED)
+    return subprocess.Popen(
+        [HIRSEL, "launcher", "run", "/opt/registry/registry_front"], cwd=work,
+        env=BASE_ENV | {"HOME": str(work)},
+        user=FRONT, group=FRONT, extra_groups=[], umask=0o007, start_new_session=True,
+    )
+
 def launch_tunnel():
     token = os.environ.pop("REGISTRY_TUNNEL_TOKEN")
     return subprocess.Popen(
@@ -193,17 +233,21 @@ def release():
 def main():
     prepare_controllers()
     private_dir(Path("/run/registry-keys"), WRITER)
-    private_dir(Path("/run/registry-tunnel"), CLOUDFLARED)
     private_dir(CHECK_IMAGES, WRITER)
     signer("log", "REGISTRY_LOG_DER")
     signer("status", "REGISTRY_STATUS_DER")
     compiler = compiler_settings()
-    services = {
-        "writer": launch("writer", WRITER, compiler,
-                         {k: os.environ[k] for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")}),
-        "nginx": subprocess.Popen(["/usr/sbin/nginx", "-g", "daemon off;"], env=BASE_ENV,
-                                  start_new_session=True),
-    }
+    services = {}
+    try:
+        services["front"] = launch_front()
+        services["writer"] = launch("writer", WRITER, compiler,
+                                    {k: os.environ[k] for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")})
+        services["cloudflared"] = launch_tunnel()
+    except (OSError, KeyError, RuntimeError) as error:
+        print(f"cannot start Registry services: {error}", file=sys.stderr, flush=True)
+        for service in services.values():
+            terminate(service)
+        return 1
     restart_discovery = None
     try:
         wait_for_writer(json.loads(CONFIG.read_text())["writer_port"])
@@ -221,14 +265,6 @@ def main():
         restart_discovery = start_discovery
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"discovery unavailable: {error}", file=sys.stderr, flush=True)
-
-    try:
-        services["cloudflared"] = launch_tunnel()
-    except (OSError, KeyError) as error:
-        print(f"cannot start Cloudflare Tunnel: {error}", file=sys.stderr, flush=True)
-        for service in services.values():
-            terminate(service)
-        return 1
 
     return supervise(services, restart_discovery)
 

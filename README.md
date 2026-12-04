@@ -18,6 +18,12 @@ hirsel test --workspace . --frozen --package-store core/vendor --rerun --test-ti
 
 Each push to `main` publishes the deploy image to `ghcr.io/hirsel-lang/registry-local`. The run summary of the `Registry laws` workflow names its digest; consumers pin that digest, never a tag.
 
+Run the Unix origin, readiness, and local edge checks with that same compiler.
+
+```sh
+python3 tools/registry_front.py --hirsel "$(command -v hirsel)" -v
+```
+
 See the [deployment runbook](deploy/README.md) and [qualification runbook](deploy/QUALIFY.md). The fixture generator needs the Hirsel [ML-DSA-65 ACVP vector directory](https://github.com/hirsel-lang/hirsel/tree/main/core/core/tests/vectors/mldsa65/acvp):
 
 ```sh

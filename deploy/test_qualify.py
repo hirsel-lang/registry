@@ -1,7 +1,11 @@
+import argparse
+import base64
 import contextlib
+import hashlib
 import io
 import json
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -11,9 +15,12 @@ import unittest
 from unittest.mock import patch
 
 
+DEPLOY = Path(__file__).resolve().parent
 QUALIFY = Path(__file__).with_name('qualify.py')
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import projection_volume
+import qualify
+import registry_config
 import start
 
 
@@ -227,23 +234,78 @@ class OffloadTest(unittest.TestCase):
             if fields and fields[0].upper() == 'FROM' and fields[1] != 'scratch':
                 self.assertRegex(fields[1], r'@sha256:[0-9a-f]{64}$', line)
 
-    def test_nginx_maps_shipped_asset_mime_types_under_nosniff(self):
-        deploy = QUALIFY.parent
-        nginx = (deploy / 'nginx.conf').read_text()
-        self.assertIn('font/woff2 woff2;', nginx)
-        self.assertIn('image/svg+xml svg', nginx)
-        self.assertIn('add_header X-Content-Type-Options nosniff always;', nginx)
-        expected = {
-            '.woff2': 'font/woff2',
-            '.svg': 'image/svg+xml',
-            '.md': 'text/plain',
-        }
-        assets = [p for p in (deploy / 'assets').rglob('*') if p.is_file()]
-        self.assertTrue(assets, 'expected shipped static assets in deploy/assets')
-        for asset in assets:
-            media = expected.get(asset.suffix)
-            self.assertIsNotNone(media, f'unmapped asset extension in deploy/assets: {asset}')
-            self.assertIn(media, nginx)
+
+class RegistryConfigTest(unittest.TestCase):
+    def test_image_projects_named_host_ports_and_enrollment_keys(self):
+        with tempfile.TemporaryDirectory() as work:
+            source = Path(work) / 'source'
+            image = Path(work) / 'image'
+            (source / 'config').mkdir(parents=True)
+            image.mkdir()
+            deploy = registry_config.read(DEPLOY / 'config')
+            deploy['trust']['origin'] = 'https://registry.fixture'
+            deploy['writer_port'], deploy['mcp_port'], deploy['json_port'] = 9201, 9202, 9203
+            deploy['enrollment'] = {'KeyList': ['fixture-key']}
+            (source / 'config/registry.json').write_text(json.dumps(deploy, indent=2) + '\n')
+            subprocess.run([sys.executable, DEPLOY / 'registry_config.py', source, image],
+                           capture_output=True, check=True)
+            config = image / 'config'
+            front = image / 'front_config'
+            self.assertEqual((front / 'enrollment.json').read_bytes(),
+                             b'["hirsel-enroll-v1","https://registry.fixture","registry.fixture",'
+                             b'[["ed25519","fixture-key"]]]')
+            self.assertEqual(json.loads((config / 'builtin-route.json').read_bytes()),
+                             deploy['trust'])
+            self.assertEqual(json.loads((front / 'front.json').read_bytes()), {
+                'host': 'registry.fixture', 'writer': 9201, 'mcp': 9202,
+                'discovery': 9203, 'qualification': False, 'ready_port': 8081,
+            })
+
+    def test_configure_projects_a_staging_enrollment(self):
+        with tempfile.TemporaryDirectory() as work:
+            base = Path(work)
+            image = base / 'image'
+            config = image / 'config'
+            config.mkdir(parents=True)
+            shutil.copyfile(DEPLOY / 'config/registry.json', config / 'registry.json')
+            deploy = registry_config.read(config)
+            (config / 'builtin-route.json').write_bytes(qualify.canonical(deploy['trust']))
+            for name in ('fly.toml', 'start.py'):
+                shutil.copyfile(DEPLOY / name, image / name)
+            host = 'pkg-staging-config.hirsel.ai'
+            owner = base64.b64encode(bytes(1952)).decode()
+            driver = base / 'hirsel'
+            keygen = json.dumps({'subject': ['ml-dsa-65', owner]})
+            driver.write_text(f'#!{sys.executable}\nprint({keygen!r})\n')
+            driver.chmod(0o700)
+            args = argparse.Namespace(image=image, keys=base / 'keys', client=base / 'client',
+                                      host=host, app='hirsel-pkg-stage-config', run='config',
+                                      command='configure', hirsel=driver)
+            with contextlib.redirect_stdout(io.StringIO()) as receipt:
+                qualify.configure(args)
+            staged = registry_config.read(config)
+            self.assertEqual(staged['trust']['origin'], 'https://' + host)
+            self.assertEqual(staged['namespaces'], [host + '/*'])
+            self.assertEqual(staged['storage']['prefix'], 'or-qualify-5198/config/')
+            self.assertEqual(staged['storage']['registry_bucket'], qualify.BUCKET)
+            self.assertEqual(staged['storage']['snapshot_bucket'], qualify.BUCKET)
+            self.assertEqual(json.loads((config / 'builtin-route.json').read_bytes()), deploy['trust'])
+            front = image / 'front_config'
+            front_settings = json.loads((front / 'front.json').read_bytes())
+            self.assertTrue(front_settings['qualification'])
+            self.assertEqual(front_settings['host'], host)
+            publisher = qualify.b64(qualify.public_key(args.keys / 'publisher.pem'))
+            grants = [['publisher', ['ed25519', publisher], None, ['publish']],
+                      ['owner', ['ml-dsa-65', owner]]]
+            self.assertEqual(qualify.grant_set(args.keys), grants)
+            self.assertEqual(
+                json.loads((front / 'enrollment.json').read_bytes()),
+                ['hirsel-enroll-v1', 'https://' + host, host, grants],
+            )
+            body = (front / 'enrollment.json').read_bytes()
+            digest = base64.b32encode(hashlib.sha256(body).digest()).decode().rstrip('=').lower()
+            self.assertEqual(json.loads(receipt.getvalue())['enrollment_txt'],
+                             'hirsel-enroll=' + digest)
 
 
 class ProjectionVolumeTest(unittest.TestCase):
@@ -303,7 +365,7 @@ class SupervisorTest(unittest.TestCase):
         for sig in (signal.SIGINT, signal.SIGTERM):
             self.addCleanup(signal.signal, sig, signal.getsignal(sig))
         writer = self.service('import signal; signal.pause()')
-        nginx = self.service('import signal; signal.pause()')
+        front = self.service('import signal; signal.pause()')
         runs = []
 
         def discovery():
@@ -312,7 +374,7 @@ class SupervisorTest(unittest.TestCase):
             return service
 
         with contextlib.redirect_stderr(io.StringIO()) as notice:
-            self.assertEqual(start.supervise({'writer': writer, 'nginx': nginx}, discovery), 1)
+            self.assertEqual(start.supervise({'writer': writer, 'front': front}, discovery), 1)
         self.assertEqual([service.returncode for service in runs], [17] * 4)
         self.assertEqual(notice.getvalue().splitlines(), [
             'discovery exited with 17', 'discovery restarting in 1s',
@@ -320,7 +382,7 @@ class SupervisorTest(unittest.TestCase):
             'discovery exited with 17', 'discovery restarting in 4s',
             'discovery exited with 17', 'discovery restart budget exhausted',
         ])
-        for service in (writer, nginx):
+        for service in (writer, front):
             self.assertEqual(service.wait(timeout=5), -signal.SIGTERM)
 
 

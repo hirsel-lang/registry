@@ -22,13 +22,20 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Install Hirsel
+      - name: Install the pinned GitHub Linux toolchain
         env:
           HIRSEL_INSTALL_DIR: ${{ runner.temp }}/hirsel
+          HIRSEL_ARCHIVE_SHA256: 5c2233b2098f8f5be8e4e52f1a4720c9e563e03883ef8142515718d26c50f7dd
         run: |
-          curl --proto '=https' --tlsv1.2 -fsSL https://hirsel.ai/install.sh -o "$RUNNER_TEMP/install-hirsel.sh"
-          sh "$RUNNER_TEMP/install-hirsel.sh" --no-modify-path
-          printf '%s\n' "$HIRSEL_INSTALL_DIR/bin" >> "$GITHUB_PATH"
+          archive="hirsel-$HIRSEL_VERSION-x86_64-unknown-linux-gnu.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            "https://github.com/hirsel-lang/hirsel/releases/download/$HIRSEL_VERSION/$archive" \
+            -o "$RUNNER_TEMP/$archive"
+          printf '%s  %s\n' "$HIRSEL_ARCHIVE_SHA256" "$RUNNER_TEMP/$archive" | sha256sum --check
+          mkdir "$HIRSEL_INSTALL_DIR"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$HIRSEL_INSTALL_DIR"
+          test -f "$HIRSEL_INSTALL_DIR/core-packages/registry_policy-1.hpkg"
+          printf '%s\n' "$HIRSEL_INSTALL_DIR" >> "$GITHUB_PATH"
       - name: Check frozen package closure
         run: |
           hirsel lock . --frozen --package-store core/vendor

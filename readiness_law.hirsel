@@ -411,19 +411,18 @@ fn discovery_open_retry_recovers_and_cancels(parent: Dir, wall: Clock, tasks: Ta
     Ok(())
 }
 
-/// bug: Discovery capped its projection refresh task at 1 GiB even when `projection_bytes`
-/// funded a larger Store generation (e.g. 2.5-4 GiB loop image), failing `store.open` with
-/// `Full(Allocation)` after head-50 hydration.
-/// oracle: `refresh_task_bytes` keeps the 1 GiB floor for small projections and scales with
-/// `projection_bytes` above 1 GiB.
+/// The loop image can grow without increasing the refresh task's memory reservation.
 @test
-fn discovery_refresh_task_scales_with_projection_bytes() -> Result[(), String] {
-    require(discovery.refresh_task_bytes(536870912u64) == 1073741824u64,
-        "small projection dropped below 1 GiB floor")?
-    require(discovery.refresh_task_bytes(2567249920u64) == 2567249920u64,
-        "2.5 GiB projection was capped below projection_bytes")?
-    require(discovery.refresh_task_bytes(4080218931u64) == 4080218931u64,
-        "4 GiB projection was capped below projection_bytes")
+fn discovery_refresh_task_uses_store_funding() -> Result[(), String] {
+    let mut cfg = fixture_settings(0).runtime
+    require(discovery.refresh_task_bytes(cfg) == 1073741824u64, "lost the refresh task floor")?
+    cfg.projection_store_bytes = 1610612736
+    for volume in [2147483648u64, 2684354560u64, 4294967296u64] {
+        cfg.projection_volume_bytes = volume
+        require(discovery.refresh_task_bytes(cfg) == 1879048192u64,
+            "storage volume changed the Store and replay memory allowance")?
+    }
+    Ok(())
 }
 
 type LagUpstream: send {

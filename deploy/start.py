@@ -28,6 +28,8 @@ CHECK_IMAGES = Path("/var/cache/registry-check-images")
 SNAPSHOT_ENV = ("SNAPSHOT_ACCESS_KEY_ID", "SNAPSHOT_SECRET_ACCESS_KEY")
 # The writer replays its signed logs from the bucket before it listens.
 WRITER_START_SECONDS = 120
+# Leave the rest of the 4 GiB Machine to the services, projection work and OS.
+PROJECTION_STORE_BYTES = 1536 << 20
 DISCOVERY_RESTART_DELAYS = (1, 2, 4)
 DISCOVERY_STABLE_SECONDS = 60
 
@@ -114,9 +116,13 @@ def compiler_group(name, uid):
     return leaf
 
 
-def write_runtime(projection_bytes, public_reads):
+def write_runtime(projection_volume_bytes, public_reads):
     staged = DISCOVERY_RUNTIME.with_suffix(".tmp")
-    staged.write_text(json.dumps({"projection_bytes": projection_bytes, "public_reads": public_reads}))
+    staged.write_text(json.dumps({
+        "projection_volume_bytes": projection_volume_bytes,
+        "projection_store_bytes": PROJECTION_STORE_BYTES,
+        "public_reads": public_reads,
+    }))
     staged.chmod(0o644)
     staged.replace(DISCOVERY_RUNTIME)
 

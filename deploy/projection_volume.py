@@ -38,9 +38,9 @@ def image_bytes(snapshot):
     """Size the image for a generation whose compressed snapshot is this many bytes, 0 for none.
 
     `snapshot_length` reports zstd-compressed snapshot bytes until
-    `directory_snapshot.Pointer` carries uncompressed generation bytes. The Store
-    writer's share is the mounted filesystem's size, and its resident ceiling is a
-    fraction of that share.
+    `directory_snapshot.Pointer` carries uncompressed generation bytes. The sizing
+    estimate retains the historical disk headroom. The launcher funds the Store
+    separately.
     """
     if snapshot < 0:
         raise ValueError(f"snapshot size must be non-negative, got {snapshot}")

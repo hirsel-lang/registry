@@ -1,7 +1,8 @@
 // Read-only discovery daemon. Both listeners bind loopback. The only network
 // reads upstream are public checkpoints, entry bundles, evidence and frames.
 pub type Runtime: codec + send {
-    projection_bytes: u64,
+    projection_volume_bytes: u64,
+    projection_store_bytes: u64,
     public_reads: bool,
 }
 
@@ -362,7 +363,7 @@ fn serve_json(take job: ListenerJob) -> Result[(), std.http.ServeError] waits {
 }
 
 type RefreshJob: send {
-    projection_bytes: u64,
+    projection_store_bytes: u64,
     projection: Dir,
     compiler: Compiler,
     profile: policy.Bound,
@@ -489,7 +490,7 @@ pub fn open_projection(projection: Dir, share: u64, clock: Clock, tasks: Tasks, 
 }
 
 fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
-    let Some(take opened) = open_projection(job.projection, job.projection_bytes, job.clock,
+    let Some(take opened) = open_projection(job.projection, job.projection_store_bytes, job.clock,
         job.tasks, job.random, job.urgent, scoped fn(reason: String) waits {
         write_error(job.err, reason)
     })? else {
@@ -578,10 +579,9 @@ fn run_refresh(take job: RefreshJob) waits {
     }
 }
 
-/// The projection writer task needs enough memory budget to open and hold the
-/// Directory Store funded by `projection_bytes`, with a 1 GiB floor for small projections.
-pub fn refresh_task_bytes(projection_bytes: u64) -> u64 {
-    order.max(1073741824u64, projection_bytes)
+/// Funds the Directory Store and the signed-log and index work performed beside it.
+pub fn refresh_task_bytes(runtime: Runtime) -> u64 {
+    order.max(1073741824u64, int.saturating_add(runtime.projection_store_bytes, 268435456u64))
 }
 
 pub fn main(argv: Args, c: Compiler, n: Net, clock: Clock, tasks: Tasks, random: Random,
@@ -616,9 +616,9 @@ pub fn main(argv: Args, c: Compiler, n: Net, clock: Clock, tasks: Tasks, random:
     let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
         channel.new(32)
     let (wake, urgent): (Sender[()], Receiver[()]) = channel.new(1)
-    let refresh_job = task.spawn(tasks, bytes refresh_task_bytes(cfg.runtime.projection_bytes),
-        RefreshJob(projection_bytes: cfg.runtime.projection_bytes, projection, compiler: c, profile,
-        clock, tasks, random, origin: writer_origin(cfg), pins: clone(pins),
+    let refresh_job = task.spawn(tasks, bytes refresh_task_bytes(cfg.runtime), RefreshJob(
+        projection_store_bytes: cfg.runtime.projection_store_bytes, projection, compiler: c,
+        profile, clock, tasks, random, origin: writer_origin(cfg), pins: clone(pins),
         client: std.http_client.handle(pool), events: channel.sender(to), urgent: take urgent, err),
         run_refresh)
     let mcp_job = task.spawn(tasks, bytes 1073741824, ListenerJob(profile, errors: err,

@@ -105,13 +105,14 @@ The discovery daemon and CLI use the same versioned Store generation.
 
 At startup the supervisor creates a fresh, fully reserved ext4 image at
 `/var/lib/registry/search.ext4` on the root filesystem and mounts it at `/data/projection`.
-The kernel enforces one capacity across Store files, the journal and compaction. `snapshot_length` prints the
-current pointer's length (the generation's nonzero bytes; snapshots are uncompressed), and the image
-size comes from it: the Store's resident need at schema bind
-(1.8 bytes per generation byte), doubled, divided by the share the Store funds as resident
-(78 percent) and the ext4 data fraction (95 percent), rounded up to 256 MiB, and at least
-1 GiB. A 448,655,360 B generation gets a 2.25 GiB image. With no pointer the image takes the
-4 GiB maximum, half of Fly's 8 GB root filesystem; a generation needing more is refused. The guest needs ext4 and
+The kernel enforces one capacity across Store files, the journal and compaction.
+`snapshot_length` prints the current pointer's compressed snapshot length. The
+image estimate accounts for compression, generation growth and filesystem overhead.
+It rounds up to 256 MiB, with a 2 GiB floor and a 4 GiB ceiling. With no pointer the
+image takes the 4 GiB maximum, half of Fly's 8 GB root filesystem. The launcher writes
+the mounted volume capacity as the snapshot unpack limit. It separately funds the
+Store writer, preparation and CLI with a 1.5 GiB Store share. Discovery adds 256 MiB
+for replay and indexing work alongside its Store. The guest needs ext4 and
 loop-device support. If the reservation or mount fails, the writer and nginx continue
 serving and the discovery routes return 503. The image is created with its inode tables
 and journal initialized, because lazy initialization would punch holes in the reservation

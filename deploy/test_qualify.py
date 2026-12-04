@@ -6,7 +6,9 @@ import signal
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 
 QUALIFY = Path(__file__).with_name('qualify.py')
@@ -245,6 +247,26 @@ class OffloadTest(unittest.TestCase):
 
 
 class ProjectionVolumeTest(unittest.TestCase):
+    def test_prepare_keeps_store_funding_fixed_when_the_volume_grows(self):
+        probe = SimpleNamespace(communicate=lambda: (b"0\n", b""), returncode=0)
+        preparation = SimpleNamespace(wait=lambda: 0)
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory) / 'discovery-runtime.json'
+            for size, public_reads in ((2 << 30, False), (4 << 30, True)):
+                with (patch.object(start, 'DISCOVERY_RUNTIME', runtime),
+                      patch.object(start, 'snapshot_env', return_value={}),
+                      patch.object(start, 'launch', side_effect=[probe, preparation]) as launch,
+                      patch.object(projection_volume, 'provision'),
+                      patch.object(start.os, 'statvfs', return_value=SimpleNamespace(
+                          f_blocks=size // 4096, f_frsize=4096))):
+                    self.assertEqual(start.prepare([], public_reads=public_reads), 0)
+                self.assertEqual(launch.call_args.args[0], 'prepare_directory')
+                self.assertEqual(json.loads(runtime.read_text()), {
+                    'projection_volume_bytes': size,
+                    'projection_store_bytes': 1536 << 20,
+                    'public_reads': public_reads,
+                })
+
     def test_zero_snapshot_uses_full_allowance(self):
         self.assertEqual(projection_volume.image_bytes(0), projection_volume.MAX_BYTES)
 

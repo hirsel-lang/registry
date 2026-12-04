@@ -37,11 +37,11 @@ fn on_log(log: tlog.Log, head: directory_graph.Head) -> bool {
     }
 }
 
-fn open_generation(projection: Dir, projection_bytes: u64, clock: Clock, tasks: Tasks,
-    random: Random) -> Result[(Dir, store.Db, directory.Tables), String] waits {
+fn open_generation(projection: Dir, store_bytes: u64, clock: Clock, tasks: Tasks, random: Random) ->
+    Result[(Dir, store.Db, directory.Tables), String] waits {
     let space = directory.generation(projection, true) ?=> |_| "cannot create Directory generation"
     let mut db = store.open(tasks, space, clock, random, directory.opening(
-        projection_bytes)) ?=> |e| directory.store_error(take e, "cannot open Directory")
+        store_bytes)) ?=> |e| directory.store_error(take e, "cannot open Directory")
     let tables = store.bind_declaration(mut db, Migrate,
         directory.schema) ?=> |e| directory.store_error(take e, "cannot bind Directory schema")
     Ok((space, take db, take tables))
@@ -49,7 +49,7 @@ fn open_generation(projection: Dir, projection_bytes: u64, clock: Clock, tasks: 
 
 /// Builds the closed generation below projection. Publishing failures are reported in
 /// the result; the Directory is complete without them.
-pub fn prepare(profile: policy.Bound, c: Compiler, projection: Dir, projection_bytes: u64,
+pub fn prepare(profile: policy.Bound, c: Compiler, projection: Dir, runtime: discovery.Runtime,
     pins: directory_log.Trust, mut snapshots: s3.Client, clock: Clock, tasks: Tasks, random: Random,
     now: u64, get: scoped fn(String, u64) -> Result[Bytes, String] waits) -> Result[Prepared,
     String] waits {
@@ -65,9 +65,10 @@ pub fn prepare(profile: policy.Bound, c: Compiler, projection: Dir, projection_b
     }
     directory_log.advance(mut history, pins, Status, time, get)?
     directory_log.advance(mut history, pins, Release, time, get)?
-    let mut start = directory_snapshot.hydrate(mut snapshots, projection, name, projection_bytes)
-    let (space0, db0, tables0) = open_generation(projection, projection_bytes, clock, tasks,
-        random)?
+    let mut start = directory_snapshot.hydrate(mut snapshots, projection, name,
+        runtime.projection_volume_bytes)
+    let (space0, db0, tables0) = open_generation(projection, runtime.projection_store_bytes, clock,
+        tasks, random)?
     let mut space = space0
     let mut db = take db0
     let mut tables = take tables0
@@ -77,7 +78,8 @@ pub fn prepare(profile: policy.Bound, c: Compiler, projection: Dir, projection_b
             let _ = store.close(take db)
             std.dir.remove_all(projection, name) ?=> |_| "cannot clear Directory generation"
             start = Cold("snapshot heads are not on the signed logs")
-            let (s, d, t) = open_generation(projection, projection_bytes, clock, tasks, random)?
+            let (s, d, t) = open_generation(projection, runtime.projection_store_bytes, clock,
+                tasks, random)?
             space = s
             db = take d
             tables = take t
@@ -139,9 +141,9 @@ pub fn main(argv: Args, compiler: Compiler, config: Dir, projection: Dir, n: Net
         let pool = discovery.connection_pool(profile, n, clock, tasks)?
         let mut snapshots = snapshot_client(n, deploy.storage, vars, snapshot_secret, clock, tasks,
             random)?
-        let prepared = prepare(profile, compiler, projection, cfg.runtime.projection_bytes, pins,
-            mut snapshots, clock, tasks, random, host.wall_ms(clock) / 1000, scoped fn(key: String,
-            limit: u64) -> Result[Bytes, String] waits {
+        let prepared = prepare(profile, compiler, projection, cfg.runtime, pins, mut snapshots,
+            clock, tasks, random, host.wall_ms(clock) / 1000, scoped fn(key: String, limit: u64) ->
+            Result[Bytes, String] waits {
             discovery.fetch(std.http_client.handle(pool), origin, key, limit, clock)
         })?
         match prepared.start {

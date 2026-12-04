@@ -37,7 +37,7 @@ build writer main/static_main 4294967296 --grant Random \
     --grant 'Env=AWS_ACCESS_KEY_ID' --grant 'Secret:bucket_secret=env:AWS_SECRET_ACCESS_KEY kdf' \
     --grant 'Secret:release_signer=file:/run/registry-keys/log sign(ed25519)' \
     --grant 'Secret:status_signer=file:/run/registry-keys/status sign(ed25519)'
-# Discovery reserves up to 4 GiB for the projection writer task plus HTTP/MCP listeners and readers.
+# Discovery funds the projection writer and its replay work independently of the loop image.
 build discovery discovery/main 8589934592 --dir /data/projection --grant Random \
     --grant "Net=$discovery_listen;Connect $writer_addr;$public_reads"
 build discovery_cli discovery_cli/main 4294967296 --dir /data/projection --grant Stdout \

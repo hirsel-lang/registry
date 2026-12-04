@@ -35,7 +35,7 @@ function allowedMethods(path) {
   if (path === '/v1/submit' || /^\/v1\/discovery\/[^/]+$/.test(path) && path !== '/v1/discovery/ready') {
     return ['POST'];
   }
-  if (path === '/' || path === '/search' || path === '/v1/discovery/ready' || denial.test(path) ||
+  if (path === '/' || path === '/search' || path === '/index.json' || path === '/v1/discovery/ready' || denial.test(path) ||
       ['/p/', '/s/'].some(prefix => path.startsWith(prefix))) {
     return ['GET', 'HEAD'];
   }

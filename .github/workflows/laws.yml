@@ -9,11 +9,38 @@ permissions:
   contents: read
 
 env:
-  HIRSEL_VERSION: v0.4.4-pre
+  HIRSEL_REVISION: 359ace5868b096a8e23b9f30147b3d9e56b20c90
   HIRSEL_JOBS: "2"
 
 jobs:
+  toolchain:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: hirsel-lang/hirsel
+          ref: ${{ env.HIRSEL_REVISION }}
+          path: hirsel
+          persist-credentials: false
+      - name: Build the checked toolchain for Registry tests
+        working-directory: hirsel
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap lld python3-venv strace zstd
+          python3 tools/buck2/prepare.py --local
+          output=$(.buck2/bin/buck2 build //:hirsel-toolchain --show-full-output)
+          prefix=$(awk '$1 == "root//:hirsel-toolchain" { print $2 }' <<<"$output")
+          test -x "$prefix/hirsel"
+          tar --zstd -cf "$RUNNER_TEMP/hirsel.tar.zst" -C "$prefix" .
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: checked-hirsel
+          path: ${{ runner.temp }}/hirsel.tar.zst
+          compression-level: 0
+
   laws:
+    needs: toolchain
     runs-on: ubuntu-24.04
     strategy:
       matrix:
@@ -22,20 +49,15 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Install the pinned GitHub Linux toolchain
-        env:
-          HIRSEL_INSTALL_DIR: ${{ runner.temp }}/hirsel
-          HIRSEL_ARCHIVE_SHA256: 5c2233b2098f8f5be8e4e52f1a4720c9e563e03883ef8142515718d26c50f7dd
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: checked-hirsel
+          path: ${{ runner.temp }}
+      - name: Install the checked toolchain
         run: |
-          archive="hirsel-$HIRSEL_VERSION-x86_64-unknown-linux-gnu.tar.gz"
-          curl --proto '=https' --tlsv1.2 -fsSL \
-            "https://github.com/hirsel-lang/hirsel/releases/download/$HIRSEL_VERSION/$archive" \
-            -o "$RUNNER_TEMP/$archive"
-          printf '%s  %s\n' "$HIRSEL_ARCHIVE_SHA256" "$RUNNER_TEMP/$archive" | sha256sum --check
-          mkdir "$HIRSEL_INSTALL_DIR"
-          tar -xzf "$RUNNER_TEMP/$archive" -C "$HIRSEL_INSTALL_DIR"
-          test -f "$HIRSEL_INSTALL_DIR/core-packages/registry_policy-1.hpkg"
-          printf '%s\n' "$HIRSEL_INSTALL_DIR" >> "$GITHUB_PATH"
+          mkdir "$RUNNER_TEMP/hirsel"
+          tar --zstd -xf "$RUNNER_TEMP/hirsel.tar.zst" -C "$RUNNER_TEMP/hirsel"
+          printf '%s\n' "$RUNNER_TEMP/hirsel" >> "$GITHUB_PATH"
       - name: Check frozen package closure
         run: |
           hirsel lock . --frozen --package-store core/vendor
@@ -57,11 +79,21 @@ jobs:
             ' -- "$HIRSEL_BACKEND"
 
   deploy:
+    needs: toolchain
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: checked-hirsel
+          path: ${{ runner.temp }}
+      - name: Install the checked toolchain
+        run: |
+          mkdir "$RUNNER_TEMP/hirsel"
+          tar --zstd -xf "$RUNNER_TEMP/hirsel.tar.zst" -C "$RUNNER_TEMP/hirsel"
+          printf '%s\n' "$RUNNER_TEMP/hirsel" >> "$GITHUB_PATH"
       - run: python3 -m unittest discover -s deploy -p test_qualify.py -v
-      - run: python3 tools/pkg_nginx.py -v
+      - run: python3 tools/registry_front.py --hirsel "$(command -v hirsel)" -v
       - run: node --test tools/edge.test.mjs

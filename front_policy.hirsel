@@ -1,0 +1,113 @@
+const CF_ADDRESS: String = "cf-connecting-ip"
+
+fn literal(value: Bytes) -> Result[Ip, u16] noalloc {
+    match std.net.parse_canonical_ip(value) {
+        Some(ip) => Ok(std.net.unmap_v4(ip)),
+        None => Error(400),
+    }
+}
+
+pub fn resolve(raw: Bytes, head: std.http1.Head, peer: std.http.TransportPeer, _prefixes: List[
+    std.net.Prefix]) -> Result[Ip, u16] noalloc {
+    if let IpPeer(ip) = peer {
+        return Ok(std.net.unmap_v4(ip))
+    }
+    let mut source: Option[Ip] = None
+    for i in 0u64 .. head.count {
+        let field = head.fields[i]
+        if std.http1.equal_ascii(list.slice(raw, field.name.start, field.name.end),
+            string.as_bytes(CF_ADDRESS)) {
+            if source != None {
+                return Error(400)
+            }
+            source = Some(literal(list.slice(raw, field.value.start, field.value.end))?)
+        }
+    }
+    match source {
+        Some(ip) => Ok(ip),
+        None => Error(400),
+    }
+}
+
+/// The Unix intake has already required exactly one valid connector address.
+pub fn visitor(req: std.http.Request) -> Result[Ip, u16] noalloc {
+    match std.http.transport_peer(req) {
+        IpPeer(ip) => Ok(std.net.unmap_v4(ip)),
+        UnixPeer => match std.http.field(req, string.as_bytes(CF_ADDRESS)) {
+            Some(value) => literal(value),
+            None => Error(400),
+        },
+    }
+}
+
+pub fn canonical(path: Bytes) -> bool noalloc {
+    let n = list.len(path)
+    if n == 0 || path[0] != b'/' || (n > 1 && path[n - 1] == b'/') {
+        return false
+    }
+    let mut previous = 0u8
+    for byte in path {
+        if byte == b'%' || byte == b'\\' || (byte == b'/' && previous == b'/') {
+            return false
+        }
+        previous = byte
+    }
+    true
+}
+
+pub type Query: key = NoQuery | Search | Package | Index
+
+pub fn valid_query(req: std.http.Request, rule: Query) -> bool {
+    if rule == NoQuery {
+        return std.http.target(req) == std.http.path(req)
+    }
+    let query = std.http.query(req)
+    let len = list.len(query)
+    let mut at = 0u64
+    while at < len {
+        let mut end = at
+        while end < len && query[end] != b'&' {
+            end += 1
+        }
+        let mut equals = at
+        while equals < end && query[equals] != b'=' {
+            equals += 1
+        }
+        let key = list.slice(query, at, equals)
+        let allowed = if equals == end {
+            rule == Package && key == b"deps"
+        } else {
+            match rule {
+                Search => key == b"q" || key == b"tab" || key == b"page" || key == b"pure" || key ==
+                    b"authority" || key == b"depends_on" || key == b"in" || key == b"datastar",
+                Package => key == b"api" || key == b"deps" || key == b"after" || key == b"from" ||
+                    key == b"files" || key == b"datastar",
+                Index => key == b"limit" || key == b"after",
+                NoQuery => false,
+            }
+        }
+        if !allowed || (end < len && end + 1 == len) {
+            return false
+        }
+        at = end + 1
+    }
+    true
+}
+
+pub fn private_field(name: Bytes, strip_cookie: bool) -> bool {
+    std.http1.equal_ascii(name, string.as_bytes(CF_ADDRESS)) || std.http1.equal_ascii(name,
+        b"fly-client-ip") || std.http1.equal_ascii(name, b"x-real-ip") || std.http1.equal_ascii(
+        name, b"x-forwarded-for") || (strip_cookie && std.http1.equal_ascii(name, b"cookie"))
+}
+
+pub fn reply(status: u16, text: Bytes, retry: bool) -> Result[std.http.Outcome,
+    std.http.HandlerError] {
+    let mut answer = std.http.response(status, std.http.copy_bytes(text), false)?
+    std.http.header(mut answer, b"content-type", b"text/plain; charset=utf-8")?
+    std.http.header(mut answer, b"cache-control", b"no-store")?
+    std.http.header(mut answer, b"cloudflare-cdn-cache-control", b"no-store")?
+    if retry {
+        std.http.header(mut answer, b"retry-after", b"1")?
+    }
+    Ok(Reply(take answer))
+}

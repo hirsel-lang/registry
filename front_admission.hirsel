@@ -1,0 +1,215 @@
+/// Leaky buckets use a monotonic clock. The per-client discovery bucket also
+/// covers MCP. Readiness and signed status each have independent capacity.
+pub type Route: key + send =
+    Directory
+    | DirectoryMiss
+    | Mcp
+    | Submit
+    | Writer
+    | Status
+    | Ready
+    | Asset
+
+type Admission: send {
+    route: Route,
+    peer: Ip,
+    reply: Sender[Option[Sender[()]]],
+}
+
+pub type Event: send = Track(Receiver[Option[Sender[()]]]) | Admit(Admission)
+
+type LeaseQueue: send {
+    events: Receiver[Option[Sender[()]]],
+    lease: Option[Sender[()]],
+}
+
+fn release_completed(mut queues: List[LeaseQueue]) {
+    let mut i = 0u64
+    while i < list.len(queues) {
+        match channel.try_receive(queues[i].events) {
+            Ok(take lease) => {
+                queues[i].lease = take lease
+            },
+            Error(Closed) => {
+                list.swap(mut queues, i, list.len(queues) - 1)
+                let _ = list.pop(mut queues)
+            },
+            Error(Empty) => {
+                i += 1
+            },
+        }
+    }
+}
+
+type Rate {
+    interval: u64,
+    burst: u64,
+}
+
+fn rate(interval: u64, burst: u64) -> Rate noalloc {
+    Rate(interval, burst)
+}
+
+fn client(route: Route) -> (u64, Rate) noalloc {
+    match route {
+        Directory | DirectoryMiss | Mcp => (0, rate(50000000, 40)),
+        Submit => (1, rate(10000000000, 6)),
+        Writer | Asset => (2, rate(50000000, 40)),
+        Status => (3, rate(50000000, 40)),
+        Ready => (4, rate(50000000, 40)),
+    }
+}
+
+fn global(route: Route) -> Option[(u64, Rate)] noalloc {
+    match route {
+        Directory => Some((0, rate(8333333, 120))),
+        Mcp => Some((1, rate(16666667, 60))),
+        Submit => Some((2, rate(1000000000, 20))),
+        Writer => Some((3, rate(5000000, 100))),
+        _ => None,
+    }
+}
+
+fn concurrency(route: Route) -> u64 noalloc {
+    match route {
+        Directory => 14,
+        Mcp => 12,
+        Submit => 4,
+        Writer => 10,
+        Status => 12,
+        _ => 0,
+    }
+}
+
+fn charge(previous: u64, at: u64, limit: Rate) -> Option[u64] noalloc {
+    let next = order.max(previous, at) + limit.interval
+    if next - at > (limit.burst + 1) * limit.interval {
+        None
+    } else {
+        Some(next)
+    }
+}
+
+type Clients {
+    paid: Map[Ip, u64],
+    keys: List[Ip],
+    swept: u64,
+}
+
+const CLIENTS_MAX: u64 = 65536
+
+fn expire(mut clients: Clients, at: u64) {
+    if at < clients.swept + 1000000000 {
+        return
+    }
+    clients.swept = at
+    let mut i = 0u64
+    while i < list.len(clients.keys) {
+        let ip = clients.keys[i]
+        if option.unwrap(map.get(clients.paid, ip)) <= at {
+            let _ = map.remove(mut clients.paid, ip)
+            list.swap(mut clients.keys, i, list.len(clients.keys) - 1)
+            let _ = list.pop(mut clients.keys)
+        } else {
+            i += 1
+        }
+    }
+}
+
+type InFlight: send {
+    route: Route,
+    peer: Ip,
+    alive: Receiver[()],
+}
+
+type Ledger {
+    clients: List[Clients],
+    shared: List[u64],
+    active: List[InFlight],
+}
+
+fn admit(mut state: Ledger, work: Admission, at: u64) -> Option[Sender[()]] {
+    let (zone, per_client) = client(work.route)
+    expire(mut state.clients[zone], at)
+    let prior = option.copied(map.get(state.clients[zone].paid, work.peer))
+    if prior == None && list.len(state.clients[zone].keys) >= CLIENTS_MAX {
+        return None
+    }
+    let paid = charge(match prior {
+        Some(previous) => previous,
+        None => 0
+    }, at, per_client)?
+    let mut shared: Option[(u64, u64)] = None
+    if let Some((index, budget)) = global(work.route) {
+        shared = Some((index, charge(state.shared[index], at, budget)?))
+    }
+    let max = concurrency(work.route)
+    let mut active = 0u64
+    let mut from_peer = 0u64
+    let mut i = 0u64
+    while i < list.len(state.active) {
+        let ending = channel.try_receive(state.active[i].alive)
+        if let Error(Closed) = ending {
+            list.swap(mut state.active, i, list.len(state.active) - 1)
+            let _ = list.pop(mut state.active)
+        } else {
+            if state.active[i].route == work.route {
+                active += 1
+                if state.active[i].peer == work.peer {
+                    from_peer += 1
+                }
+            }
+            i += 1
+        }
+    }
+    if (max != 0 && active >= max) || (work.route == Submit && from_peer >= 2) {
+        return None
+    }
+    if let Some((index, until)) = shared {
+        state.shared[index] = until
+    }
+    if prior == None {
+        list.push(mut state.clients[zone].keys, work.peer)
+    }
+    map.insert(mut state.clients[zone].paid, work.peer, paid)
+    let (take ticket, take alive): (Sender[()], Receiver[()]) = channel.new(1)
+    if max != 0 {
+        list.push(mut state.active, InFlight(route: work.route, peer: work.peer, alive: take alive))
+    }
+    Some(take ticket)
+}
+
+pub fn serve(take input: (Receiver[Event], Clock)) waits {
+    let (take queue, clock) = take input
+    let mut clients: List[Clients] = list.with_capacity(5)
+    for _ in 0u64 .. 5u64 {
+        list.push(mut clients, Clients(paid: map.new(), keys: list.new(), swept: 0))
+    }
+    let mut shared: List[u64] = list.with_capacity(4)
+    list.fill(mut shared, 4, 0u64)
+    let mut ledger = Ledger(clients: take clients, shared: take shared, active: list.new())
+    let mut tracked: List[LeaseQueue] = list.new()
+    while let Ok(take event) = channel.receive(queue) {
+        release_completed(mut tracked)
+        match take event {
+            Track(take requests) => list.push(mut tracked,
+                LeaseQueue(events: take requests, lease: None)),
+            Admit(take work) => {
+                let allowed = admit(mut ledger, work, host.mono_ns(clock))
+                let _ = channel.try_send(work.reply, take allowed)
+            },
+        }
+    }
+}
+
+pub fn request(queue: Sender[Event], route: Route, peer: Ip) -> Option[Sender[()]] waits {
+    let (take reply, take status): (Sender[Option[Sender[()]]], Receiver[Option[Sender[()]]]) =
+        channel.new(1)
+    if let Error(_) = channel.try_send(queue, Admit(Admission(route, peer, reply: take reply))) {
+        return None
+    }
+    match channel.receive(status) {
+        Ok(take ticket) => take ticket,
+        Error(_) => None,
+    }
+}

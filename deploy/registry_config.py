@@ -63,12 +63,18 @@ def write_enrollment(config, deploy):
     return body
 
 
-def render_nginx(template, deploy, host):
+def write_front(config, deploy, *, qualification=False):
     writer, mcp, discovery = ports(deploy)
-    return (template.replace('@registry_host@', hostname('https://' + host))
-            .replace('@writer_port@', str(writer))
-            .replace('@mcp_port@', str(mcp))
-            .replace('@json_port@', str(discovery)))
+    config.mkdir(exist_ok=True)
+    (config / 'front.json').write_bytes(compact({
+        'host': hostname(deploy['trust']['origin']),
+        'writer': writer,
+        'mcp': mcp,
+        'discovery': discovery,
+        'qualification': qualification,
+        'ready_port': 8081,
+    }))
+    return write_enrollment(config, deploy)
 
 
 def main():
@@ -78,16 +84,14 @@ def main():
     parser.add_argument('--host')
     args = parser.parse_args()
     deploy = read(args.source / 'config')
-    host = args.host or hostname(deploy['trust']['origin'])
+    host = hostname('https://' + args.host) if args.host else hostname(deploy['trust']['origin'])
     writer, mcp, discovery = ports(deploy)
     snapshot_host = hostname(deploy['storage']['endpoint'])
     config = args.image / 'config'
     config.mkdir(exist_ok=True)
     (config / 'registry.json').write_bytes((args.source / 'config/registry.json').read_bytes())
     (config / 'builtin-route.json').write_bytes(compact(deploy['trust']))
-    write_enrollment(config, deploy)
-    nginx = render_nginx((args.source / 'nginx.conf').read_text(), deploy, host)
-    (args.image / 'nginx.conf').write_text(nginx)
+    write_front(args.image / 'front_config', deploy)
     print(writer, mcp, discovery, host, snapshot_host)
 
 

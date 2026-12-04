@@ -47,11 +47,14 @@ fn exercise_sealed_stage(dir: Dir, tasks: Tasks) -> Result[(), String] waits {
         262144) ?=> |_| "stage file creation failed"
     add_staged_frame(mut building, head.frames[0u64])?
     add_staged_frame(mut building, child.frames[0u64])?
-    let sealed = stage.seal(take building) ?=> |_| "stage could not seal"
+    let mut sealed = stage.seal(take building) ?=> |_| "stage could not seal"
     let manifest = stage.manifest(sealed)
     require(manifest[0u64].root == head.root && manifest[0u64].expanded == list.len(source) &&
         manifest[1u64].root == child.root && manifest[1u64].expanded == 14,
         "stage did not retain the exact authenticated manifest")?
+    require(manifest[0u64].crc32c == crc32c.update(0, head.frames[0u64].compressed),
+        "staged checksum must sign the compressed representation")?
+    check_compressed_extent(mut sealed, head.frames[0u64].compressed)?
     let mut names: List[std.dir.Entry] = list.new()
     std.dir.list(dir, mut names, None) ?=> |_| "stage directory could not be listed"
     require(list.len(names) == 0, "a sealed upload must have no pathname")?
@@ -94,4 +97,18 @@ fn expanded_digest(mut reader: stage.Sealed[StageCharge], ordinal: u64) -> Resul
         Ok(())
     })?
     Ok(pending.hash_to_hex(std.sha256.finish(hash)))
+}
+
+fn check_compressed_extent(mut reader: stage.Sealed[StageCharge], expected: Bytes) -> Result[(),
+    String] waits {
+    let count = list.len(expected)
+    // The following file bytes are a different entry, even when the caller's slab has spare room.
+    let mut tail: Bytes = list.with_capacity(8192)
+    let n = stage.read_compressed(mut reader, 0, count - 5,
+        mut tail) ?=> |_| "compressed extent could not be read"
+    require(n == 5 && tail == list.slice(expected, count - 5, count),
+        "compressed replay read through the following extent")?
+    let end = stage.read_compressed(mut reader, 0, count,
+        mut tail) ?=> |_| "compressed extent did not end"
+    require(end == 0, "compressed replay did not end at the signed length")
 }

@@ -36,6 +36,7 @@ pub type Call: send =
     Call(request: Request, deadline: u64, started: Option[u64], reply: Sender[Response])
     | Projection(Ready)
     | ObservedRelease(directory_graph.Head)
+    | Degraded(Option[String])
     | ClosedListener
     | RefreshFailed
 
@@ -289,6 +290,20 @@ pub fn call(ctx: Ctx, take request: Request, clock: Clock) -> Result[Response,
 pub fn call_until(ctx: Ctx, take request: Request, clock: Clock, deadline: u64) -> Result[Response,
     mcp_hub.Error] waits {
     submit(ctx, take request, clock, deadline, None)
+}
+
+/// A ready answer from a pin whose refresh keeps failing. The pin still serves; the body names
+/// the failure in place of "true".
+pub fn degraded_readiness(take ready: Answer, reason: String) -> Answer {
+    match take ready {
+        Data(Ok(_)) => {
+            let mut body = string.from("{\"degraded\":")
+            string.push(mut body, pending.quoted(reason))
+            string.push(mut body, "}")
+            Data(Ok(take body))
+        },
+        other => take other,
+    }
 }
 
 pub fn readiness_until(ctx: Ctx, clock: Clock, deadline: u64, started: Option[u64]) -> Result[

@@ -49,10 +49,15 @@ then runs `prepare_directory` the same way against the writer, so the Machine re
 tail since the last published snapshot. Discovery starts afterwards whether or not preparation
 succeeded, and replays whatever the projection lacks.
 
-Fly checks
-`GET /v1/discovery/ready` through nginx. Discovery reads the writer on loopback during startup,
-verifies the pin's release prefix, and stays unready until its pin reaches the release head it
-verified at boot. A Store that refuses to bind its schema leaves discovery unready.
+Fly checks nginx's own `GET /healthz` on the private `:8081` listener, so a slow or failing
+projection never restarts the Machine. Operators read Discovery readiness at
+`GET /v1/discovery/ready` on the same listener. Discovery reads the writer on loopback during
+startup, verifies the pin's release prefix, and stays unready until its pin reaches the release
+head it verified at boot. A Store that refuses to bind its schema leaves discovery unready.
+When a projection fails, for example when the Store refuses a commit, Discovery logs the error
+with the replay stage that raised it and keeps serving its last complete pin, even one behind the
+boot head. Readiness then answers `{"degraded":"<error>"}` with the release lag headers. It
+retries after 1 s, doubling to 5 minutes, and starts again from 1 s when the release head moves.
 The supervisor restarts an exiting Discovery process after delays of 1, 2 and 4
 seconds while the writer and ingress continue serving. A fourth failure exits the
 supervisor and stops the remaining services so Fly can restart the Machine. A process

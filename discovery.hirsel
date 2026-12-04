@@ -315,8 +315,23 @@ fn project(tasks: Tasks, clock: Clock, profile: policy.Bound, c: Compiler, mut d
         directory_project.load(c, profile, root, take data)
     }, scoped fn(mut latest: directory_log.History) -> Result[(), String] waits {
         directory_log.advance(clock, mut latest, pins, Release, now, get)
-    }, control) ?=> replay_error
+    }, control) ?=> replay_failure
     Ok(())
+}
+
+/// The replay error, followed by the stage whose commit raised it.
+pub fn replay_failure(take failure: directory.Failure) -> String {
+    let directory.Failure(phase, error: take error) = take failure
+    // Input reasons already name their source; only Store refusals need the stage.
+    match take error {
+        Input(reason) => take reason,
+        other => {
+            let mut line = replay_error(take other)
+            string.push(mut line, " during ")
+            string.push(mut line, directory.phase_name(phase))
+            take line
+        },
+    }
 }
 
 pub fn replay_error(take error: directory.Error) -> String {
@@ -453,8 +468,7 @@ fn write_error(err: Stderr, message: String) waits {
     let _ = stderr.write(err, format_error_line(message))
 }
 
-fn wait_for_refresh(job: RefreshJob, mut db: store.Db, maintain: bool) -> bool waits {
-    let due = std.clock.deadline_after_ms(host.mono_ns(job.clock), 5000)
+fn wait_for_refresh(job: RefreshJob, mut db: store.Db, maintain: bool, due: u64) -> bool waits {
     if maintain {
         while host.mono_ns(job.clock) < due {
             match channel.try_receive(job.urgent) {
@@ -479,6 +493,22 @@ fn wait_for_refresh(job: RefreshJob, mut db: store.Db, maintain: bool) -> bool w
 }
 
 const OPEN_RETRY_MS: Inline[u64, 4] = [125, 250, 500, 1000]
+
+const REFRESH_POLL_MS: u64 = 5000
+
+const PROJECT_RETRY_FIRST_MS: u64 = 1000
+
+const PROJECT_RETRY_CAP_MS: u64 = 300000
+
+/// The wait after a failed projection. Replaying the same signed input against the same Store
+/// fails the same way, so each failure doubles the wait from 1 s up to 5 minutes. A new release
+/// head starts again from zero.
+pub fn next_project_retry_ms(previous: u64) -> u64 {
+    if previous == 0 {
+        return PROJECT_RETRY_FIRST_MS
+    }
+    order.min(PROJECT_RETRY_CAP_MS, int.saturating_mul(previous, 2u64))
+}
 
 fn open_once(projection: Dir, share: u64, clock: Clock, tasks: Tasks, random: Random) -> Result[
     store.Db, String] waits {
@@ -526,6 +556,9 @@ fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
     let mut floor: Option[u64] = None
     let mut history = directory_log.empty()
     let mut pending_work = true
+    let mut retry_ms = 0u64
+    let mut retry_at = 0u64
+    let mut degraded = false
     let get = scoped fn(key: String, limit: u64) -> Result[Bytes, String] waits {
         fetch(job.client, job.origin, key, limit, job.clock)
     }
@@ -541,6 +574,10 @@ fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
         }
         pending_work = pending_work || old != (tlog.size(history.logs.release), tlog.size(
             history.logs.status))
+        if old.0 != tlog.size(history.logs.release) {
+            retry_ms = 0
+            retry_at = 0
+        }
         let mut superseded = false
         match take advanced {
             Ok(()) => {
@@ -558,7 +595,7 @@ fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
                     announce(policy.discovery_readers(job.profile), job.events, db, tables,
                         history.logs.release, boot, mut sent)?
                 }
-                if pending_work {
+                if pending_work && host.mono_ns(job.clock) >= retry_at {
                     match project(job.tasks, job.clock, job.profile, job.compiler, mut db, tables,
                         mut history, job.pins, now, get, scoped fn(_phase: directory.ReplayPhase) ->
                         Result[(), String] {
@@ -570,11 +607,31 @@ fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
                     }) {
                         Ok(()) => {
                             pending_work = false
+                            retry_ms = 0
+                            retry_at = 0
                             announce(policy.discovery_readers(job.profile), job.events, db, tables,
                                 history.logs.release, boot, mut sent)?
+                            if degraded {
+                                degraded = false
+                                channel.send(job.events, Degraded(None)) ?=> |_| "dispatcher closed"
+                            }
                         },
                         Error(e) => if !superseded {
-                            write_error(job.err, e)
+                            retry_ms = next_project_retry_ms(retry_ms)
+                            retry_at = std.clock.deadline_after_ms(host.mono_ns(job.clock),
+                                retry_ms)
+                            // Serve the last complete pin even when it is behind the boot floor.
+                            // Its release lag is reported with every readiness answer.
+                            announce(policy.discovery_readers(job.profile), job.events, db, tables,
+                                history.logs.release, 0, mut sent)?
+                            let mut line: String = clone(e)
+                            string.push(mut line, "; retrying in ")
+                            string.push(mut line, pending.decimal(retry_ms / 1000))
+                            string.push(mut line, " s")
+                            write_error(job.err, line)
+                            degraded = true
+                            channel.send(job.events, Degraded(Some(
+                                take e))) ?=> |_| "dispatcher closed"
                         },
                     }
                 }
@@ -583,7 +640,13 @@ fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
                 write_error(job.err, e)
             },
         }
-        if !superseded && !wait_for_refresh(job, mut db, !pending_work) {
+        let now_ns = host.mono_ns(job.clock)
+        let due = if pending_work && retry_at > now_ns {
+            retry_at
+        } else {
+            std.clock.deadline_after_ms(now_ns, REFRESH_POLL_MS)
+        }
+        if !superseded && !wait_for_refresh(job, mut db, !pending_work, due) {
             break
         }
     }
@@ -785,6 +848,7 @@ fn verify_status(take job: StatusWorker) waits {
 type Work: send {
     pin: Arc[directory_service.Pin],
     observed_release: Option[directory_graph.Head],
+    degraded: Option[String],
     request: directory_service.Request,
     deadline: u64,
     stamps: Option[directory_flight.Stamps],
@@ -877,7 +941,7 @@ pub fn answers(take lane: Lane, profile: policy.Bound, frame_read: scoped fn(Str
             scoped fn() -> HeadResult waits {
             fresh(job.deadline)
         }, refresh_needed)
-        let answer = if machine && directory_service.requires_head(guarded) {
+        let served = if machine && directory_service.requires_head(guarded) {
             match release_check(job.deadline) {
                 Ok(head) if head == pin.head => take guarded,
                 _ => {
@@ -887,6 +951,11 @@ pub fn answers(take lane: Lane, profile: policy.Bound, frame_read: scoped fn(Str
             }
         } else {
             take guarded
+        }
+        let answer = match view job.degraded {
+            Some(reason) if is_readiness => directory_service.degraded_readiness(take served,
+                reason),
+            _ => take served,
         }
         if let Some(mut trace) = stamps {
             trace.checkpoint = Some(host.mono_ns(lane.clock))
@@ -935,12 +1004,16 @@ pub fn dispatch(take from: Receiver[directory_service.Call], clock: Clock, slots
     let mut queues: List[Sender[Work]] = list.new()
     let mut active: Option[Arc[directory_service.Pin]] = None
     let mut latest_release: Option[directory_graph.Head] = None
+    let mut degraded: Option[String] = None
     let mut lost = 0u64
     while let Ok(msg) = channel.receive(from) {
         match take msg {
             ClosedListener | RefreshFailed => break,
             ObservedRelease(take head) => {
                 latest_release = Some(take head)
+            },
+            Degraded(take reason) => {
+                degraded = take reason
             },
             Projection(directory_service.Ready(readers: take readers, pin: take pin)) => {
                 for take reader in readers {
@@ -974,9 +1047,16 @@ pub fn dispatch(take from: Receiver[directory_service.Call], clock: Clock, slots
                 }
                 if let Some(pin) = view active {
                     if let Ok(index) = channel.try_receive(idle) {
+                        let reason = match request {
+                            Readiness => {
+                                let reason: Option[String] = clone(degraded)
+                                take reason
+                            },
+                            _ => None,
+                        }
                         let _ = channel.try_send(queues[index], Work(pin: arc.share(pin),
-                            observed_release: clone(latest_release), request: take request,
-                            deadline, stamps, reply: take reply))
+                            observed_release: clone(latest_release), degraded: take reason,
+                            request: take request, deadline, stamps, reply: take reply))
                         continue
                     }
                 }

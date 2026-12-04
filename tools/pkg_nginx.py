@@ -4,7 +4,8 @@
 Launches throwaway nginx containers with a private Unix origin socket
 and dedicated `:8081` Fly health port (matching Ubuntu 24.04 `nginx-core`), sending raw
 HTTP/1.1 request targets (unnormalized by any HTTP client) to verify:
-- only the private Unix tunnel socket serves registry routes; `:8081` serves readiness only
+- only the private Unix tunnel socket serves registry routes; `:8081` serves nginx liveness
+  (`/healthz`, independent of Discovery) and Discovery readiness only
 - unknown hosts on the tunnel socket are refused with 421 no-store
 - literal and percent-encoded dot-segments and noncanonical paths are refused with 400
 - unsupported HTTP methods are refused with 405
@@ -14,8 +15,9 @@ HTTP/1.1 request targets (unnormalized by any HTTP client) to verify:
 - rate limits cover root, catch-all writer, discovery, and MCP while reserving
   readiness and status capacity
 - anonymous static routes strip Cookie before origin fetch
-- Authorization, sessions, POSTs, errors, 410, and Set-Cookie responses are forced no-store
-  on both Cache-Control and Cloudflare-CDN-Cache-Control
+- Authorization, sessions, POSTs, errors (including a 503 the origin marks cacheable), 410,
+  Set-Cookie and live package documents (`index.json`, `metadata.json`, `overview.md`) are
+  forced no-store on both Cache-Control and Cloudflare-CDN-Cache-Control
 - positional tiles and frames keep CDN-only freshness on Cloudflare-CDN-Cache-Control
 """
 
@@ -102,6 +104,16 @@ http {
             add_header Cache-Control "no-store" always;
             add_header X-Seen-Cookie "$http_cookie" always;
             return 200 "true";
+        }
+        location ~ /(?:index|metadata)\\.json$|/overview\\.md$ {
+            add_header Cache-Control "public, max-age=5, stale-while-revalidate=30, stale-if-error=300" always;
+            add_header Cloudflare-CDN-Cache-Control "public, max-age=60" always;
+            return 200 "doc";
+        }
+        location = /p/cacheable-503 {
+            add_header Cache-Control "public, max-age=5, stale-while-revalidate=30, stale-if-error=300" always;
+            add_header Cloudflare-CDN-Cache-Control "public, max-age=60" always;
+            return 503 "busy";
         }
         location ~ ^/(?:enroll|policy|p/(?:datastar-rocket|register)\\.js)$ {
             add_header Cache-Control "public, max-age=60, must-revalidate" always;
@@ -484,6 +496,13 @@ class PkgNginxEdgeTests(unittest.TestCase):
             self.assertEqual(headers.get('cache-control'), 'no-store')
             self.assertNotEqual(body, b'true')
 
+    def test_liveness_answers_while_discovery_is_down(self):
+        status, headers, body = raw_response(self.health, '/healthz')
+        self.assertEqual((status, body), (200, b'ok\n'))
+        self.assertEqual(headers.get('cache-control'), 'no-store')
+        self.assertEqual(raw_status(self.health, '/healthz?x=1'), 400)
+        self.assertEqual(raw_status(self.health, '/healthz', method='POST', length=0), 405)
+
     def test_sitemap_carries_public_canonical_urls(self):
         status, headers, body = raw_response(self.origin, '/sitemap.xml')
         self.assertEqual(status, 200)
@@ -645,6 +664,15 @@ class PkgNginxLiveUpstreamTests(unittest.TestCase):
         self.assertEqual(status, 410)
         self.assertEqual(hdrs.get('cache-control'), 'no-store')
         self.assertEqual(hdrs.get('cloudflare-cdn-cache-control'), 'no-store')
+
+        # Live package documents and a 503 stay no-store even when the origin marks them cacheable.
+        for path in ('/p/acme.dev/pkg@1/index.json', '/p/acme.dev/pkg@1/metadata.json',
+                     '/p/acme.dev/pkg@1/overview.md', '/p/cacheable-503'):
+            with self.subTest(path=path):
+                status, hdrs, _ = raw_response(self.origin, path)
+                self.assertEqual(status, 503 if path.endswith('503') else 200)
+                self.assertEqual(hdrs.get('cache-control'), 'no-store')
+                self.assertEqual(hdrs.get('cloudflare-cdn-cache-control'), 'no-store')
 
         # POST forces no-store even if upstream sets a public TTL.
         status, hdrs, _ = raw_response(self.origin, '/v1/submit', method='POST', length=0, client_ip='192.0.2.90')

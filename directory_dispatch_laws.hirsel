@@ -668,10 +668,12 @@ fn dispatch_skips_expired_calls(parent: Dir, clock: Clock, random: Random, tasks
 /// bug: /enroll and /policy queue behind the live Directory snapshot with no-store instead of
 /// serving directly with a deterministic build ETag, minute TTL and conditional 304;
 /// /p/datastar-rocket.js or /p/register.js ignores If-None-Match; stray queries on static routes
-/// are accepted; or live Directory routes lose no-store.
-/// oracle: RFC 9110 §13.1.2 (304 with empty body, matching ETag and Cache-Control), registry.md
-/// (live Directory routes strictly no-store; /enroll, /policy, /p/datastar-rocket.js and
-/// /p/register.js use minute TTL + deterministic ETag and reject stray queries).
+/// are accepted; anonymous HTML on /, /search and /p/* cannot be served stale through a Discovery
+/// outage; or a 503, an authenticated page, a scope page, a feed or readiness becomes cacheable.
+/// oracle: RFC 9110 §13.1.2 (304 with empty body, matching ETag and Cache-Control), RFC 5861
+/// (stale-while-revalidate, stale-if-error), registry.md (/enroll, /policy,
+/// /p/datastar-rocket.js and /p/register.js use minute TTL + deterministic ETag and reject stray
+/// queries).
 @test
 fn web_conditional_guides_and_script_http(parent: Dir, net: Net, clock: Clock, random: Random,
     tasks: Tasks) -> Result[(), String] waits {
@@ -730,14 +732,28 @@ fn web_conditional_guides_and_script_http(parent: Dir, net: Net, clock: Clock, r
             let (bs, bcc, _, _, _) = http_get_headers(client, base, bad, list.new(), deadline)?
             require(bs == 400 && bcc == "no-store", cat2("stray query accepted for ", bad))?
         }
-        // Publish a live projection and verify live Directory routes stay strictly no-store.
+        // Before any pin, a page that would be cacheable answers 503 and must stay no-store.
+        let (cs, ccc, _, _, _) = http_get_headers(client, base, "/search?q=codec", list.new(),
+            deadline)?
+        require(cs == 503 && ccc == "no-store", "catching-up 503 must stay no-store")?
         result.unwrap(channel.send(to, Projection(web_projection(w, 1))))
         let mut html_accept: List[(String, String)] = list.new()
         list.push(mut html_accept, ("Accept", "text/html"))
         let (rs, rcc, ret, _, _) = http_get_headers(client, base, "/", html_accept, deadline)?
-        require(rs == 200 && rcc == "no-store" && ret == None, "HTML root must stay no-store")?
-        for live in ["/", "/search?q=codec", "/p/acme.dev/codec@1", "/s/acme.dev",
-            "/s/acme.dev/feed.atom", "/v1/discovery/ready"] {
+        require(rs == 200 && rcc == directory_web.LIVE_PAGE_CACHE && ret == None,
+            "anonymous HTML root must be briefly cacheable and servable stale")?
+        for page in ["/search?q=codec", "/p/acme.dev/codec@1"] {
+            let (ps, pcc, pet, _, _) = http_get_headers(client, base, page, list.new(), deadline)?
+            require(ps == 200 && pcc == directory_web.LIVE_PAGE_CACHE && pet == None,
+                cat2("anonymous Directory page must be briefly cacheable: ", page))?
+            let mut auth_headers: List[(String, String)] = list.new()
+            list.push(mut auth_headers, ("Authorization", "Bearer tok"))
+            let (as_, acc, _, _, _) = http_get_headers(client, base, page, auth_headers, deadline)?
+            require(as_ == 200 && acc == "no-store",
+                cat2("authenticated Directory page must stay no-store: ", page))?
+        }
+        // The plain-text root, scope pages, feeds and readiness stay strictly no-store.
+        for live in ["/", "/s/acme.dev", "/s/acme.dev/feed.atom", "/v1/discovery/ready"] {
             let (ls, lcc, let_, _, _) = http_get_headers(client, base, live, list.new(), deadline)?
             require(ls == 200 && lcc == "no-store" && let_ == None,
                 cat2("live Directory route must stay no-store without ETag: ", live))?

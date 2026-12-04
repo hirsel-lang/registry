@@ -180,6 +180,22 @@ fn bad_static_query() -> Result[std.http.Outcome, std.http.HandlerError] {
     Ok(Reply(take bad))
 }
 
+/// Anonymous `/`, `/search` and `/p/*` pages may be reused briefly and served stale through a
+/// Discovery outage. Scope pages, authenticated requests and SSE patches stay no-store.
+fn page_cache(path: Bytes, authenticated: bool) -> directory_web.PageCache {
+    if authenticated {
+        return Private
+    }
+    let Some(text) = string.view_utf8(path) else {
+        return Private
+    }
+    if text == "/" || text == "/search" || std.string.starts_with(text, "/p/") {
+        Live
+    } else {
+        Private
+    }
+}
+
 fn web(req: std.http.Request, scratch: Region, mut responder: std.http.Responder, front: Front) ->
     Result[std.http.Outcome, std.http.HandlerError] waits {
     let path = std.http.path(req)
@@ -212,7 +228,7 @@ fn web(req: std.http.Request, scratch: Region, mut responder: std.http.Responder
     if path == b"/enroll" || path == b"/policy" {
         if std.http.target(req) != path {
             return send(directory_web.html_reply(
-                directory_web.bad_request("This page takes no query parameters."), false, false),
+                directory_web.bad_request("This page takes no query parameters."), false, Private),
                 None)
         }
         let topic = if path == b"/enroll" {
@@ -247,7 +263,7 @@ fn web(req: std.http.Request, scratch: Region, mut responder: std.http.Responder
     if sse {
         send(directory_web.sse_reply(take rendered), head)
     } else {
-        send(directory_web.html_reply(take rendered, vary, false), head)
+        send(directory_web.html_reply(take rendered, vary, page_cache(path, authenticated)), head)
     }
 }
 

@@ -171,22 +171,39 @@ pub fn module_reply(which: datastar.BrowserModule, authenticated: bool) -> Reply
     let mut fields: List[(String, String)] = list.new()
     list.push(mut fields, ("content-security-policy", "default-src 'none'"))
     list.push(mut fields, ("x-content-type-options", "nosniff"))
-    cache_headers(mut fields, body, !authenticated)
+    cache_headers(mut fields, body, if authenticated {
+        Private
+    } else {
+        Guide
+    })
     Reply(status: 200, content_type: "text/javascript; charset=utf-8", body: take body,
         fields: take fields)
 }
 
-fn cache_headers(mut fields: List[(String, String)], body: String, build_content: bool) {
-    if build_content {
-        list.push(mut fields, ("cache-control", "public, max-age=60, must-revalidate"))
-        list.push(mut fields, ("etag", static.bytes_etag(string.as_bytes(body))))
-    } else {
-        list.push(mut fields, ("cache-control", "no-store"))
+/// Who may reuse a successful answer. Every other status is no-store.
+pub type PageCache: key =
+// Authenticated, session-bearing, or never shared.
+    Private
+    // Anonymous Directory HTML: brief shared reuse, and stale copies while Discovery is down.
+    | Live
+    // Build-time content: minute TTL with a deterministic validator.
+    | Guide
+
+pub const LIVE_PAGE_CACHE: String =
+    "public, max-age=5, stale-while-revalidate=30, stale-if-error=300"
+
+fn cache_headers(mut fields: List[(String, String)], body: String, cache: PageCache) {
+    match cache {
+        Guide => {
+            list.push(mut fields, ("cache-control", "public, max-age=60, must-revalidate"))
+            list.push(mut fields, ("etag", static.bytes_etag(string.as_bytes(body))))
+        },
+        Live => list.push(mut fields, ("cache-control", LIVE_PAGE_CACHE)),
+        Private => list.push(mut fields, ("cache-control", "no-store")),
     }
 }
 
-/// Only anonymous, successful build-time guides may be cached.
-pub fn html_reply(take page: directory_html.Html, vary: bool, build_guide: bool) -> Reply {
+pub fn html_reply(take page: directory_html.Html, vary: bool, cache: PageCache) -> Reply {
     let status = directory_html.status(page)
     let mut fields: List[(String, String)] = list.new()
     list.push(mut fields, ("content-security-policy", directory_html.policy(page)))
@@ -206,7 +223,11 @@ pub fn html_reply(take page: directory_html.Html, vary: bool, build_guide: bool)
         list.push(mut fields, ("vary", "Accept"))
     }
     let body = directory_html.into_body(take page)
-    cache_headers(mut fields, body, build_guide && status == 200)
+    cache_headers(mut fields, body, if status == 200 {
+        cache
+    } else {
+        Private
+    })
     Reply(status, content_type: "text/html; charset=utf-8", body: take body, fields: take fields)
 }
 

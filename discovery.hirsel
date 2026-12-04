@@ -456,12 +456,46 @@ fn wait_for_refresh(job: RefreshJob, mut db: store.Db, maintain: bool) -> bool w
     }
 }
 
+const OPEN_RETRY_MS: Inline[u64, 4] = [125, 250, 500, 1000]
+
+fn open_once(projection: Dir, share: u64, clock: Clock, tasks: Tasks, random: Random) -> Result[
+    store.Db, String] waits {
+    let space = directory.generation(projection, true) ?=> |_| "cannot open projection generation"
+    Ok(store.open(tasks, space, clock, random, directory.opening(
+        share)) ?=> |e| directory.store_error(take e, "cannot open projection database"))
+}
+
+pub fn open_projection(projection: Dir, share: u64, clock: Clock, tasks: Tasks, random: Random,
+    urgent: Receiver[()], report: scoped fn(String) waits) -> Result[Option[store.Db],
+    String] waits {
+    for delay in OPEN_RETRY_MS {
+        match open_once(projection, share, clock, tasks, random) {
+            Ok(take db) => return Ok(Some(take db)),
+            Error(reason) => report(reason),
+        }
+        let due = std.clock.deadline_after_ms(host.mono_ns(clock), delay)
+        // An urgent refresh may already be queued. Only shutdown can shorten the backoff.
+        loop {
+            match channel.receive_until(urgent, At(clock, due)) {
+                Error(Closed) => return Ok(None),
+                Error(Empty) => break,
+                Ok(()) => if host.mono_ns(clock) >= due {
+                    break
+                },
+            }
+        }
+    }
+    Ok(Some(open_once(projection, share, clock, tasks, random)?))
+}
+
 fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
-    let space = directory.generation(job.projection,
-        true) ?=> |_| "cannot open projection generation"
-    let mut db = store.open(job.tasks, space, job.clock, job.random,
-        directory.opening(job.projection_bytes)) ?=> |e| directory.store_error(take e,
-        "cannot open projection database")
+    let Some(take opened) = open_projection(job.projection, job.projection_bytes, job.clock,
+        job.tasks, job.random, job.urgent, scoped fn(reason: String) waits {
+        write_error(job.err, reason)
+    })? else {
+        return Ok(())
+    }
+    let mut db = take opened
     let tables = store.bind_declaration(mut db, Migrate,
         directory.schema) ?=> |e| directory.store_error(take e, "cannot bind projection schema")
     directory.recover_serving(mut db, tables) ?=> |e| directory.store_error(take e,
@@ -537,7 +571,10 @@ fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
 
 fn run_refresh(take job: RefreshJob) waits {
     if let Error(e) = refresh_loop(job) {
-        write_error(job.err, e)
+        let mut line = string.from("discovery projection refresh stopped: ")
+        string.push(mut line, e)
+        write_error(job.err, line)
+        let _ = channel.send(job.events, RefreshFailed)
     }
 }
 
@@ -613,7 +650,7 @@ pub fn main(argv: Args, c: Compiler, n: Net, clock: Clock, tasks: Tasks, random:
     let _ = take wake
     let _ = std.task.cancel_join(take mcp_job)
     let _ = std.task.cancel_join(take json_job)
-    let _ = task.join(take refresh_job)
+    let _ = std.task.cancel_join(take refresh_job)
     Error(down)
 }
 
@@ -850,7 +887,7 @@ pub fn dispatch(take from: Receiver[directory_service.Call], clock: Clock, slots
     let mut lost = 0u64
     while let Ok(msg) = channel.receive(from) {
         match take msg {
-            ClosedListener => break,
+            ClosedListener | RefreshFailed => break,
             ObservedRelease(take head) => {
                 latest_release = Some(take head)
             },

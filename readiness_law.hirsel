@@ -335,6 +335,82 @@ fn discovery_stderr_lines_terminated() -> Result[(), String] {
     require(discovery.format_error_line("") == "\n", "empty error line missing newline")
 }
 
+type OpenProbe: send {
+    projection: Dir,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+    urgent: Receiver[()],
+    failures: Sender[String]
+}
+
+fn probe_open(take job: OpenProbe) -> Result[bool, String] waits {
+    let opened = discovery.open_projection(job.projection, 536870912, job.clock, job.tasks,
+        job.random, job.urgent, scoped fn(reason: String) waits {
+        let _ = channel.send(job.failures, clone(reason))
+    })?
+    if let Some(take db) = take opened {
+        store.close(take db) ?=> |_| "reopened Store did not close"
+        return Ok(true)
+    }
+    Ok(false)
+}
+
+/// A held writer lock refuses refresh-open. An urgent request cannot skip the retry delay.
+/// The real Store opens after releasing the lock, and cancelling a parked retry joins it.
+@test
+fn discovery_open_retry_recovers_and_cancels(parent: Dir, wall: Clock, tasks: Tasks,
+    random: Random) -> Result[(), String] waits {
+    let mut name = string.from("registry-open-")
+    string.reserve(mut name, host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(parent, mut name))
+    let generation = result.unwrap(directory.generation(dir, true))
+    for arm in 0u64 .. 3 {
+        let held = result.unwrap(
+            store.open(tasks, generation, wall, random, directory.opening(536870912)))
+        let (virtual_clock, take initial) = provide.clock(0, 0)
+        let mut hand = take initial
+        let (urgent, waiting): (Sender[()], Receiver[()]) = channel.new(1)
+        let (notice, failures): (Sender[String], Receiver[String]) = channel.new(1)
+        let worker = task.spawn(tasks, bytes 805306368, OpenProbe(projection: dir,
+            clock: virtual_clock, tasks, random, urgent: take waiting, failures: take notice),
+            probe_open)
+        let expected = [125000000u64, 375000000u64, 875000000u64, 1875000000u64]
+        let count = if arm == 2 {
+            4u64
+        } else {
+            1u64
+        }
+        for i in 0u64 .. count {
+            require(result.unwrap(channel.receive(failures)) == "cannot open projection database",
+                "the retry did not encounter the writer lock")?
+            result.unwrap(channel.send(urgent, ()))
+            require(clock.idle(mut hand) == Some(expected[i]), "open retry deadline changed")?
+            if arm == 2 {
+                clock.advance_to(mut hand, expected[i])
+            }
+        }
+        if arm == 0 {
+            result.unwrap(store.close(take held))
+            clock.advance_to(mut hand, expected[0])
+            require(result.unwrap(task.join(take worker))? == true, "refresh did not reopen")?
+        } else if arm == 1 {
+            match std.task.cancel_join(take worker) {
+                Error(Cancelled(_)) => {},
+                _ => return Error("refresh worker did not cancel during its backoff"),
+            }
+            result.unwrap(store.close(take held))
+        } else {
+            require(
+                result.unwrap(task.join(take worker)) == Error("cannot open projection database"),
+                "persistent open failure did not reach the caller")?
+            result.unwrap(store.close(take held))
+        }
+    }
+    result.unwrap(std.dir.remove_all(parent, name))
+    Ok(())
+}
+
 /// bug: Discovery capped its projection refresh task at 1 GiB even when `projection_bytes`
 /// funded a larger Store generation (e.g. 2.5-4 GiB loop image), failing `store.open` with
 /// `Full(Allocation)` after head-50 hydration.

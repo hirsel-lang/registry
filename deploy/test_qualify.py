@@ -1,5 +1,8 @@
+import contextlib
+import io
 import json
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -9,6 +12,7 @@ import unittest
 QUALIFY = Path(__file__).with_name('qualify.py')
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import projection_volume
+import start
 
 
 class OffloadTest(unittest.TestCase):
@@ -264,6 +268,38 @@ class ProjectionVolumeTest(unittest.TestCase):
         # A 2 GiB compressed snapshot cannot fit in a 4 GiB image even at 1:1 expansion.
         with self.assertRaises(OSError):
             projection_volume.image_bytes(2 << 30)
+
+
+class SupervisorTest(unittest.TestCase):
+    def service(self, code):
+        service = subprocess.Popen([sys.executable, '-c', code], start_new_session=True)
+        self.addCleanup(service.wait, timeout=5)
+        self.addCleanup(lambda: service.terminate() if service.poll() is None else None)
+        return service
+
+    def test_repeated_discovery_exit_exhausts_restarts_and_stops_ingress(self):
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            self.addCleanup(signal.signal, sig, signal.getsignal(sig))
+        writer = self.service('import signal; signal.pause()')
+        nginx = self.service('import signal; signal.pause()')
+        runs = []
+
+        def discovery():
+            service = self.service('raise SystemExit(17)')
+            runs.append(service)
+            return service
+
+        with contextlib.redirect_stderr(io.StringIO()) as notice:
+            self.assertEqual(start.supervise({'writer': writer, 'nginx': nginx}, discovery), 1)
+        self.assertEqual([service.returncode for service in runs], [17] * 4)
+        self.assertEqual(notice.getvalue().splitlines(), [
+            'discovery exited with 17', 'discovery restarting in 1s',
+            'discovery exited with 17', 'discovery restarting in 2s',
+            'discovery exited with 17', 'discovery restarting in 4s',
+            'discovery exited with 17', 'discovery restart budget exhausted',
+        ])
+        for service in (writer, nginx):
+            self.assertEqual(service.wait(timeout=5), -signal.SIGTERM)
 
 
 if __name__ == '__main__':

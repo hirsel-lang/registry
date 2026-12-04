@@ -53,6 +53,11 @@ Fly checks
 `GET /v1/discovery/ready` through nginx. Discovery reads the writer on loopback during startup,
 verifies the pin's release prefix, and stays unready until its pin reaches the release head it
 verified at boot. A Store that refuses to bind its schema leaves discovery unready.
+The supervisor restarts an exiting Discovery process after delays of 1, 2 and 4
+seconds while the writer and ingress continue serving. A fourth failure exits the
+supervisor and stops the remaining services so Fly can restart the Machine. A process
+that runs for at least 60 seconds restores the restart allowance. The supervisor logs
+each exit and reports when it exhausts the allowance.
 When changing ingress, verify a candidate Machine and tunnel while the serving
 Machine continues to take traffic. Promote the verified connector and retire the
 old Machine after the production path serves the same release catalog.

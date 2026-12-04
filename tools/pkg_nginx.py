@@ -477,6 +477,13 @@ class PkgNginxEdgeTests(unittest.TestCase):
         self.assertEqual(headers['cache-control'], 'no-store')
         self.assertIn(b'directory is temporarily unavailable', body)
 
+    def test_discovery_outage_keeps_both_readiness_listeners_unready(self):
+        for endpoint, unavailable in ((self.origin, 503), (self.container, 502)):
+            status, headers, body = raw_response(endpoint, '/v1/discovery/ready')
+            self.assertEqual(status, unavailable)
+            self.assertEqual(headers.get('cache-control'), 'no-store')
+            self.assertNotEqual(body, b'true')
+
     def test_sitemap_carries_public_canonical_urls(self):
         status, headers, body = raw_response(self.origin, '/sitemap.xml')
         self.assertEqual(status, 200)

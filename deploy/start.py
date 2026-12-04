@@ -28,6 +28,8 @@ CHECK_IMAGES = Path("/var/cache/registry-check-images")
 SNAPSHOT_ENV = ("SNAPSHOT_ACCESS_KEY_ID", "SNAPSHOT_SECRET_ACCESS_KEY")
 # The writer replays its signed logs from the bucket before it listens.
 WRITER_START_SECONDS = 120
+DISCOVERY_RESTART_DELAYS = (1, 2, 4)
+DISCOVERY_STABLE_SECONDS = 60
 
 
 def private_dir(path, uid):
@@ -193,6 +195,7 @@ def main():
         "nginx": subprocess.Popen(["/usr/sbin/nginx", "-g", "daemon off;"], env=BASE_ENV,
                                   start_new_session=True),
     }
+    restart_discovery = None
     try:
         wait_for_writer(json.loads(CONFIG.read_text())["writer_port"])
         status = prepare(compiler, public_reads=False)
@@ -203,7 +206,10 @@ def main():
         discovery = compiler + (
             [f"--hirsel-registry-host-settings={host_settings}"] if host_settings.exists() else []
         )
-        services["discovery"] = launch("discovery", DISCOVERY, discovery)
+        def start_discovery():
+            return launch("discovery", DISCOVERY, discovery)
+
+        restart_discovery = start_discovery
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"discovery unavailable: {error}", file=sys.stderr, flush=True)
 
@@ -215,7 +221,7 @@ def main():
             terminate(service)
         return 1
 
-    return supervise(services)
+    return supervise(services, restart_discovery)
 
 
 def terminate(service):
@@ -226,27 +232,67 @@ def terminate(service):
         pass
 
 
-def supervise(services):
+def supervise(services, start_discovery):
+    stopping = False
+
     def stop(*_):
-        for service in services.values():
-            terminate(service)
+        nonlocal stopping
+        stopping = True
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    while True:
-        pid, status = os.waitpid(-1, os.WNOHANG)
-        if pid == 0:
+    restart_at = time.monotonic() if start_discovery else None
+    started_at = None
+    failures = 0
+
+    def retry(now):
+        nonlocal failures, restart_at
+        if failures == len(DISCOVERY_RESTART_DELAYS):
+            print("discovery restart budget exhausted", file=sys.stderr, flush=True)
+            return False
+        delay = DISCOVERY_RESTART_DELAYS[failures]
+        failures += 1
+        restart_at = now + delay
+        print(f"discovery restarting in {delay}s", file=sys.stderr, flush=True)
+        return True
+
+    try:
+        while not stopping:
+            try:
+                pid, status = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                return 1
+            now = time.monotonic()
+            if pid:
+                name = next((name for name, p in services.items() if p.pid == pid), None)
+                if name is None:
+                    continue
+                service = services.pop(name)
+                service.returncode = os.waitstatus_to_exitcode(status)
+                print(f"{name} exited with {service.returncode}", file=sys.stderr, flush=True)
+                terminate(service)
+                if name != "discovery":
+                    return 1
+                if now - started_at >= DISCOVERY_STABLE_SECONDS:
+                    failures = 0
+                if not retry(now):
+                    return 1
+                continue
+            if restart_at is not None and now >= restart_at:
+                restart_at = None
+                try:
+                    services["discovery"] = start_discovery()
+                    started_at = time.monotonic()
+                except (OSError, ValueError, subprocess.CalledProcessError) as error:
+                    print(f"cannot start discovery: {error}", file=sys.stderr, flush=True)
+                    if not retry(now):
+                        return 1
+                continue
             time.sleep(1)
-            continue
-        name = next((n for n, p in services.items() if p.pid == pid), "child")
-        if name == "discovery":
-            print(f"discovery exited with {os.waitstatus_to_exitcode(status)}", file=sys.stderr, flush=True)
-            terminate(services.pop(name))
-        elif name in ("writer", "nginx", "cloudflared"):
-            break
-    print(f"{name} exited with {os.waitstatus_to_exitcode(status)}", file=sys.stderr)
-    stop()
-    return 1
+        return 0
+    finally:
+        for service in services.values():
+            terminate(service)
 
 
 if __name__ == "__main__":

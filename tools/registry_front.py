@@ -382,6 +382,11 @@ class FrontTest(unittest.TestCase):
         finally:
             manifest.write_text(original)
 
+    def read_finite_reply_head(self, reader, status):
+        self.assertEqual(reader.readline(64).split(maxsplit=2)[:2],
+                         [b'HTTP/1.1', str(status).encode()])
+        return http.client.parse_headers(reader)
+
     def test_finite_unix_uploads(self):
         # nginx-tests b588d2053a92475b8c2379429d531dbbbb443c43:
         # http_expect_100_continue.t (expect 100 continue),
@@ -422,12 +427,12 @@ class FrontTest(unittest.TestCase):
                     if paused:
                         wire.sendall(end)
                     self.assertEqual(reports.get(timeout=5), expected)
-                    with http.client.HTTPResponse(wire, method='POST') as reply:
-                        reply.begin()
-                        self.assertEqual((reply.version, reply.status), (11, 200))
-                        self.assertEqual(reply.headers.get_all('X-Fixture-Result'), ['first', 'second'])
-                        self.assertEqual(reply.read(), b'upload fixture accepted\n')
-                    self.assertEqual(wire.recv(1), b'')
+                    with wire.makefile('rb') as reader:
+                        fields = self.read_finite_reply_head(reader, 200)
+                        self.assertEqual(fields.get_all('X-Fixture-Result'), ['first', 'second'])
+                        reply = b'upload fixture accepted\n'
+                        self.assertEqual(fields.get_all('Content-Length'), [str(len(reply))])
+                        self.assertEqual(reader.read(64), reply)
                     completed.append(case)
             refusals = (
                 ('pre-body-refusal', '/v1/submit', 413, {'method': 'POST', 'length': 513 * 1048576 + 1}),
@@ -445,19 +450,22 @@ class FrontTest(unittest.TestCase):
                     completed.append(case)
             # After the refusal, an ordinary connection still dispatches and shuts down
             # cleanly. The writer route sees both requests on one client connection.
-            with connect(self.origin) as wire:
+            with connect(self.origin) as wire, wire.makefile('rb') as reader:
                 for connection in ('keep-alive', 'close'):
                     wire.sendall((f'GET /log/checkpoint HTTP/1.1\r\nHost: {HOST}\r\n'
                                   f'CF-Connecting-IP: 198.18.30.5\r\n'
                                   f'Connection: {connection}\r\n\r\n').encode())
-                    with http.client.HTTPResponse(wire, method='GET') as reply:
-                        reply.begin()
-                        self.assertEqual((reply.version, reply.status, reply.read()), (11, 200, b'log-cp\n'))
-                        self.assertEqual(reply.will_close, connection == 'close')
+                    fields = self.read_finite_reply_head(reader, 200)
+                    if connection == 'close':
+                        self.assertEqual(fields.get_all('Connection'), ['close'])
+                    else:
+                        self.assertIn(fields.get_all('Connection'), (None, ['keep-alive']))
+                    self.assertEqual(fields.get_all('Content-Length'), ['7'])
+                    self.assertEqual(reader.read(7), b'log-cp\n')
                     self.assertEqual(reports.get(timeout=5),
                                      ('dispatch', 'writer', 'GET', '/log/checkpoint'))
                     completed.append(connection)
-                self.assertEqual(wire.recv(1), b'')
+                self.assertEqual(reader.read(1), b'')
         with self.assertRaises(Empty):
             reports.get_nowait()
         self.assertEqual(completed, [*cases, 'pre-body-refusal', 'host-policy', 'head-bound',

@@ -1,0 +1,97 @@
+resource type StageCharge: send {
+    released: Sender[()],
+} drop(charge) {
+    let _ = channel.try_send(charge.released, ())
+}
+
+fn add_staged_frame(mut building: stage.Builder[StageCharge], frame: commit.FrameInput) -> Result[
+    (), String] waits {
+    let mut at: u64 = 0
+    stage.append(mut building, frame.root, list.len(frame.compressed), scoped fn(mut out: Bytes) ->
+        Result[u64, pending.PendingError] {
+        let room = if at < 14 {
+            7u64
+        } else {
+            137u64
+        }
+        let count = order.min(room, list.len(frame.compressed) - at)
+        list.append(mut out, list.slice(frame.compressed, at, at + count))
+        at += count
+        Ok(count)
+    }) ?=> |_| "stage refused authenticated frame"
+    Ok(())
+}
+
+@test
+fn sealed_stage_keeps_its_charge(parent: Dir, tasks: Tasks) -> Result[(), String] waits {
+    let mut path = string.with_capacity(host.TEMP_NAME_SPARE_BYTES + 10)
+    string.push(mut path, "stage-law-")
+    let dir = std.dir.create_temp(parent, mut path) ?=> |_| "stage directory creation failed"
+    let verdict = exercise_sealed_stage(dir, tasks)
+    std.dir.remove_all(parent, path) ?=> |_| "stage law directory cleanup failed"
+    take verdict
+}
+
+fn exercise_sealed_stage(dir: Dir, tasks: Tasks) -> Result[(), String] waits {
+    let (release, released): (Sender[()], Receiver[()]) = channel.new(1)
+    let Ok(take charge) = StageCharge(released: take release) else {
+        return Error("stage charge allocation failed")
+    }
+    let mut source: Bytes = list.with_capacity(196608)
+    host.random(provide.random(6738), mut source)
+    let head = build_publish_bytes("acme.dev", "acme.dev/head@1", "1.0.0", source, 0,
+        Some(subjects_one(SUB_A)), SUB_A, false)
+    let child = build_publish_req("acme.dev", "acme.dev/child@1", "1.0.0", "separate entry", 1,
+        None, SUB_A, true)
+    let mut building = stage.begin(dir, take charge, policy.defaults(),
+        262144) ?=> |_| "stage file creation failed"
+    add_staged_frame(mut building, head.frames[0u64])?
+    add_staged_frame(mut building, child.frames[0u64])?
+    let sealed = stage.seal(take building) ?=> |_| "stage could not seal"
+    let manifest = stage.manifest(sealed)
+    require(manifest[0u64].root == head.root && manifest[0u64].expanded == list.len(source) &&
+        manifest[1u64].root == child.root && manifest[1u64].expanded == 14,
+        "stage did not retain the exact authenticated manifest")?
+    let mut names: List[std.dir.Entry] = list.new()
+    std.dir.list(dir, mut names, None) ?=> |_| "stage directory could not be listed"
+    require(list.len(names) == 0, "a sealed upload must have no pathname")?
+    let (seen, arrived): (Sender[(String, String)], Receiver[(String, String)]) = channel.new(1)
+    let (resume, permit): (Sender[()], Receiver[()]) = channel.new(1)
+    let worker = task.spawn(tasks, bytes 16777216, (take sealed, take seen, take permit),
+        read_sealed_stage)
+    let (actual_head, actual_child) = channel.receive(
+        arrived) ?=> |_| "stage reader did not deliver the entries"
+    require(actual_head == pending.sha256_hex(source), "stage changed the head payload")?
+    require(actual_child == pending.sha256_hex(b"separate entry"), "stage changed the child")?
+    if let Error(Empty) = channel.try_receive(released) {
+        let _ = take resume
+        let _ = task.join(take worker)
+        channel.receive(released) ?=> |_| "last owner did not release its charge"
+        return Ok(())
+    }
+    Error("charge returned while the reader still owned the stage")
+}
+
+fn read_sealed_stage(take job: (stage.Sealed[StageCharge], Sender[(String, String)], Receiver[
+    ()])) waits {
+    let (take owned, seen, permit) = take job
+    let mut reader = take owned
+    let Ok(head) = expanded_digest(mut reader, 0) else {
+        return
+    }
+    let Ok(child) = expanded_digest(mut reader, 1) else {
+        return
+    }
+    let _ = channel.send(seen, (take head, take child))
+    let _ = channel.receive(permit)
+}
+
+fn expanded_digest(mut reader: stage.Sealed[StageCharge], ordinal: u64) -> Result[String,
+    stage.Error] waits {
+    let mut hash = std.sha256.start()
+    stage.expand(mut reader, ordinal, scoped fn(data: Bytes) -> Result[(), pending.PendingError] {
+        std.sha256.add(mut hash, data, 0, list.len(data))
+        Ok(())
+    })?
+    Ok(pending.hash_to_hex(std.sha256.finish(hash)))
+}

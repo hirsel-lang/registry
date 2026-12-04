@@ -81,13 +81,18 @@ pub fn fetch(cl: std.http_client.Client, origin: String, key: String, limit: u64
 
 fn fetch_optional(cl: std.http_client.Client, origin: String, key: String, limit: u64,
     clock: Clock) -> Result[Option[Bytes], String] waits {
+    fetch_optional_until(cl, origin, key, limit,
+        std.clock.deadline_after_ms(host.mono_ns(clock), 30000))
+}
+
+fn fetch_optional_until(cl: std.http_client.Client, origin: String, key: String, limit: u64,
+    deadline: u64) -> Result[Option[Bytes], String] waits {
     let mut url = string.from(origin)
     string.push(mut url, "/")
     string.push(mut url, key)
     let req = std.http_client.Fetch(method: "GET", url: take url, headers: list.new(),
         body: list.new())
-    let mut r = match std.http_client.fetch(cl, req,
-        std.clock.deadline_after_ms(host.mono_ns(clock), 30000)) {
+    let mut r = match std.http_client.fetch(cl, req, deadline) {
         Ok(take response) => take response,
         Error(Http(TooLarge)) => return Error("registry object exceeds byte limit"),
         Error(_) => return Error("registry read unavailable"),
@@ -201,8 +206,24 @@ fn read_checkpoint_body(mut response: std.http_client.Response, kind: checkpoint
         }
     }
     let verified = directory_log.verified_head(pins, kind, host.wall_ms(clock) / 1000, take raw)?
-    Ok(directory_graph.Head(size: tlog.note.tree_size(verified),
-        hash: pending.hash_to_hex(tlog.note.tree_root(verified))))
+    Ok(directory_log.head_identity(verified))
+}
+
+pub fn covering_age(cl: std.http_client.Client, origin: String, pins: directory_log.Trust,
+    covering: directory_graph.Head, served: directory_graph.Head, now: u64, deadline: u64) ->
+    Result[Option[u64], String] waits {
+    if let Preview = pins.witnesses {
+        return Ok(None)
+    }
+    if covering.size < served.size {
+        if let Some(take raw) = fetch_optional_until(cl, origin,
+            checkpoint.head_key(Release, covering.size), tlog.note.MAX_NOTE_BYTES, deadline)? {
+            return directory_log.covering_witness(pins, now, take raw, covering, true)
+        }
+    }
+    let raw = (fetch_optional_until(cl, origin, checkpoint.checkpoint_key(Release),
+        tlog.note.MAX_NOTE_BYTES, deadline)?) ?=> |_| "release checkpoint unavailable"
+    directory_log.covering_witness(pins, now, take raw, served, false)
 }
 
 pub fn fresh_status(cl: std.http_client.Client, cfg: Settings, pins: directory_log.Trust,
@@ -633,13 +654,13 @@ pub fn main(argv: Args, c: Compiler, n: Net, clock: Clock, tasks: Tasks, random:
     }, origins: list.new(), web: take site), serve_json)
     let slots = policy.discovery_readers(profile)
     let (heads, verifier) = start_status(slots, tasks, clock, std.http_client.handle(pool),
-        clone(cfg), take pins)
+        clone(cfg), clone(pins))
     let (take recorder, take flight_writer) = directory_flight.start(flight_settings, tasks, clock,
         err)
     dispatch(take from, clock, slots, take recorder, scoped fn(take lane: Lane) -> Task[()] {
         task.spawn(tasks, bytes policy.DISCOVERY_READER_BYTES, AnswerWorker(lane: take lane,
             profile, compiler: c, origin: writer_origin(cfg), clock,
-            client: std.http_client.handle(pool), heads: status_handle(heads),
+            client: std.http_client.handle(pool), heads: status_handle(heads), pins: clone(pins),
             wake: channel.sender(wake)), serve_answers)
     })
     if let Some(take writer) = take flight_writer {
@@ -787,12 +808,13 @@ type AnswerWorker: send {
     clock: Clock,
     client: std.http_client.Client,
     heads: Status,
+    pins: directory_log.Trust,
     wake: Sender[()]
 }
 
 fn serve_answers(take job: AnswerWorker) waits {
     let AnswerWorker(lane: take lane, profile, compiler, origin: take origin, clock,
-        client: take client, heads: take heads, wake: take wake) = take job
+        client: take client, heads: take heads, pins: take pins, wake: take wake) = take job
     answers(take lane, profile, scoped fn(root: String) -> Result[Bytes, String] waits {
         frame(profile, client, origin, root, clock)
     }, scoped fn(content: Bytes, path: String, limit: u64) -> Result[String, mcp_hub.Error] waits {
@@ -803,15 +825,21 @@ fn serve_answers(take job: AnswerWorker) waits {
         current_status(heads, deadline)
     }, scoped fn(deadline: u64) -> HeadResult waits {
         current_release(heads, deadline)
+    }, scoped fn(covering: directory_graph.Head, served: directory_graph.Head, now: u64,
+        deadline: u64) -> Result[Option[u64], String] waits {
+        covering_age(client, origin, pins, covering, served, now, deadline)
     }, scoped fn() {
         let _ = channel.try_send(wake, ())
     })
 }
 
+pub type MetadataAge = scoped fn(directory_graph.Head, directory_graph.Head, u64, u64) -> Result[
+    Option[u64], String] waits
+
 pub fn answers(take lane: Lane, profile: policy.Bound, frame_read: scoped fn(String) -> Result[
     Bytes, String] waits, extract: mcp_hub.SourceExtractor, denials: directory_service.DenialReader,
     fresh: scoped fn(u64) -> HeadResult waits, release_check: scoped fn(u64) -> HeadResult waits,
-    refresh_needed: scoped fn()) waits {
+    age: MetadataAge, refresh_needed: scoped fn()) waits {
     let mut lost = 0u64
     while let Ok(job) = channel.receive(lane.inbox) {
         let started = host.mono_ns(lane.clock)
@@ -831,12 +859,35 @@ pub fn answers(take lane: Lane, profile: policy.Bound, frame_read: scoped fn(Str
             Readiness => true,
             _ => false,
         }
-        let prepared = directory_service.answer(profile, lane.reader, pin.snapshot, pin.tables,
-            job.request, frame_read, extract, denials)
-        let answer = directory_service.fenced(lane.reader, pin.snapshot, pin.tables, take prepared,
+        let machine = match view job.request {
+            MachineIndex(_) | MachineMetadata(_) => true,
+            _ => false,
+        }
+        let prepared = if let MachineMetadata(exact) = view job.request {
+            directory_service.metadata(lane.reader, pin, exact, host.wall_ms(lane.clock) / 1000,
+                scoped fn(covering: directory_graph.Head, served: directory_graph.Head, now: u64) ->
+                Result[Option[u64], String] waits {
+                age(covering, served, now, job.deadline)
+            })
+        } else {
+            directory_service.answer(profile, lane.reader, pin.snapshot, pin.tables, job.request,
+                frame_read, extract, denials)
+        }
+        let guarded = directory_service.fenced(lane.reader, pin.snapshot, pin.tables, take prepared,
             scoped fn() -> HeadResult waits {
             fresh(job.deadline)
         }, refresh_needed)
+        let answer = if machine && directory_service.requires_head(guarded) {
+            match release_check(job.deadline) {
+                Ok(head) if head == pin.head => take guarded,
+                _ => {
+                    refresh_needed()
+                    Data(Error(Temporary("release checkpoint unavailable or changed")))
+                },
+            }
+        } else {
+            take guarded
+        }
         if let Some(mut trace) = stamps {
             trace.checkpoint = Some(host.mono_ns(lane.clock))
         }

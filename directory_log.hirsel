@@ -69,8 +69,8 @@ fn append_suffix(clock: Clock, mut log: tlog.Log, folded: pending.Fold, kind: ch
     Ok(take delta)
 }
 
-pub fn verified_head(trust: Trust, kind: checkpoint.LogKind, now: u64, take raw: Bytes) -> Result[
-    tlog.note.SignedHead, String] {
+fn verify_note(trust: Trust, kind: checkpoint.LogKind, now: u64, take raw: Bytes,
+    historical: bool) -> Result[(tlog.note.SignedHead, Option[u64]), String] {
     let Ok(wire) = string.from_utf8(take raw) else {
         return Error("invalid checkpoint")
     }
@@ -84,10 +84,12 @@ pub fn verified_head(trust: Trust, kind: checkpoint.LogKind, now: u64, take raw:
     let Ok(head) = tlog.note.verify(origin, log_key, wire) else {
         return Error("invalid signed checkpoint")
     }
+    let mut witnessed: Option[u64] = None
     if let Witnessed(pair) = trust.witnesses {
         if tlog.note.same_public_key(pair.0, pair.1) {
             return Error("duplicate witness")
         }
+        let mut latest = 0u64
         for i in 0u64 .. 2 {
             let witness = if i == 0 {
                 view pair.0
@@ -98,13 +100,44 @@ pub fn verified_head(trust: Trust, kind: checkpoint.LogKind, now: u64, take raw:
                 witness, trust.status_key) {
                 return Error("witness key is also a log key")
             }
-            if let Error(_) = tlog.note.attached_cosignature(head, witness, now,
-                trust.witness_fresh_s) {
+            let checked = if historical {
+                tlog.note.historical_cosignature(head, witness)
+            } else {
+                tlog.note.attached_cosignature(head, witness, now, trust.witness_fresh_s)
+            }
+            let Ok(cosig) = take checked else {
                 return Error("missing or stale witness signature")
             }
+            latest = order.max(latest, tlog.note.timestamp(cosig))
+        }
+        witnessed = Some(latest)
+    }
+    Ok((take head, witnessed))
+}
+
+pub fn verified_head(trust: Trust, kind: checkpoint.LogKind, now: u64, take raw: Bytes) -> Result[
+    tlog.note.SignedHead, String] {
+    let (take head, _) = verify_note(trust, kind, now, take raw, false)?
+    Ok(take head)
+}
+
+pub fn head_identity(head: tlog.note.SignedHead) -> directory_graph.Head {
+    directory_graph.Head(size: tlog.note.tree_size(head),
+        hash: pending.hash_to_hex(tlog.note.tree_root(head)))
+}
+
+pub fn covering_witness(trust: Trust, now: u64, take raw: Bytes, expected: directory_graph.Head,
+    historical: bool) -> Result[Option[u64], String] {
+    let (head, witnessed) = verify_note(trust, Release, now, take raw, historical)?
+    if head_identity(head) != expected {
+        return Error("covering checkpoint disagrees with the verified release log")
+    }
+    if let Some(time) = witnessed {
+        if time > now {
+            return Error("covering witness time is in the future")
         }
     }
-    Ok(take head)
+    Ok(witnessed)
 }
 
 pub fn advance(clock: Clock, mut history: History, trust: Trust, kind: checkpoint.LogKind,

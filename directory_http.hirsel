@@ -128,7 +128,7 @@ fn query(req: std.http.Request, scratch: Region, mut responder: std.http.Respond
         Error(QueryTooBroad) => response(422, pending.quoted(mcp_hub.message(QueryTooBroad))),
         Error(Request(e)) => response(422, pending.quoted(e)),
         Error(Temporary(e)) => response(503, pending.quoted(e)),
-        Error(Internal) => response(500, "[\"internal\"]"),
+        Error(Internal) | Error(Machine(_)) => response(500, "[\"internal\"]"),
     }
 }
 
@@ -183,6 +183,16 @@ fn bad_static_query() -> Result[std.http.Outcome, std.http.HandlerError] {
 fn web(req: std.http.Request, scratch: Region, mut responder: std.http.Responder, front: Front) ->
     Result[std.http.Outcome, std.http.HandlerError] waits {
     let path = std.http.path(req)
+    if let Some(exact) = directory_metadata.path(path) {
+        let Ok(wanted) = take exact else {
+            return machine_reply(Error(InvalidQuery), None, Json)
+        }
+        let format = wanted.format
+        if std.http.target(req) != path {
+            return machine_reply(Error(InvalidQuery), None, format)
+        }
+        return machine_get(front, req, MachineMetadata(take wanted), format)
+    }
     let authenticated = match std.http.field_at(req, b"authorization", 0) {
         Some(_) => true,
         None => false,
@@ -257,12 +267,69 @@ fn feed(take scope: String, front: Front, deadline: u64) -> Result[std.http.Outc
     Ok(Reply(take reply))
 }
 
-/// Every route the discovery front serves. The web laws take their page list from it.
-pub fn routes() -> std.router.Router[Front] {
+fn machine_reply(take result: Result[String, directory_machine.Error], head: Option[
+    directory_graph.Head], format: directory_metadata.Representation) -> Result[std.http.Outcome,
+    std.http.HandlerError] {
+    match take result {
+        Ok(wire) => {
+            let mut reply = std.http.response(200, string.into_bytes(take wire), false)?
+            let content_type = match format {
+                Json => b"application/json",
+                Markdown => b"text/markdown; charset=utf-8",
+            }
+            std.http.header(mut reply, b"content-type", take content_type)?
+            std.http.header(mut reply, b"x-content-type-options", b"nosniff")?
+            set_head(mut reply, head)?
+            std.http.header(mut reply, b"cache-control", b"no-store")?
+            Ok(Reply(take reply))
+        },
+        Error(e) => {
+            let code = match e {
+                InvalidQuery => 400u16,
+                MissingRelease => 404u16,
+                StaleCursor => 409u16,
+                TakenDown => 410u16,
+                TooLarge => 422u16,
+                Unavailable => 503u16,
+            }
+            response(code, "{\"error\":\"\(directory_machine.error_code(e))\"}")
+        },
+    }
+}
+
+fn machine_index(req: std.http.Request, _scratch: Region, mut _responder: std.http.Responder,
+    front: Front) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let Ok(page) = directory_machine.parse_index(std.http.query(req)) else {
+        return machine_reply(Error(InvalidQuery), None, Json)
+    }
+    machine_get(front, req, MachineIndex(take page), Json)
+}
+
+fn machine_get(front: Front, req: std.http.Request, take request: directory_service.Request,
+    format: directory_metadata.Representation) -> Result[std.http.Outcome,
+    std.http.HandlerError] waits {
+    let deadline = order.min(std.http.handler_deadline(req),
+        std.clock.deadline_after_ms(host.mono_ns(front.clock), 5000))
+    match directory_service.call_until(front.ctx, take request, front.clock, deadline) {
+        Ok(directory_service.Response(answer: Data(Ok(take wire)), head, ..)) => machine_reply(
+            Ok(take wire), head, format),
+        Ok(directory_service.Response(answer: Data(Error(Machine(take reason))), ..)) =>
+            machine_reply(Error(take reason), None, format),
+        Ok(directory_service.Response(answer: Data(Error(QueryTooBroad)), ..)) => machine_reply(
+            Error(TooLarge), None, format),
+        _ => machine_reply(Error(Unavailable), None, format),
+    }
+}
+
+fn route_table(machine: bool) -> std.router.Router[Front] {
     let mut table: std.router.Builder[Front] = std.router.builder()
     result.unwrap(
         std.router.add(mut table, "GET", "/v1/discovery/ready", std.router.raw(readiness)))
     result.unwrap(std.router.add(mut table, "POST", "/v1/discovery/{tool}", std.router.raw(query)))
+    if machine {
+        result.unwrap(
+            std.router.add(mut table, "GET", "/index.json", std.router.raw(machine_index)))
+    }
     result.unwrap(std.router.add(mut table, "GET", "/", std.router.raw(web)))
     result.unwrap(std.router.add(mut table, "GET", "/search", std.router.raw(web)))
     result.unwrap(std.router.add(mut table, "GET", "/p/{path...}", std.router.raw(web)))
@@ -270,6 +337,11 @@ pub fn routes() -> std.router.Router[Front] {
     result.unwrap(std.router.add(mut table, "GET", "/enroll", std.router.raw(web)))
     result.unwrap(std.router.add(mut table, "GET", "/policy", std.router.raw(web)))
     result.unwrap(std.router.build(take table))
+}
+
+/// The catalogue routes inherited by the discovery listener.
+pub fn routes() -> std.router.Router[Front] {
+    route_table(false)
 }
 
 pub fn serve(profile: policy.Bound, take listener: Listener, requests: Sender[
@@ -282,8 +354,8 @@ pub fn serve(profile: policy.Bound, take listener: Listener, requests: Sender[
     config.body_max = 65536
     config.handler_bytes = 33554432
     let shared = arc.new(take site)
-    std.http.serve_with_factory(take listeners, clock, tasks, errors, take config, routes(), 256,
-        scoped fn() -> Front {
+    std.http.serve_with_factory(take listeners, clock, tasks, errors, take config, route_table(
+        true), 256, scoped fn() -> Front {
         Front(ctx: directory_service.Ctx(requests: channel.sender(requests)), clock,
             record_readiness, site: arc.share(shared))
     }, take stop)

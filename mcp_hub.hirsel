@@ -1,9 +1,18 @@
-pub type Error: send = Request(String) | QueryTooBroad | Temporary(String) | Internal
+pub type Error: send =
+    Request(String)
+    | QueryTooBroad
+    | Temporary(String)
+    | Internal
+    | Machine(directory_machine.Error)
 
 pub type SourceExtractor = scoped fn(Bytes, String, u64) -> Result[String, Error] waits
 
 pub fn request_error(take text: String) -> Error noalloc {
     Request(take text)
+}
+
+pub fn machine_error(take e: directory_machine.Error) -> Error {
+    Machine(take e)
 }
 
 pub fn message(take e: Error) -> String noalloc {
@@ -12,6 +21,7 @@ pub fn message(take e: Error) -> String noalloc {
         QueryTooBroad => "query too broad",
         Temporary(text) => take text,
         Internal => "internal",
+        Machine(reason) => directory_machine.error_code(reason),
     }
 }
 
@@ -28,8 +38,8 @@ pub fn source(profile: policy.Bound, root: String, path: String, frame: scoped f
     })
     let content = match take decoded {
         Ok(Ok(Ok(take raw))) => take raw,
-        Ok(Ok(Error(FrameTooLarge))) => return Error(Request(
-            "package frame exceeds the byte limit")),
+        Ok(Ok(Error(FrameTooLarge))) => return Error(
+            Request("package frame exceeds the byte limit")),
         Ok(Ok(Error(_))) => return Error(Request("invalid package frame")),
         _ => return Error(Temporary("package frame exceeds the reader budget")),
     }
@@ -153,13 +163,15 @@ fn catalog() -> List[mcp.server.Tool[DirectoryCaller]] {
         "Read exports. Pass the next cursor to continue. Concatenate fragments of a large export.",
         (result.unwrap(std.json.interop()) : std.json.Format[directory_query.InterfaceArgs]),
         interface_tool))
-    list.push(mut tools, tool("authority", "Read the checked authority card.", (result.unwrap(
-        std.json.interop()) : std.json.Format[directory_query.RootArgs]), authority_tool))
+    list.push(mut tools, tool("authority", "Read the checked authority card.",
+        (result.unwrap(std.json.interop()) : std.json.Format[directory_query.RootArgs]),
+        authority_tool))
     list.push(mut tools, tool("diff", "Compare the checked exports and authority of two releases.",
         (result.unwrap(std.json.interop()) : std.json.Format[directory_query.DiffArgs]), diff_tool))
     list.push(mut tools, tool("advisories",
-        "Read current OSV records keyed by release root and advisory ID.", (result.unwrap(
-        std.json.interop()) : std.json.Format[directory_query.AdvisoryArgs]), advisories_tool))
+        "Read current OSV records keyed by release root and advisory ID.",
+        (result.unwrap(std.json.interop()) : std.json.Format[directory_query.AdvisoryArgs]),
+        advisories_tool))
     list.push(mut tools, tool("source",
         "List source files by release root, or read one file when path is supplied. Pass next as first to continue the inventory.",
         (result.unwrap(std.json.interop()) : std.json.Format[directory_query.SourceArgs]),
@@ -188,8 +200,8 @@ fn catalog() -> List[mcp.server.Tool[DirectoryCaller]] {
         (result.unwrap(std.json.interop()) : std.json.Format[directory_query.SymbolArgs]),
         symbol_search_tool))
     list.push(mut tools, tool("dependencies",
-        "List the checked dependency bindings and declared ceilings of a release.", (result.unwrap(
-        std.json.interop()) : std.json.Format[directory_query.DependenciesArgs]),
+        "List the checked dependency bindings and declared ceilings of a release.",
+        (result.unwrap(std.json.interop()) : std.json.Format[directory_query.DependenciesArgs]),
         dependencies_tool))
     list.push(mut tools, tool("dependents",
         "List active dependent identities and the highest matching release of each.",
@@ -204,15 +216,15 @@ pub fn serve(profile: policy.Bound, take listener: Listener, requests: Sender[
     std.http.ServeError] waits {
     let mut listeners: List[Listener] = list.new()
     list.push(mut listeners, take listener)
-    let (take registry, _sessions) = result.unwrap(mcp.sessions.start(tasks, clock, random, 128,
-        3600000))
+    let (take registry, _sessions) = result.unwrap(
+        mcp.sessions.start(tasks, clock, random, 128, 3600000))
     let state = mcp.server.Server(identity: mcp.rpc.Identity(name: "hirsel-registry", version: "1"),
         origins: clone(origins), resources: list.new(), event_max: policy.MCP_EVENT_BYTES,
         producer_bytes: 33554432, producer_steps: 100000000, challenge: string.from("Bearer"))
     let mut routes: std.router.Builder[mcp.server.Endpoint[DirectoryCaller, DirectoryCaller]] =
         std.router.builder()
-    result.unwrap(mcp.server.mount(mut routes, "/mcp", policy.MCP_REQUEST_BYTES, 67108864,
-        mcp.server.handle))
+    result.unwrap(
+        mcp.server.mount(mut routes, "/mcp", policy.MCP_REQUEST_BYTES, 67108864, mcp.server.handle))
     let mut config = policy.discovery_http(profile)
     // Registry tools finish before the response headers, using the event allowance in the handler.
     config.handler_bytes += policy.MCP_EVENT_BYTES
@@ -223,9 +235,9 @@ pub fn serve(profile: policy.Bound, take listener: Listener, requests: Sender[
         Ok(take mounted) => take mounted,
         Error(e) => return Error(Capacity(e)),
     }
-    mcp.server.serve(take listeners, clock, tasks, errors, take config, result.unwrap(
-        std.router.build(take routes)), take state, take tools, take registry, 4096, fn() ->
-        DirectoryCaller {
+    mcp.server.serve(take listeners, clock, tasks, errors, take config,
+        result.unwrap(std.router.build(take routes)), take state, take tools, take registry, 4096,
+        fn() -> DirectoryCaller {
         DirectoryCaller(directory: directory_service.Ctx(requests: channel.sender(requests)), clock)
     }, public_directory, take stop)
 }

@@ -13,6 +13,7 @@ pub type Tables: shareable + send {
     recent: store.Index[u64, String, directory_facts.Document, ()],
     scope_releases: store.Table[(String, u64), directory_scope.ReleaseRow],
     versions: store.Table[(String, Bytes), directory_scope.Version],
+    labels: store.Table[(String, String), directory_metadata.Label],
     scope_members: store.Table[String, u64],
     scope_counts: store.Table[String, directory_scope.Dependents],
     browse: store.Index[(String, String, String), String, directory_facts.Document, ()],
@@ -146,6 +147,7 @@ pub fn schema(mut decl: store.Declare) -> Result[Tables, store.Error] {
         identities: take identities, dependents: take dependents, recent: take recent,
         scope_releases: directory_index.table(mut decl, "scope_releases")?,
         versions: directory_index.table(mut decl, "version_precedence")?,
+        labels: directory_index.table(mut decl, "exact_release_labels")?,
         scope_members: directory_index.table(mut decl, "scope_members")?,
         scope_counts: store.finish(mut decl, take scope_counts)?, browse: take browse,
         scopes: store.finish(mut decl, take scopes)?,
@@ -203,7 +205,7 @@ pub fn commit_value[R](take result: Result[store.Outcome[R, store.Error], store.
 }
 
 type Change: codec + send =
-    Published(String, directory_facts.Document, directory_facts.Facts)
+    Published(directory_metadata.Label, directory_facts.Document, directory_facts.Facts)
     | Disposition(String, pending.LifecycleState, Map[String, String])
     | Bound(directory_scope.Scope)
     | Rebound(String, u64, u64, List[directory_scope.Holder])
@@ -300,7 +302,10 @@ fn apply(mut tx: store.Tx, batch: (Tables, List[Change], checkpoint.LogKind,
     let tables = view batch.0
     for change in batch.1 {
         match change {
-            Published(root, row, facts) => {
+            Published(label, row, facts) => {
+                let root = view label.root
+                store.put(mut tx, tables.labels, (clone(row.identity), clone(row.version)),
+                    clone(label))?
                 record_release(mut tx, tables, root, row)?
                 store.put(mut tx, tables.index.inventory_pending, clone(root), 0u64)?
                 directory_graph_index.changed(mut tx, tables, root, row)?
@@ -419,7 +424,10 @@ fn ingest(mut db: store.Db, tables: Tables, reader: store.Reader, history: direc
                             take e)
                         let (doc, facts) = directory_facts.decode(row, at, data, intent,
                             origin) ?=> |e| Input(take e)
-                        Published(clone(row.root), take doc, take facts)
+                        let prefix = tlog.root_at(log, at + 1) ?=> |_| Incomplete
+                        Published(directory_metadata.Label(root: clone(row.root),
+                            covering: directory_graph.Head(size: at + 1,
+                            hash: pending.hash_to_hex(prefix))), take doc, take facts)
                     },
                     ScopeBind(scope, grants, enroll_digest, time, _) => {
                         let enrollment = evidence(enroll_digest, 67108864) ?=> |e| Input(take e)
@@ -578,7 +586,7 @@ pub fn maintain(clock: Clock, mut db: store.Db, control: ReplayControl) -> Resul
 
 // Schema and analyzer revisions select the disposable Directory beneath the grant.
 pub fn generation_name() -> String {
-    let mut name = string.from("registry-search-v9-format-")
+    let mut name = string.from("registry-search-v10-format-")
     string.push_u64(mut name, store.format.DISK_FORMAT)
     take name
 }

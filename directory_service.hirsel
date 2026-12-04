@@ -5,6 +5,8 @@ pub type Request: send =
     | JsonTool(String, String)
     | Page(directory_web.Page, directory_web.Site)
     | Fragment(directory_web.Page, directory_web.Site)
+    | MachineIndex(directory_machine.Index)
+    | MachineMetadata(directory_metadata.Exact)
 
 pub type Answer: send = Data(Result[String, mcp_hub.Error]) | View(directory_html.Html)
 
@@ -147,6 +149,17 @@ pub fn answer(profile: policy.Bound, reader: store.Reader, snapshot: store.Snaps
     String] waits, extract: mcp_hub.SourceExtractor, denials: DenialReader) -> Answer waits {
     match request {
         Readiness => Data(Ok("true")),
+        MachineMetadata(_) => Data(Error(Temporary("release age verifier unavailable"))),
+        MachineIndex(page) => {
+            let read = read_snapshot(reader, snapshot, scoped fn() -> (directory.Tables,
+                directory_machine.Index) {
+                (store.copy_env(tables), store.copy_env(page))
+            }, directory_machine.index)
+            Data(match take read {
+                Ok(value) => result.map_err(take value, mcp_hub.machine_error),
+                Error(e) => Error(take e),
+            })
+        },
         Tool(query) => {
             if let Error(take reason) = directory_query.validate(query) {
                 return Data(Error(Request(take reason)))
@@ -162,16 +175,52 @@ pub fn answer(profile: policy.Bound, reader: store.Reader, snapshot: store.Snaps
     }
 }
 
+pub type CoveringAge = scoped fn(directory_graph.Head, directory_graph.Head, u64) -> Result[Option[
+    u64], String] waits
+
+pub fn metadata(reader: store.Reader, pin: Pin, exact: directory_metadata.Exact, now: u64,
+    age: CoveringAge) -> Answer waits {
+    let read = read_snapshot(reader, pin.snapshot, scoped fn() -> (directory.Tables,
+        directory_metadata.Exact) {
+        (store.copy_env(pin.tables), store.copy_env(exact))
+    }, directory_metadata.lookup)
+    let lookup = match take read {
+        Ok(value) => take value,
+        Error(e) => return Data(Error(take e)),
+    }
+    let data = match take lookup {
+        Ok(exact_data) => take exact_data,
+        Error(e) => return Data(Error(Machine(take e))),
+    }
+    let proof = match age(data.label.covering, data.release, now) {
+        Ok(witness) => witness,
+        Error(e) => return Data(Error(Temporary(take e))),
+    }
+    let rendered = bound bytes 8388608 {
+        directory_metadata.render(data, exact.format, proof, now)
+    }
+    Data(match take rendered {
+        Ok(wire) => result.map_err(take wire, mcp_hub.machine_error),
+        Error(_) => Error(QueryTooBroad),
+    })
+}
+
+/// The snapshot decides whether a release exists and whether it is taken down.
+pub fn requires_head(value: Answer) -> bool {
+    match value {
+            Data(Ok(_))
+            | Data(Error(Machine(MissingRelease)))
+            | Data(Error(Machine(TakenDown))) => true,
+        Data(Error(_)) => false,
+        View(page) => !directory_html.request_only(page),
+    }
+}
+
 pub type FreshHead = scoped fn() -> Result[directory_graph.Head, String] waits
 
 pub fn fenced(reader: store.Reader, snapshot: store.Snapshot, tables: directory.Tables,
     take prepared: Answer, fresh: FreshHead, refresh: scoped fn()) -> Answer waits {
-    let failed = match prepared {
-        Data(Error(_)) => true,
-        Data(Ok(_)) => false,
-        View(page) => directory_html.request_only(page),
-    }
-    if failed {
+    if !requires_head(prepared) {
         return take prepared
     }
     let expected = match store.get(reader, snapshot, tables.heads, Status) {

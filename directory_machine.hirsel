@@ -1,0 +1,162 @@
+pub type Error: send =
+    InvalidQuery
+    | StaleCursor
+    | TooLarge
+    | Unavailable
+    | MissingRelease
+    | TakenDown
+
+pub fn error_code(reason: Error) -> String noalloc {
+    match reason {
+        InvalidQuery => "invalid_query",
+        StaleCursor => "stale_cursor",
+        TooLarge => "page_limit_exceeded",
+        Unavailable => "temporarily_unavailable",
+        MissingRelease => "release_not_found",
+        TakenDown => "release_taken_down",
+    }
+}
+
+const PAGE_BYTES: u64 = 65536
+
+const QUERY_BYTES: u64 = 2048
+
+type Cursor: send {
+    release: directory_graph.Head,
+    status: directory_graph.Head,
+    last: String
+}
+
+pub opaque type Index: send {
+    after: Option[Cursor],
+    limit: u64
+}
+
+type Package: codec {
+    identity: String,
+    version: String,
+    root: String,
+    description: String,
+    url: String,
+    metadata_url: String,
+    overview_url: String
+}
+
+fn cursor(text: String) -> Result[Cursor, Error] {
+    let Some((release_size, release_tail)) = std.string.split_once(text, ":") else {
+        return Error(InvalidQuery)
+    }
+    let Some((release_hash, status_tail)) = std.string.split_once(release_tail, ":") else {
+        return Error(InvalidQuery)
+    }
+    let Some((status_size, hash_tail)) = std.string.split_once(status_tail, ":") else {
+        return Error(InvalidQuery)
+    }
+    let Some((status_hash, last)) = std.string.split_once(hash_tail, ":") else {
+        return Error(InvalidQuery)
+    }
+    let release = tlog.note.parse_size(release_size) ?=> |_| InvalidQuery
+    let status = tlog.note.parse_size(status_size) ?=> |_| InvalidQuery
+    if !pending.lower_hex(release_hash, 64) || !pending.lower_hex(status_hash, 64) ||
+        !registry_auth.registry_identity(last) {
+        return Error(InvalidQuery)
+    }
+    Ok(Cursor(release: directory_graph.Head(size: release, hash: string.from(release_hash)),
+        status: directory_graph.Head(size: status, hash: string.from(status_hash)),
+        last: string.from(last)))
+}
+
+pub fn parse_index(query: Bytes) -> Result[Index, Error] {
+    if list.len(query) > QUERY_BYTES {
+        return Error(InvalidQuery)
+    }
+    let mut limit: Option[u64] = None
+    let mut after: Option[Cursor] = None
+    let mut at = 0u64
+    while let Some((key, value, next)) = std.uri.next_pair(query, at) {
+        let mut name = string.new()
+        let mut text = string.new()
+        std.uri.form_decode_text(query, key, mut name) ?=> |_| InvalidQuery
+        std.uri.form_decode_text(query, value, mut text) ?=> |_| InvalidQuery
+        if name == "limit" && limit == None {
+            limit = Some(tlog.note.parse_size(text) ?=> |_| InvalidQuery)
+        } else if name == "after" && option.is_none(after) {
+            after = Some(cursor(text)?)
+        } else {
+            return Error(InvalidQuery)
+        }
+        at = next
+    }
+    let width = directory_graph.page_limit(limit) ?=> |_| InvalidQuery
+    Ok(Index(after: take after, limit: width))
+}
+
+pub fn head_json(h: directory_graph.Head) -> String {
+    mcp.rpc.typed_json(h)
+}
+
+fn next_cursor(release: directory_graph.Head, status: directory_graph.Head, last: String) ->
+    String {
+    "\(release.size):\(release.hash):\(status.size):\(status.hash):\(last)"
+}
+
+fn package_json(link: directory_graph.Link, doc: directory_facts.Document) -> String {
+    let url = directory_graph.package_url(link.identity, Some(clone(link.version)))
+    let metadata_url = "\(url)/metadata.json"
+    let overview_url = "\(url)/overview.md"
+    mcp.rpc.typed_json(Package(identity: clone(link.identity), version: clone(link.version),
+        root: clone(link.root), description: clone(doc.description), url: take url,
+        metadata_url: take metadata_url, overview_url: take overview_url))
+}
+
+/// Pages the Directory's active stable-first selection for each package major.
+pub fn index(tx: store.Tx, env: (directory.Tables, Index)) -> Result[String, Error] {
+    let (tables, page) = view env
+    let release = directory_graph.head(tx, tables, Release) ?=> |_| Unavailable
+    let status = directory_graph.head(tx, tables, Status) ?=> |_| Unavailable
+    let from: store.Bound[String] = if let Some(after) = view page.after {
+        if after.release != release || after.status != status {
+            return Error(StaleCursor)
+        }
+        Excluded(clone(after.last))
+    } else {
+        Unbounded
+    }
+    let mut rows = store.range(tx, tables.graph.current, take from, Unbounded) ?=> |_| Unavailable
+    let mut wire = string.from(
+        "{\"schema\":1,\"release_head\":\(head_json(release)),\"status_head\":\(head_json(status)),\"packages\":[")
+    let mut count = 0u64
+    let mut last = string.new()
+    let mut more = false
+    while let Some((identity, link)) = store.next_in(tx, mut rows) ?=> |_| Unavailable {
+        if count == page.limit {
+            more = true
+            break
+        }
+        let doc = (store.fetch(tx, tables.docs, link.root) ?=> |_| Unavailable) ?=> |_| Unavailable
+        let item = package_json(link, doc)
+        let tail = pending.quoted(next_cursor(release, status, identity))
+        // Reserve the closing syntax and the cursor for the last row emitted.
+        if string.byte_len(wire) + string.byte_len(item) + string.byte_len(tail) + 16 > PAGE_BYTES {
+            if count == 0 {
+                return Error(TooLarge)
+            }
+            more = true
+            break
+        }
+        if count != 0 {
+            string.push(mut wire, ",")
+        }
+        string.push(mut wire, item)
+        last = take identity
+        count += 1
+    }
+    string.push(mut wire, "],\"next\":")
+    if more {
+        string.push(mut wire, pending.quoted(next_cursor(release, status, last)))
+    } else {
+        string.push(mut wire, "null")
+    }
+    string.push(mut wire, "}")
+    Ok(take wire)
+}

@@ -173,18 +173,19 @@ fn discovery_trust() -> directory_log.Trust {
         take first, take second)))
 }
 
-fn refresh_bucket(tasks: Tasks, worker: Compiler, mut db: store.Db, tables: directory.Tables,
-    mut history: directory_log.History, mut client: s3.Client, now: u64, denied: Option[String]) ->
-    Result[List[String], String] waits {
-    refresh_controlled(tasks, worker, mut db, tables, mut history, mut client, now, denied,
+fn refresh_bucket(tasks: Tasks, clock: Clock, worker: Compiler, mut db: store.Db,
+    tables: directory.Tables, mut history: directory_log.History, mut client: s3.Client, now: u64,
+    denied: Option[String]) -> Result[List[String], String] waits {
+    refresh_controlled(tasks, clock, worker, mut db, tables, mut history, mut client, now, denied,
         directory.uninterrupted)
 }
 
-fn refresh_controlled(tasks: Tasks, worker: Compiler, mut db: store.Db, tables: directory.Tables,
-    mut history: directory_log.History, mut client: s3.Client, now: u64, denied: Option[String],
-    control: directory.ReplayControl) -> Result[List[String], String] waits {
+fn refresh_controlled(tasks: Tasks, clock: Clock, worker: Compiler, mut db: store.Db,
+    tables: directory.Tables, mut history: directory_log.History, mut client: s3.Client, now: u64,
+    denied: Option[String], control: directory.ReplayControl) -> Result[List[String],
+    String] waits {
     let mut frames: List[String] = list.new()
-    discovery.refresh(tasks, policy.defaults(), worker, mut db, tables, mut history,
+    discovery.refresh(tasks, clock, policy.defaults(), worker, mut db, tables, mut history,
         discovery_trust(), now, scoped fn(key: String, limit: u64) -> Result[Bytes, String] waits {
         if std.string.starts_with(key, "c/") {
             if denied == Some(clone(key)) {
@@ -201,11 +202,11 @@ fn refresh_controlled(tasks: Tasks, worker: Compiler, mut db: store.Db, tables: 
 }
 
 // Stop one refresh at the first durable boundary of the given phase.
-fn interrupted(tasks: Tasks, worker: Compiler, mut db: store.Db, tables: directory.Tables,
-    mut history: directory_log.History, mut client: s3.Client, now: u64,
+fn interrupted(tasks: Tasks, clock: Clock, worker: Compiler, mut db: store.Db,
+    tables: directory.Tables, mut history: directory_log.History, mut client: s3.Client, now: u64,
     phase: directory.ReplayPhase) -> Result[(), String] waits {
-    match refresh_controlled(tasks, worker, mut db, tables, mut history, mut client, now, None,
-        scoped fn(at: directory.ReplayPhase) -> Result[(), String] {
+    match refresh_controlled(tasks, clock, worker, mut db, tables, mut history, mut client, now,
+        None, scoped fn(at: directory.ReplayPhase) -> Result[(), String] {
         if at == phase {
             return Error("fixture interruption")
         }

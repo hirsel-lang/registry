@@ -175,7 +175,7 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take independent, None, random))
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take third, None, random))
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take candidate, None, random))
-    let loaded = (refresh_bucket(tasks, source_compiler, mut db, tables, mut history, mut c,
+    let loaded = (refresh_bucket(tasks, clock, source_compiler, mut db, tables, mut history, mut c,
         witnesses.a.clock_s, None) ?=> |e| cat2("initial replay: ", e))
     let initial_roots: Inline[String, 5] = [clone(roots.latest), clone(roots.reader), clone(
         roots.old), clone(independent_root), clone(candidate_root)]
@@ -205,8 +205,8 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
         latency_archive("acme.dev/reader@1", 2, long_doc, 1, true), None, false, false)?
     let over_root: String = clone(over.root)
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take over, None, random))
-    require(list.len((refresh_bucket(tasks, source_compiler, mut db, tables, mut history, mut c,
-        witnesses.a.clock_s, None) ?=> |e| cat2("oversize winner: ", e))) == 1,
+    require(list.len((refresh_bucket(tasks, clock, source_compiler, mut db, tables, mut history,
+        mut c, witnesses.a.clock_s, None) ?=> |e| cat2("oversize winner: ", e))) == 1,
         "oversize winner read count")?
     let tabs: Inline[directory_index.Tab, 2] = [Code, Symbols]
     for tab in tabs {
@@ -236,8 +236,8 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
     let edge_pure_root: String = clone(edge_pure.root)
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take edge_pure, None, random))
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take edge_net, None, random))
-    let edge_frames = refresh_bucket(tasks, source_compiler, mut db, tables, mut history, mut c,
-        witnesses.a.clock_s, None) ?=> |e| cat2("effect-edge replay: ", e)
+    let edge_frames = refresh_bucket(tasks, clock, source_compiler, mut db, tables, mut history,
+        mut c, witnesses.a.clock_s, None) ?=> |e| cat2("effect-edge replay: ", e)
     require(list.len(edge_frames) == 2 && edge_frames[0] == "c/\(edge_net_root).zst" &&
         edge_frames[1] == "c/\(edge_pure_root).zst",
         "the effect-edge winner and historical inventory did not load exactly once")?
@@ -246,7 +246,7 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
         Some(clone(roots.old)), false, false)?
     let legacy_root: String = clone(legacy.root)
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take legacy, None, random))
-    let _ = refresh_bucket(tasks, source_compiler, mut db, tables, mut history, mut c,
+    let _ = refresh_bucket(tasks, clock, source_compiler, mut db, tables, mut history, mut c,
         witnesses.a.clock_s, None)?
     let forward = read_query(db, tables, "dependencies", fixture_args(legacy_root))?
     require(std.string.find(forward, 0, "\"state\":\"declared\"") != None && std.string.find(
@@ -272,8 +272,8 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
     let retire_over = signed_status(over_root, None, Retire("deprecated", "limit fixture"),
         bound_head, 1730000001, random)
     let _ = result.unwrap(do_status(mut seq, mut c, mut witnesses, take retire_over, None, random))
-    require(list.len((refresh_bucket(tasks, source_compiler, mut db, tables, mut history, mut c,
-        witnesses.a.clock_s, None) ?=> |e| cat2("restore reader: ", e))) == 1,
+    require(list.len((refresh_bucket(tasks, clock, source_compiler, mut db, tables, mut history,
+        mut c, witnesses.a.clock_s, None) ?=> |e| cat2("restore reader: ", e))) == 1,
         "retirement failed to restore the eligible winner")?
     match read_query(db, tables, "dependents", cursor_args) {
         Error(reason) if reason == "directory heads changed; restart pagination" => {},
@@ -284,14 +284,14 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
         parent_head, 1730000001, random)
     let _ = result.unwrap(do_status(mut seq, mut c, mut witnesses, take promoted, None, random))
     let old_frame = cat3("c/", roots.old, ".zst")
-    if let Ok(_) = refresh_bucket(tasks, source_compiler, mut db, tables, mut history, mut c,
+    if let Ok(_) = refresh_bucket(tasks, clock, source_compiler, mut db, tables, mut history, mut c,
         witnesses.a.clock_s, Some(clone(old_frame))) {
         return Error("missing promoted frame published a complete projection")
     }
     require((store.cell_get(initial_reader, store.snapshot(db),
         tables.ready) ?=> |_| "read readiness") == Some(false),
         "interrupted rebuild remained ready")?
-    let retry = (refresh_bucket(tasks, source_compiler, mut db, tables, mut history, mut c,
+    let retry = (refresh_bucket(tasks, clock, source_compiler, mut db, tables, mut history, mut c,
         witnesses.a.clock_s, None) ?=> |e| cat2("resume codec: ", e))
     require(list.len(retry) == 1 && retry[0] == old_frame, "failed promotion did not resume")?
     let parent_head2 = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut c, DEADLINE)))
@@ -299,10 +299,10 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
     let restored = signed_status(roots.latest, Some(clone(prior.last_leaf_hash)), Reinstate(
         "fixed"), parent_head2, 1730000002, random)
     let _ = result.unwrap(do_status(mut seq, mut c, mut witnesses, take restored, None, random))
-    interrupted(tasks, source_compiler, mut db, tables, mut history, mut c, witnesses.a.clock_s,
-        Removal) ?=> |e| cat2("removal: ", e)
-    let restored_frames = (refresh_bucket(tasks, source_compiler, mut db, tables, mut history,
-        mut c, witnesses.a.clock_s, None) ?=> |e| cat2("reinstate codec: ", e))
+    interrupted(tasks, clock, source_compiler, mut db, tables, mut history, mut c,
+        witnesses.a.clock_s, Removal) ?=> |e| cat2("removal: ", e)
+    let restored_frames = (refresh_bucket(tasks, clock, source_compiler, mut db, tables,
+        mut history, mut c, witnesses.a.clock_s, None) ?=> |e| cat2("reinstate codec: ", e))
     require(list.len(restored_frames) == 1 && restored_frames[0] == cat3("c/", roots.latest,
         ".zst"), "reinstatement did not rebuild the stable winner")?
     let parent0 = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut c, DEADLINE)))
@@ -314,8 +314,8 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
     list.push(mut advice.evidence,
         commit.EvidenceInput(digest: take digest, data: clone(string.as_bytes(document))))
     let _ = result.unwrap(do_status(mut seq, mut c, mut witnesses, take advice, None, random))
-    require(list.len((refresh_bucket(tasks, source_compiler, mut db, tables, mut history, mut c,
-        witnesses.a.clock_s, None) ?=> |e| cat2("advisory: ", e))) == 0,
+    require(list.len((refresh_bucket(tasks, clock, source_compiler, mut db, tables, mut history,
+        mut c, witnesses.a.clock_s, None) ?=> |e| cat2("advisory: ", e))) == 0,
         "advisory caused a frame read")?
     let previous = option.unwrap(commit.root_status(seq, roots.old))
     let parent1 = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut c, DEADLINE)))
@@ -331,16 +331,16 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
     let removal = signed_status(roots.reader, None, Takedown("dmca", "order"), parent2, 1730000030,
         random)
     let _ = result.unwrap(do_status(mut seq, mut c, mut witnesses, take removal, None, random))
-    let fallback = (refresh_bucket(tasks, source_compiler, mut db, tables, mut history, mut c,
-        witnesses.a.clock_s, None) ?=> |e| cat2("promote prerelease: ", e))
+    let fallback = (refresh_bucket(tasks, clock, source_compiler, mut db, tables, mut history,
+        mut c, witnesses.a.clock_s, None) ?=> |e| cat2("promote prerelease: ", e))
     require(list.len(fallback) == 1 && fallback[0] == cat3("c/", candidate_root, ".zst"),
         "last active prerelease was not promoted")?
     let candidate_head = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut c, DEADLINE)))
     let withdraw = signed_status(candidate_root, None, Takedown("legal", "end prerelease"),
         candidate_head, 1730000031, random)
     let _ = result.unwrap(do_status(mut seq, mut c, mut witnesses, take withdraw, None, random))
-    require(list.len((refresh_bucket(tasks, source_compiler, mut db, tables, mut history, mut c,
-        witnesses.a.clock_s, None) ?=> |e| cat2("withdraw prerelease: ", e))) == 0,
+    require(list.len((refresh_bucket(tasks, clock, source_compiler, mut db, tables, mut history,
+        mut c, witnesses.a.clock_s, None) ?=> |e| cat2("withdraw prerelease: ", e))) == 0,
         "removed root caused a frame read")?
     let before = sample_answers(db, tables, roots)?
     result.unwrap(store.close(take db))
@@ -357,10 +357,10 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
     let phases: Inline[directory.ReplayPhase, 7] = [Metadata, Edges, Winner, Inventory, Rows, Fold,
         Ready]
     for i in 0u64 .. 7 {
-        interrupted(tasks, source_compiler, mut resumed, resumed_tables, mut resumed_history, mut c,
-            witnesses.a.clock_s, phases[i]) ?=> |e| cat2("cold phase: ", e)
+        interrupted(tasks, clock, source_compiler, mut resumed, resumed_tables, mut resumed_history,
+            mut c, witnesses.a.clock_s, phases[i]) ?=> |e| cat2("cold phase: ", e)
     }
-    let _ = (refresh_bucket(tasks, source_compiler, mut resumed, resumed_tables,
+    let _ = (refresh_bucket(tasks, clock, source_compiler, mut resumed, resumed_tables,
         mut resumed_history, mut c, witnesses.a.clock_s, None) ?=> |e| cat2("resumed rebuild: ", e))
     require(before == sample_answers(resumed, resumed_tables, roots)?,
         "interrupted replay changed query bytes")?
@@ -373,8 +373,8 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
         store.open(tasks, result.unwrap(directory.generation(cold, true)), clock, random, options))
     let rebound = result.unwrap(store.bind_declaration(mut rebuilt, Migrate, directory.schema))
     let mut empty = directory_log.empty()
-    let cold_frames = (refresh_bucket(tasks, source_compiler, mut rebuilt, rebound, mut empty,
-        mut c, witnesses.a.clock_s, Some(cat3("c/", roots.reader, ".zst"))) ?=> |e| cat2(
+    let cold_frames = (refresh_bucket(tasks, clock, source_compiler, mut rebuilt, rebound,
+        mut empty, mut c, witnesses.a.clock_s, Some(cat3("c/", roots.reader, ".zst"))) ?=> |e| cat2(
         "cold rebuild: ", e))
     let cold_roots: Inline[String, 7] = [clone(roots.latest), clone(edge_net_root), clone(
         roots.old), clone(independent_root), clone(over_root), clone(edge_pure_root), clone(
@@ -420,7 +420,7 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
         1, obsolete.evidence[0].digest, commit.compressed_bytes(obsolete.frames), 1730000041, SUB_A,
         obsolete.intent_digest)
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take obsolete, None, random))
-    match refresh_bucket(tasks, source_compiler, mut rebuilt, rebound, mut empty, mut c,
+    match refresh_bucket(tasks, clock, source_compiler, mut rebuilt, rebound, mut empty, mut c,
         witnesses.a.clock_s, None) {
         Error(e) if e == "invalid publish intent" => {},
         _ => return Error(
@@ -491,8 +491,8 @@ fn directory_search_latency(worker: Compiler, parent: Dir, clock: Clock, random:
         let _ = result.unwrap(tlog.append(mut history.logs.release, make_release_entry(id, version,
             root, 1, digest, compressed_bytes, 1730000000 + i, SUB_A, intent_digest)))
     }
-    let result_replay = directory.replay(tasks, mut db, tables, mut history, "https://pkg.example",
-        scoped fn(hash: String, cap: u64) -> Result[Bytes, String] {
+    let result_replay = directory.replay(tasks, clock, mut db, tables, mut history,
+        "https://pkg.example", scoped fn(hash: String, cap: u64) -> Result[Bytes, String] {
         let Some(data) = map.get(sidecars, hash) else {
             return Error("missing fixture evidence")
         }
@@ -730,15 +730,16 @@ fn catchup_fixture(worker: Compiler, releases: u64) -> Result[CatchupFixture, St
     Ok(take fixture)
 }
 
-fn replay_catchup(tasks: Tasks, worker: Compiler, mut db: store.Db, tables: directory.Tables,
-    mut history: directory_log.History, fixture: CatchupFixture, limit: u64, mut observed_size: u64,
-    random: Random, control: directory.ReplayControl) -> Result[(), String] waits {
+fn replay_catchup(tasks: Tasks, clock: Clock, worker: Compiler, mut db: store.Db,
+    tables: directory.Tables, mut history: directory_log.History, fixture: CatchupFixture,
+    limit: u64, mut observed_size: u64, random: Random, control: directory.ReplayControl) -> Result[
+    (), String] waits {
     let release = make_log_config(Release)
     let state = make_log_config(Status)
     let empty = tlog.note.sign(state.origin, 0, tlog.empty_root(), state.log_key, state.signing_key,
         random) ?=> |_| "cannot sign status genesis"
-    discovery.refresh(tasks, policy.defaults(), worker, mut db, tables, mut history, fixture.trust,
-        1730000000, scoped fn(key: String, _cap: u64) -> Result[Bytes, String] {
+    discovery.refresh(tasks, clock, policy.defaults(), worker, mut db, tables, mut history,
+        fixture.trust, 1730000000, scoped fn(key: String, _cap: u64) -> Result[Bytes, String] {
         if key == checkpoint.checkpoint_key(Status) {
             return Ok(clone(string.as_bytes(tlog.note.envelope(empty))))
         }
@@ -823,19 +824,19 @@ fn directory_projection_catchup(worker: Compiler, parent: Dir, clock: Clock, ran
         directory.schema) ?=> |_| "bind catch-up schema"
     let mut history = directory_log.empty()
     let mut observed_size = 0u64
-    replay_catchup(tasks, worker, mut db, tables, mut history, fixture, 2, mut observed_size,
+    replay_catchup(tasks, clock, worker, mut db, tables, mut history, fixture, 2, mut observed_size,
         random, directory.uninterrupted)?
     assert_serving(db, tables, destination, clock, fixture, 1)?
     // Leave retired rows behind before the next fold opens.
     let _ = store.rebuild(mut db, "text") ?=> |_| "schedule first text rebuild"
-    replay_catchup(tasks, worker, mut db, tables, mut history, fixture, 2, mut observed_size,
+    replay_catchup(tasks, clock, worker, mut db, tables, mut history, fixture, 2, mut observed_size,
         random, directory.uninterrupted)?
     let _ = store.rebuild(mut db, "text") ?=> |_| "schedule next text rebuild"
     let mut folds = 0u64
     let stops: Inline[directory.ReplayPhase, 4] = [Fold, Fold, Ready, Swap]
     for stop in stops {
-        catchup_boundary(replay_catchup(tasks, worker, mut db, tables, mut history, fixture, 30,
-            mut observed_size, random, scoped fn(phase: directory.ReplayPhase) -> Result[(),
+        catchup_boundary(replay_catchup(tasks, clock, worker, mut db, tables, mut history, fixture,
+            30, mut observed_size, random, scoped fn(phase: directory.ReplayPhase) -> Result[(),
             String] {
             if phase == Fold {
                 folds += 1
@@ -860,8 +861,8 @@ fn directory_projection_catchup(worker: Compiler, parent: Dir, clock: Clock, ran
     require(observed_size == 30 && folds <= 16, "cold catch-up folded intermediate release heads")?
     let maintenance: Inline[directory.ReplayPhase, 2] = [Drop, Merge]
     for stop in maintenance {
-        let cleaned = directory.maintain(mut db, scoped fn(phase: directory.ReplayPhase) -> Result[
-            (), String] {
+        let cleaned = directory.maintain(clock, mut db, scoped fn(phase: directory.ReplayPhase) ->
+            Result[(), String] {
             if phase == stop {
                 return Error("restart at projection boundary")
             }
@@ -913,7 +914,7 @@ fn directory_projection_budget(worker: Compiler, parent: Dir, clock: Clock, rand
     let tables = result.unwrap(store.bind_declaration(mut db, Migrate, directory.schema))
     let mut history = directory_log.empty()
     let mut head = 2u64
-    replay_catchup(tasks, worker, mut db, tables, mut history, fixture, 2, mut head, random,
+    replay_catchup(tasks, clock, worker, mut db, tables, mut history, fixture, 2, mut head, random,
         directory.uninterrupted)?
     let logical = store.accounts(db).logical
     require(logical >= 576 * 48 * 3 * 126 && logical < 512 * mib,
@@ -976,8 +977,8 @@ fn dense_source_projection(worker: Compiler, parent: Dir, clock: Clock, random: 
     let mut history = directory_log.empty()
     let mut head = 2u64
     let mut batches = 0u64
-    let replayed = replay_catchup(tasks, worker, mut db, tables, mut history, fixture, 2, mut head,
-        random, scoped fn(phase: directory.ReplayPhase) -> Result[(), String] {
+    let replayed = replay_catchup(tasks, clock, worker, mut db, tables, mut history, fixture, 2,
+        mut head, random, scoped fn(phase: directory.ReplayPhase) -> Result[(), String] {
         if phase == Rows {
             // Store admits a growing head directory by reserving its peak without allocating it.
             // Every committed page, including intermediate pages, must have the writer's budget.

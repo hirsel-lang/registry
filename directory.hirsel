@@ -167,7 +167,11 @@ pub type ReplayPhase: key =
     | Merge
     | Drop
 
-pub type ReplayControl = scoped fn(ReplayPhase) -> Result[(), String]
+pub type ReplayControl = scoped fn(ReplayPhase) -> Result[(), String] waits
+
+pub fn yield_projection(clock: Clock) waits {
+    std.clock.sleep_ns(clock, 1000000)
+}
 
 pub fn uninterrupted(_phase: ReplayPhase) -> Result[(), String] {
     Ok(())
@@ -466,23 +470,28 @@ fn project_error(take error: store.ProjectError[store.Error]) -> Error {
     }
 }
 
-pub fn replay(tasks: Tasks, mut db: store.Db, tables: Tables, mut history: directory_log.History,
-    origin: String, evidence: scoped fn(String, u64) -> Result[Bytes, String] waits,
-    loader: directory_project.Loader, advance: scoped fn(mut directory_log.History) -> Result[(),
-    String] waits, control: ReplayControl) -> Result[(), Error] waits {
+pub fn replay(tasks: Tasks, clock: Clock, mut db: store.Db, tables: Tables,
+    mut history: directory_log.History, origin: String, evidence: scoped fn(String, u64) -> Result[
+    Bytes, String] waits, loader: directory_project.Loader, advance: scoped fn(
+    mut directory_log.History) -> Result[(), String] waits, control: ReplayControl) -> Result[(),
+    Error] waits {
     let reader = store.reader(db, 0) ?=> Database
+    let boundary = scoped fn(phase: ReplayPhase) -> Result[(), String] waits {
+        yield_projection(clock)
+        control(phase)
+    }
     loop {
         let head = tlog.size(history.logs.release)
-        ingest(mut db, tables, reader, history, origin, evidence, control)?
+        ingest(mut db, tables, reader, history, origin, evidence, boundary)?
         advance(mut history) ?=> |e| Input(take e)
         if tlog.size(history.logs.release) == head {
             break
         }
     }
-    directory_graph_index.reconcile(mut db, tables, reader, control)?
-    directory_project.reconcile(tasks, mut db, tables, reader, loader, control) ?=> |e| Input(
-        take e)
-    directory_project.reconcile_inventory(mut db, tables, reader, loader, control) ?=> |e| Input(
+    directory_graph_index.reconcile(mut db, tables, reader, boundary)?
+    directory_project.reconcile(tasks, clock, mut db, tables, reader, loader,
+        boundary) ?=> |e| Input(take e)
+    directory_project.reconcile_inventory(mut db, tables, reader, loader, boundary) ?=> |e| Input(
         take e)
     for projection in store.projector_names(db) {
         loop {
@@ -491,11 +500,11 @@ pub fn replay(tasks: Tasks, mut db: store.Db, tables: Tables, mut history: direc
             if let Idle = step {
                 break
             }
-            control(Fold) ?=> |e| Input(take e)
+            boundary(Fold) ?=> |e| Input(take e)
         }
     }
     if (store.cell_get(reader, store.snapshot(db), tables.ready) ?=> Database) != Some(true) {
-        control(Ready) ?=> |e| Input(take e)
+        boundary(Ready) ?=> |e| Input(take e)
         match store.run(mut db, Some(50000000), store.copy_env(tables), fn(mut tx, t) -> Result[(),
             store.Error] {
             store.cell_set(mut tx, t.ready, true)
@@ -508,7 +517,7 @@ pub fn replay(tasks: Tasks, mut db: store.Db, tables: Tables, mut history: direc
         }
     }
     if publish(mut db) ?=> Database {
-        control(Swap) ?=> |e| Input(take e)
+        boundary(Swap) ?=> |e| Input(take e)
     }
     Ok(())
 }
@@ -546,7 +555,8 @@ pub fn recover_serving(mut db: store.Db, tables: Tables) -> Result[(), store.Err
 
 // One bounded maintenance step per projector. The caller schedules these
 // steps between signed checkpoint polls, after publishing the serving pin.
-pub fn maintain(mut db: store.Db, control: ReplayControl) -> Result[bool, Error] waits {
+pub fn maintain(clock: Clock, mut db: store.Db, control: ReplayControl) -> Result[bool,
+    Error] waits {
     let mut worked = false
     for projection in store.projector_names(db) {
         let step = store.project_step(mut db, projection, projection_limits()) ?=> project_error
@@ -560,6 +570,7 @@ pub fn maintain(mut db: store.Db, control: ReplayControl) -> Result[bool, Error]
             Merged(_) => Merge,
             _ => Fold,
         }
+        yield_projection(clock)
         control(phase) ?=> |e| Input(take e)
     }
     Ok(worked)

@@ -28,7 +28,7 @@ pub fn status_root(raw: Bytes) -> Result[String, String] {
     })
 }
 
-fn append_suffix(mut log: tlog.Log, folded: pending.Fold, kind: checkpoint.LogKind,
+fn append_suffix(clock: Clock, mut log: tlog.Log, folded: pending.Fold, kind: checkpoint.LogKind,
     head: tlog.note.SignedHead, get: scoped fn(String, u64) -> Result[Bytes, String] waits) ->
     Result[pending.Fold, String] waits {
     let target = tlog.note.tree_size(head)
@@ -37,6 +37,7 @@ fn append_suffix(mut log: tlog.Log, folded: pending.Fold, kind: checkpoint.LogKi
         return Error("checkpoint rollback")
     }
     while tlog.size(log) < target {
+        directory.yield_projection(clock)
         let first = tlog.size(log) / 256 * 256
         let width = order.min(256u64, target - first)
         let rel = option.unwrap(tlog.tiles.path(Entries, first / 256, width))
@@ -106,21 +107,23 @@ pub fn verified_head(trust: Trust, kind: checkpoint.LogKind, now: u64, take raw:
     Ok(take head)
 }
 
-pub fn advance(mut history: History, trust: Trust, kind: checkpoint.LogKind, now: scoped fn() ->
-    u64, get: scoped fn(String, u64) -> Result[Bytes, String] waits) -> Result[(), String] waits {
+pub fn advance(clock: Clock, mut history: History, trust: Trust, kind: checkpoint.LogKind,
+    now: scoped fn() -> u64, get: scoped fn(String, u64) -> Result[Bytes, String] waits) -> Result[
+    (), String] waits {
     let raw = get(checkpoint.checkpoint_key(kind), tlog.note.MAX_NOTE_BYTES)?
     let head = verified_head(trust, kind, now(), take raw)?
     match kind {
-        Release => advance_log(mut history.logs.release, mut history.folded, kind, head, get),
-        Status => advance_log(mut history.logs.status, mut history.folded, kind, head, get),
+        Release => advance_log(clock, mut history.logs.release, mut history.folded, kind, head,
+            get),
+        Status => advance_log(clock, mut history.logs.status, mut history.folded, kind, head, get),
     }
 }
 
-fn advance_log(mut log: tlog.Log, mut folded: pending.Fold, kind: checkpoint.LogKind,
+fn advance_log(clock: Clock, mut log: tlog.Log, mut folded: pending.Fold, kind: checkpoint.LogKind,
     head: tlog.note.SignedHead, get: scoped fn(String, u64) -> Result[Bytes, String] waits) ->
     Result[(), String] waits {
     let start = tlog.size(log)
-    match append_suffix(mut log, folded, kind, head, get) {
+    match append_suffix(clock, mut log, folded, kind, head, get) {
         Ok(delta) => {
             pending.apply_fold(mut folded, take delta)
         },

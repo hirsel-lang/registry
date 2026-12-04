@@ -31,12 +31,12 @@ fn probe_page(client: std.http_client.Client, base: String, path: String, clock:
 
 /// bug: Fly admits a cold Directory before discovery can answer, or admits a restarted Machine
 /// whose Directory is behind the signed release head it verified at boot.
-/// oracle: interrupt replay before publication, hold a published pin one release behind the
-/// signed log, then replay that release and read the indexed package.
+/// oracle: interrupt replay before publication and hold a pin behind the boot floor. Serve
+/// concurrent readiness and catalog requests against that pin during a two-batch refresh.
 @test
 fn directory_cold_readiness(compiler: Compiler, net: Net, parent: Dir, clock: Clock, tasks: Tasks,
     random: Random) -> Result[(), String] waits {
-    let fixture = catchup_fixture(compiler, 2)?
+    let fixture = catchup_fixture(compiler, 29)?
     let mut name = string.from("registry-ready-")
     string.reserve(mut name, host.TEMP_NAME_SPARE_BYTES)
     let dir = result.unwrap(host.mkdtemp(parent, mut name))
@@ -59,8 +59,9 @@ fn directory_cold_readiness(compiler: Compiler, net: Net, parent: Dir, clock: Cl
     let mut history = directory_log.empty()
     let mut observed = 2u64
     let run = scoped fn() -> Result[(), String] waits {
-        catchup_boundary(replay_catchup(tasks, compiler, mut db, tables, mut history, fixture, 2,
-            mut observed, random, scoped fn(phase: directory.ReplayPhase) -> Result[(), String] {
+        catchup_boundary(replay_catchup(tasks, clock, compiler, mut db, tables, mut history,
+            fixture, 2, mut observed, random, scoped fn(phase: directory.ReplayPhase) -> Result[(),
+            String] {
             if phase == Ready {
                 return Error("restart at projection boundary")
             }
@@ -72,8 +73,8 @@ fn directory_cold_readiness(compiler: Compiler, net: Net, parent: Dir, clock: Cl
             status))))?
         let (cold_page, _) = probe_page(client, base, page, clock)?
         require(cold_page == 503, "served an incomplete Directory")?
-        replay_catchup(tasks, compiler, mut db, tables, mut history, fixture, 2, mut observed,
-            random, directory.uninterrupted)?
+        replay_catchup(tasks, clock, compiler, mut db, tables, mut history, fixture, 2,
+            mut observed, random, directory.uninterrupted)?
         let boot = tlog.size(fixture.log)
         discovery.announce(1, to, db, tables, fixture.log, boot, mut sent)?
         let (behind, _) = probe_page(client, base, probe, clock)?
@@ -81,14 +82,33 @@ fn directory_cold_readiness(compiler: Compiler, net: Net, parent: Dir, clock: Cl
         discovery.announce(1, to, db, tables, tlog.empty(), 0, mut sent)?
         let (ahead, _) = probe_page(client, base, probe, clock)?
         require(ahead == 503, "served a prepared pin ahead of the writer")?
-        replay_catchup(tasks, compiler, mut db, tables, mut history, fixture, boot, mut observed,
-            random, directory.uninterrupted)?
+        discovery.announce(1, to, db, tables, history.logs.release, 2, mut sent)?
+        let old_head = cat2("2 ", pending.hash_to_hex(option.unwrap(tlog.root_at(fixture.log, 2))))
+        let latest = "/p/acme.dev/catchup28@1"
+        let mut batches = 0u64
+        observed = boot - 1
+        replay_catchup(tasks, clock, compiler, mut db, tables, mut history, fixture, boot,
+            mut observed, random, scoped fn(phase: directory.ReplayPhase) -> Result[(),
+            String] waits {
+            if phase == Metadata {
+                batches += 1
+                let (ready_status, body, served, _, _) = probe_ready_headers(client, base, clock)?
+                require(ready_status == 200 && body == "true" && served == old_head,
+                    "readiness stopped serving the previous complete pin during replay")?
+                let (page_status, _) = probe_page(client, base, latest, clock)?
+                require(page_status == 404, "served a package before replay published it")?
+            }
+            Ok(())
+        })?
+        require(batches == 2, "fixture did not exercise two metadata batches")?
         discovery.announce(1, to, db, tables, history.logs.release, boot, mut sent)?
         let (warm, _) = probe_page(client, base, probe, clock)?
         require(warm == 200, "completed Directory refused readiness")?
         let (code, body) = probe_page(client, base, page, clock)?
         require(code == 200 && std.string.find(body, 0, "acme.dev/catchup0") != None,
-            "ready discovery did not serve the indexed package")
+            "ready discovery did not serve the indexed package")?
+        let (page_status, _) = probe_page(client, base, latest, clock)?
+        require(page_status == 200, "published backlog omitted the final package")
     }
     let checked = run()
     let _ = channel.try_send(stop, 1u64)
@@ -587,8 +607,8 @@ fn discovery_readiness_surfaces_release_lag(compiler: Compiler, net: Net, parent
     let mut sent: Option[u64] = None
     let run = scoped fn() -> Result[(), String] waits {
         // Publish a projection at release size 2 while upstream /log/checkpoint is at size 3.
-        replay_catchup(tasks, compiler, mut db, tables, mut history, fixture, 2, mut observed,
-            random, directory.uninterrupted)?
+        replay_catchup(tasks, clock, compiler, mut db, tables, mut history, fixture, 2,
+            mut observed, random, directory.uninterrupted)?
         discovery.announce(1, to, db, tables, fixture.log, 2, mut sent)?
         let stale_head = cat3("2 ", pending.hash_to_hex(option.unwrap(tlog.root_at(fixture.log,
             2))), "")
@@ -602,8 +622,8 @@ fn discovery_readiness_surfaces_release_lag(compiler: Compiler, net: Net, parent
             Error(_) => return Error("stale release head did not wake refresh loop"),
         }
         // Catch up the projection to size 3; lag drops to 0 and refresh is not woken.
-        replay_catchup(tasks, compiler, mut db, tables, mut history, fixture, full, mut observed,
-            random, directory.uninterrupted)?
+        replay_catchup(tasks, clock, compiler, mut db, tables, mut history, fixture, full,
+            mut observed, random, directory.uninterrupted)?
         discovery.announce(1, to, db, tables, fixture.log, full, mut sent)?
         let (code2, body2, served2, up2, lag2) = probe_ready_headers(client, base, clock)?
         require(code2 == 200 && body2 == "true", "caught-up readiness failed")?

@@ -263,25 +263,25 @@ pub fn fresh_release(cl: std.http_client.Client, cfg: Settings, pins: directory_
         "oversized release checkpoint")
 }
 
-pub fn refresh(tasks: Tasks, profile: policy.Bound, c: Compiler, mut db: store.Db,
+pub fn refresh(tasks: Tasks, clock: Clock, profile: policy.Bound, c: Compiler, mut db: store.Db,
     tables: directory.Tables, mut history: directory_log.History, pins: directory_log.Trust,
     now: u64, get: scoped fn(String, u64) -> Result[Bytes, String] waits,
     control: directory.ReplayControl) -> Result[(), String] waits {
     let time = scoped fn() -> u64 {
         now
     }
-    directory_log.advance(mut history, pins, Status, time, get)?
-    directory_log.advance(mut history, pins, Release, time, get)?
-    project(tasks, profile, c, mut db, tables, mut history, pins, time, get, control)
+    directory_log.advance(clock, mut history, pins, Status, time, get)?
+    directory_log.advance(clock, mut history, pins, Release, time, get)?
+    project(tasks, clock, profile, c, mut db, tables, mut history, pins, time, get, control)
 }
 
-fn project(tasks: Tasks, profile: policy.Bound, c: Compiler, mut db: store.Db,
+fn project(tasks: Tasks, clock: Clock, profile: policy.Bound, c: Compiler, mut db: store.Db,
     tables: directory.Tables, mut history: directory_log.History, pins: directory_log.Trust,
     now: scoped fn() -> u64, get: scoped fn(String, u64) -> Result[Bytes, String] waits,
     control: directory.ReplayControl) -> Result[(), String] waits {
     let mut origin = string.from("https://")
     string.push(mut origin, pins.origin)
-    directory.replay(tasks, mut db, tables, mut history, origin, scoped fn(digest: String,
+    directory.replay(tasks, clock, mut db, tables, mut history, origin, scoped fn(digest: String,
         limit: u64) -> Result[Bytes, String] waits {
         let mut key = string.from("e/")
         string.push(mut key, digest)
@@ -293,7 +293,7 @@ fn project(tasks: Tasks, profile: policy.Bound, c: Compiler, mut db: store.Db,
         let data = get(key, policy.upload_frame_bytes(profile))?
         directory_project.load(c, profile, root, take data)
     }, scoped fn(mut latest: directory_log.History) -> Result[(), String] waits {
-        directory_log.advance(mut latest, pins, Release, now, get)
+        directory_log.advance(clock, mut latest, pins, Release, now, get)
     }, control) ?=> replay_error
     Ok(())
 }
@@ -441,7 +441,7 @@ fn wait_for_refresh(job: RefreshJob, mut db: store.Db, maintain: bool) -> bool w
                 Error(Closed) => return false,
                 Error(Empty) => {},
             }
-            match directory.maintain(mut db, directory.uninterrupted) {
+            match directory.maintain(job.clock, mut db, directory.uninterrupted) {
                 Ok(true) => {},
                 Ok(false) => break,
                 Error(e) => {
@@ -513,9 +513,9 @@ fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
     }
     loop {
         let old = (tlog.size(history.logs.release), tlog.size(history.logs.status))
-        let synced = directory_log.advance(mut history, job.pins, Status, now, get)
+        let synced = directory_log.advance(job.clock, mut history, job.pins, Status, now, get)
         let advanced = match take synced {
-            Ok(()) => directory_log.advance(mut history, job.pins, Release, now, get),
+            Ok(()) => directory_log.advance(job.clock, mut history, job.pins, Release, now, get),
             Error(e) => Error(take e),
         }
         pending_work = pending_work || old != (tlog.size(history.logs.release), tlog.size(
@@ -538,9 +538,9 @@ fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
                         history.logs.release, boot, mut sent)?
                 }
                 if pending_work {
-                    match project(job.tasks, job.profile, job.compiler, mut db, tables, mut history,
-                        job.pins, now, get, scoped fn(_phase: directory.ReplayPhase) -> Result[(),
-                        String] {
+                    match project(job.tasks, job.clock, job.profile, job.compiler, mut db, tables,
+                        mut history, job.pins, now, get, scoped fn(_phase: directory.ReplayPhase) ->
+                        Result[(), String] {
                         if let Ok(()) = channel.try_receive(job.urgent) {
                             superseded = true
                             return Error("refresh requested a new status checkpoint")

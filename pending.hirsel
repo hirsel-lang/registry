@@ -12,6 +12,7 @@ pub type PendingError: key + send =
     | InvalidBase64
     | FrameInvalid
     | FrameTooLarge
+    | FrameRead
     | RootMismatch(String)
     | DeletionMarker
     | TokenReused
@@ -120,7 +121,7 @@ pub fn sha256_hex(data: Bytes) -> String {
 }
 
 /// Phase 0 Root::of: SHA-256 over length-framed "hirsel.library-root.v1" and length-framed C.
-pub fn library_root(expanded: Bytes) -> String {
+fn start_library_root(size: u64) -> std.sha256.Sha256 {
     let domain = string.as_bytes("hirsel.library-root.v1")
     let mut h = std.sha256.start()
     let mut len_buf: Bytes = list.with_capacity(8)
@@ -128,8 +129,13 @@ pub fn library_root(expanded: Bytes) -> String {
     std.sha256.add(mut h, len_buf, 0, 8)
     std.sha256.add(mut h, domain, 0, list.len(domain))
     list.clear(mut len_buf)
-    list.put_word_le(mut len_buf, list.len(expanded))
+    list.put_word_le(mut len_buf, size)
     std.sha256.add(mut h, len_buf, 0, 8)
+    take h
+}
+
+pub fn library_root(expanded: Bytes) -> String {
+    let mut h = start_library_root(list.len(expanded))
     std.sha256.add(mut h, expanded, 0, list.len(expanded))
     hash_to_hex(std.sha256.finish(h))
 }
@@ -196,44 +202,66 @@ pub fn initial_frame_capacity(declared: u64) -> u64 {
     order.min(declared, 65536u64)
 }
 
-/// Validates one Zstd frame against registry §2 limits (single frame, declared size,
-/// bounded window, no dictionary, checksum if present) and checks expanded Root::of(C) == expected_root.
-pub fn verified_content(profile: policy.Bound, compressed: Bytes, expected_root: String,
-    max_compressed: u64, max_expanded: u64) -> Result[Bytes, PendingError] {
+type FrameDecoder {
+    zstd: std.zstd.Decoder,
+    hash: std.sha256.Sha256,
+    expanded: u64,
+    declared: u64,
+}
+
+fn start_frame(profile: policy.Bound, header: Bytes, expected_root: String, max_expanded: u64) ->
+    Result[FrameDecoder, PendingError] {
     if !lower_hex(expected_root, 64) {
         return Error(InvalidHash)
     }
-    let n = list.len(compressed)
-    if n == 0 {
-        return Error(DeletionMarker)
-    }
-    if n > max_compressed {
-        return Error(FrameTooLarge)
-    }
-    let declared = declared_zstd_size(compressed)?
+    let declared = declared_zstd_size(header)?
     if declared > max_expanded {
         return Error(FrameTooLarge)
     }
-    let mut dec = std.zstd.decoder(policy.zstd_window_bytes(profile), declared, None())
-    let mut out: Bytes = list.with_capacity(initial_frame_capacity(declared))
+    Ok(FrameDecoder(zstd: std.zstd.decoder(policy.zstd_window_bytes(profile), declared, None()),
+        hash: start_library_root(declared), expanded: 0, declared: declared))
+}
+
+fn decode_frame(mut frame: FrameDecoder, mut out: Bytes, input: Bytes, at: u64) -> Result[
+    std.flate.Step, PendingError] {
+    let before = list.len(out)
+    let step = std.zstd.decode_step(mut frame.zstd, mut out, input, at, list.len(
+        input)) ?=> |_| FrameInvalid
+    frame.expanded += step.produced
+    std.sha256.add(mut frame.hash, out, before, list.len(out))
+    Ok(step)
+}
+
+fn finish_frame(frame: FrameDecoder, expected_root: String) -> Result[(), PendingError] {
+    if frame.expanded != frame.declared {
+        return Error(FrameInvalid)
+    }
+    let actual = hash_to_hex(std.sha256.finish(frame.hash))
+    if actual != expected_root {
+        return Error(RootMismatch(take actual))
+    }
+    Ok(())
+}
+
+/// Expands one bounded Zstd frame and verifies its library root.
+pub fn verified_content(profile: policy.Bound, compressed: Bytes, expected_root: String,
+    max_compressed: u64, max_expanded: u64) -> Result[Bytes, PendingError] {
+    let n = list.len(compressed)
+    if n > max_compressed {
+        return Error(FrameTooLarge)
+    }
+    let mut frame = start_frame(profile, compressed, expected_root, max_expanded)?
+    let mut out: Bytes = list.with_capacity(initial_frame_capacity(frame.declared))
     let mut at: u64 = 0
-    let mut ended = false
-    while !ended {
+    loop {
         if list.len(out) == list.capacity(out) && list.len(out) < max_expanded {
             let next_cap = order.min(max_expanded, order.max(list.capacity(out) * 2, 4096u64))
             list.reserve(mut out, next_cap - list.len(out))
         }
-        let Ok(step) = std.zstd.decode_step(mut dec, mut out, compressed, at, n) else {
-            return Error(FrameInvalid)
-        }
+        let step = decode_frame(mut frame, mut out, compressed, at)?
         at += step.consumed
-        if list.len(out) > max_expanded {
-            return Error(FrameTooLarge)
-        }
         match step.stop {
-            Done => {
-                ended = true
-            },
+            Done => break,
             NeedInput => return Error(FrameInvalid),
             NeedOutput => {
                 if list.len(out) == max_expanded {
@@ -242,14 +270,62 @@ pub fn verified_content(profile: policy.Bound, compressed: Bytes, expected_root:
             },
         }
     }
-    if at != n || list.len(out) != declared {
+    if at != n {
         return Error(FrameInvalid)
     }
-    let actual = library_root(out)
-    if actual != expected_root {
-        return Error(RootMismatch(take actual))
-    }
+    finish_frame(frame, expected_root)?
     Ok(take out)
+}
+
+/// Checks one exact-length object through EOF while retaining only the decoder and two slabs.
+pub fn verify_stream(profile: policy.Bound, size: u64, expected_root: String, max_expanded: u64,
+    read: scoped fn(mut Bytes) -> Result[u64, PendingError] waits) -> Result[(),
+    PendingError] waits {
+    let mut input: Bytes = list.with_capacity(65536)
+    // The longest permitted header has 5 prefix, 1 window and 8 content-size bytes.
+    let mut received: u64 = 0
+    while received < order.min(size, 14u64) {
+        let n = read(mut input)?
+        if n == 0 || n > size - received {
+            return Error(FrameRead)
+        }
+        received += n
+    }
+    if size == 0 && read(mut input)? != 0 {
+        return Error(FrameRead)
+    }
+    let mut frame = start_frame(profile, input, expected_root, max_expanded)?
+    let mut output: Bytes = list.with_capacity(65536)
+    let mut at: u64 = 0
+    loop {
+        list.clear(mut output)
+        let step = decode_frame(mut frame, mut output, input, at)?
+        at += step.consumed
+        match step.stop {
+            Done => break,
+            NeedOutput => (),
+            NeedInput => {
+                if received == size {
+                    return Error(FrameInvalid)
+                }
+                list.clear(mut input)
+                let n = read(mut input)?
+                if n == 0 || n > size - received {
+                    return Error(FrameRead)
+                }
+                received += n
+                at = 0
+            },
+        }
+    }
+    if at != list.len(input) || received != size {
+        return Error(FrameInvalid)
+    }
+    list.clear(mut input)
+    if read(mut input)? != 0 {
+        return Error(FrameRead)
+    }
+    finish_frame(frame, expected_root)
 }
 
 /// Encodes ["hirsel-pending-v1",checkpoint_origin,N,parent_tree_hash,[base64(E),...]].

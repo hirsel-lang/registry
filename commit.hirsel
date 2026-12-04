@@ -813,6 +813,45 @@ pub fn commit_publish_with_hook(mut seq: Sequencer, mut client: s3.Client, req: 
         post_witness, recheck, on_step)
 }
 
+fn put_frame(mut client: s3.Client, profile: policy.Bound, frame: FrameInput, deadline_ns: u64) ->
+    Result[(), Error] waits {
+    let key = frame_bucket_key(frame.root)
+    let objects = s3.opener(client)
+    for _ in 0u64 .. 8u64 {
+        let (res, _) = s3.store_no_clobber(mut client, key, clone(frame.compressed), deadline_ns)
+        let retry_absent = match take res {
+            Ok(Created(_)) => return Ok(()),
+            Ok(Exists) => false,
+            Error(take e) => {
+                if !checkpoint.is_uncertain_object_err(e) {
+                    return Error(map_cp_err(Storage(take e)))
+                }
+                true
+            },
+        }
+        let (part, take upstream) = match s3.open(objects, key, Whole, deadline_ns) {
+            Ok(Ready(part, take upstream)) => (part, take upstream),
+            Error(NotFound) if retry_absent => continue,
+            _ => return Error(Uncertain),
+        }
+        if part.size > policy.upload_frame_bytes(profile) {
+            return Error(Uncertain)
+        }
+        let mut conn = box.unbox(take upstream)
+        return match pending.verify_stream(profile, part.size, frame.root,
+            policy.check_raw_bytes(profile), scoped fn(mut buf: Bytes) -> Result[u64,
+            pending.PendingError] waits {
+            Ok(std.http_client.read(mut conn, mut buf) ?=> |_| FrameRead)
+        }) {
+            Ok(()) => Ok(()),
+            Error(DeletionMarker) => Error(TakenDown),
+            Error(FrameRead) => Error(Uncertain),
+            Error(_) => Error(IntegrityFailure),
+        }
+    }
+    Error(Uncertain)
+}
+
 pub fn commit_verified_publish(mut seq: Sequencer, mut client: s3.Client, req: PublishRequest,
     hints: List[String], random: Random, deadline_ns: u64, now_seconds: scoped fn() -> u64,
     post_witness: scoped fn(u64, String, String, u64) -> Result[tlog.witness.HttpResponse,
@@ -855,21 +894,7 @@ pub fn commit_verified_publish(mut seq: Sequencer, mut client: s3.Client, req: P
         if let Some(_) = lookup_takedown(seq, f.root) {
             return Error(TakenDown)
         }
-        let fkey = frame_bucket_key(f.root)
-        match checkpoint.put_no_clobber_readback(mut client, fkey, f.compressed,
-            policy.upload_frame_bytes(seq.profile), deadline_ns) {
-            Ok(CreatedNew) => (),
-            Ok(ExistedBytes(existing)) => {
-                if list.len(existing) == 0 {
-                    return Error(TakenDown)
-                }
-                if let Error(_) = pending.verified_content(seq.profile, existing, f.root,
-                    policy.upload_frame_bytes(seq.profile), policy.check_raw_bytes(seq.profile)) {
-                    return Error(IntegrityFailure)
-                }
-            },
-            Error(take e) => return Error(map_cp_err(take e)),
-        }
+        put_frame(mut client, seq.profile, f, deadline_ns)?
     }
     on_step(AfterBlobPut)?
     let mut rounds: u64 = 0

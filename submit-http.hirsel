@@ -30,6 +30,7 @@ type Front: send {
     origin: Arc[String],
     namespaces: Arc[List[String]],
     deny: Latest[submit.DenySnapshot],
+    refusals: Sender[submit.AuthorizationRefusal],
 }
 
 type Buffer {
@@ -299,6 +300,7 @@ fn upload(req: std.http.Request, r: Region, mut body: std.http.Responder, front:
     match submit_from_http(req, mut body, front) {
         Ok(take response) => upload_reply(take response, false),
         Error(e) => {
+            count_submission_refusal(front.refusals, e)
             // Drain small unread bodies before replying so clients read refusals; cap at 64 KiB
             // and skip draining altogether when Content-Length exceeds the cap.
             let close = if budget > REFUSAL_DRAIN_MAX {

@@ -178,6 +178,22 @@ fn http_deny_follows_grants(c: Compiler, tasks: Tasks, random: Random) -> Result
     Ok(())
 }
 
+fn test_origin(take job: Origin) waits {
+    let (budget_log, _) = provide.stderr(bytes 0, None)
+    serve_test_origin((take job, budget_log))
+}
+
+fn capture_authorization_counts(take job: (Served[StreamOp], Sender[String])) waits {
+    let (take input, take out) = take job
+    let mut capture = take input
+    while let Some(take line) = flight_line(mut capture) {
+        if std.string.starts_with(line, "registry authorization ") {
+            let _ = channel.send(out, take line)
+            return
+        }
+    }
+}
+
 @test
 fn http_hot_denial(c: Compiler, tasks: Tasks, random: Random) -> Result[(), String] waits {
     let bucket = start_bucket(tasks, 30136, list.new())
@@ -185,19 +201,36 @@ fn http_hot_denial(c: Compiler, tasks: Tasks, random: Random) -> Result[(), Stri
     let (site, _) = result.unwrap(host.listen(network, std.net.localhost(3370), 8))
     let (seen, reached): (Sender[String], Receiver[String]) = channel.new(8)
     let (release, latch): (Sender[()], Receiver[()]) = channel.new(1)
-    let mut serving = task.spawn(tasks, bytes 100663296, Origin(site: take site,
+    let (errors, take capture) = provide.stderr(bytes 4096, None)
+    let (logs, summaries): (Sender[String], Receiver[String]) = channel.new(1)
+    let reader = task.spawn(tasks, bytes 65536, (take capture, take logs),
+        capture_authorization_counts)
+    let mut serving = task.spawn(tasks, bytes 100663296, (Origin(site: take site,
         endpoint: clone(bucket.endpoint), net: network, clock: bucket.clock, c: c, tasks: tasks,
         random: random, queue: Some(
         CompileGate(reached: take seen, release: take latch, self_certified: false, reject: false)),
-        quota_seed: 0, bind_seed: false), test_origin)
+        quota_seed: 0, bind_seed: false), errors), serve_test_origin)
     let pool = result.unwrap(
         std.http_client.pool(network, bucket.clock, tasks, System, std.http_client.limits(1048576)))
     let client = std.http_client.handle(pool)
+    for origin in ["https://first.example", "https://second.example"] {
+        let mut foreign = string.new()
+        std.string.push_replaced(mut foreign, FIRST_KEY_META, "https://pkg.example", origin)
+        let (code, body) = exchange(client, "POST", "/v1/submit", packet(foreign, list.new()))?
+        require(code == 403 && body ==
+            b"[\"authority\",\"no grant authorizes the signer, or its proof fails\"]",
+            "a foreign origin keeps the authorization refusal")?
+    }
+    let (invalid, _) = exchange(client, "POST", "/v1/submit", b"\x00\x00\x00\x02[]")?
+    require(invalid == 422, "malformed metadata still answers 422")?
+    let (private_status, private_body) = exchange(client, "GET", "/log/pending/private-path",
+        list.new())?
+    require(private_status == 403 && private_body == b"", "the private log path still answers 403")?
     let candidate = queued_packet("acme.dev", "leaf", FIRST_ROOT, FIRST_C, random)
     let mut store = connect_client(bucket.endpoint, tasks, bucket.clock, 30136)
     let first = task.spawn(tasks, bytes 2097152, PostJob(client: std.http_client.handle(pool),
         url: "http://127.0.0.1:3370/v1/submit", body: clone(candidate), deadline: DEADLINE),
-        run_post)
+        post_response)
     let until = std.clock.deadline_after_ms(host.mono_ns(bucket.clock), 5000)
     let Ok(compiling) = channel.receive_until(reached, At(bucket.clock, until)) else {
         return Error("the signed publish never reached its compiler")
@@ -208,8 +241,8 @@ fn http_hot_denial(c: Compiler, tasks: Tasks, random: Random) -> Result[(), Stri
         b"[\"1\",[[\"scope\",\"acme.dev\",\"publishing suspended\"]]]", DEADLINE)
     let _ = result.unwrap(take written)
     result.unwrap(channel.send(release, ()))
-    let first_code = result.unwrap(task.join(take first))?
-    require(first_code == 403,
+    let (first_code, first_body) = result.unwrap(task.join(take first))?
+    require(first_code == 403 && first_body == b"[\"denied\",\"publishing suspended\"]",
         "the in-flight publish must recheck the new deny policy before commit (HTTP \(first_code))")?
     let (enroll, enroll_body) = exchange(client, "POST", "/v1/submit",
         packet(ENROLL_META, list.new()))?
@@ -267,6 +300,14 @@ fn http_hot_denial(c: Compiler, tasks: Tasks, random: Random) -> Result[(), Stri
     require(released == 200 && locator == string.as_bytes(
         "[\"pkg.example/log\",\"4\",\"5\",\"\(FIRST_ROOT)\"]"),
         "lifting the suspension admits the original publish without a restart")?
+    let summary_deadline = std.clock.deadline_after_ms(host.mono_ns(bucket.clock), 65000)
+    let Ok(summary) = channel.receive_until(summaries, At(bucket.clock, summary_deadline)) else {
+        return Error("writer did not emit authorization counters")
+    }
+    require(summary ==
+        "registry authorization route=POST:/v1/submit authority=2 denied=6 role=0 token-reused=0 enrollment-refused=0 doh-disagreement=0\n",
+        "writer must aggregate early and commit refusals using only fixed route and class labels")?
+    result.unwrap(task.join(take reader))
     task.cancel(mut serving)
     let _ = task.join(take serving)
     let _ = take store

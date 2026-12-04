@@ -5,6 +5,8 @@
 // The decoder and the concurrent response handlers have separate reservations.
 const HANDLER_BYTES: u64 = 1073741824
 
+const SUBMIT_PATH: String = "/v1/submit"
+
 fn json(code: u16, take body: Bytes) -> static.StaticResponse {
     static.StaticResponse(status: code, content_type: "application/json", cache_control: "no-store",
         edge_cache_control: None, etag: None, body: take body)
@@ -13,6 +15,78 @@ fn json(code: u16, take body: Bytes) -> static.StaticResponse {
 fn refusal(e: submit.Error) -> static.StaticResponse {
     let (code, body) = submit.refusal(e)
     json(code, take body)
+}
+
+// POST /v1/submit is the writer's only authorization route. The collector receives
+// only refusal variants and the stderr task receives only cumulative snapshots.
+fn count_submission_refusal(refusals: Sender[submit.AuthorizationRefusal], e: submit.Error) waits {
+    if let Some(class) = submit.authorization_refusal(e) {
+        let _ = channel.send(refusals, class)
+    }
+}
+
+type AuthorizationCounts: send {
+    authority: u64,
+    denied: u64,
+    role: u64,
+    token_reused: u64,
+    enrollment_refused: u64,
+    doh_disagreement: u64,
+}
+
+fn count_authorization_refusals(take job: (Clock, Receiver[submit.AuthorizationRefusal], Sender[
+    AuthorizationCounts])) waits {
+    let (clock, take incoming, take snapshots) = take job
+    let mut counts = AuthorizationCounts(authority: 0, denied: 0, role: 0, token_reused: 0,
+        enrollment_refused: 0, doh_disagreement: 0)
+    let mut changed = false
+    let mut until = std.clock.deadline_after_ms(host.mono_ns(clock), 60000)
+    loop {
+        let now = host.mono_ns(clock)
+        if now >= until {
+            if changed {
+                if let Ok(()) = channel.try_send(snapshots, clone(counts)) {
+                    changed = false
+                }
+            }
+            until = std.clock.deadline_after_ms(now, 60000)
+        }
+        match channel.receive_until(incoming, At(clock, until)) {
+            Ok(class) => {
+                match class {
+                    Authority => {
+                        counts.authority = int.saturating_add(counts.authority, 1)
+                    },
+                    Denied => {
+                        counts.denied = int.saturating_add(counts.denied, 1)
+                    },
+                    Role => {
+                        counts.role = int.saturating_add(counts.role, 1)
+                    },
+                    TokenReused => {
+                        counts.token_reused = int.saturating_add(counts.token_reused, 1)
+                    },
+                    EnrollmentRefused => {
+                        counts.enrollment_refused = int.saturating_add(counts.enrollment_refused, 1)
+                    },
+                    DohDisagreement => {
+                        counts.doh_disagreement = int.saturating_add(counts.doh_disagreement, 1)
+                    },
+                }
+                changed = true
+            },
+            Error(Closed) => return,
+            Error(Empty) => (),
+        }
+    }
+}
+
+fn write_authorization_counts(take job: (Stderr, Receiver[AuthorizationCounts])) waits {
+    let (err, take snapshots) = take job
+    while let Ok(counts) = channel.receive(snapshots) {
+        let _ = stderr.write(err,
+            "registry authorization route=POST:\(SUBMIT_PATH) authority=\(counts.authority) denied=\(counts.denied) role=\(counts.role) token-reused=\(counts.token_reused) enrollment-refused=\(counts.enrollment_refused) doh-disagreement=\(counts.doh_disagreement)\n")
+    }
 }
 
 fn dispatch(front: Front, deadline: u64, take path: String, take if_none_match: List[String]) ->
@@ -77,7 +151,7 @@ fn http_server(take job: Server) -> Result[(), std.http.ServeError] waits {
     list.push(mut sites, take site)
     let mut routes: std.router.Builder[Front] = std.router.builder()
     result.unwrap(std.router.add(mut routes, "GET", "/{path...}", std.router.raw(read_route)))
-    result.unwrap(std.router.add(mut routes, "POST", "/v1/submit", std.router.raw(upload)))
+    result.unwrap(std.router.add(mut routes, "POST", SUBMIT_PATH, std.router.raw(upload)))
     let mut cfg = std.http.defaults()
     cfg.body_max = policy.max_body(profile)
     cfg.body_inline = 0
@@ -93,7 +167,7 @@ fn http_server(take job: Server) -> Result[(), std.http.ServeError] waits {
             proofs: channel.sender(front.proofs), self_checks: channel.sender(front.self_checks),
             external_checks: channel.sender(front.external_checks), profile: profile, clock: clock,
             origin: arc.share(front.origin), namespaces: arc.share(front.namespaces),
-            deny: latest.handle(front.deny))
+            deny: latest.handle(front.deny), refusals: channel.sender(front.refusals))
     }, None)
     let _ = channel.send(front.tx, Call(query: Stop, deadline: 0))
     let _ = task.cancel_join(take keyring)
@@ -426,14 +500,22 @@ pub fn serve[C: send](take site: Listener, mut seq: commit.Sequencer, mut client
         context: take external_context, check: worker, profile: profile,
         uploads: take external_jobs, tx: channel.sender(tx), objects: s3.opener(client),
         clock: clock), check_uploads)
+    let (refusals, incoming): (Sender[submit.AuthorizationRefusal], Receiver[
+        submit.AuthorizationRefusal]) = channel.new(slots)
+    let (snapshots, output): (Sender[AuthorizationCounts], Receiver[AuthorizationCounts]) =
+        channel.new(1)
+    let diagnostics = task.spawn(tasks, bytes 65536, (clock, take incoming, take snapshots),
+        count_authorization_refusals)
+    let diagnostic_output = task.spawn(tasks, bytes 65536, (err, take output),
+        write_authorization_counts)
     let http = task.spawn(tasks, bytes (handler_bytes + 2097152 + list.len(forges) *
         KEY_FETCH_BYTES + 16777216), Server(profile, listener: take site, clock: clock,
         tasks: tasks, front: Front(tx: take tx, keys: take keys, proofs: take proofs,
         self_checks: take self_checks, external_checks: take external_checks, profile: profile,
         clock: clock, origin: arc.new(clone(seq.registry_origin)),
-        namespaces: arc.new(clone(cfg.namespaces)), deny: latest.handle(cfg.deny)),
-        handler_bytes: handler_bytes, errors: err, keys: take key_jobs, forges: take forges,
-        jwks: take jwks), http_server)
+        namespaces: arc.new(clone(cfg.namespaces)), deny: latest.handle(cfg.deny),
+        refusals: channel.sender(refusals)), handler_bytes: handler_bytes, errors: err,
+        keys: take key_jobs, forges: take forges, jwks: take jwks), http_server)
     let mut pending = CapacityPool(active: map.new(), self_bytes: 0, external_bytes: 0,
         self_count: 0, external_count: 0)
     let mut attempts: Inline[List[Attempt], 3] = [list.new(), list.new(), list.new()]
@@ -577,7 +659,10 @@ pub fn serve[C: send](take site: Listener, mut seq: commit.Sequencer, mut client
                     match submit.apply_queued(mut seq, mut client, cfg, s, verified, take prepared,
                         clock, random, end, post) {
                         Ok(r) => json(200, submit.locator(r)),
-                        Error(e) => refusal(e),
+                        Error(e) => {
+                            count_submission_refusal(refusals, e)
+                            refusal(e)
+                        },
                     }
                 }
                 deny_snapshot.purge_changed(mut seq, end)
@@ -589,6 +674,8 @@ pub fn serve[C: send](take site: Listener, mut seq: commit.Sequencer, mut client
     let _ = task.cancel_join(take self_worker)
     let _ = task.cancel_join(take external_worker)
     let _ = task.cancel_join(take proof_worker)
+    let _ = task.cancel_join(take diagnostics)
+    let _ = task.cancel_join(take diagnostic_output)
     let _ = take lookup_owner
     match task.join(take http) {
         Ok(Ok(())) => Ok(()),

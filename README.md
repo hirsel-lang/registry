@@ -6,10 +6,10 @@ The workspace keeps the identities `hirsel.ai/registry@1`, `hirsel.ai/registry_a
 
 ## Local split candidate
 
-The Registry uses `registry_policy@1` and the Unix HTTP ingress added in Hirsel
-commit `359ace5868b096a8e23b9f30147b3d9e56b20c90`. For local qualification,
-use the checked `//:hirsel-toolchain` target at that revision. Production uses
-a compatible signed kit.
+The Registry uses `registry_policy@1`, Unix HTTP ingress, and fixed-length
+HTTP relays. For local qualification, use the checked `//:hirsel-toolchain`
+target at Hirsel commit `d93f0a006e2d2812d49b41a07c12756e3750d121`.
+Production uses a compatible signed kit.
 
 With an installed toolchain on PATH, run:
 

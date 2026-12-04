@@ -3,6 +3,7 @@ pub type Entry: send {
     root: String,
     compressed: u64,
     expanded: u64,
+    crc32c: u32,
 }
 
 type Extent: send {
@@ -60,6 +61,7 @@ pub fn append[Quota: send](mut stage: Builder[Quota], root: String, size: u64, r
     let expanded_cap = order.min(policy.check_raw_bytes(stage.profile),
         policy.check_total_bytes(stage.profile) - stage.expanded)
     let mut received: u64 = 0
+    let mut checksum: u32 = 0
     stage.failed = true
     let expanded = pending.verify_stream(stage.profile, size, root, expanded_cap, scoped fn(
         mut slab: Bytes) -> Result[u64, pending.PendingError] waits {
@@ -71,12 +73,13 @@ pub fn append[Quota: send](mut stage: Builder[Quota], root: String, size: u64, r
         let part = list.slice(slab, start, list.len(slab))
         if n != 0 {
             std.file.write_all(mut stage.sink, part) ?=> |_| FrameRead
+            checksum = crc32c.update(checksum, part)
         }
         received += n
         Ok(n)
     }) ?=> Invalid
     list.push(mut stage.entries, Extent(
-        entry: Entry(root: clone(root), compressed: size, expanded: expanded),
+        entry: Entry(root: clone(root), compressed: size, expanded: expanded, crc32c: checksum),
         offset: stage.stored))
     stage.stored += size
     stage.expanded += expanded
@@ -115,6 +118,19 @@ fn read_prefix(mut file: HostFile, offset: u64, remaining: u64, mut out: Bytes) 
     let n = std.file.read_at(mut file, offset, mut tail) ?=> |_| FrameRead
     list.append(mut out, tail)
     Ok(n)
+}
+
+/// Supplies the same compressed bytes on every PUT attempt. Offset is relative to the extent.
+pub fn read_compressed[Quota: send](mut stage: Sealed[Quota], ordinal: u64, offset: u64,
+    mut out: Bytes) -> Result[u64, Error] waits {
+    if ordinal >= list.len(stage.entries) {
+        return Error(State)
+    }
+    let Extent(entry: Entry(compressed, ..), offset: start) = stage.entries[ordinal]
+    if offset > compressed {
+        return Error(State)
+    }
+    Ok(read_prefix(mut stage.source, start + offset, compressed - offset, mut out) ?=> Invalid)
 }
 
 /// Replays the authenticated extent as nonempty expanded chunks up to 64 KiB.

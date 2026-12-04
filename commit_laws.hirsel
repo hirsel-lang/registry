@@ -841,6 +841,38 @@ fn run_uncertain_put_case(tasks: Tasks, random: Random, key_spec: String, apply_
         w.b.release_state, acked)
 }
 
+@test
+fn frame_readback_checks_the_whole_object(tasks: Tasks, random: Random) -> Result[(),
+    String] waits {
+    let bucket = start_bucket(tasks, 7349, list.new())
+    let mut witnesses = new_witness_pair(1730001000)
+    let mut client = connect_client(bucket.endpoint, tasks, bucket.clock, 7350)
+    let mut seq = new_sequencer()
+    do_init_pair(mut seq, mut client, mut witnesses, random)
+    let mut source: Bytes = list.with_capacity(196608)
+    host.random(provide.random(7351), mut source)
+    let req = build_publish_bytes("acme.dev", "acme.dev/readback@1", "1.0.0", source, 0,
+        Some(subjects_one(SUB_A)), SUB_A, false)
+    let key = "c/\(req.root).zst"
+    require(list.len(req.frames[0u64].compressed) > 131072,
+        "readback must span more than two slabs")?
+    let mut bad: Bytes = clone(req.frames[0u64].compressed)
+    list.push(mut bad, 0u8)
+    let (corrupt, _) = s3.store(mut client, key, take bad, DEADLINE)
+    let _ = result.unwrap(take corrupt)
+    require(err_tag(do_pub(mut seq, mut client, mut witnesses, clone(req), None, random)) ==
+        err_tag(Error(IntegrityFailure)), "a valid frame followed by a byte cannot publish")?
+    let (repaired, _) = s3.store(mut client, key, clone(req.frames[0u64].compressed), DEADLINE)
+    let _ = result.unwrap(take repaired)
+    let receipt = result.unwrap(do_pub(mut seq, mut client, mut witnesses, take req, None, random))
+    let _ = take client
+    let report = finish_bucket(take bucket)
+    let mut acked: List[commit.Receipt] = list.new()
+    list.push(mut acked, take receipt)
+    verify_oracle_log(report.objects, make_log_config(Release), witnesses.a.release_state,
+        witnesses.b.release_state, acked)
+}
+
 fn case_uncertain_puts(tasks: Tasks, random: Random) -> Result[(), String] waits {
     let sample = build_publish_req("acme.dev", "acme.dev/u@1", "1.0.0", "uncertain-payload", 0,
         Some(subjects_one(SUB_A)), SUB_A, false)

@@ -4,12 +4,14 @@
 import argparse
 import contextlib
 import gzip
+import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import itertools
 import json
 import os
 from pathlib import Path
+from queue import Empty, Queue
 import socket
 import subprocess
 import sys
@@ -80,6 +82,45 @@ class Upstream(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
+    def parse_request(self):
+        accepted = super().parse_request()
+        if accepted and self.server.upload_reports is not None:
+            self.connection.settimeout(5)
+            self.server.upload_reports.put(('dispatch', self.server.role, self.command, self.path))
+        return accepted
+
+    def observe_upload(self):
+        reports = self.server.upload_reports
+        digest = hashlib.sha256()
+        received = 0
+        chunked = self.headers.get('Transfer-Encoding') == 'chunked'
+        size = 0 if chunked else int(self.headers.get('Content-Length', '0'))
+        while True:
+            if chunked:
+                line = self.rfile.readline(16)
+                if not line.endswith(b'\r\n'):
+                    raise ValueError('incomplete fixture chunk line')
+                size = int(line[:-2], 16)
+            if size == 0:
+                if chunked and self.rfile.read(2) != b'\r\n':
+                    raise ValueError('incomplete fixture chunk trailer')
+                break
+            if received + size > 64:
+                raise ValueError('test upload exceeds its fixture bound')
+            while size:
+                block = self.rfile.read(min(7, size))
+                if not block:
+                    raise ValueError('incomplete fixture upload')
+                digest.update(block)
+                if received == 0:
+                    reports.put(('first', block))
+                received += len(block)
+                size -= len(block)
+            if chunked and self.rfile.read(2) != b'\r\n':
+                raise ValueError('incomplete fixture chunk terminator')
+        reports.put(('complete', received, digest.hexdigest()))
+        self.send_reply(200, b'upload fixture accepted\n', 'text/plain', 'no-store')
+
     def handle_expect_100(self):
         if self.headers.get('Content-Length') == str(513 * 1048576):
             self.send_reply(409, b'cap accepted at the front', 'text/plain', 'no-store')
@@ -99,6 +140,9 @@ class Upstream(BaseHTTPRequestHandler):
             self.send_header('Set-Cookie', 'sid=fixture')
         if self.path == '/log/checkpoint':
             self.send_header('ETag', '"cp1"')
+        if self.server.upload_reports is not None and self.path == '/v1/submit':
+            self.send_header('X-Fixture-Result', 'first')
+            self.send_header('X-Fixture-Result', 'second')
         self.end_headers()
         if self.command != 'HEAD':
             self.wfile.write(body)
@@ -141,6 +185,9 @@ class Upstream(BaseHTTPRequestHandler):
             cache = 'public, max-age=0, must-revalidate, s-maxage=31536000'
             body = b'frame-ok'
         elif self.path == '/v1/submit':
+            if self.server.upload_reports is not None:
+                self.observe_upload()
+                return
             body = self.rfile.read(int(self.headers.get('Content-Length', '0')))
         self.send_reply(status, body, 'text/plain', cache)
 
@@ -151,9 +198,10 @@ class Upstream(BaseHTTPRequestHandler):
 
 
 @contextlib.contextmanager
-def upstream(role, port):
+def upstream(role, port, upload_reports=None):
     with ThreadingHTTPServer(('127.0.0.1', port), Upstream) as server:
         server.role = role
+        server.upload_reports = upload_reports
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:
@@ -333,6 +381,87 @@ class FrontTest(unittest.TestCase):
             self.assertEqual(actual, expected)
         finally:
             manifest.write_text(original)
+
+    def test_finite_unix_uploads(self):
+        # nginx-tests b588d2053a92475b8c2379429d531dbbbb443c43:
+        # http_expect_100_continue.t (expect 100 continue),
+        # proxy_request_buffering.t (body in two buffers),
+        # proxy_request_buffering_chunked.t (no preread and chunks),
+        # http_header_buffers.t (long header and request line), http_host.t (virtual host),
+        # http_keepalive.t (keepalive request).
+        reports = Queue()
+        first, rest = b'a\x00bcdef', b'\xffxyz\r\n'
+        body = first + rest
+        expected = ('complete', len(body), hashlib.sha256(body).hexdigest())
+        cases = ('fixed-whole', 'fixed-paused', 'chunked-whole', 'chunked-paused')
+        completed = []
+        with self.front(), upstream('writer', self.ports['writer'], reports):
+            for i, case in enumerate(cases, 1):
+                with self.subTest(case=case), connect(self.origin) as wire:
+                    chunked = case.startswith('chunked')
+                    paused = case.endswith('paused')
+                    framing = 'Transfer-Encoding: chunked' if chunked else f'Content-Length: {len(body)}'
+                    expect = 'Expect: 100-continue\r\n' if paused else ''
+                    head = (f'POST /v1/submit HTTP/1.1\r\nHost: {HOST}\r\n'
+                            f'CF-Connecting-IP: 198.18.30.{i}\r\nConnection: close\r\n'
+                            f'{framing}\r\n{expect}\r\n').encode()
+                    start = b'7\r\n' + first + b'\r\n' if chunked else first
+                    end = b'6\r\n' + rest + b'\r\n0\r\n\r\n' if chunked else rest
+                    if paused:
+                        wire.sendall(head[:19])
+                        wire.sendall(head[19:])
+                        # Read only the interim response before making any body available.
+                        with wire.makefile('rb', buffering=0) as reader:
+                            self.assertEqual(reader.readline(64), b'HTTP/1.1 100 Continue\r\n')
+                            self.assertEqual(reader.readline(2), b'\r\n')
+                        wire.sendall(start)
+                    else:
+                        wire.sendall(head + start + end)
+                    self.assertEqual(reports.get(timeout=5), ('dispatch', 'writer', 'POST', '/v1/submit'))
+                    self.assertEqual(reports.get(timeout=5), ('first', first))
+                    if paused:
+                        wire.sendall(end)
+                    self.assertEqual(reports.get(timeout=5), expected)
+                    with http.client.HTTPResponse(wire, method='POST') as reply:
+                        reply.begin()
+                        self.assertEqual((reply.version, reply.status), (11, 200))
+                        self.assertEqual(reply.headers.get_all('X-Fixture-Result'), ['first', 'second'])
+                        self.assertEqual(reply.read(), b'upload fixture accepted\n')
+                    self.assertEqual(wire.recv(1), b'')
+                    completed.append(case)
+            refusals = (
+                ('pre-body-refusal', '/v1/submit', 413, {'method': 'POST', 'length': 513 * 1048576 + 1}),
+                ('host-policy', '/log/checkpoint', 421, {'host': 'other.example'}),
+                ('head-bound', '/log/checkpoint', 431, {'extra_headers': {'X-Fixture': 'a' * 32768}}),
+                ('target-bound', '/' + 'a' * 32768, 414, {}),
+            )
+            for i, (case, target, status, options) in enumerate(refusals, 5):
+                with self.subTest(case=case):
+                    actual, _, response = raw_response(self.origin, target, client_ip=f'198.18.30.{i}',
+                                                       **options)
+                    self.assertEqual((actual, response), (status, b''))
+                    with self.assertRaises(Empty):
+                        reports.get_nowait()
+                    completed.append(case)
+            # After the refusal, an ordinary connection still dispatches and shuts down
+            # cleanly. The writer route sees both requests on one client connection.
+            with connect(self.origin) as wire:
+                for connection in ('keep-alive', 'close'):
+                    wire.sendall((f'GET /log/checkpoint HTTP/1.1\r\nHost: {HOST}\r\n'
+                                  f'CF-Connecting-IP: 198.18.30.5\r\n'
+                                  f'Connection: {connection}\r\n\r\n').encode())
+                    with http.client.HTTPResponse(wire, method='GET') as reply:
+                        reply.begin()
+                        self.assertEqual((reply.version, reply.status, reply.read()), (11, 200, b'log-cp\n'))
+                        self.assertEqual(reply.will_close, connection == 'close')
+                    self.assertEqual(reports.get(timeout=5),
+                                     ('dispatch', 'writer', 'GET', '/log/checkpoint'))
+                    completed.append(connection)
+                self.assertEqual(wire.recv(1), b'')
+        with self.assertRaises(Empty):
+            reports.get_nowait()
+        self.assertEqual(completed, [*cases, 'pre-body-refusal', 'host-policy', 'head-bound',
+                                     'target-bound', 'keep-alive', 'close'])
 
     def test_admission_cache_and_upload(self):
         with self.front(), upstream('writer', self.ports['writer']):

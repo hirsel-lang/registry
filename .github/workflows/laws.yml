@@ -41,7 +41,20 @@ jobs:
           hirsel lock . --frozen --package-store core/vendor
           hirsel check . --frozen --package-store core/vendor
       - name: Run package laws
-        run: hirsel test --workspace . --frozen --package-store core/vendor --rerun --test-timeout 300 -j 2 --backend ${{ matrix.backend }}
+        env:
+          HIRSEL_BACKEND: ${{ matrix.backend }}
+        run: |
+          # Compiler workers create bounded sibling cgroups under the service.
+          sudo systemd-run --quiet --wait --pipe --collect --expand-environment=no \
+            --uid "$(id -u)" --gid "$(id -g)" --working-directory "$PWD" \
+            --setenv=HOME="$HOME" --setenv=PATH="$PATH" --setenv=HIRSEL_JOBS="$HIRSEL_JOBS" \
+            -p 'Delegate=memory pids' -p DelegateSubgroup=runner -p CPUQuota=200% \
+            bash -euc '
+              group=$(sed -n "s/^0:://p" /proc/self/cgroup)
+              printf "%s\n" "+memory +pids" > "/sys/fs/cgroup${group%/*}/cgroup.subtree_control"
+              exec hirsel test --workspace . --frozen --package-store core/vendor \
+                --rerun --test-timeout 300 -j 2 --backend "$1"
+            ' -- "$HIRSEL_BACKEND"
 
   deploy:
     runs-on: ubuntu-24.04

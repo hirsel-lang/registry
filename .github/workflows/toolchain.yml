@@ -1,0 +1,65 @@
+name: Hirsel toolchain
+
+# The one Hirsel pin for every Registry workflow. Each caller downloads the
+# `hirsel-toolchain` artifact; the checked build is cached per revision.
+on:
+  workflow_call:
+    outputs:
+      revision:
+        value: ${{ jobs.toolchain.outputs.revision }}
+
+permissions:
+  contents: read
+
+env:
+  HIRSEL_REVISION: a4cde5ab3a3385ba5c6e71d6b2883dcea57b2432
+
+jobs:
+  toolchain:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      revision: ${{ env.HIRSEL_REVISION }}
+    steps:
+      - name: Restore the toolchain built at this revision
+        id: cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ runner.temp }}/hirsel.tar.zst
+          key: hirsel-toolchain-v1-${{ env.HIRSEL_REVISION }}
+      - name: Free runner disk
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          repository: hirsel-lang/hirsel
+          ref: ${{ env.HIRSEL_REVISION }}
+          path: hirsel
+          persist-credentials: false
+      - name: Build the checked toolchain
+        if: steps.cache.outputs.cache-hit != 'true'
+        working-directory: hirsel
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap lld python3-venv zstd
+          rustup toolchain install --no-self-update
+          cargo fetch --locked
+          python3 tools/buck2/prepare.py --local
+          output=$(.buck2/bin/buck2 build -j4 //:hirsel-toolchain --show-full-output)
+          prefix=$(awk '$1 == "root//:hirsel-toolchain" { print $2 }' <<<"$output")
+          test -x "$prefix/hirsel"
+          tar --zstd -cf "$RUNNER_TEMP/hirsel.tar.zst" -C "$prefix" .
+      - name: Save the toolchain for this revision
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ runner.temp }}/hirsel.tar.zst
+          key: hirsel-toolchain-v1-${{ env.HIRSEL_REVISION }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: hirsel-toolchain
+          path: ${{ runner.temp }}/hirsel.tar.zst
+          compression-level: 0
+          retention-days: 3

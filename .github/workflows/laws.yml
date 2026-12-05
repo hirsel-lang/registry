@@ -9,33 +9,32 @@ permissions:
   contents: read
 
 env:
-  HIRSEL_VERSION: v0.4.4-pre
   HIRSEL_JOBS: "2"
 
 jobs:
+  toolchain:
+    uses: ./.github/workflows/toolchain.yml
+
   laws:
+    needs: toolchain
     runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
         backend: [cranelift, llvm]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Install the pinned GitHub Linux toolchain
-        env:
-          HIRSEL_INSTALL_DIR: ${{ runner.temp }}/hirsel
-          HIRSEL_ARCHIVE_SHA256: 5c2233b2098f8f5be8e4e52f1a4720c9e563e03883ef8142515718d26c50f7dd
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: hirsel-toolchain
+          path: ${{ runner.temp }}
+      - name: Install the pinned toolchain
         run: |
-          archive="hirsel-$HIRSEL_VERSION-x86_64-unknown-linux-gnu.tar.gz"
-          curl --proto '=https' --tlsv1.2 -fsSL \
-            "https://github.com/hirsel-lang/hirsel/releases/download/$HIRSEL_VERSION/$archive" \
-            -o "$RUNNER_TEMP/$archive"
-          printf '%s  %s\n' "$HIRSEL_ARCHIVE_SHA256" "$RUNNER_TEMP/$archive" | sha256sum --check
-          mkdir "$HIRSEL_INSTALL_DIR"
-          tar -xzf "$RUNNER_TEMP/$archive" -C "$HIRSEL_INSTALL_DIR"
-          test -f "$HIRSEL_INSTALL_DIR/core-packages/registry_policy-1.hpkg"
-          printf '%s\n' "$HIRSEL_INSTALL_DIR" >> "$GITHUB_PATH"
+          mkdir "$RUNNER_TEMP/hirsel"
+          tar --zstd -xf "$RUNNER_TEMP/hirsel.tar.zst" -C "$RUNNER_TEMP/hirsel"
+          printf '%s\n' "$RUNNER_TEMP/hirsel" >> "$GITHUB_PATH"
       - name: Check frozen package closure
         run: |
           hirsel lock . --frozen --package-store core/vendor
@@ -65,3 +64,47 @@ jobs:
       - run: python3 -m unittest discover -s deploy -p test_qualify.py -v
       - run: python3 tools/pkg_nginx.py -v
       - run: node --test tools/edge.test.mjs
+      - run: python3 -I deploy/test_canary.py
+
+  registry-local:
+    # The digest is published from the toolchain alone, so a law red never withholds it.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: toolchain
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: hirsel-toolchain
+          path: ${{ runner.temp }}
+      - name: Build the registry image
+        run: |
+          mkdir "$RUNNER_TEMP/hirsel"
+          tar --zstd -xf "$RUNNER_TEMP/hirsel.tar.zst" -C "$RUNNER_TEMP/hirsel"
+          sh deploy/build.sh "$RUNNER_TEMP/hirsel" "$RUNNER_TEMP/image"
+          docker build --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            -t registry-local "$RUNNER_TEMP/image"
+      - name: Push ghcr.io/hirsel-lang/registry-local by digest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HIRSEL_REVISION: ${{ needs.toolchain.outputs.revision }}
+        run: |
+          image=ghcr.io/hirsel-lang/registry-local
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag registry-local "$image:$GITHUB_SHA"
+          docker tag registry-local "$image:main"
+          docker push "$image:$GITHUB_SHA"
+          docker push "$image:main"
+          digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$image:$GITHUB_SHA")
+          {
+            echo "## registry-local"
+            echo
+            echo "Pin \`$digest\`"
+            echo
+            echo "Registry \`$GITHUB_SHA\`, Hirsel \`$HIRSEL_REVISION\`."
+          } >> "$GITHUB_STEP_SUMMARY"

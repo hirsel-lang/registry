@@ -389,9 +389,11 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
         "cold bucket replay changed query bytes")?
     let (_, frame) = result.unwrap(checkpoint.fetch_object(mut c, cat3("c/", roots.old, ".zst"),
         65536, policy.upload_frame_bytes(policy.defaults()), DEADLINE))
+    let (listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
     let mut cfg_name = string.from("discovery-writer-")
     string.reserve(mut cfg_name, host.TEMP_NAME_SPARE_BYTES)
     let cfg_dir = result.unwrap(host.mkdtemp(parent, mut cfg_name))
+    fixture_config(cfg_dir, addr.port)?
     let status_page = static.serve_get(mut seq, mut c, "/status/checkpoint", DEADLINE)
     require(status_page.status == 200 && status_page.cache_control == "no-store",
         "writer must refuse status caching")?
@@ -426,11 +428,6 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
     }
     let _ = take c
     let _ = finish_bucket(take bucket)
-    // Hirsel gap: a real listener opened while a Store holds its real disk
-    // keeps the run from ever quiescing, so the bucket's virtual clock never
-    // advances again. Listen only once the bucket is finished.
-    let (listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
-    fixture_config(cfg_dir, addr.port)?
     let (stop, stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
     let origin = task.spawn(tasks, bytes 134217728, CheckpointServer(listener: take listener,
         config: cfg_dir, clock, tasks, stop: take stopping), serve_checkpoint)

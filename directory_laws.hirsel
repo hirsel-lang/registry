@@ -1579,8 +1579,12 @@ fn directory_projection_catchup(
         directory.uninterrupted,
     )?
     let _ = store.rebuild(mut db, "text") ?=> |_| "schedule next text rebuild"
+    // Replay tends until the debt is idle, so it owes every boundary before Ready:
+    // the rebuild retires the text generation it replaces (Drop), and each delta
+    // projector's head-2 generation holds fewer rows than the catch-up after it,
+    // which cadence ratio 1 merges (Merge).
     let mut folds = 0u64
-    let stops: Inline[directory.ReplayPhase, 4] = [Fold, Fold, Ready, Swap]
+    let stops: Inline[directory.ReplayPhase, 6] = [Fold, Fold, Drop, Merge, Ready, Swap]
     for stop in stops {
         catchup_boundary(replay_catchup(
             tasks,
@@ -1623,21 +1627,31 @@ fn directory_projection_catchup(
         )?
     }
     require(observed_size == 30 && folds <= 16, "cold catch-up folded intermediate release heads")?
-    let maintenance: Inline[directory.ReplayPhase, 2] = [Drop, Merge]
+    // After publication a rebuild owes maintenance a whole-source text pass
+    // (Fold), then the drop of the generation it replaces (Drop).
+    let _ = store.rebuild(mut db, "text") ?=> |_| "schedule maintenance text rebuild"
+    let maintenance: Inline[directory.ReplayPhase, 2] = [Fold, Drop]
     for stop in maintenance {
-        let cleaned = directory.maintain(
-            clock,
-            mut db,
-            scoped fn(phase: directory.ReplayPhase) -> Result[(), String] {
-                if phase == stop {
-                    return Error("restart at projection boundary")
-                }
-                Ok(())
-            },
-        )
-        match take cleaned {
-            Error(Input(reason)) if reason == "restart at projection boundary" => {},
-            _ => return Error("maintenance skipped a requested boundary"),
+        // Bounded by the rebuild's debt: each quantum advances it, and idle fails.
+        loop {
+            let cleaned = directory.maintain(
+                clock,
+                mut db,
+                scoped fn(phase: directory.ReplayPhase) -> Result[(), String] {
+                    if phase == stop {
+                        return Error("restart at projection boundary")
+                    }
+                    Ok(())
+                },
+            )
+            match take cleaned {
+                Error(Input(reason)) if reason == "restart at projection boundary" => break,
+                Ok(debt) if store.idle(debt) => {
+                    return Error("maintenance went idle before a requested boundary")
+                },
+                Ok(_) => {},
+                Error(_) => return Error("maintenance failed before a requested boundary"),
+            }
         }
         let _ = store.close(take db)
         db = store.open(tasks, destination, clock, random, directory.opening(536870912))
@@ -2279,14 +2293,9 @@ fn symbol_gram_band_step_bound(
         }
         first += STEP_BOUND_BATCH
     }
-    // The gram band reads only symbol_grams, so only that projection is folded.
     while verdict == Ok(()) {
-        match store.project_step(
-            mut db,
-            "symbol_grams",
-            directory.projection_limits("symbol_grams"),
-        ) {
-            Ok(Idle) => break,
+        match store.tend(mut db, directory.projection_limits()) {
+            Ok(debt) if store.idle(debt) => break,
             Ok(_) => {},
             Error(_) => {
                 verdict = Error("step bound projection failed")
@@ -3165,10 +3174,11 @@ fn o6_settled(
     Ok((take reopened, take tables, logical))
 }
 
-// Two Stores take the same source blocks; only `folded` runs the code_text
-// projection. Their settled difference is what the projection holds, so
-// rows the put itself writes (the block, its statistics) cancel. The
-// in-flight peak also counts retained versions; the merge allowance bounds it.
+// Two Stores take the same source blocks; only `folded` tends, and blocks
+// feed only the code_text projection. Their settled difference is what the
+// projection holds, so rows the put itself writes (the block, its
+// statistics) cancel. The in-flight peak also counts retained versions; the
+// merge allowance bounds it.
 @test
 fn code_text_bytes(
     parent: Dir,
@@ -3196,7 +3206,7 @@ fn code_text_bytes(
     let mut plain_tables = take plain_bound
     let folded_start = store.accounts(folded).logical
     let plain_start = store.accounts(plain).logical
-    let limits = directory.projection_limits("code_text")
+    let limits = directory.projection_limits()
     let mut peak = 0u64
     let mut derived = 0u64
     let mut first = 0u64
@@ -3216,13 +3226,20 @@ fn code_text_bytes(
         loop {
             let mut worked = false
             loop {
-                let step = store.project_step(mut folded, "code_text", limits)
-                    ?=> |_| "O6 projection step"
+                let debt = store.tend(mut folded, limits) ?=> |_| "O6 projection step"
                 peak = order.max(peak, int.saturating_sub(store.accounts(folded).logical, base))
-                if let Idle = step {
+                // A reopened projector owes one step before it reports Idle, and a
+                // cut moves no projection row, so only projector work counts.
+                match debt.did {
+                    Projected(_, Idle) => {},
+                    Projected(_, _) => {
+                        worked = true
+                    },
+                    _ => {},
+                }
+                if store.idle(debt) {
                     break
                 }
-                worked = true
             }
             let (f, ft, folded_bytes) = o6_settled(take folded, folded_space, tasks, clock, random)?
             folded = take f

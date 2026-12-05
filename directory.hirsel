@@ -240,6 +240,7 @@ pub type ReplayPhase: key =
     | Swap
     | Merge
     | Drop
+    | Checkpoint
 
 pub type ReplayControl = scoped fn(ReplayPhase) -> Result[(), String] waits
 
@@ -639,16 +640,12 @@ fn ingest(
 
 const SERVING: String = "registry-complete"
 
-// A page of a projector's fold or merge. Code rows are 32 KiB source blocks
-// of up to hundreds of line passages, so a code page holds at most 4 of them
-// (VERDICT-STORE-BM25-CODE-SEARCH §3.4) until the store meters postings.
-pub fn projection_limits(projection: String) -> store.Limits {
-    let rows = if projection == "code_text" {
-        4u64
-    } else {
-        128u64
-    }
-    store.Limits(rows: rows, byte_limit: 1048576)
+// One `tend` quantum's page, for every projector (TEND-3). search counts a
+// row's distinct terms as its postings, so `postings` ends a fold page of
+// term-dense rows early and `rows` ends one of short rows. Merge and drop
+// pages are bounded by `rows` alone.
+pub fn projection_limits() -> store.Limits {
+    store.Limits(rows: 128, byte_limit: 1048576, postings: 4096)
 }
 
 fn project_error(take error: store.ProjectError[store.Error]) -> Error {
@@ -656,6 +653,7 @@ fn project_error(take error: store.ProjectError[store.Error]) -> Error {
         Store(e) => Database(take e),
         Apply(e) => Database(take e),
         Stopped(_) => Input("directory projection exceeded its step budget"),
+        Raised(_) => Input("directory projection fold trapped"),
     }
 }
 
@@ -679,6 +677,7 @@ pub fn phase_name(phase: ReplayPhase) -> String {
         Swap => "swap",
         Merge => "merge",
         Drop => "drop",
+        Checkpoint => "checkpoint",
     }
 }
 
@@ -748,14 +747,14 @@ fn replay_stages(
     directory_project.reconcile_inventory(mut db, tables, reader, loader, boundary)
         ?=> |e| Input(take e)
     stage = Fold
-    for projection in store.projector_names(db) {
-        loop {
-            let step = store.project_fold_step(mut db, projection, projection_limits(projection))
-                ?=> project_error
-            if let Idle = step {
-                break
-            }
-            boundary(Fold) ?=> |e| Input(take e)
+    // Unbounded: ends when the store's debt is idle; each quantum advances it.
+    loop {
+        let debt = store.tend(mut db, projection_limits()) ?=> project_error
+        if let Some(phase) = tended_phase(debt.did) {
+            boundary(phase) ?=> |e| Input(take e)
+        }
+        if store.idle(debt) {
+            break
         }
     }
     stage = Ready
@@ -817,31 +816,35 @@ pub fn recover_serving(mut db: store.Db, tables: Tables) -> Result[(), store.Err
     Ok(())
 }
 
-// One bounded maintenance step per projector. The caller schedules these
-// steps between signed checkpoint polls, after publishing the serving pin.
+// The durable boundary a `tend` quantum crossed, or None when it found
+// nothing owed. A cut stage or a removal is a checkpoint quantum.
+pub fn tended_phase(did: store.Tended) -> Option[ReplayPhase] {
+    match did {
+        Idle => None,
+        Projected(_, Idle) => None,
+        Projected(_, Dropped(_)) => Some(Drop),
+        Projected(_, Merging) => Some(Merge),
+        Projected(_, Merged(_)) => Some(Merge),
+        Projected(_, _) => Some(Fold),
+        Cut(_) => Some(Checkpoint),
+        Removed(_) => Some(Checkpoint),
+    }
+}
+
+// One `tend` quantum. The caller schedules these between signed checkpoint
+// polls, after publishing the serving pin, until the debt it returns is idle.
 pub fn maintain(
     clock: Clock,
     mut db: store.Db,
     control: ReplayControl,
-) -> Result[bool, Error] waits {
-    let mut worked = false
-    for projection in store.projector_names(db) {
-        let step = store.project_step(mut db, projection, projection_limits(projection))
-            ?=> project_error
-        if let Idle = step {
-            continue
-        }
-        worked = true
-        let phase = match step {
-            Dropped(_) => Drop,
-            Merging => Merge,
-            Merged(_) => Merge,
-            _ => Fold,
-        }
+) -> Result[store.Debt, Error] waits {
+    let debt = store.tend(mut db, projection_limits()) ?=> project_error
+    if let Some(phase) = tended_phase(debt.did) {
+        // Hirsel gap: `tend` has no task yield, so the owner yields between quanta.
         yield_projection(clock)
         control(phase) ?=> |e| Input(take e)
     }
-    Ok(worked)
+    Ok(debt)
 }
 
 // Schema and analyzer revisions select the disposable Directory beneath the grant.

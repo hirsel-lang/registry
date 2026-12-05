@@ -148,8 +148,10 @@ fn declared_zstd_size(compressed: Bytes) -> Result[u64, PendingError] {
     if n < 5 {
         return Error(FrameInvalid)
     }
-    if compressed[0] != 0x28 || compressed[1] != 0xb5 || compressed[2] != 0x2f || compressed[3] !=
-        0xfd {
+    if compressed[0] != 0x28
+        || compressed[1] != 0xb5
+        || compressed[2] != 0x2f
+        || compressed[3] != 0xfd {
         return Error(FrameInvalid)
     }
     let desc = compressed[4]
@@ -209,8 +211,12 @@ type FrameDecoder {
     declared: u64,
 }
 
-fn start_frame(profile: policy.Bound, header: Bytes, expected_root: String, max_expanded: u64) ->
-    Result[FrameDecoder, PendingError] {
+fn start_frame(
+    profile: policy.Bound,
+    header: Bytes,
+    expected_root: String,
+    max_expanded: u64,
+) -> Result[FrameDecoder, PendingError] {
     if !lower_hex(expected_root, 64) {
         return Error(InvalidHash)
     }
@@ -218,15 +224,23 @@ fn start_frame(profile: policy.Bound, header: Bytes, expected_root: String, max_
     if declared > max_expanded {
         return Error(FrameTooLarge)
     }
-    Ok(FrameDecoder(zstd: std.zstd.decoder(policy.zstd_window_bytes(profile), declared, None()),
-        hash: start_library_root(declared), expanded: 0, declared: declared))
+    Ok(FrameDecoder(
+        zstd: std.zstd.decoder(policy.zstd_window_bytes(profile), declared, None()),
+        hash: start_library_root(declared),
+        expanded: 0,
+        declared: declared,
+    ))
 }
 
-fn decode_frame(mut frame: FrameDecoder, mut out: Bytes, input: Bytes, at: u64) -> Result[
-    std.flate.Step, PendingError] {
+fn decode_frame(
+    mut frame: FrameDecoder,
+    mut out: Bytes,
+    input: Bytes,
+    at: u64,
+) -> Result[std.flate.Step, PendingError] {
     let before = list.len(out)
-    let step = std.zstd.decode_step(mut frame.zstd, mut out, input, at, list.len(
-        input)) ?=> |_| FrameInvalid
+    let step = std.zstd.decode_step(mut frame.zstd, mut out, input, at, list.len(input))
+        ?=> |_| FrameInvalid
     frame.expanded += step.produced
     std.sha256.add(mut frame.hash, out, before, list.len(out))
     Ok(step)
@@ -244,8 +258,13 @@ fn finish_frame(frame: FrameDecoder, expected_root: String) -> Result[(), Pendin
 }
 
 /// Expands one bounded Zstd frame and verifies its library root.
-pub fn verified_content(profile: policy.Bound, compressed: Bytes, expected_root: String,
-    max_compressed: u64, max_expanded: u64) -> Result[Bytes, PendingError] {
+pub fn verified_content(
+    profile: policy.Bound,
+    compressed: Bytes,
+    expected_root: String,
+    max_compressed: u64,
+    max_expanded: u64,
+) -> Result[Bytes, PendingError] {
     let n = list.len(compressed)
     if n > max_compressed {
         return Error(FrameTooLarge)
@@ -278,19 +297,34 @@ pub fn verified_content(profile: policy.Bound, compressed: Bytes, expected_root:
 }
 
 /// Checks one exact-length object through EOF while retaining only the decoder and two slabs.
-pub fn verify_stream(profile: policy.Bound, size: u64, expected_root: String, max_expanded: u64,
-    read: scoped fn(mut Bytes) -> Result[u64, PendingError] waits) -> Result[u64,
-    PendingError] waits {
-    expand_stream(profile, size, expected_root, max_expanded, read, scoped fn(_chunk: Bytes) ->
-        Result[(), PendingError] {
-        Ok(())
-    })
+pub fn verify_stream(
+    profile: policy.Bound,
+    size: u64,
+    expected_root: String,
+    max_expanded: u64,
+    read: scoped fn(mut Bytes) -> Result[u64, PendingError] waits,
+) -> Result[u64, PendingError] waits {
+    expand_stream(
+        profile,
+        size,
+        expected_root,
+        max_expanded,
+        read,
+        scoped fn(_chunk: Bytes) -> Result[(), PendingError] {
+            Ok(())
+        },
+    )
 }
 
 /// Expands one exact-length frame into bounded chunks and checks its authenticated root.
-pub fn expand_stream(profile: policy.Bound, size: u64, expected_root: String, max_expanded: u64,
-    read: scoped fn(mut Bytes) -> Result[u64, PendingError] waits, write: scoped fn(Bytes) ->
-    Result[(), PendingError] waits) -> Result[u64, PendingError] waits {
+pub fn expand_stream(
+    profile: policy.Bound,
+    size: u64,
+    expected_root: String,
+    max_expanded: u64,
+    read: scoped fn(mut Bytes) -> Result[u64, PendingError] waits,
+    write: scoped fn(Bytes) -> Result[(), PendingError] waits,
+) -> Result[u64, PendingError] waits {
     let mut input: Bytes = list.with_capacity(65536)
     // The longest permitted header has 5 prefix, 1 window and 8 content-size bytes.
     let mut received: u64 = 0
@@ -343,16 +377,19 @@ pub fn expand_stream(profile: policy.Bound, size: u64, expected_root: String, ma
 }
 
 /// Encodes ["hirsel-pending-v1",checkpoint_origin,N,parent_tree_hash,[base64(E),...]].
-pub fn encode_proposal(origin: String, parent_size: u64, parent_hash: String, entries: List[
-    Bytes]) -> Result[Bytes, PendingError] {
+pub fn encode_proposal(
+    origin: String,
+    parent_size: u64,
+    parent_hash: String,
+    entries: List[Bytes],
+) -> Result[Bytes, PendingError] {
     if origin == "" || !lower_hex(parent_hash, 64) {
         return Error(InvalidHash)
     }
     if list.len(entries) == 0 {
         return Error(EmptyBatch)
     }
-    let mut out =
-        "[\"hirsel-pending-v1\",\(quoted(origin)),\"\(parent_size)\",\(quoted(parent_hash)),["
+    let mut out = "[\"hirsel-pending-v1\",\(quoted(origin)),\"\(parent_size)\",\(quoted(parent_hash)),["
     let mut entry = string.new()
     for i in 0u64 .. list.len(entries) {
         if list.len(entries[i]) > MAX_ENTRY_BYTES {
@@ -370,28 +407,40 @@ pub fn encode_proposal(origin: String, parent_size: u64, parent_hash: String, en
 }
 
 pub fn read_raw_array(s: String) -> Result[List[String], PendingError] {
-    let Ok(items) = std.json.decode(s, fn(text: String, mut c: std.json.Cursor) -> Result[List[
-        String], std.json.Error] {
-        let mut items: List[String] = list.new()
-        std.json.list_of(mut items, text, mut c, fn(t: String, mut ic: std.json.Cursor) -> Result[
-            String, std.json.Error] {
-            let raw = std.json.read_raw(t, mut ic)?
-            Ok(string.from(raw))
-        })?
-        Ok(take items)
-    }) else {
+    let Ok(
+        items,
+    ) = std.json.decode(
+        s,
+        fn(text: String, mut c: std.json.Cursor) -> Result[List[String], std.json.Error] {
+            let mut items: List[String] = list.new()
+            std.json.list_of(
+                mut items,
+                text,
+                mut c,
+                fn(t: String, mut ic: std.json.Cursor) -> Result[String, std.json.Error] {
+                    let raw = std.json.read_raw(t, mut ic)?
+                    Ok(string.from(raw))
+                },
+            )?
+            Ok(take items)
+        },
+    ) else {
         return Error(Malformed)
     }
     Ok(take items)
 }
 
 pub fn decode_json_string(raw: String) -> Result[String, PendingError] {
-    let Ok(s) = std.json.decode(raw, fn(text: String, mut c: std.json.Cursor) -> Result[String,
-        std.json.Error] {
-        let mut decoded = string.new()
-        std.json.read_string(mut decoded, text, mut c)?
-        Ok(take decoded)
-    }) else {
+    let Ok(
+        s,
+    ) = std.json.decode(
+        raw,
+        fn(text: String, mut c: std.json.Cursor) -> Result[String, std.json.Error] {
+            let mut decoded = string.new()
+            std.json.read_string(mut decoded, text, mut c)?
+            Ok(take decoded)
+        },
+    ) else {
         return Error(Malformed)
     }
     Ok(take s)
@@ -456,8 +505,12 @@ fn decode_auth(raw: String) -> Result[AuthFields, PendingError] {
         },
         _ => return Error(Malformed),
     }
-    Ok(AuthFields(subject: take subject, intent_digest: take intent_digest,
-        token_sha256: take token_sha256, signature: take signature))
+    Ok(AuthFields(
+        subject: take subject,
+        intent_digest: take intent_digest,
+        token_sha256: take token_sha256,
+        signature: take signature,
+    ))
 }
 
 pub fn auth_wire(auth: AuthFields) -> String {
@@ -524,8 +577,12 @@ pub fn decode_proposal(raw: Bytes) -> Result[Proposal, PendingError] {
     if reencoded != raw {
         return Error(NonCanonical)
     }
-    Ok(Proposal(origin: take origin, parent_size: parent_size, parent_hash: take parent_hash,
-        entries: take entries))
+    Ok(Proposal(
+        origin: take origin,
+        parent_size: parent_size,
+        parent_hash: take parent_hash,
+        entries: take entries,
+    ))
 }
 
 /// Decodes one release log entry: scope-bind, scope-rebind, or release.
@@ -596,11 +653,20 @@ pub fn decode_release_entry(raw: Bytes) -> Result[ReleaseEntry, PendingError] {
         if !lower_hex(root, 64) || !lower_hex(compiler_id, 64) || !lower_hex(facts_digest, 64) {
             return Error(InvalidHash)
         }
-        return Ok(Release(ReleaseFields(identity: take identity, version: take version,
-            min_hirsel: take min_hirsel, root: take root, description: take description,
-            source_commit: take source_commit, time: time, generation: generation,
-            compiler_id: take compiler_id, facts_digest: take facts_digest, compressed_bytes,
-            auth: take auth)))
+        return Ok(Release(ReleaseFields(
+            identity: take identity,
+            version: take version,
+            min_hirsel: take min_hirsel,
+            root: take root,
+            description: take description,
+            source_commit: take source_commit,
+            time: time,
+            generation: generation,
+            compiler_id: take compiler_id,
+            facts_digest: take facts_digest,
+            compressed_bytes,
+            auth: take auth,
+        )))
     }
     Error(Malformed)
 }
@@ -786,13 +852,24 @@ pub type Fold: send {
 }
 
 pub fn empty_fold() -> Fold {
-    Fold(scopes: map.new(), labels: map.new(), roots: map.new(), release_intents: map.new(),
-        statuses: map.new(), status_intents: map.new(), tokens: map.new(), versions: map.new(),
-        quota: quota.empty())
+    Fold(
+        scopes: map.new(),
+        labels: map.new(),
+        roots: map.new(),
+        release_intents: map.new(),
+        statuses: map.new(),
+        status_intents: map.new(),
+        tokens: map.new(),
+        versions: map.new(),
+        quota: quota.empty(),
+    )
 }
 
-fn note_token(mut delta: Fold, tokens: Map[String, String], auth: AuthFields) -> Result[(),
-    PendingError] {
+fn note_token(
+    mut delta: Fold,
+    tokens: Map[String, String],
+    auth: AuthFields,
+) -> Result[(), PendingError] {
     if let Some(token) = view auth.token_sha256 {
         if let Some(first) = map.get(tokens, token) {
             if first != auth.intent_digest {
@@ -820,8 +897,13 @@ fn scope_generation(delta: Fold, scopes: Map[String, ScopeRecord], scope: String
     0
 }
 
-pub fn fold_release(mut delta: Fold, folded: Fold, index: u64, head_size: u64, raw: Bytes) ->
-    Result[(), PendingError] {
+pub fn fold_release(
+    mut delta: Fold,
+    folded: Fold,
+    index: u64,
+    head_size: u64,
+    raw: Bytes,
+) -> Result[(), PendingError] {
     let entry = decode_release_entry(raw)?
     match take entry {
         ScopeBind(scope, grants, _, time, auth) => {
@@ -830,23 +912,36 @@ pub fn fold_release(mut delta: Fold, folded: Fold, index: u64, head_size: u64, r
             }
             note_token(mut delta, folded.tokens, auth)?
             quota.note_genesis(mut delta.quota, scope, auth.subject, time)
-            map.insert(mut delta.scopes, string.from(scope),
-                ScopeRecord(generation: 1, grants: take grants))
-            map.insert(mut delta.release_intents, string.from(auth.intent_digest), (index,
-                head_size, None))
+            map.insert(
+                mut delta.scopes,
+                string.from(scope),
+                ScopeRecord(generation: 1, grants: take grants),
+            )
+            map.insert(
+                mut delta.release_intents,
+                string.from(auth.intent_digest),
+                (index, head_size, None),
+            )
             Ok(())
         },
         ScopeRebind(scope, old_gen, grants, time, auth) => {
-            if old_gen == 0 || old_gen == 18446744073709551615u64 || scope_generation(delta,
-                folded.scopes, scope) != old_gen {
+            if old_gen == 0
+                || old_gen == 18446744073709551615u64
+                || scope_generation(delta, folded.scopes, scope) != old_gen {
                 return Error(Malformed)
             }
             note_token(mut delta, folded.tokens, auth)?
             quota.note_control(mut delta.quota, Rebind, scope, auth.subject, time)
-            map.insert(mut delta.scopes, string.from(scope),
-                ScopeRecord(generation: old_gen + 1, grants: take grants))
-            map.insert(mut delta.release_intents, string.from(auth.intent_digest), (index,
-                head_size, None))
+            map.insert(
+                mut delta.scopes,
+                string.from(scope),
+                ScopeRecord(generation: old_gen + 1, grants: take grants),
+            )
+            map.insert(
+                mut delta.release_intents,
+                string.from(auth.intent_digest),
+                (index, head_size, None),
+            )
             Ok(())
         },
         Release(f) => {
@@ -857,15 +952,22 @@ pub fn fold_release(mut delta: Fold, folded: Fold, index: u64, head_size: u64, r
                 return Error(Malformed)
             }
             let lkey = label_key_str(f.identity, f.version)
-            if f.generation == 0 || scope_generation(delta, folded.scopes, scope) != f.generation ||
-                map.contains(folded.labels, lkey) || map.contains(delta.labels, lkey) {
+            if f.generation == 0
+                || scope_generation(delta, folded.scopes, scope) != f.generation
+                || map.contains(folded.labels, lkey)
+                || map.contains(delta.labels, lkey) {
                 return Error(Malformed)
             }
             note_token(mut delta, folded.tokens, f.auth)?
             quota.note_release(mut delta.quota, scope, f.time, f.compressed_bytes)
-            let rec = ReleaseRecord(identity: string.from(f.identity),
-                version: string.from(f.version), root: string.from(f.root), scope: take scope,
-                leaf_index: index, head_size: head_size)
+            let rec = ReleaseRecord(
+                identity: string.from(f.identity),
+                version: string.from(f.version),
+                root: string.from(f.root),
+                scope: take scope,
+                leaf_index: index,
+                head_size: head_size,
+            )
             map.insert(mut delta.labels, take lkey, clone(rec))
             if !map.contains(delta.roots, f.root) {
                 map.insert(mut delta.roots, string.from(f.root), take rec)
@@ -882,8 +984,11 @@ pub fn fold_release(mut delta: Fold, folded: Fold, index: u64, head_size: u64, r
             let min_hirsel = quoted(f.min_hirsel)
             string.push(mut rows, "[\(version),\(min_hirsel),\"\(index)\",\"\(index + 1)\"]")
             map.insert(mut delta.versions, string.from(name), take rows)
-            map.insert(mut delta.release_intents, string.from(f.auth.intent_digest), (index,
-                head_size, Some(string.from(f.root))))
+            map.insert(
+                mut delta.release_intents,
+                string.from(f.auth.intent_digest),
+                (index, head_size, Some(string.from(f.root))),
+            )
             Ok(())
         },
     }
@@ -895,8 +1000,13 @@ pub type StatusCharge: send {
     time: u64,
 }
 
-pub fn fold_status(mut delta: Fold, statuses: Map[String, RootStatus], index: u64, head_size: u64,
-    raw: Bytes) -> Result[Option[StatusCharge], PendingError] {
+pub fn fold_status(
+    mut delta: Fold,
+    statuses: Map[String, RootStatus],
+    index: u64,
+    head_size: u64,
+    raw: Bytes,
+) -> Result[Option[StatusCharge], PendingError] {
     let entry = decode_status_entry(raw)?
     let (root, prev, auth): (String, Option[String], String) = match view entry {
         Retire(r, p, _, _, _, a) => (string.from(r), clone(p), string.from(a.intent_digest)),
@@ -928,15 +1038,27 @@ pub fn fold_status(mut delta: Fold, statuses: Map[String, RootStatus], index: u6
         return Error(Malformed)
     }
     let next = match view entry {
-        Retire(_, _, reason, message, _, _) if state == Active => Retired(string.from(reason),
-            string.from(message)),
+        Retire(
+            _,
+            _,
+            reason,
+            message,
+            _,
+            _,
+        ) if state == Active => Retired(string.from(reason), string.from(message)),
         Reinstate(_, _, _, _, _) => match state {
             Retired(_, _) => Active,
             _ => return Error(Malformed),
         },
         Advise(_, _, _, _, _, _) => clone(state),
-        Takedown(_, _, reason, message, _, _) => TakenDown(string.from(reason),
-            string.from(message)),
+        Takedown(
+            _,
+            _,
+            reason,
+            message,
+            _,
+            _,
+        ) => TakenDown(string.from(reason), string.from(message)),
         _ => return Error(Malformed),
     }
     let subject_time: Option[(String, u64)] = match view entry {
@@ -955,8 +1077,11 @@ pub fn fold_status(mut delta: Fold, statuses: Map[String, RootStatus], index: u6
         map.insert(mut record.advisories, take id, take digest)
     }
     map.insert(mut delta.statuses, string.from(root), take record)
-    map.insert(mut delta.status_intents, status_intent_key(auth, prev),
-        (index, head_size, clone(root)))
+    map.insert(
+        mut delta.status_intents,
+        status_intent_key(auth, prev),
+        (index, head_size, clone(root)),
+    )
     if let Some((signer, time)) = take subject_time {
         return Ok(Some(StatusCharge(root: take root, signer: take signer, time: time)))
     }
@@ -964,9 +1089,17 @@ pub fn fold_status(mut delta: Fold, statuses: Map[String, RootStatus], index: u6
 }
 
 pub fn apply_fold(mut folded: Fold, take delta: Fold) {
-    let Fold(scopes: take scopes, labels: take labels, roots: take roots,
-        release_intents: take releases, statuses: take statuses, status_intents: take events,
-        tokens: take tokens, versions: take versions, quota: take committed_quota) = take delta
+    let Fold(
+        scopes: take scopes,
+        labels: take labels,
+        roots: take roots,
+        release_intents: take releases,
+        statuses: take statuses,
+        status_intents: take events,
+        tokens: take tokens,
+        versions: take versions,
+        quota: take committed_quota,
+    ) = take delta
     quota.merge(mut folded.quota, take committed_quota)
     for take (k, v) in take scopes {
         map.insert(mut folded.scopes, take k, take v)
@@ -987,8 +1120,11 @@ pub fn apply_fold(mut folded: Fold, take delta: Fold) {
             Some(take prior) => take prior,
             None => RootStatus(last_leaf_hash: string.new(), state: Active, advisories: map.new()),
         }
-        let RootStatus(last_leaf_hash: take hash, state: take state, advisories: take advisories) =
-            take changed
+        let RootStatus(
+            last_leaf_hash: take hash,
+            state: take state,
+            advisories: take advisories,
+        ) = take changed
         merged.last_leaf_hash = take hash
         merged.state = take state
         for take (id, digest) in take advisories {

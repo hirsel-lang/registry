@@ -4,21 +4,28 @@ resource type StageCharge: send {
     let _ = channel.try_send(charge.released, ())
 }
 
-fn add_staged_frame(mut building: stage.Builder[StageCharge], frame: commit.FrameInput) -> Result[
-    (), String] waits {
+fn add_staged_frame(
+    mut building: stage.Builder[StageCharge],
+    frame: commit.FrameInput,
+) -> Result[(), String] waits {
     let mut at: u64 = 0
-    stage.append(mut building, frame.root, list.len(frame.compressed), scoped fn(mut out: Bytes) ->
-        Result[u64, pending.PendingError] {
-        let room = if at < 14 {
-            7u64
-        } else {
-            137u64
-        }
-        let count = order.min(room, list.len(frame.compressed) - at)
-        list.append(mut out, list.slice(frame.compressed, at, at + count))
-        at += count
-        Ok(count)
-    }) ?=> |_| "stage refused authenticated frame"
+    stage.append(
+        mut building,
+        frame.root,
+        list.len(frame.compressed),
+        scoped fn(mut out: Bytes) -> Result[u64, pending.PendingError] {
+            let room = if at < 14 {
+                7u64
+            } else {
+                137u64
+            }
+            let count = order.min(room, list.len(frame.compressed) - at)
+            list.append(mut out, list.slice(frame.compressed, at, at + count))
+            at += count
+            Ok(count)
+        },
+    )
+        ?=> |_| "stage refused authenticated frame"
     Ok(())
 }
 
@@ -39,31 +46,59 @@ fn exercise_sealed_stage(dir: Dir, tasks: Tasks) -> Result[(), String] waits {
     }
     let mut source: Bytes = list.with_capacity(196608)
     host.random(provide.random(6738), mut source)
-    let head = build_publish_bytes("acme.dev", "acme.dev/head@1", "1.0.0", source, 0,
-        Some(subjects_one(SUB_A)), SUB_A, false)
-    let child = build_publish_req("acme.dev", "acme.dev/child@1", "1.0.0", "separate entry", 1,
-        None, SUB_A, true)
-    let mut building = stage.begin(dir, take charge, policy.defaults(),
-        262144) ?=> |_| "stage file creation failed"
+    let head = build_publish_bytes(
+        "acme.dev",
+        "acme.dev/head@1",
+        "1.0.0",
+        source,
+        0,
+        Some(subjects_one(SUB_A)),
+        SUB_A,
+        false,
+    )
+    let child = build_publish_req(
+        "acme.dev",
+        "acme.dev/child@1",
+        "1.0.0",
+        "separate entry",
+        1,
+        None,
+        SUB_A,
+        true,
+    )
+    let mut building = stage.begin(dir, take charge, policy.defaults(), 262144)
+        ?=> |_| "stage file creation failed"
     add_staged_frame(mut building, head.frames[0u64])?
     add_staged_frame(mut building, child.frames[0u64])?
     let mut sealed = stage.seal(take building) ?=> |_| "stage could not seal"
     let manifest = stage.manifest(sealed)
-    require(manifest[0u64].root == head.root && manifest[0u64].expanded == list.len(source) &&
-        manifest[1u64].root == child.root && manifest[1u64].expanded == 14,
-        "stage did not retain the exact authenticated manifest")?
-    require(manifest[0u64].crc32c == crc32c.update(0, head.frames[0u64].compressed),
-        "staged checksum must sign the compressed representation")?
+    require(
+        manifest[0u64].root == head.root
+            && manifest[0u64].expanded == list.len(source)
+            && manifest[1u64].root == child.root
+            && manifest[1u64].expanded == 14,
+        "stage did not retain the exact authenticated manifest",
+    )?
+    require(
+        manifest[0u64].crc32c == crc32c.update(0, head.frames[0u64].compressed),
+        "staged checksum must sign the compressed representation",
+    )?
     check_compressed_extent(mut sealed, head.frames[0u64].compressed)?
     let mut names: List[std.dir.Entry] = list.new()
     std.dir.list(dir, mut names, None) ?=> |_| "stage directory could not be listed"
     require(list.len(names) == 0, "a sealed upload must have no pathname")?
     let (seen, arrived): (Sender[(String, String)], Receiver[(String, String)]) = channel.new(1)
     let (resume, permit): (Sender[()], Receiver[()]) = channel.new(1)
-    let worker = task.spawn(tasks, bytes 16777216, (take sealed, take seen, take permit),
-        read_sealed_stage)
-    let (actual_head, actual_child) = channel.receive(
-        arrived) ?=> |_| "stage reader did not deliver the entries"
+    let worker = task.spawn(
+        tasks,
+        bytes 16777216,
+        (take sealed, take seen, take permit),
+        read_sealed_stage,
+    )
+    let (
+        actual_head,
+        actual_child,
+    ) = channel.receive(arrived) ?=> |_| "stage reader did not deliver the entries"
     require(actual_head == pending.sha256_hex(source), "stage changed the head payload")?
     require(actual_child == pending.sha256_hex(b"separate entry"), "stage changed the child")?
     if let Error(Empty) = channel.try_receive(released) {
@@ -75,8 +110,9 @@ fn exercise_sealed_stage(dir: Dir, tasks: Tasks) -> Result[(), String] waits {
     Error("charge returned while the reader still owned the stage")
 }
 
-fn read_sealed_stage(take job: (stage.Sealed[StageCharge], Sender[(String, String)], Receiver[
-    ()])) waits {
+fn read_sealed_stage(
+    take job: (stage.Sealed[StageCharge], Sender[(String, String)], Receiver[()]),
+) waits {
     let (take owned, seen, permit) = take job
     let mut reader = take owned
     let Ok(head) = expanded_digest(mut reader, 0) else {
@@ -89,26 +125,36 @@ fn read_sealed_stage(take job: (stage.Sealed[StageCharge], Sender[(String, Strin
     let _ = channel.receive(permit)
 }
 
-fn expanded_digest(mut reader: stage.Sealed[StageCharge], ordinal: u64) -> Result[String,
-    stage.Error] waits {
+fn expanded_digest(
+    mut reader: stage.Sealed[StageCharge],
+    ordinal: u64,
+) -> Result[String, stage.Error] waits {
     let mut hash = std.sha256.start()
-    stage.expand(mut reader, ordinal, scoped fn(data: Bytes) -> Result[(), pending.PendingError] {
-        std.sha256.add(mut hash, data, 0, list.len(data))
-        Ok(())
-    })?
+    stage.expand(
+        mut reader,
+        ordinal,
+        scoped fn(data: Bytes) -> Result[(), pending.PendingError] {
+            std.sha256.add(mut hash, data, 0, list.len(data))
+            Ok(())
+        },
+    )?
     Ok(pending.hash_to_hex(std.sha256.finish(hash)))
 }
 
-fn check_compressed_extent(mut reader: stage.Sealed[StageCharge], expected: Bytes) -> Result[(),
-    String] waits {
+fn check_compressed_extent(
+    mut reader: stage.Sealed[StageCharge],
+    expected: Bytes,
+) -> Result[(), String] waits {
     let count = list.len(expected)
     // The following file bytes are a different entry, even when the caller's slab has spare room.
     let mut tail: Bytes = list.with_capacity(8192)
-    let n = stage.read_compressed(mut reader, 0, count - 5,
-        mut tail) ?=> |_| "compressed extent could not be read"
-    require(n == 5 && tail == list.slice(expected, count - 5, count),
-        "compressed replay read through the following extent")?
-    let end = stage.read_compressed(mut reader, 0, count,
-        mut tail) ?=> |_| "compressed extent did not end"
+    let n = stage.read_compressed(mut reader, 0, count - 5, mut tail)
+        ?=> |_| "compressed extent could not be read"
+    require(
+        n == 5 && tail == list.slice(expected, count - 5, count),
+        "compressed replay read through the following extent",
+    )?
+    let end = stage.read_compressed(mut reader, 0, count, mut tail)
+        ?=> |_| "compressed extent did not end"
     require(end == 0, "compressed replay did not end at the signed length")
 }

@@ -52,9 +52,9 @@ fn rate(interval: u64, burst: u64) -> Rate noalloc {
 
 fn client(route: Route) -> (u64, Rate) noalloc {
     match route {
-        Directory | DirectoryMiss | Mcp => (0, rate(50000000, 40)),
+            Directory | DirectoryMiss | Mcp => (0, rate(50000000, 40)),
         Submit => (1, rate(10000000000, 6)),
-        Writer | Asset => (2, rate(50000000, 40)),
+            Writer | Asset => (2, rate(50000000, 40)),
         Status => (3, rate(50000000, 40)),
         Ready => (4, rate(50000000, 40)),
     }
@@ -135,10 +135,14 @@ fn admit(mut state: Ledger, work: Admission, at: u64) -> Option[Sender[()]] {
     if prior == None && list.len(state.clients[zone].keys) >= CLIENTS_MAX {
         return None
     }
-    let paid = charge(match prior {
-        Some(previous) => previous,
-        None => 0
-    }, at, per_client)?
+    let paid = charge(
+        match prior {
+            Some(previous) => previous,
+            None => 0
+        },
+        at,
+        per_client,
+    )?
     let mut shared: Option[(u64, u64)] = None
     if let Some((index, budget)) = global(work.route) {
         shared = Some((index, charge(state.shared[index], at, budget)?))
@@ -192,8 +196,9 @@ pub fn serve(take input: (Receiver[Event], Clock)) waits {
     while let Ok(take event) = channel.receive(queue) {
         release_completed(mut tracked)
         match take event {
-            Track(take requests) => list.push(mut tracked,
-                LeaseQueue(events: take requests, lease: None)),
+            Track(
+                take requests,
+            ) => list.push(mut tracked, LeaseQueue(events: take requests, lease: None)),
             Admit(take work) => {
                 let allowed = admit(mut ledger, work, host.mono_ns(clock))
                 let _ = channel.try_send(work.reply, take allowed)
@@ -203,8 +208,10 @@ pub fn serve(take input: (Receiver[Event], Clock)) waits {
 }
 
 pub fn request(queue: Sender[Event], route: Route, peer: Ip) -> Option[Sender[()]] waits {
-    let (take reply, take status): (Sender[Option[Sender[()]]], Receiver[Option[Sender[()]]]) =
-        channel.new(1)
+    let (
+        take reply,
+        take status,
+    ): (Sender[Option[Sender[()]]], Receiver[Option[Sender[()]]]) = channel.new(1)
     if let Error(_) = channel.try_send(queue, Admit(Admission(route, peer, reply: take reply))) {
         return None
     }

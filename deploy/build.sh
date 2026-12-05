@@ -38,7 +38,8 @@ build() {
     --grant ReadOnlyDir=/etc/hirsel/registry-front --grant ReadOnlyDir=/opt/registry/assets \
     --grant "Net=UnixRoot tunnel /run/registry-tunnel;UnixListen tunnel origin.sock;Listen 0.0.0.0/0 8081-8081;Listen ::/0 8081-8081;Connect $writer_addr;Connect 127.0.0.1/32 $mcp_port-$mcp_port;Connect 127.0.0.1/32 $json_port-$json_port" \
     --output "$out/registry_front"
-build writer main/static_main 4294967296 --grant Random \
+# The writer stages each admitted upload in its own private directory before the check.
+build writer main/static_main 4294967296 --dir /var/cache/registry-stage --grant Random \
     --grant "Net=Listen $writer_addr;Connect 0.0.0.0/0 1-65535 public;Connect ::/0 1-65535 public;Resolve *;Tls * 1-65535 System" \
     --grant 'Env=AWS_ACCESS_KEY_ID' --grant 'Secret:bucket_secret=env:AWS_SECRET_ACCESS_KEY kdf' \
     --grant 'Secret:release_signer=file:/run/registry-keys/log sign(ed25519)' \

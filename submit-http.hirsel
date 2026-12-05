@@ -1,12 +1,12 @@
 type Query: send =
-    Get(String, List[String], Sender[static.StaticResponse])
+    Get(String, List[String], Sender[static.Read])
     | Inspect(
         submit.Submission,
         List[String],
         registry_auth.Verified,
         Sender[Result[submit.Plan, submit.Error]],
     )
-    | Claim(String, u64, Sender[Result[Permit, submit.Error]])
+    | Claim(String, u64, Sender[Result[admit.Permit, submit.Error]])
     | Commit(CommitJob)
     | Stop
 
@@ -19,7 +19,7 @@ type CommitJob: send {
     submission: submit.Submission,
     verified: registry_auth.Verified,
     prepared: Option[submit.Prepared],
-    permit: Option[Permit],
+    permit: Option[admit.Permit],
     reply: Sender[static.StaticResponse],
 }
 
@@ -212,13 +212,13 @@ fn acquire(
     scope: String,
     reserve: u64,
     deadline: u64,
-) -> Result[Permit, submit.Error] waits {
+) -> Result[admit.Permit, submit.Error] waits {
     let (
         to,
         from,
     ): (
-        Sender[Result[Permit, submit.Error]],
-        Receiver[Result[Permit, submit.Error]],
+        Sender[Result[admit.Permit, submit.Error]],
+        Receiver[Result[admit.Permit, submit.Error]],
     ) = channel.new(1)
     if let Error(
         _,
@@ -437,15 +437,6 @@ fn upload_reply(
     Ok(Reply(take reply))
 }
 
-resource type Permit: send {
-    scope: String,
-    freed: Sender[String],
-} drop(p) {
-    // At most one message per active permit fits in the dedicated completion channel.
-    let scope = replace(mut p.scope, string.new())
-    let _ = channel.try_send(p.freed, take scope)
-}
-
 type CapacityPool {
     active: Map[String, u64],
     self_bytes: u64,
@@ -460,7 +451,7 @@ fn reserve_capacity(
     scope: String,
     size: u64,
     freed: Sender[String],
-) -> Result[Permit, submit.Error] {
+) -> Result[admit.Permit, submit.Error] {
     if map.contains(capacity.active, scope) {
         return Error(Busy)
     }
@@ -474,7 +465,7 @@ fn reserve_capacity(
     if count >= (policy.http_slots(profile) - 6) / 2 || size > budget - used {
         return Error(Busy)
     }
-    let Ok(take lease) = Permit(scope: clone(scope), freed: channel.sender(freed)) else {
+    let Ok(take lease) = admit.Permit(scope: clone(scope), freed: channel.sender(freed)) else {
         return Error(Unavailable)
     }
     map.insert(mut capacity.active, clone(scope), size)
@@ -618,20 +609,81 @@ type Upload: send {
     prepared: submit.Prepared,
     chunks: Receiver[Bytes],
     remaining: u64,
-    permit: Permit,
+    permit: admit.Permit,
     deadline: u64,
     reply: Sender[static.StaticResponse],
 }
 
-pub type CompilerWorker[
-    C,
-] = fn(mut C, compiler.CheckLibrary) -> Result[compiler.CheckedLibrary, compiler.Refusal] waits
+pub type CompilerWorker[C: send] = admit.StagedCheck[C]
 
-pub fn compiler_worker(
+/// The stage reader's own account: one 64 KiB chunk plus the bounded frame decoder.
+const PRODUCER_BYTES: u64 = 16777216
+
+/// The producer owns the sealed stage, and so the Registry charge, through every read.
+type Producer: send {
+    producer: compiler.LibraryProducer,
+    sealed: stage.Sealed[admit.Permit],
+}
+
+/// Streams each verified extent into the compiler input and returns the charge once
+/// the reader has closed. Any failure drops the stage here, closing its descriptor
+/// before the charge, and the compiler sees the closed input.
+fn produce(take job: Producer) -> Option[admit.Permit] waits {
+    let Producer(producer: take producer, sealed: take owned) = take job
+    let mut sealed = take owned
+    let count = list.len(stage.manifest(sealed))
+    let Ok(take started) = compiler.start_library_input(take producer) else {
+        return None
+    }
+    let mut writer = take started
+    for i in 0u64 .. count {
+        let streamed = stage.expand(
+            mut sealed,
+            i,
+            scoped fn(chunk: Bytes) -> Result[(), pending.PendingError] waits {
+                compiler.write_library_chunk(mut writer, chunk) ?=> |_| FrameRead
+                Ok(())
+            },
+        )
+        if let Error(_) = streamed {
+            return None
+        }
+        if let Error(_) = compiler.end_library_entry(mut writer) {
+            return None
+        }
+    }
+    if let Error(_) = compiler.finish_library_input(take writer) {
+        return None
+    }
+    let Ok(take permit) = stage.release(take sealed) else {
+        return None
+    }
+    Some(take permit)
+}
+
+/// Checks one sealed stage through the compiler's staged input. The worker sends the
+/// manifest itself, so a refusal before any byte keeps its own reason. On a refusal the
+/// producer handle drops unjoined: the producer is cancelled, and its stage keeps the
+/// charge until its storage read and close settle. On success the charge comes back
+/// for the commit.
+pub fn staged_worker(
+    tasks: Tasks,
     mut c: Compiler,
-    request: compiler.CheckLibrary,
-) -> Result[compiler.CheckedLibrary, compiler.Refusal] waits {
-    compiler.check_library(c, request)
+    manifest: compiler.LibraryManifest,
+    take sealed: stage.Sealed[admit.Permit],
+) -> Result[(compiler.CheckedLibrary, admit.Permit), compiler.Refusal] waits {
+    let (take producer, take input) = compiler.library_input(c)?
+    let feeding = task.spawn(
+        tasks,
+        bytes PRODUCER_BYTES,
+        Producer(producer: take producer, sealed: take sealed),
+        produce,
+    )
+    let checked = compiler.check_library_input(c, manifest, take input)?
+    match task.join(take feeding) {
+        Ok(Some(take permit)) => Ok((take checked, take permit)),
+        _ => Error(compiler.Internal("the staged producer ended without its charge")),
+    }
 }
 
 type CheckWorker[C: send]: send {
@@ -641,6 +693,8 @@ type CheckWorker[C: send]: send {
     uploads: Receiver[Upload],
     tx: Sender[Call],
     objects: s3.Opener,
+    stage_dir: Dir,
+    tasks: Tasks,
     clock: Clock,
 }
 
@@ -681,6 +735,8 @@ fn check_uploads[C: send](take worker: CheckWorker[C]) waits {
         uploads: take uploads,
         tx: take tx,
         objects: take objects,
+        stage_dir: stage_dir,
+        tasks,
         clock,
     ) = take worker
     let mut context = take initial
@@ -716,34 +772,39 @@ fn check_uploads[C: send](take worker: CheckWorker[C]) waits {
             let _ = channel.try_send(reply, refusal(e))
             continue
         }
-        if let Publish(_) = view s.intent.action {
-            if !submit.planned_repeat(prepared.plan) {
-                match submit.compile(
-                    scoped fn(
-                        request: compiler.CheckLibrary,
-                    ) -> Result[compiler.CheckedLibrary, compiler.Refusal] waits {
-                        check(mut context, request)
-                    },
-                    objects,
-                    profile,
-                    s,
-                    deadline,
-                ) {
-                    Ok(take checked) => {
-                        prepared.checked = Some(take checked)
-                    },
-                    Error(e) => {
-                        let _ = channel.try_send(reply, refusal(e))
-                        continue
-                    },
-                }
+        let compile = match s.intent.action {
+            Publish(_) => !submit.planned_repeat(prepared.plan),
+            _ => false,
+        }
+        let held = if compile {
+            match submit.compile(
+                stage_dir,
+                tasks,
+                check,
+                mut context,
+                objects,
+                profile,
+                s,
+                take permit,
+                deadline,
+            ) {
+                Ok((take checked, take back)) => {
+                    prepared.checked = Some(take checked)
+                    take back
+                },
+                Error(e) => {
+                    let _ = channel.try_send(reply, refusal(e))
+                    continue
+                },
             }
+        } else {
+            take permit
         }
         let commit = CommitJob(
             submission: take s,
             verified: take verified,
             prepared: Some(take prepared),
-            permit: Some(take permit),
+            permit: Some(take held),
             reply: channel.sender(reply),
         )
         if let Error(

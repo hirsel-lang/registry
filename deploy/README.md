@@ -140,6 +140,12 @@ so the cache lasts one Machine
 lifetime: a dependency is checked once per boot. `runner`, `store` and the other toolchain
 libraries need no warm-up, because their images ship in `/opt/hirsel/core-packages/images`.
 
+The writer stages each admitted upload's frames in `/var/cache/registry-stage`, which
+`start.py` also creates `0700` for the writer UID. Each stage file loses its name before any
+payload is written, and the writer streams the verified expanded bytes from it into the
+compiler's staged input, so expanded package content never sits in writer memory. At startup
+the writer removes any empty `upload-` name an interrupted stage left behind.
+
 The forge profile's `org_credential` names a file under `/etc/hirsel/registry`.
 The GitHub profile reads `github-read-token`, which the deploy configuration supplies from
 `REGISTRY_GITHUB_READ_TOKEN` (base64 of the read token).

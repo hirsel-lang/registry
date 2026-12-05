@@ -31,7 +31,12 @@ pub opaque type Sealed[Quota: send]: send {
     entries: List[Extent],
 }
 
-pub type Error: send = Storage(IoError) | Invalid(pending.PendingError) | Limit | State
+pub type Error: send =
+    Storage(IoError)
+    | Invalid(pending.PendingError)
+    // The policy key and limit that refused the frame, so the writer keeps its refusal text.
+    | Limit(String, u64)
+    | State
 
 /// The caller supplies an exclusive, private stage directory and an owned charge.
 /// The file loses its directory entry before any payload can reach it.
@@ -60,6 +65,35 @@ pub fn begin[Quota: send](
     ))
 }
 
+fn over_limit(profile: policy.Bound, room: u64, take e: pending.PendingError) -> Error {
+    match take e {
+        FrameTooLarge => if policy.check_raw_bytes(profile) <= room {
+            Limit("host.registry.check.raw_bytes", policy.check_raw_bytes(profile))
+        } else {
+            Limit("host.registry.check.total_bytes", policy.check_total_bytes(profile))
+        },
+        other => Invalid(other),
+    }
+}
+
+/// Retires the empty names an interrupted `begin` leaves between creating a stage file
+/// and unlinking it. The writer runs this once at startup, before any stage begins, on
+/// its exclusive stage directory.
+pub fn sweep(d: Dir) -> Result[(), Error] waits {
+    let mut found: List[std.dir.Entry] = list.new()
+    if let Error(_) = std.dir.list(d, mut found, None) {
+        return Error(State)
+    }
+    for entry in found {
+        if let File = entry.kind {
+            if std.string.starts_with(entry.name, "upload-") {
+                std.file.remove(d, entry.name) ?=> Storage
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Stores exactly one compressed frame, authenticating its expanded length and root.
 pub fn append[Quota: send](
     mut stage: Builder[Quota],
@@ -70,15 +104,21 @@ pub fn append[Quota: send](
     if stage.failed {
         return Error(State)
     }
-    if list.len(stage.entries) >= policy.check_packages(stage.profile)
-        || size > policy.upload_frame_bytes(stage.profile)
-        || size > stage.compressed_cap - stage.stored {
-        return Error(Limit)
+    let packages = policy.check_packages(stage.profile)
+    if list.len(stage.entries) >= packages {
+        return Error(Limit("host.registry.check.packages", packages))
     }
-    let expanded_cap = order.min(
-        policy.check_raw_bytes(stage.profile),
-        policy.check_total_bytes(stage.profile) - stage.expanded,
-    )
+    if size > policy.upload_frame_bytes(stage.profile) {
+        return Error(Limit(
+            "host.registry.upload.frame_bytes",
+            policy.upload_frame_bytes(stage.profile),
+        ))
+    }
+    if size > stage.compressed_cap - stage.stored {
+        return Error(Limit("host.registry.upload.total_bytes", stage.compressed_cap))
+    }
+    let room = policy.check_total_bytes(stage.profile) - stage.expanded
+    let expanded_cap = order.min(policy.check_raw_bytes(stage.profile), room)
     let mut received: u64 = 0
     let mut checksum: u32 = 0
     stage.failed = true
@@ -102,7 +142,7 @@ pub fn append[Quota: send](
             Ok(n)
         },
     )
-        ?=> Invalid
+        ?=> |e| over_limit(stage.profile, room, take e)
     list.push(
         mut stage.entries,
         Extent(
@@ -130,6 +170,14 @@ pub fn seal[Quota: send](take stage: Builder[Quota]) -> Result[Sealed[Quota], Er
     ) = take stage
     std.file.close(take sink) ?=> Storage
     Ok(Sealed(charge: take charge, source: take source, profile, entries: take entries))
+}
+
+/// Closes the reader and returns the caller's charge once the last read settled.
+/// The owner uses this only after every extent has been replayed or abandoned.
+pub fn release[Quota: send](take stage: Sealed[Quota]) -> Result[Quota, Error] waits {
+    let Sealed(charge: take charge, source: take source, ..) = take stage
+    std.file.close(take source) ?=> Storage
+    Ok(take charge)
 }
 
 pub fn manifest[Quota: send](stage: Sealed[Quota]) -> List[Entry] {

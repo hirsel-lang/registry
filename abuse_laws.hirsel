@@ -188,6 +188,7 @@ fn start_abuse_origin(
     fault: Option[DocumentFault],
     take forges: List[registry_auth.Forge],
     take seed_scopes: List[(String, String)],
+    stage: Dir,
 ) -> AbuseOrigin waits {
     let (trace, requests): (Sender[String], Receiver[String]) = channel.new(512)
     let clock = bucket.clock
@@ -195,9 +196,10 @@ fn start_abuse_origin(
     let (site, _) = result.unwrap(host.listen(network, std.net.localhost(3370), 16))
     let server = task.spawn(
         tasks,
-        bytes 100663296,
+        bytes ORIGIN_BYTES,
         ForgeOrigin(
             site: take site,
+            stage: stage,
             endpoint: clone(bucket.endpoint),
             net: network,
             clock,
@@ -257,7 +259,12 @@ fn no_genesis(report: s3.sim.Report, scope: String) -> Result[(), String] {
 }
 
 @test
-fn g14_doh_disagreement(c: Compiler, tasks: Tasks, random: Random) -> Result[(), String] waits {
+fn g14_doh_disagreement(
+    c: Compiler,
+    tasks: Tasks,
+    random: Random,
+    stage: Dir,
+) -> Result[(), String] waits {
     let origin = start_abuse_origin(
         c,
         tasks,
@@ -266,6 +273,7 @@ fn g14_doh_disagreement(c: Compiler, tasks: Tasks, random: Random) -> Result[(),
         Some(SplitDns),
         list.new(),
         list.new(),
+        stage,
     )
     let (
         status,
@@ -310,7 +318,12 @@ fn g14_doh_disagreement(c: Compiler, tasks: Tasks, random: Random) -> Result[(),
 }
 
 @test
-fn g14_forge_429(c: Compiler, tasks: Tasks, random: Random) -> Result[(), String] waits {
+fn g14_forge_429(
+    c: Compiler,
+    tasks: Tasks,
+    random: Random,
+    stage: Dir,
+) -> Result[(), String] waits {
     let origin = start_abuse_origin(
         c,
         tasks,
@@ -319,6 +332,7 @@ fn g14_forge_429(c: Compiler, tasks: Tasks, random: Random) -> Result[(), String
         Some(Forge429),
         gitlab_fixture_forge(),
         list.new(),
+        stage,
     )
     let client = std.http_client.handle(origin.pool)
     let mut first: u64 = 0
@@ -364,6 +378,7 @@ fn g14_enrollment_miss_value(
     c: Compiler,
     tasks: Tasks,
     random: Random,
+    stage: Dir,
 ) -> Result[(), String] waits {
     let origin = start_abuse_origin(
         c,
@@ -373,6 +388,7 @@ fn g14_enrollment_miss_value(
         None,
         list.new(),
         list.new(),
+        stage,
     )
     let client = std.http_client.handle(origin.pool)
     let draft = signed_enroll_packet("acme.dev", subjects_one(SUB_A), random)
@@ -445,7 +461,7 @@ fn control_status(
 }
 
 @test
-fn g14_control_quotas(tasks: Tasks, random: Random) -> Result[(), String] waits {
+fn g14_control_quotas(tasks: Tasks, random: Random, stage: Dir) -> Result[(), String] waits {
     let bucket = start_bucket(tasks, 30164, list.new())
     let mut store = connect_client(bucket.endpoint, tasks, bucket.clock, 30164)
     let mut seq = new_sequencer()
@@ -503,6 +519,7 @@ fn g14_control_quotas(tasks: Tasks, random: Random) -> Result[(), String] waits 
         bytes 100663296,
         WithdrawalOrigin(
             site: take site,
+            stage: stage,
             endpoint: clone(bucket.endpoint),
             network,
             clock: bucket.clock,
@@ -620,7 +637,11 @@ fn g14_control_quotas(tasks: Tasks, random: Random) -> Result[(), String] waits 
 }
 
 @test
-fn g14_uncommitted_frame_is_private(tasks: Tasks, random: Random) -> Result[(), String] waits {
+fn g14_uncommitted_frame_is_private(
+    tasks: Tasks,
+    random: Random,
+    stage: Dir,
+) -> Result[(), String] waits {
     let bucket = start_bucket(tasks, 30165, list.new())
     let mut store = connect_client(bucket.endpoint, tasks, bucket.clock, 30165)
     let mut seq = new_sequencer()
@@ -649,6 +670,7 @@ fn g14_uncommitted_frame_is_private(tasks: Tasks, random: Random) -> Result[(), 
         bytes 100663296,
         WithdrawalOrigin(
             site: take site,
+            stage: stage,
             endpoint: clone(bucket.endpoint),
             network,
             clock: bucket.clock,
@@ -788,7 +810,7 @@ fn raw_post_status(
 }
 
 @test
-fn g14_refusal_drain_bounded(tasks: Tasks, random: Random) -> Result[(), String] waits {
+fn g14_refusal_drain_bounded(tasks: Tasks, random: Random, stage: Dir) -> Result[(), String] waits {
     let bucket = start_bucket(tasks, 30166, list.new())
     let mut store = connect_client(bucket.endpoint, tasks, bucket.clock, 30166)
     let mut seq = new_sequencer()
@@ -805,6 +827,7 @@ fn g14_refusal_drain_bounded(tasks: Tasks, random: Random) -> Result[(), String]
         bytes 100663296,
         WithdrawalOrigin(
             site: take site,
+            stage: stage,
             endpoint: clone(bucket.endpoint),
             network,
             clock: bucket.clock,
@@ -936,7 +959,11 @@ fn publish_refusal_details(
 }
 
 @test
-fn g14_exact_dep_frame_takedown(tasks: Tasks, random: Random) -> Result[(), String] waits {
+fn g14_exact_dep_frame_takedown(
+    tasks: Tasks,
+    random: Random,
+    stage: Dir,
+) -> Result[(), String] waits {
     let bucket = start_bucket(tasks, 30167, list.new())
     let mut store = connect_client(bucket.endpoint, tasks, bucket.clock, 30167)
     let mut seq = new_sequencer()
@@ -978,6 +1005,7 @@ fn g14_exact_dep_frame_takedown(tasks: Tasks, random: Random) -> Result[(), Stri
         bytes 100663296,
         WithdrawalOrigin(
             site: take site,
+            stage: stage,
             endpoint: clone(bucket.endpoint),
             network,
             clock: bucket.clock,
@@ -1078,6 +1106,7 @@ fn g14_recovered_bind_token_single_use(
     c: Compiler,
     tasks: Tasks,
     random: Random,
+    stage: Dir,
 ) -> Result[(), String] waits {
     let token_hash = registry_auth.digest(FIXED_SERVICE_TOKEN)
     let bind_intent_1 = "[\"hirsel-intent-v1\",\"https://pkg.example\",\"enroll\",\"example.net\",\"0\",null,[[\"owner\",\(SUB_A)]]]"
@@ -1141,6 +1170,7 @@ fn g14_recovered_bind_token_single_use(
         None,
         gitlab_fixture_forge(),
         take grants,
+        stage,
     )
     let client = std.http_client.handle(origin.pool)
     let (
@@ -1327,6 +1357,7 @@ fn g14_publisher_rebind_under_load(
     c: Compiler,
     tasks: Tasks,
     random: Random,
+    stage: Dir,
 ) -> Result[(), String] waits {
     let bucket = start_bucket(tasks, 519203, list.new())
     let (network, link, docs) = document_network(tasks, bucket.clock)
@@ -1335,9 +1366,10 @@ fn g14_publisher_rebind_under_load(
     let (release, latch): (Sender[()], Receiver[()]) = channel.new(1)
     let serving = task.spawn(
         tasks,
-        bytes 100663296,
+        bytes ORIGIN_BYTES,
         Origin(
             site: take site,
+            stage: stage,
             endpoint: clone(bucket.endpoint),
             net: network,
             clock: bucket.clock,
@@ -1446,7 +1478,12 @@ fn fixed_packet(scope: String, root: String) -> Bytes {
 }
 
 @test
-fn g14_fixed_audience_race(c: Compiler, tasks: Tasks, random: Random) -> Result[(), String] waits {
+fn g14_fixed_audience_race(
+    c: Compiler,
+    tasks: Tasks,
+    random: Random,
+    stage: Dir,
+) -> Result[(), String] waits {
     let mut grants: List[(String, String)] = list.new()
     let mut bodies: List[Bytes] = list.new()
     let scopes: Inline[String, 4] = ["ci0.test", "ci1.test", "ci2.test", "ci3.test"]
@@ -1470,6 +1507,7 @@ fn g14_fixed_audience_race(c: Compiler, tasks: Tasks, random: Random) -> Result[
         None,
         gitlab_fixture_forge(),
         take grants,
+        stage,
     )
     let posts = contend(tasks, origin.pool, take bodies)
     let mut winner: Option[u64] = None
@@ -1528,7 +1566,12 @@ fn enroller_packet(i: u64, random: Random) -> Bytes {
 }
 
 @test
-fn g14_concurrent_enrollers(c: Compiler, tasks: Tasks, random: Random) -> Result[(), String] waits {
+fn g14_concurrent_enrollers(
+    c: Compiler,
+    tasks: Tasks,
+    random: Random,
+    stage: Dir,
+) -> Result[(), String] waits {
     let bucket = start_bucket(tasks, 519201, list.new())
     let mut store = connect_client(bucket.endpoint, tasks, bucket.clock, 519201)
     let denial = b"[[\"scope\",\"gitlab.com/enroller0\",\"fixture enrollment suspended\"]]"
@@ -1551,6 +1594,7 @@ fn g14_concurrent_enrollers(c: Compiler, tasks: Tasks, random: Random) -> Result
         None,
         gitlab_fixture_forge(),
         list.new(),
+        stage,
     )
     let client = std.http_client.handle(origin.pool)
     let (

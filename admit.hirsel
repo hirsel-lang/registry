@@ -8,6 +8,27 @@ pub type Child: send {
 
 pub type Error = Invalid(String) | TooLarge(String, u64) | NotReady | Worker(compiler.Refusal)
 
+/// Streams a sealed stage into the confined compiler input and checks the same bytes.
+/// A checked library returns the stage's charge for the commit.
+pub type StagedCheck[
+    C: send,
+] = fn(
+    Tasks,
+    mut C,
+    compiler.LibraryManifest,
+    take stage.Sealed[Permit],
+) -> Result[(compiler.CheckedLibrary, Permit), compiler.Refusal] waits
+
+/// One admitted publication's capacity, held until its stage read settles.
+pub resource type Permit: send {
+    scope: String,
+    freed: Sender[String],
+} drop(p) {
+    // At most one message per active permit fits in the dedicated completion channel.
+    let scope = replace(mut p.scope, string.new())
+    let _ = channel.try_send(p.freed, take scope)
+}
+
 fn expand(
     profile: policy.Bound,
     frame: commit.FrameInput,
@@ -187,10 +208,6 @@ fn logged_child(seq: commit.Sequencer, namespaces: List[String], hint: Child) ->
     ))
 }
 
-pub type CheckLibrary = scoped fn(
-    compiler.CheckLibrary,
-) -> Result[compiler.CheckedLibrary, compiler.Refusal] waits
-
 fn sha256_root(root: String) -> bool {
     let Some(hex) = std.string.strip_prefix(root, "sha256:") else {
         return false
@@ -306,125 +323,8 @@ pub fn validate_history(
     Ok(())
 }
 
-type FetchFrame = scoped fn(compiler.HistoryRow) -> Result[Bytes, Error] waits
-
-fn check_with_history(
-    worker: CheckLibrary,
-    profile: policy.Bound,
-    publication: registry_auth.Publication,
-    frames: List[commit.FrameInput],
-    take history: List[compiler.HistoryRow],
-    fetch: FetchFrame,
-) -> Result[compiler.CheckedLibrary, Error] waits {
-    if list.len(frames) == 0 || frames[0u64].root != publication.root {
-        return Error(Invalid("the first frame must match intent.root"))
-    }
-    if list.len(frames) > policy.check_packages(profile) {
-        return Error(TooLarge("host.registry.check.packages", policy.check_packages(profile)))
-    }
-    let mut total = 0u64
-    let mut compressed = 0u64
-    let content = expand(profile, frames[0u64], mut total, mut compressed)?
-    let mut closure: List[compiler.LibraryEntry] = list.new()
-    let mut supplied: Map[String, bool] = map.new()
-    for i in 1u64 .. list.len(frames) {
-        let frame = view frames[i]
-        if frame.root == publication.root || (i > 1 && frames[i - 1].root >= frame.root) {
-            return Error(Invalid(
-                "dependency frames must be distinct and in root order, excluding the head",
-            ))
-        }
-        list.push(
-            mut closure,
-            compiler.LibraryEntry(
-                root: clone(frame.root),
-                content: expand(profile, frame, mut total, mut compressed)?,
-            ),
-        )
-        map.insert(mut supplied, clone(frame.root), true)
-    }
-    for hint in history {
-        if !map.contains(supplied, hint.root) {
-            if list.len(closure) >= policy.check_packages(profile) - 1 {
-                return Error(TooLarge(
-                    "host.registry.check.packages",
-                    policy.check_packages(profile),
-                ))
-            }
-            let body = fetch(hint)?
-            let frame = commit.FrameInput(root: clone(hint.root), compressed: take body)
-            list.push(
-                mut closure,
-                compiler.LibraryEntry(
-                    root: clone(hint.root),
-                    content: expand(profile, frame, mut total, mut compressed)?,
-                ),
-            )
-        }
-    }
-    let request = compiler.CheckLibrary(
-        root: clone(publication.root),
-        content: take content,
-        closure: take closure,
-        history: take history,
-    )
-    match worker(request) {
-        Ok(value) => {
-            if value.header.identity != publication.identity {
-                return Error(Invalid("intent.identity must match the package header identity"))
-            }
-            if value.header.version != publication.version {
-                return Error(Invalid(
-                    "intent.version \(publication.version) does not match package header version \(value.header.version)",
-                ))
-            }
-            if value.header.min_hirsel != publication.min_hirsel {
-                return Error(Invalid(
-                    "intent.min_hirsel \(publication.min_hirsel) does not match package header minimum \(value.header.min_hirsel)",
-                ))
-            }
-            if value.root != publication.root {
-                return Error(Invalid(
-                    "intent.root expects sha256:\(publication.root), but the checked package has sha256:\(value.root)",
-                ))
-            }
-            let ceilings = view publication.ceilings
-            let mut at = 0u64
-            for edge in value.bindings {
-                let alias: String = match edge {
-                    Exact(alias, ..) => clone(alias),
-                    Floor(alias, ..) => clone(alias),
-                    Toolchain(..) => continue,
-                }
-                if at >= list.len(ceilings) || ceilings[at].0 != alias {
-                    return Error(Invalid(
-                        "intent.ceilings must declare the authority ceiling for dependency alias \(alias) in binding order",
-                    ))
-                }
-                at += 1
-            }
-            if at != list.len(ceilings) {
-                return Error(Invalid(
-                    "intent.ceilings includes an alias with no matching dependency binding",
-                ))
-            }
-            Ok(take value)
-        },
-        Error(e) => Error(Worker(take e)),
-    }
-}
-
-pub fn check_queued(
-    worker: CheckLibrary,
-    objects: s3.Opener,
-    profile: policy.Bound,
-    publication: registry_auth.Publication,
-    frames: List[commit.FrameInput],
-    origin: String,
-    hints: List[Child],
-    deadline: u64,
-) -> Result[compiler.CheckedLibrary, Error] waits {
-    // At inspection each hint matched its witnessed leaf at the captured release parent.
+/// The ordered history rows the compiler authenticates with the staged admission.
+pub fn history_rows(origin: String, hints: List[Child]) -> List[compiler.HistoryRow] {
     let mut history: List[compiler.HistoryRow] = list.with_capacity(list.len(hints))
     for hint in hints {
         list.push(
@@ -437,53 +337,140 @@ pub fn check_queued(
             ),
         )
     }
-    check_with_history(
-        worker,
+    take history
+}
+
+/// Reads the compressed representation of a published dependency within the frame cap.
+pub fn fetch_frame(
+    objects: s3.Opener,
+    profile: policy.Bound,
+    origin: String,
+    hint: compiler.HistoryRow,
+    deadline: u64,
+) -> Result[Bytes, Error] waits {
+    let (part, take upstream) = match s3.open(objects, "c/\(hint.root).zst", Whole, deadline) {
+        Ok(Ready(part, take upstream)) => (part, take upstream),
+        Error(
+            NotFound,
+        ) => return Error(Invalid(
+            "the frame for published dependency \(hint.identity) (sha256:\(hint.root)) is missing on \(origin)",
+        )),
+        _ => return Error(NotReady),
+    }
+    if part.size == 0 {
+        return Error(Invalid(
+            "the frame for dependency \(hint.identity) (sha256:\(hint.root)) has been withdrawn on \(origin)",
+        ))
+    }
+    if part.size > policy.upload_frame_bytes(profile) {
+        return Error(TooLarge(
+            "host.registry.upload.frame_bytes",
+            policy.upload_frame_bytes(profile),
+        ))
+    }
+    let mut data: Bytes = list.with_capacity(part.size)
+    let mut conn = box.unbox(take upstream)
+    while list.len(data) < part.size {
+        let Ok(n) = std.http_client.read(mut conn, mut data) else {
+            return Error(NotReady)
+        }
+        if n == 0 {
+            return Error(NotReady)
+        }
+    }
+    Ok(take data)
+}
+
+/// The checked header, root, ceilings and bindings must describe the same publication.
+pub fn verify_checked(
+    publication: registry_auth.Publication,
+    take value: compiler.CheckedLibrary,
+) -> Result[compiler.CheckedLibrary, Error] {
+    if value.header.identity != publication.identity {
+        return Error(Invalid("intent.identity must match the package header identity"))
+    }
+    if value.header.version != publication.version {
+        return Error(Invalid(
+            "intent.version \(publication.version) does not match package header version \(value.header.version)",
+        ))
+    }
+    if value.header.min_hirsel != publication.min_hirsel {
+        return Error(Invalid(
+            "intent.min_hirsel \(publication.min_hirsel) does not match package header minimum \(value.header.min_hirsel)",
+        ))
+    }
+    if value.root != publication.root {
+        return Error(Invalid(
+            "intent.root expects sha256:\(publication.root), but the checked package has sha256:\(value.root)",
+        ))
+    }
+    let ceilings = view publication.ceilings
+    let mut at = 0u64
+    for edge in value.bindings {
+        let alias: String = match edge {
+            Exact(alias, ..) => clone(alias),
+            Floor(alias, ..) => clone(alias),
+            Toolchain(..) => continue,
+        }
+        if at >= list.len(ceilings) || ceilings[at].0 != alias {
+            return Error(Invalid(
+                "intent.ceilings must declare the authority ceiling for dependency alias \(alias) in binding order",
+            ))
+        }
+        at += 1
+    }
+    if at != list.len(ceilings) {
+        return Error(Invalid(
+            "intent.ceilings includes an alias with no matching dependency binding",
+        ))
+    }
+    Ok(take value)
+}
+
+/// Admits one publication through the staged compiler input: the frames are staged
+/// under `charge`, checked from the stage file, and the checked header, root and
+/// ceilings matched to the publication. A checked library returns the charge.
+pub fn check_staged[C: send](
+    stage_dir: Dir,
+    tasks: Tasks,
+    worker: StagedCheck[C],
+    mut context: C,
+    take charge: Permit,
+    objects: s3.Opener,
+    profile: policy.Bound,
+    publication: registry_auth.Publication,
+    frames: List[commit.FrameInput],
+    origin: String,
+    hints: List[Child],
+    deadline: u64,
+) -> Result[(compiler.CheckedLibrary, Permit), Error] waits {
+    // At inspection each hint matched its witnessed leaf at the captured release parent.
+    let history = history_rows(origin, hints)
+    let (
+        take sealed,
+        manifest,
+    ) = stage_frames(
+        stage_dir,
+        take charge,
+        objects,
         profile,
         publication,
         frames,
+        origin,
         take history,
-        scoped fn(hint: compiler.HistoryRow) -> Result[Bytes, Error] waits {
-            let (
-                part,
-                take upstream,
-            ) = match s3.open(objects, "c/\(hint.root).zst", Whole, deadline) {
-                Ok(Ready(part, take upstream)) => (part, take upstream),
-                Error(
-                    NotFound,
-                ) => return Error(Invalid(
-                    "the frame for published dependency \(hint.identity) (sha256:\(hint.root)) is missing on \(origin)",
-                )),
-                _ => return Error(NotReady),
-            }
-            if part.size == 0 {
-                return Error(Invalid(
-                    "the frame for dependency \(hint.identity) (sha256:\(hint.root)) has been withdrawn on \(origin)",
-                ))
-            }
-            if part.size > policy.upload_frame_bytes(profile) {
-                return Error(TooLarge(
-                    "host.registry.upload.frame_bytes",
-                    policy.upload_frame_bytes(profile),
-                ))
-            }
-            let mut data: Bytes = list.with_capacity(part.size)
-            let mut conn = box.unbox(take upstream)
-            while list.len(data) < part.size {
-                let Ok(n) = std.http_client.read(mut conn, mut data) else {
-                    return Error(NotReady)
-                }
-                if n == 0 {
-                    return Error(NotReady)
-                }
-            }
-            Ok(take data)
-        },
-    )
+        deadline,
+    )?
+    let (take value, take back) = worker(tasks, mut context, manifest, take sealed) ?=> Worker
+    let checked = verify_checked(publication, take value)?
+    Ok((take checked, take back))
 }
 
-pub fn check(
-    worker: CheckLibrary,
+pub fn check[C: send](
+    stage_dir: Dir,
+    tasks: Tasks,
+    worker: StagedCheck[C],
+    mut context: C,
+    take charge: Permit,
     mut seq: commit.Sequencer,
     mut client: s3.Client,
     publication: registry_auth.Publication,
@@ -492,7 +479,7 @@ pub fn check(
     namespaces: List[String],
     now: u64,
     deadline: u64,
-) -> Result[compiler.CheckedLibrary, Error] waits {
+) -> Result[(compiler.CheckedLibrary, Permit), Error] waits {
     let Ok(Some(current)) = commit.sync_release(mut seq, mut client, deadline) else {
         return Error(NotReady)
     }
@@ -500,8 +487,12 @@ pub fn check(
         return Error(NotReady)
     }
     validate_history(seq, publication, hints, namespaces)?
-    check_queued(
+    check_staged(
+        stage_dir,
+        tasks,
         worker,
+        mut context,
+        take charge,
         s3.opener(client),
         seq.profile,
         publication,
@@ -510,6 +501,115 @@ pub fn check(
         hints,
         deadline,
     )
+}
+
+fn stage_error(take e: stage.Error) -> Error {
+    match take e {
+        Limit(take key, limit) => TooLarge(take key, limit),
+        Invalid(_) => Invalid("the staged publication must be one valid Zstandard frame"),
+        Storage(_) => NotReady,
+        State => NotReady,
+    }
+}
+
+fn frame_error(root: String, take e: stage.Error) -> Error {
+    match take e {
+        Invalid(
+            RootMismatch(actual),
+        ) => Invalid("frame expects root sha256:\(root), but expands to sha256:\(actual)"),
+        Invalid(_) => Invalid("frame for sha256:\(root) must be one valid Zstandard frame"),
+        other => stage_error(take other),
+    }
+}
+
+fn append_frame[Quota: send](
+    mut building: stage.Builder[Quota],
+    root: String,
+    data: Bytes,
+) -> Result[(), Error] waits {
+    let size = list.len(data)
+    let named = clone(root)
+    let mut at: u64 = 0
+    let stored = stage.append(
+        mut building,
+        root,
+        size,
+        scoped fn(mut out: Bytes) -> Result[u64, pending.PendingError] {
+            let room = list.capacity(out) - list.len(out)
+            let count = order.min(room, size - at)
+            list.append(mut out, list.slice(data, at, at + count))
+            at += count
+            Ok(count)
+        },
+    )
+    stored ?=> |e| frame_error(named, take e)
+    Ok(())
+}
+
+/// Stages the head, each supplied dependency frame and any fetched history frame in
+/// root order, then returns the sealed extents beside the compiler's ordered manifest.
+/// The sealed stage owns `charge` until its producer closes the last read.
+pub fn stage_frames[Quota: send](
+    dir: Dir,
+    take charge: Quota,
+    objects: s3.Opener,
+    profile: policy.Bound,
+    publication: registry_auth.Publication,
+    frames: List[commit.FrameInput],
+    origin: String,
+    take history: List[compiler.HistoryRow],
+    deadline: u64,
+) -> Result[(stage.Sealed[Quota], compiler.LibraryManifest), Error] waits {
+    if list.len(frames) == 0 || frames[0u64].root != publication.root {
+        return Error(Invalid("the first frame must match intent.root"))
+    }
+    let packages = policy.check_packages(profile)
+    if list.len(frames) > packages {
+        return Error(TooLarge("host.registry.check.packages", packages))
+    }
+    let mut building = stage.begin(dir, take charge, profile, policy.upload_total_bytes(profile))
+        ?=> |e| stage_error(take e)
+    append_frame(mut building, clone(frames[0u64].root), frames[0u64].compressed)?
+    let mut staged = 1u64
+    let mut supplied: Map[String, bool] = map.new()
+    for i in 1u64 .. list.len(frames) {
+        let frame = view frames[i]
+        if frame.root == publication.root || (i > 1 && frames[i - 1].root >= frame.root) {
+            return Error(Invalid(
+                "dependency frames must be distinct and in root order, excluding the head",
+            ))
+        }
+        append_frame(mut building, clone(frame.root), frame.compressed)?
+        map.insert(mut supplied, clone(frame.root), true)
+        staged += 1
+    }
+    for hint in history {
+        if !map.contains(supplied, hint.root) {
+            if staged >= packages {
+                return Error(TooLarge("host.registry.check.packages", packages))
+            }
+            // The frame is fetched only after the sealed extent count still admits it.
+            let body = fetch_frame(objects, profile, clone(origin), clone(hint), deadline)?
+            append_frame(mut building, clone(hint.root), body)?
+            staged += 1
+        }
+    }
+    let sealed = stage.seal(take building) ?=> |e| stage_error(take e)
+    let entries = stage.manifest(sealed)
+    let head = entries[0u64]
+    let mut closure: List[compiler.LibraryExtent] = list.with_capacity(list.len(entries) - 1)
+    for i in 1u64 .. list.len(entries) {
+        list.push(
+            mut closure,
+            compiler.LibraryExtent(root: clone(entries[i].root), length: entries[i].expanded),
+        )
+    }
+    let manifest = compiler.LibraryManifest(
+        head: compiler.LibraryExtent(root: clone(head.root), length: head.expanded),
+        closure: take closure,
+        history: take history,
+    )
+    Ok((take sealed, manifest))
 }
 
 pub fn array(parts: List[String]) -> String {

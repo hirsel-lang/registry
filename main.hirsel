@@ -108,22 +108,19 @@ fn dispatch(
     deadline: u64,
     take path: String,
     take if_none_match: List[String],
-) -> static.StaticResponse waits {
-    let (
-        reply,
-        rx,
-    ): (Sender[static.StaticResponse], Receiver[static.StaticResponse]) = channel.new(1)
+) -> static.Read waits {
+    let (reply, rx): (Sender[static.Read], Receiver[static.Read]) = channel.new(1)
     if let Error(
         _,
     ) = channel.try_send(
         front.tx,
         Call(query: Get(take path, take if_none_match, take reply), deadline: deadline),
     ) {
-        return refusal(Unavailable)
+        return Buffered(refusal(Unavailable))
     }
     match channel.receive_until(rx, At(front.clock, deadline)) {
         Ok(take response) => take response,
-        Error(_) => refusal(Unavailable),
+        Error(_) => Buffered(refusal(Unavailable)),
     }
 }
 
@@ -158,12 +155,8 @@ fn read_route(
     } else {
         static.request_if_none_match(req)
     }
-    let mut reply = dispatch(front, std.http.handler_deadline(req), take path, take if_none_match)
-    if authenticated {
-        reply.cache_control = string.from(static.CC_NO_STORE)
-        reply.edge_cache_control = None
-    }
-    Ok(Reply(static.to_http_response(take reply)?))
+    let reply = dispatch(front, std.http.handler_deadline(req), take path, take if_none_match)
+    static.read_response(req, take reply, authenticated)
 }
 
 type Server: send {
@@ -195,7 +188,9 @@ fn http_server(take job: Server) -> Result[(), std.http.ServeError] waits {
     let mut sites: List[Listener] = list.new()
     list.push(mut sites, take site)
     let mut routes: std.router.Builder[Front] = std.router.builder()
-    result.unwrap(std.router.add(mut routes, "GET", "/{path...}", std.router.raw(read_route)))
+    let mut get = std.router.raw(read_route)
+    get.stream_bytes = Some(static.FRAME_STREAM_BYTES)
+    result.unwrap(std.router.add(mut routes, "GET", "/{path...}", take get))
     result.unwrap(std.router.add(mut routes, "POST", SUBMIT_PATH, std.router.raw(upload)))
     let mut cfg = std.http.defaults()
     cfg.body_max = policy.max_body(profile)
@@ -203,6 +198,9 @@ fn http_server(take job: Server) -> Result[(), std.http.ServeError] waits {
     cfg.handler_bytes = handler_bytes / policy.http_slots(profile)
     cfg.conns_max = policy.http_slots(profile)
     cfg.http_max = policy.http_slots(profile)
+    cfg.sockets_max = policy.http_slots(profile)
+    cfg.streams_max = policy.http_slots(profile)
+    cfg.lease = result.unwrap(std.stream.lease(cfg.write_ms))
     let keyring = task.spawn(
         tasks,
         bytes (2097152 + list.len(forges) * KEY_FETCH_BYTES),
@@ -526,6 +524,7 @@ pub fn main(
     random: Random,
     tasks: Tasks,
     config: Dir,
+    stage_dir: Dir,
     aws: Cred,
     release_signer: Secret,
     status_signer: Secret,
@@ -561,7 +560,19 @@ pub fn main(
     let Ok(credentials) = std.cred.credentials(aws, At(clock, deadline)) else {
         return Error(Exit(status: 1))
     }
-    start(c, n, clock, random, tasks, err, take cfg, take credentials, Some(source), deadline)
+    start(
+        c,
+        n,
+        clock,
+        random,
+        tasks,
+        err,
+        stage_dir,
+        take cfg,
+        take credentials,
+        Some(source),
+        deadline,
+    )
 }
 
 pub fn static_main(
@@ -573,6 +584,7 @@ pub fn static_main(
     random: Random,
     tasks: Tasks,
     config: Dir,
+    stage_dir: Dir,
     vars: Env,
     bucket_secret: Secret,
     release_signer: Secret,
@@ -584,7 +596,7 @@ pub fn static_main(
     }
     let credentials = std.cred.from_secret(string.from(id), secret.share(bucket_secret), "")
     let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 30000)
-    start(c, n, clock, random, tasks, err, take cfg, take credentials, None, deadline)
+    start(c, n, clock, random, tasks, err, stage_dir, take cfg, take credentials, None, deadline)
 }
 
 fn start(
@@ -594,12 +606,14 @@ fn start(
     random: Random,
     tasks: Tasks,
     err: Stderr,
+    stage_dir: Dir,
     take configured: Settings,
     take credentials: std.cred.Credentials,
     refresh: Option[std.cred.RefreshSource],
     deadline: u64,
 ) -> Result[(), Exit] waits {
     let down = Exit(status: 1)
+    stage.sweep(stage_dir) ?=> |_| policy.report(err, "cannot clear the writer stage directory")
     let Settings(
         admission: take cfg,
         bucket: take bucket,
@@ -678,10 +692,13 @@ fn start(
     if grant.workers < 2 {
         return Error(policy.report(err, "registry requires two compiler worker opportunities"))
     }
-    let compile_bytes = 2 * policy.check_total_bytes(seq.profile)
+    // Expanded content stays on the stage file; the worker holds the upload, one fetched
+    // history frame, the compiler reply and the stage producer's own account.
+    let compile_bytes = policy.upload_frame_bytes(seq.profile)
         + policy.check_history_bytes(seq.profile)
         + policy.check_output_bytes(seq.profile)
         + policy.max_body(seq.profile)
+        + PRODUCER_BYTES
         + 16777216
     serve(
         take site,
@@ -691,7 +708,8 @@ fn start(
         take lookup,
         c,
         c,
-        compiler_worker,
+        staged_worker,
+        stage_dir,
         clock,
         random,
         tasks,
@@ -729,6 +747,7 @@ pub fn serve[C: send](
     take self_context: C,
     take external_context: C,
     worker: CompilerWorker[C],
+    stage_dir: Dir,
     clock: Clock,
     random: Random,
     tasks: Tasks,
@@ -791,6 +810,8 @@ pub fn serve[C: send](
             uploads: take self_jobs,
             tx: channel.sender(tx),
             objects: s3.opener(client),
+            stage_dir: stage_dir,
+            tasks: tasks,
             clock: clock,
         ),
         check_uploads,
@@ -805,6 +826,8 @@ pub fn serve[C: send](
             uploads: take external_jobs,
             tx: channel.sender(tx),
             objects: s3.opener(client),
+            stage_dir: stage_dir,
+            tasks: tasks,
             clock: clock,
         ),
         check_uploads,
@@ -832,9 +855,13 @@ pub fn serve[C: send](
         (err, take output),
         write_authorization_counts,
     )
+    // A promoted stream retains its handler account until the connection settles.
+    let stream_bytes = handler_bytes + slots * static.FRAME_STREAM_BYTES
     let http = task.spawn(
         tasks,
-        bytes (handler_bytes + 2097152 + list.len(forges) * KEY_FETCH_BYTES + 16777216),
+        bytes (
+            handler_bytes + stream_bytes + 2097152 + list.len(forges) * KEY_FETCH_BYTES + 16777216
+        ),
         Server(
             profile,
             listener: take site,
@@ -985,28 +1012,28 @@ pub fn serve[C: send](
         match take query {
             Stop => break,
             Get(path, if_none_match, take reply) => {
-                let response = if host.mono_ns(clock) >= end {
-                    json(504, list.new())
+                let response: static.Read = if host.mono_ns(clock) >= end {
+                    Buffered(json(504, list.new()))
                 } else {
                     match std.string.strip_prefix(path, "/v1/deny-version/") {
                         Some(version) => {
                             if map.len(seq.deny_dirty) > 0 {
-                                refusal(Unavailable)
+                                Buffered(refusal(Unavailable))
                             } else {
-                                deny_version(cfg.deny, settled_policy, version)
+                                Buffered(deny_version(cfg.deny, settled_policy, version))
                             }
                         },
                         None => {
                             if let Some(scope) = deny_snapshot.scope_from_path(path) {
                                 if let Ok(Some(_)) = commit.sync_release(mut seq, mut client, end) {
-                                    static.serve_denials(
+                                    Buffered(static.serve_denials(
                                         seq,
                                         latest.read(cfg.deny).rules,
                                         scope,
                                         handler_bytes / slots - 65536,
-                                    )
+                                    ))
                                 } else {
-                                    refusal(Unavailable)
+                                    Buffered(refusal(Unavailable))
                                 }
                             } else {
                                 static.serve_get_conditional(
@@ -1033,7 +1060,7 @@ pub fn serve[C: send](
                 let _ = channel.try_send(reply, take planned)
             },
             Claim(scope, bytes_reserved, take reply) => {
-                let permit: Result[Permit, submit.Error] = if host.mono_ns(clock) >= end {
+                let permit: Result[admit.Permit, submit.Error] = if host.mono_ns(clock) >= end {
                     Error(Unavailable)
                 } else {
                     reserve_capacity(mut pending, profile, scope, bytes_reserved, freed)

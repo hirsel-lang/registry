@@ -2341,21 +2341,26 @@ fn reviewed_entry_bundles(tasks: Tasks) -> Result[(), String] waits {
     replay_entry_bundles(tasks, C2SP_BUNDLE_JSON)
 }
 
+const UNLOGGED_FRAME_ROOT: String =
+    "0000000000000000000000000000000000000000000000000000000000000000"
+
 type ConditionalOrigin: send {
     site: Listener,
+    stage: Dir,
     endpoint: s3.sim.Endpoint,
     net: Net,
     clock: Clock,
     c: Compiler,
     tasks: Tasks,
     random: Random,
-    ready: Sender[(String, String)]
+    ready: Sender[(String, String, String)],
 }
 
 fn serve_conditional_origin(take job: ConditionalOrigin) waits {
     let (budget_log, _) = provide.stderr(bytes 0, None)
     let ConditionalOrigin(
         site: take site,
+        stage: stage,
         endpoint: take endpoint,
         net: network,
         clock,
@@ -2372,11 +2377,13 @@ fn serve_conditional_origin(take job: ConditionalOrigin) waits {
     seq.profile = result.unwrap(policy.resolve(input))
     let mut w = new_witness_pair(1730005000)
     do_init_pair(mut seq, mut client, mut w, random)
-    let req = build_publish_req(
+    let mut raw: Bytes = list.with_capacity(196608)
+    host.random(provide.random(3452), mut raw)
+    let req = build_publish_bytes(
         "acme.dev",
         "acme.dev/cond@1",
         "1.0.0",
-        "conditional-pkg",
+        raw,
         0,
         Some(subjects_one(SUB_A)),
         SUB_A,
@@ -2384,6 +2391,7 @@ fn serve_conditional_origin(take job: ConditionalOrigin) waits {
     )
     let root = string.from(req.root)
     let ev_digest = string.from(req.evidence[0].digest)
+    let frame_digest = pending.sha256_hex(req.frames[0u64].compressed)
     let _ = result.unwrap(do_pub(mut seq, mut client, mut w, take req, None, random))
     result.unwrap(version_hints.rebuild(mut seq, mut client, DEADLINE))
     let mut full_hashes: Bytes = list.with_capacity(8192)
@@ -2402,7 +2410,9 @@ fn serve_conditional_origin(take job: ConditionalOrigin) waits {
     }
     let (bp, _) = s3.store(mut client, "log/tile/entries/001", take full_bundle, DEADLINE)
     let _ = result.unwrap(take bp)
-    let _ = channel.send(ready, (take root, take ev_digest))
+    let (orphan, _) = s3.store(mut client, "c/\(UNLOGGED_FRAME_ROOT).zst", b"private", DEADLINE)
+    let _ = result.unwrap(take orphan)
+    let _ = channel.send(ready, (take root, take ev_digest, take frame_digest))
     let lookup = result.unwrap(registry_auth.lookup(network, clock, tasks, resolvers(), list.new()))
     let cfg = submit.Config(
         forges: list.new(),
@@ -2418,13 +2428,14 @@ fn serve_conditional_origin(take job: ConditionalOrigin) waits {
         take lookup,
         c,
         c,
-        main.compiler_worker,
+        main.staged_worker,
+        stage,
         clock,
         random,
         tasks,
         budget_log,
         4194304,
-        8388608,
+        LAW_COMPILE_BYTES,
         scoped fn(
             k: checkpoint.LogKind,
             i: u64,
@@ -2461,6 +2472,14 @@ fn http_get_headers(
     let Ok(head) = std.http_client.fetch_all(cl, mut data, req, deadline) else {
         return Error(cat2("HTTP GET failed for ", target))
     }
+    let status = std.http_client.status(head)
+    if status == 200 && std.string.starts_with(target, "/c/") {
+        require(
+            response_field(head, b"content-type") == Some(b"application/zstd")
+                && std.http_client.advertised_length(head) == Some(list.len(data)),
+            "frame relay must deliver the advertised fixed length",
+        )?
+    }
     let mut cc = string.new()
     let mut etag: Option[String] = None
     let mut rel_head: Option[String] = None
@@ -2481,7 +2500,7 @@ fn http_get_headers(
             }
         }
     }
-    Ok((std.http_client.status(head), take cc, take etag, take rel_head, take data))
+    Ok((status, take cc, take etag, take rel_head, take data))
 }
 
 fn check_conditional_route(
@@ -2541,6 +2560,7 @@ fn conditional_reads_and_static_query_guards(
     c: Compiler,
     tasks: Tasks,
     random: Random,
+    stage: Dir,
 ) -> Result[(), String] waits {
     let bucket = start_bucket(tasks, 3450, list.new())
     let (network, link, docs) = document_network(tasks, bucket.clock)
@@ -2548,12 +2568,13 @@ fn conditional_reads_and_static_query_guards(
     let (
         ready_tx,
         ready_rx,
-    ): (Sender[(String, String)], Receiver[(String, String)]) = channel.new(1)
+    ): (Sender[(String, String, String)], Receiver[(String, String, String)]) = channel.new(1)
     let mut serving = task.spawn(
         tasks,
-        bytes 100663296,
+        bytes ORIGIN_BYTES,
         ConditionalOrigin(
             site: take site,
+            stage: stage,
             endpoint: clone(bucket.endpoint),
             net: network,
             clock: bucket.clock,
@@ -2564,7 +2585,7 @@ fn conditional_reads_and_static_query_guards(
         ),
         serve_conditional_origin,
     )
-    let (root, ev_digest) = result.unwrap(channel.receive(ready_rx))
+    let (root, ev_digest, frame_digest) = result.unwrap(channel.receive(ready_rx))
     let pool = result
         .unwrap(std.http_client.pool(
         network,
@@ -2605,6 +2626,43 @@ fn conditional_reads_and_static_query_guards(
             short_cc,
             DEADLINE,
         )?
+        let frame_path = "/c/\(root).zst"
+        let (
+            tag,
+            frame,
+        ) = check_conditional_route(
+            client,
+            base,
+            frame_path,
+            "public, max-age=0, must-revalidate",
+            DEADLINE,
+        )?
+        require(
+            list.len(frame) > 131072 && pending.sha256_hex(frame) == frame_digest,
+            "streamed frame must match the multi-slab object",
+        )?
+        let mut private_headers: List[(String, String)] = list.new()
+        list.push(mut private_headers, ("If-None-Match", take tag))
+        list.push(mut private_headers, ("Authorization", "Bearer fixture"))
+        let (
+            status,
+            cache,
+            _,
+            _,
+            private_frame,
+        ) = http_get_headers(client, base, frame_path, private_headers, DEADLINE)?
+        require(
+            status == 200 && cache == "no-store" && private_frame == frame,
+            "authenticated frame reads must stream with no-store and ignore validators",
+        )?
+        let (
+            hidden,
+            _,
+            _,
+            _,
+            _,
+        ) = http_get_headers(client, base, "/c/\(UNLOGGED_FRAME_ROOT).zst", list.new(), DEADLINE)?
+        require(hidden == 404, "an object with no release must remain private")?
         // Synthesized partial hash tiles must carry representation-correct strong validators.
         let (
             _,
@@ -2736,7 +2794,13 @@ fn conditional_reads_and_static_query_guards(
     let _ = task.join(take documents)
     let _ = take network
     let _ = task.join(take link)
-    let _ = finish_bucket(take bucket)
+    let report = finish_bucket(take bucket)
+    for request in report.requests {
+        require(
+            request.method != "GET" || request.key != "c/\(UNLOGGED_FRAME_ROOT).zst",
+            "the writer opened an unauthorized object",
+        )?
+    }
     checked
 }
 

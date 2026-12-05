@@ -49,6 +49,10 @@ pub type StaticResponse: send {
     body: Bytes,
 }
 
+pub type Read: send =
+    Buffered(StaticResponse)
+    | Object(StaticResponse, u64, Box[std.http_client.Connection])
+
 pub fn parse_grouped_index(raw: String) -> Option[u64] noalloc {
     if raw == "" {
         return None
@@ -540,24 +544,99 @@ fn storage_error_status(e: s3.Error) -> StaticResponse noalloc {
     }
 }
 
-/// Serves one static origin GET against the bucket and committed status log.
+/// Collects a static read for callers that need its bytes and supply the memory.
 pub fn serve_get(
     mut seq: commit.Sequencer,
     mut client: s3.Client,
     path: String,
     deadline_ns: u64,
 ) -> StaticResponse waits {
-    serve_get_bounded(mut seq, mut client, path, deadline_ns, 18446744073709551615u64)
+    match serve_get_conditional(
+        mut seq,
+        mut client,
+        path,
+        deadline_ns,
+        18446744073709551615u64,
+        list.new(),
+    ) {
+        Buffered(take response) => take response,
+        Object(take head, size, take source) => {
+            let mut response = take head
+            let mut conn = box.unbox(take source)
+            let mut body: Bytes = list.with_capacity(size + 1)
+            loop {
+                match std.http_client.read(mut conn, mut body) {
+                    Ok(0) if list.len(body) == size => break,
+                    Ok(n) if n != 0 && list.len(body) <= size => (),
+                    _ => return empty_status(502),
+                }
+            }
+            response.body = take body
+            take response
+        },
+    }
 }
 
-pub fn serve_get_bounded(
+fn open_frame(
     mut seq: commit.Sequencer,
     mut client: s3.Client,
-    path: String,
+    root: String,
     deadline_ns: u64,
-    response_bytes: u64,
-) -> StaticResponse waits {
-    serve_get_conditional(mut seq, mut client, path, deadline_ns, response_bytes, list.new())
+    if_none_match: List[String],
+) -> Read waits {
+    if let Error(_) = commit.sync_status(mut seq, mut client, deadline_ns) {
+        return Buffered(empty_status(503))
+    }
+    if let Some((reason, message)) = commit.lookup_takedown(seq, root) {
+        return Buffered(takedown_response(reason, message))
+    }
+    if !map.contains(seq.folded.roots, root) {
+        if let Error(_) = commit.sync_release(mut seq, mut client, deadline_ns) {
+            return Buffered(empty_status(503))
+        }
+        if !map.contains(seq.folded.roots, root) {
+            return Buffered(empty_status(404))
+        }
+    }
+    let (
+        part,
+        take source,
+    ) = match s3.open(s3.opener(client), "c/\(root).zst", Whole, deadline_ns) {
+        Ok(Ready(part, take source)) => (part, take source),
+        Error(e) => return Buffered(storage_error_status(e)),
+        _ => return Buffered(empty_status(502)),
+    }
+    if part.size == 0 {
+        if let Ok(_) = commit.sync_status(mut seq, mut client, deadline_ns) {
+            if let Some((reason, message)) = commit.lookup_takedown(seq, root) {
+                return Buffered(takedown_response(reason, message))
+            }
+        }
+        return Buffered(takedown_response("removed", "content removed"))
+    }
+    if part.size > policy.upload_frame_bytes(seq.profile) {
+        return Buffered(empty_status(502))
+    }
+    let edge = if let Some(_) = view seq.purge {
+        Some(string.from("public, max-age=31536000, must-revalidate"))
+    } else {
+        None
+    }
+    let head = apply_conditional(
+        if_none_match,
+        StaticResponse(
+            status: 200,
+            content_type: string.from(CT_FRAME),
+            cache_control: string.from("public, max-age=0, must-revalidate"),
+            edge_cache_control: take edge,
+            etag: etag_option(part.etag),
+            body: list.new(),
+        ),
+    )
+    if head.status == 304 {
+        return Buffered(take head)
+    }
+    Object(take head, part.size, take source)
 }
 
 pub fn serve_get_conditional(
@@ -567,8 +646,23 @@ pub fn serve_get_conditional(
     deadline_ns: u64,
     response_bytes: u64,
     if_none_match: List[String],
+) -> Read waits {
+    let target = parse_path(path)
+    if let Frame(root) = view target {
+        return open_frame(mut seq, mut client, root, deadline_ns, if_none_match)
+    }
+    Buffered(serve_inline(mut seq, mut client, target, deadline_ns, response_bytes, if_none_match))
+}
+
+fn serve_inline(
+    mut seq: commit.Sequencer,
+    mut client: s3.Client,
+    target: Target,
+    deadline_ns: u64,
+    response_bytes: u64,
+    if_none_match: List[String],
 ) -> StaticResponse waits {
-    match parse_path(path) {
+    match target {
         PrivateDenied => empty_status(403),
         NotFound => empty_status(404),
         Checkpoint(kind) => {
@@ -787,63 +881,7 @@ pub fn serve_get_conditional(
                 Error(e) => storage_error_status(e),
             }
         },
-        Frame(root) => {
-            if let Error(_) = commit.sync_status(mut seq, mut client, deadline_ns) {
-                return empty_status(503)
-            }
-            if let Some((reason, message)) = commit.lookup_takedown(seq, root) {
-                return takedown_response(reason, message)
-            }
-            if !map.contains(seq.folded.roots, root) {
-                if let Error(_) = commit.sync_release(mut seq, mut client, deadline_ns) {
-                    return empty_status(503)
-                }
-                if !map.contains(seq.folded.roots, root) {
-                    return empty_status(404)
-                }
-            }
-            let mut key = string.from("c/")
-            string.push(mut key, root)
-            string.push(mut key, ".zst")
-            match checkpoint.fetch_object(
-                mut client,
-                key,
-                65536,
-                policy.upload_frame_bytes(seq.profile),
-                deadline_ns,
-            ) {
-                Ok((meta, take body)) => {
-                    if list.len(body) == 0 {
-                        if let Ok(_) = commit.sync_status(mut seq, mut client, deadline_ns) {
-                            if let Some((reason, message)) = commit.lookup_takedown(seq, root) {
-                                return takedown_response(reason, message)
-                            }
-                        }
-                        return takedown_response(
-                            string.from("removed"),
-                            string.from("content removed"),
-                        )
-                    }
-                    let edge = if let Some(_) = view seq.purge {
-                        Some(string.from("public, max-age=31536000, must-revalidate"))
-                    } else {
-                        None
-                    }
-                    apply_conditional(
-                        if_none_match,
-                        StaticResponse(
-                            status: 200,
-                            content_type: string.from(CT_FRAME),
-                            cache_control: string.from("public, max-age=0, must-revalidate"),
-                            edge_cache_control: take edge,
-                            etag: etag_option(meta.etag),
-                            body: take body,
-                        ),
-                    )
-                },
-                Error(e) => storage_error_status(e),
-            }
-        },
+        Frame(_) => fail("frame read must open an object source"),
         Evidence(digest) => {
             let mut key = string.from("e/")
             string.push(mut key, digest)
@@ -904,6 +942,51 @@ pub fn serve_denials(
 }
 
 /// Converts a StaticResponse into a std.http.Response for Slice G's HTTP server.
+pub const FRAME_STREAM_BYTES: u64 = 262144
+
+pub fn read_response(
+    req: std.http.Request,
+    take read: Read,
+    authenticated: bool,
+) -> Result[std.http.Outcome, std.http.HandlerError] {
+    match take read {
+        Buffered(take head) => {
+            let mut metadata = take head
+            apply_private_cache(mut metadata, authenticated)
+            Ok(Reply(to_http_response(take metadata)?))
+        },
+        Object(take head, length, take source) => {
+            let mut metadata = take head
+            apply_private_cache(mut metadata, authenticated)
+            let room = std.stream.Bounds(
+                event_max: 8192,
+                producer_bytes: 32768,
+                producer_steps: 1000000,
+            )
+            let status = metadata.status
+            let fields = response_fields(take metadata)
+            Ok(Stream(
+                std.stream.spec_relay_fixed(
+                    req,
+                    status,
+                    length,
+                    room,
+                    take fields,
+                    box.unbox(take source),
+                    30000,
+                )?,
+            ))
+        },
+    }
+}
+
+fn apply_private_cache(mut head: StaticResponse, authenticated: bool) {
+    if authenticated {
+        head.cache_control = string.from(CC_NO_STORE)
+        head.edge_cache_control = None
+    }
+}
+
 pub fn to_http_response(
     take resp: StaticResponse,
 ) -> Result[std.http.Response, std.http.ResponseError] {
@@ -914,38 +997,40 @@ pub fn to_http_response_close(
     take resp: StaticResponse,
     close: bool,
 ) -> Result[std.http.Response, std.http.ResponseError] {
+    let mut metadata = take resp
+    let body = replace(mut metadata.body, list.new())
+    let mut reply = std.http.response(metadata.status, take body, close)?
+    set_headers(mut reply, take metadata)?
+    Ok(take reply)
+}
+
+fn set_headers(
+    mut reply: std.http.Response,
+    take metadata: StaticResponse,
+) -> Result[(), std.http.ResponseError] {
+    let fields = response_fields(take metadata)
+    for take (take name, take value) in take fields {
+        std.http.header(mut reply, take name, take value)?
+    }
+    Ok(())
+}
+
+fn response_fields(take metadata: StaticResponse) -> List[(Bytes, Bytes)] {
     let StaticResponse(
-        status,
         content_type: take ct,
         cache_control: take cc,
         edge_cache_control: take edge,
         etag: take et,
-        body: take body,
-    ) = take resp
-    let mut reply = std.http.response(status, take body, close)?
-    std.http.header(
-        mut reply,
-        string.into_bytes(string.from("content-type")),
-        string.into_bytes(take ct),
-    )?
-    std.http.header(
-        mut reply,
-        string.into_bytes(string.from("cache-control")),
-        string.into_bytes(take cc),
-    )?
+        ..,
+    ) = take metadata
+    let mut fields: List[(Bytes, Bytes)] = list.with_capacity(4)
+    list.push(mut fields, (b"content-type", string.into_bytes(take ct)))
+    list.push(mut fields, (b"cache-control", string.into_bytes(take cc)))
     if let Some(take control) = take edge {
-        std.http.header(
-            mut reply,
-            b"cloudflare-cdn-cache-control",
-            string.into_bytes(take control),
-        )?
+        list.push(mut fields, (b"cloudflare-cdn-cache-control", string.into_bytes(take control)))
     }
     if let Some(take tag) = take et {
-        std.http.header(
-            mut reply,
-            string.into_bytes(string.from("etag")),
-            string.into_bytes(take tag),
-        )?
+        list.push(mut fields, (b"etag", string.into_bytes(take tag)))
     }
-    Ok(take reply)
+    take fields
 }

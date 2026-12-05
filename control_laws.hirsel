@@ -1,5 +1,6 @@
 type WithdrawalOrigin: send {
     site: Listener,
+    stage: Dir,
     endpoint: s3.sim.Endpoint,
     network: Net,
     clock: Clock,
@@ -12,6 +13,7 @@ type WithdrawalOrigin: send {
 fn withdrawal_origin(take job: WithdrawalOrigin) waits {
     let WithdrawalOrigin(
         site: take site,
+        stage: stage,
         endpoint: take endpoint,
         network,
         clock,
@@ -40,11 +42,14 @@ fn withdrawal_origin(take job: WithdrawalOrigin) waits {
         (),
         (),
         fn(
+            _tasks: Tasks,
             mut _context: (),
-            _request: compiler.CheckLibrary,
-        ) -> Result[compiler.CheckedLibrary, compiler.Refusal] {
+            _manifest: compiler.LibraryManifest,
+            take _sealed: stage.Sealed[admit.Permit],
+        ) -> Result[(compiler.CheckedLibrary, admit.Permit), compiler.Refusal] {
             Error(Rejected("withdrawal does not compile"))
         },
+        stage,
         clock,
         random,
         tasks,
@@ -64,7 +69,7 @@ fn withdrawal_origin(take job: WithdrawalOrigin) waits {
 }
 
 @test
-fn http_repeat_takedown(tasks: Tasks, random: Random) -> Result[(), String] waits {
+fn http_repeat_takedown(tasks: Tasks, random: Random, stage: Dir) -> Result[(), String] waits {
     let bucket = start_bucket(tasks, 30137, list.new())
     let mut store = connect_client(bucket.endpoint, tasks, bucket.clock, 30136)
     let mut seq = new_sequencer()
@@ -105,6 +110,7 @@ fn http_repeat_takedown(tasks: Tasks, random: Random) -> Result[(), String] wait
         bytes 100663296,
         WithdrawalOrigin(
             site: take site,
+            stage: stage,
             endpoint: clone(bucket.endpoint),
             network,
             clock: bucket.clock,
@@ -206,7 +212,12 @@ fn http_repeat_takedown(tasks: Tasks, random: Random) -> Result[(), String] wait
 }
 
 @test
-fn http_deny_follows_grants(c: Compiler, tasks: Tasks, random: Random) -> Result[(), String] waits {
+fn http_deny_follows_grants(
+    c: Compiler,
+    tasks: Tasks,
+    random: Random,
+    stage: Dir,
+) -> Result[(), String] waits {
     let bucket = start_bucket(tasks, 30164, list.new())
     let mut store = connect_client(bucket.endpoint, tasks, bucket.clock, 30164)
     let deny = string.into_bytes(
@@ -215,7 +226,7 @@ fn http_deny_follows_grants(c: Compiler, tasks: Tasks, random: Random) -> Result
     let (written, _) = s3.store(mut store, "policy/deny.json", take deny, DEADLINE)
     let _ = result.unwrap(take written)
     let (network, link, docs) = document_network(tasks, bucket.clock)
-    let serving = start_deny_writer(c, network, bucket, tasks, random)
+    let serving = start_deny_writer(c, network, bucket, tasks, random, stage)
     let pool = result
         .unwrap(std.http_client.pool(
         network,
@@ -311,7 +322,12 @@ fn capture_authorization_counts(take job: (Served[StreamOp], Sender[String])) wa
 }
 
 @test
-fn http_hot_denial(c: Compiler, tasks: Tasks, random: Random) -> Result[(), String] waits {
+fn http_hot_denial(
+    c: Compiler,
+    tasks: Tasks,
+    random: Random,
+    stage: Dir,
+) -> Result[(), String] waits {
     let bucket = start_bucket(tasks, 30136, list.new())
     let (network, link, docs) = document_network(tasks, bucket.clock)
     let (site, _) = result.unwrap(host.listen(network, std.net.localhost(3370), 8))
@@ -327,10 +343,11 @@ fn http_hot_denial(c: Compiler, tasks: Tasks, random: Random) -> Result[(), Stri
     )
     let mut serving = task.spawn(
         tasks,
-        bytes 100663296,
+        bytes ORIGIN_BYTES,
         (
             Origin(
                 site: take site,
+                stage: stage,
                 endpoint: clone(bucket.endpoint),
                 net: network,
                 clock: bucket.clock,

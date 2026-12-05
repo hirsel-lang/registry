@@ -959,7 +959,33 @@ fn admit_error(take e: admit.Error) -> Error noalloc {
     }
 }
 
-fn check_result(
+fn check_failure(profile: policy.Bound, origin: String, take e: admit.Error) -> Error {
+    match take e {
+        // The writer admits raw, total and package counts before the worker; its remaining
+        // input cap is the verified history.
+        Worker(
+            Limit(Input),
+        ) => TooLarge("host.registry.check.history_bytes", policy.check_history_bytes(profile)),
+        Worker(
+            Limit(Cpu),
+        ) => TooLarge("host.registry.check.cpu_seconds", policy.check_cpu_seconds(profile)),
+        Worker(
+            Limit(Memory),
+        ) => TooLarge("host.registry.check.memory_bytes", policy.check_memory_bytes(profile)),
+        Worker(
+            Limit(Output),
+        ) => TooLarge("host.registry.check.output_bytes", policy.check_output_bytes(profile)),
+        Worker(Minimum(required, running)) => MinHirsel(take required, take running),
+        Worker(Rejected(reason)) => CheckFailed(admit.worker_rejection(reason, origin)),
+        Worker(
+            Unsupported(_),
+        ) => CheckFailed("the compiler does not support the package format or a required feature"),
+        Worker(Internal(_)) => Internal,
+        error => admit_error(take error),
+    }
+}
+
+pub fn check_result(
     profile: policy.Bound,
     origin: String,
     take checked: Result[compiler.CheckedLibrary, admit.Error],
@@ -972,72 +998,44 @@ fn check_result(
             facts_bytes: clone(value.facts_bytes),
             compiler_id: clone(value.compiler_id),
         )),
-        // The writer admits raw, total and package counts before the worker; its remaining
-        // input cap is the verified history.
-        Error(
-            Worker(Limit(Input)),
-        ) => return Error(TooLarge(
-            "host.registry.check.history_bytes",
-            policy.check_history_bytes(profile),
-        )),
-        Error(
-            Worker(Limit(Cpu)),
-        ) => return Error(TooLarge(
-            "host.registry.check.cpu_seconds",
-            policy.check_cpu_seconds(profile),
-        )),
-        Error(
-            Worker(Limit(Memory)),
-        ) => return Error(TooLarge(
-            "host.registry.check.memory_bytes",
-            policy.check_memory_bytes(profile),
-        )),
-        Error(
-            Worker(Limit(Output)),
-        ) => return Error(TooLarge(
-            "host.registry.check.output_bytes",
-            policy.check_output_bytes(profile),
-        )),
-        Error(
-            Worker(Minimum(required, running)),
-        ) => return Error(MinHirsel(take required, take running)),
-        Error(
-            Worker(Rejected(reason)),
-        ) => return Error(CheckFailed(admit.worker_rejection(reason, origin))),
-        Error(
-            Worker(Unsupported(_)),
-        ) => return Error(CheckFailed(
-            "the compiler does not support the package format or a required feature",
-        )),
-        Error(Worker(Internal(_))) => return Error(Internal),
-        Error(take e) => return Error(admit_error(take e)),
+        Error(take e) => Error(check_failure(profile, origin, take e)),
     }
 }
 
-pub fn compile(
-    worker: admit.CheckLibrary,
+pub fn compile[C: send](
+    stage_dir: Dir,
+    tasks: Tasks,
+    worker: admit.StagedCheck[C],
+    mut context: C,
     objects: s3.Opener,
     profile: policy.Bound,
     s: Submission,
+    take permit: admit.Permit,
     deadline: u64,
-) -> Result[Checked, Error] waits {
+) -> Result[(Checked, admit.Permit), Error] waits {
     let Publish(p) = view s.intent.action else {
         return Error(Invalid("intent.action must be publish to check a package"))
     }
-    check_result(
+    let (
+        take value,
+        take back,
+    ) = admit.check_staged(
+        stage_dir,
+        tasks,
+        worker,
+        mut context,
+        take permit,
+        objects,
         profile,
+        p,
+        s.frames,
         s.intent.origin,
-        admit.check_queued(
-            worker,
-            objects,
-            profile,
-            p,
-            s.frames,
-            s.intent.origin,
-            s.children,
-            deadline,
-        ),
+        s.children,
+        deadline,
     )
+        ?=> |e| check_failure(profile, s.intent.origin, take e)
+    let checked = check_result(profile, s.intent.origin, Ok(take value))?
+    Ok((take checked, take back))
 }
 
 fn check_label(seq: commit.Sequencer, p: registry_auth.Publication) -> Result[(), Error] {
@@ -1664,8 +1662,11 @@ pub type Prepared: send {
     checked: Option[Checked],
 }
 
-pub fn apply(
-    worker: admit.CheckLibrary,
+pub fn apply[C: send](
+    stage_dir: Dir,
+    tasks: Tasks,
+    worker: admit.StagedCheck[C],
+    mut context: C,
     mut seq: commit.Sequencer,
     mut client: s3.Client,
     cfg: Config,
@@ -1686,8 +1687,40 @@ pub fn apply(
     check_namespace(seq.registry_origin, cfg.namespaces, s)?
     check_denials(cfg.deny, s)?
     let v = verify(s, keys, host.wall_ms(clock) / 1000)?
+    let check: StagedAdmission = scoped fn(
+        mut held_seq: commit.Sequencer,
+        mut held_client: s3.Client,
+        p: registry_auth.Publication,
+        now: u64,
+    ) -> Result[Checked, Error] waits {
+        // A direct submission holds its own charge; nothing else waits on its release.
+        let (freed, _released): (Sender[String], Receiver[String]) = channel.new(1)
+        let Ok(take charge) = admit.Permit(scope: string.new(), freed: take freed) else {
+            return Error(Unavailable)
+        }
+        let (
+            take value,
+            _,
+        ) = admit.check(
+            stage_dir,
+            tasks,
+            worker,
+            mut context,
+            take charge,
+            mut held_seq,
+            mut held_client,
+            p,
+            s.frames,
+            s.children,
+            cfg.namespaces,
+            now,
+            deadline,
+        )
+            ?=> |e| check_failure(held_seq.profile, s.intent.origin, take e)
+        check_result(held_seq.profile, s.intent.origin, Ok(take value))
+    }
     apply_verified(
-        worker,
+        check,
         mut seq,
         mut client,
         cfg,
@@ -1726,8 +1759,14 @@ pub fn apply_queued(
     ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits,
 ) -> Result[commit.Receipt, Error] waits {
     apply_verified(
-        fn(_request: compiler.CheckLibrary) -> Result[compiler.CheckedLibrary, compiler.Refusal] {
-            Error(Internal("missing registry check"))
+        fn(
+            mut _seq: commit.Sequencer,
+            mut _client: s3.Client,
+            _p: registry_auth.Publication,
+            _now: u64,
+        ) -> Result[Checked, Error] {
+            // A queued submission arrives checked; a missing check is an internal fault.
+            Error(Internal)
         },
         mut seq,
         mut client,
@@ -1748,8 +1787,16 @@ pub fn apply_queued(
     )
 }
 
+/// Checks one publication against the current release state through the staged input.
+type StagedAdmission = scoped fn(
+    mut commit.Sequencer,
+    mut s3.Client,
+    registry_auth.Publication,
+    u64,
+) -> Result[Checked, Error] waits
+
 fn apply_verified(
-    worker: admit.CheckLibrary,
+    check: StagedAdmission,
     mut seq: commit.Sequencer,
     mut client: s3.Client,
     cfg: Config,
@@ -1890,21 +1937,7 @@ fn apply_verified(
                     clone(value)
                 } else {
                     check_label(seq, p)?
-                    check_result(
-                        seq.profile,
-                        s.intent.origin,
-                        admit.check(
-                            worker,
-                            mut seq,
-                            mut client,
-                            p,
-                            s.frames,
-                            s.children,
-                            cfg.namespaces,
-                            now_seconds(),
-                            deadline,
-                        ),
-                    )?
+                    check(mut seq, mut client, p, now_seconds())?
                 }
                 publish(
                     compiled,

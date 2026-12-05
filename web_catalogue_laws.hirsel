@@ -1,0 +1,72 @@
+// The text of one package hit, found by its name link.
+fn hit_of(body: String, leaf_name: String) -> Result[String, String] {
+    between(body, cat3("</span>", leaf_name, "</a>"), "</li>")
+}
+
+/// bug: a hit that claims a field which holds no query word, ranks an export over the name or
+/// description, or links a symbol match to an API window that does not hold the symbol.
+/// oracle: hand-placed words, one per field, against the index text order in
+/// directory_facts.decode; the link is followed and must land on the symbol's anchor.
+@test
+fn web_search_names_matched_field(parent: Dir, clock: Clock, random: Random, tasks: Tasks) ->
+    Result[(), String] waits {
+    let mut exports: List[directory_facts.Export] = list.new()
+    // Enough entries ahead of the target to push it past the first API window.
+    for i in 0u64 .. 100 {
+        let mut name = string.from("filler")
+        string.push_u64(mut name, i)
+        list.push(mut exports, web_export("lattice/pad", name, "pub fn f()", "Unrelated padding."))
+    }
+    list.push(mut exports,
+        web_export("lattice/rows", "weave", "pub fn weave()", "Interleave two lists of rows."))
+    let mut lattice = web_doc("acme.dev/lattice@1", "1.0.0", 1, Active, "Grid helpers")
+    lattice.search_text = string.from(
+        "acme.dev/lattice@1 Grid helpers weave Interleave two lists of rows. phantom")
+    let mention = web_doc("acme.dev/mention@1", "1.0.0", 2, Active, "Wraps lattice grids")
+    let rows: List[WebRow] = [web_row(take lattice, web_facts(take exports)), web_row(take mention,
+        web_facts(list.new()))]
+    let w = web_db(parent, clock, random, tasks, take rows)
+    let checked = check_matched(w)
+    web_close(parent, take w)
+    checked
+}
+
+fn check_matched(w: WebDb) -> Result[(), String] waits {
+    let by_name = web_get(w, "/search", "q=lattice")
+    require(std.string.contains(hit_of(by_name.body, "lattice")?, "Matches the package name"),
+        "a word in the identity reports the package name")?
+    require(std.string.contains(hit_of(by_name.body, "mention")?, "Matches the description"),
+        "a word only in the description reports the description")?
+    let ranked = web_get(w, "/search", "q=grid+weave")
+    require(std.string.contains(hit_of(ranked.body, "lattice")?, "Matches the description"),
+        "the description outranks an export name")?
+    let by_doc = web_get(w, "/search", "q=interleave")
+    require(std.string.contains(hit_of(by_doc.body, "lattice")?,
+        "Matches the docs of <a href=\"/p/acme.dev/lattice@1/1.0.0"),
+        "a word only in an export doc reports that export's docs")?
+    let by_symbol = web_get(w, "/search", "q=weave")
+    let hit = hit_of(by_symbol.body, "lattice")?
+    let line = between(hit, "Matches symbol ", "</p>")?
+    require(std.string.contains(line, "<code>weave</code></a> in <code>lattice/rows</code>"),
+        "an export name match names the symbol and its module")?
+    let href = between(line, "href=\"", "\"")?
+    let anchor = anchor_of("lattice/rows.weave")
+    let Some(hash) = std.string.find(href, 0, "#") else {
+        return Error("the symbol link has no fragment")
+    }
+    require(string.slice(href, hash + 1, string.byte_len(href)) == anchor,
+        "the symbol link targets the symbol's anchor")?
+    let target = string.from(string.slice(href, 0, hash))
+    let (path, query) = match std.string.find(target, 0, "?") {
+        Some(q) => (string.from(string.slice(target, 0, q)), string.from(
+            string.slice(target, q + 1, string.byte_len(target)))),
+        None => (clone(target), string.new()),
+    }
+    let page = web_get(w, path, query)
+    require(page.status == 200 && std.string.contains(page.body, cat3("id=\"", anchor, "\"")),
+        "the symbol link opens the API window that holds the symbol")?
+    let silent = web_get(w, "/search", "q=phantom")
+    let quiet = hit_of(silent.body, "lattice")?
+    require(!std.string.contains(quiet, "Matches"),
+        "a hit with the word in no field makes no field claim")
+}

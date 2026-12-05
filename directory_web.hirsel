@@ -740,62 +740,12 @@ fn find(mut h: html.Writer, f: Find) {
             html.toggle(mut a, Spellcheck, false)
             directory_rocket.live_search_input(mut a)
         })
-        if key != "code" {
-            html.label(mut form, scoped fn(mut a: html.Attrs) {
-                html.class(mut a, "pure")
-            }, scoped fn(mut lbl: html.Writer) {
-                html.input(mut lbl, scoped fn(mut a: html.Attrs) {
-                    html.input_type(mut a, Checkbox)
-                    html.attr(mut a, FieldName, "pure")
-                    html.attr(mut a, Value, "1")
-                    html.flag(mut a, Checked, f.pure)
-                    directory_rocket.live_search_change(mut a)
-                })
-                html.text(mut lbl, " Pure only")
-            })
-            html.label(mut form, scoped fn(mut a: html.Attrs) {
-                html.class(mut a, "pure")
-            }, scoped fn(mut lbl: html.Writer) {
-                html.text(mut lbl, "Reaches ")
-                html.select(mut lbl, scoped fn(mut a: html.Attrs) {
-                    html.attr(mut a, FieldName, "authority")
-                    directory_rocket.live_search_change(mut a)
-                }, scoped fn(mut sel: html.Writer) {
-                    html.option(mut sel, scoped fn(mut a: html.Attrs) {
-                        html.attr(mut a, Value, "")
-                    }, "any authority")
-                    for kind in ["Dir", "Net", "Clock", "Random", "Stdout", "Stderr", "Stdin",
-                        "Env", "Process", "Tasks", "Args", "Secret", "Foreign", "Exec", "Cred",
-                        "Compiler", "Loader", "Telemetry"] {
-                        let chosen = f.authority == Some(string.from(kind))
-                        html.option(mut sel, scoped fn(mut a: html.Attrs) {
-                            html.flag(mut a, Selected, chosen)
-                        }, kind)
-                    }
-                })
-            })
-        }
-        if key == "packages" {
-            let dep_val = match view f.depends_on {
-                Some(id) => directory_html.sanitize(id),
-                None => string.new(),
-            }
-            html.input(mut form, scoped fn(mut a: html.Attrs) {
-                html.class(mut a, "dep")
-                html.input_type(mut a, Text)
-                html.attr(mut a, FieldName, "depends_on")
-                html.attr(mut a, Value, dep_val)
-                html.attr(mut a, Placeholder, "Depends on, such as hirsel.ai/archive@1")
-                html.aria(mut a, ARIA_LABEL, "Depends on package")
-                html.num(mut a, Maxlength, 200)
-                html.attr(mut a, Autocomplete, "off")
-                html.toggle(mut a, Spellcheck, false)
-                directory_rocket.live_search_change(mut a)
-            })
-        }
         html.button_text(mut form, scoped fn(mut a: html.Attrs) {
             html.button_type(mut a, Submit)
         }, "Search")
+        if key != "code" {
+            more_filters(mut form, f, key == "packages")
+        }
         if key != "packages" {
             if let Some(id) = view f.scope {
                 let clear_url = search_url_in(f.tab, f, 1, false)
@@ -819,6 +769,97 @@ fn find(mut h: html.Writer, f: Find) {
                 })
             }
         }
+    })
+}
+
+// Filters sit behind a disclosure so the query box is the one obvious field. It
+// opens whenever a filter is set, and keeps a reader's open state across live updates.
+fn more_filters(mut form: html.Writer, f: Find, packages: bool) {
+    let mut active = 0u64
+    if f.pure {
+        active += 1
+    }
+    if f.authority != None {
+        active += 1
+    }
+    if packages && f.depends_on != None {
+        active += 1
+    }
+    html.details(mut form, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "more-filters")
+        html.flag(mut a, Open, active > 0)
+        directory_rocket.keep_open(mut a)
+    }, scoped fn(mut det: html.Writer) {
+        html.summary(mut det, html.plain, scoped fn(mut sum: html.Writer) {
+            html.text(mut sum, "More filters")
+            if active > 0 {
+                html.span(mut sum, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "on")
+                }, scoped fn(mut sp: html.Writer) {
+                    directory_html.num(mut sp, active)
+                    html.text(mut sp, " on")
+                })
+            }
+        })
+        html.div(mut det, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "filters")
+        }, scoped fn(mut row: html.Writer) {
+            html.label(mut row, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "pure")
+            }, scoped fn(mut lbl: html.Writer) {
+                html.input(mut lbl, scoped fn(mut a: html.Attrs) {
+                    html.input_type(mut a, Checkbox)
+                    html.attr(mut a, FieldName, "pure")
+                    html.attr(mut a, Value, "1")
+                    html.flag(mut a, Checked, f.pure)
+                    directory_rocket.live_search_change(mut a)
+                })
+                html.text(mut lbl, " Pure only")
+            })
+            html.label(mut row, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "pure")
+            }, scoped fn(mut lbl: html.Writer) {
+                html.text(mut lbl, "Reaches ")
+                html.select(mut lbl, scoped fn(mut a: html.Attrs) {
+                    html.attr(mut a, FieldName, "authority")
+                    directory_rocket.live_search_change(mut a)
+                }, scoped fn(mut sel: html.Writer) {
+                    html.option(mut sel, scoped fn(mut a: html.Attrs) {
+                        html.attr(mut a, Value, "")
+                    }, "any authority")
+                    for kind in ["Dir", "Net", "Clock", "Random", "Stdout", "Stderr", "Stdin",
+                        "Env", "Process", "Tasks", "Args", "Secret", "Foreign", "Exec", "Cred",
+                        "Compiler", "Loader", "Telemetry"] {
+                        let chosen = f.authority == Some(string.from(kind))
+                        html.option(mut sel, scoped fn(mut a: html.Attrs) {
+                            html.flag(mut a, Selected, chosen)
+                        }, kind)
+                    }
+                })
+            })
+            if packages {
+                let dep_val = match view f.depends_on {
+                    Some(id) => directory_html.sanitize(id),
+                    None => string.new(),
+                }
+                html.label(mut row, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "pure dep-field")
+                }, scoped fn(mut lbl: html.Writer) {
+                    html.text(mut lbl, "Depends on ")
+                    html.input(mut lbl, scoped fn(mut a: html.Attrs) {
+                        html.class(mut a, "dep")
+                        html.input_type(mut a, Text)
+                        html.attr(mut a, FieldName, "depends_on")
+                        html.attr(mut a, Value, dep_val)
+                        html.attr(mut a, Placeholder, "hirsel.ai/archive@1")
+                        html.num(mut a, Maxlength, 200)
+                        html.attr(mut a, Autocomplete, "off")
+                        html.toggle(mut a, Spellcheck, false)
+                        directory_rocket.live_search_change(mut a)
+                    })
+                })
+            }
+        })
     })
 }
 
@@ -1071,7 +1112,106 @@ fn authority_marker(mut h: html.Writer, doc: directory_facts.Document) {
     })
 }
 
-fn entry(mut h: html.Writer, doc: directory_facts.Document, current: Option[String]) {
+/// The indexed field of a package hit that holds a query word, checked in the order
+/// the index text is built: name, description, then each export's name and doc.
+type Matched: send =
+    ByName
+    | ByDescription
+    | BySymbol(name: String, module: String, url: String)
+    | BySymbolDoc(name: String, module: String, url: String)
+
+// The words the text index stores for a field, from the index's own analyzer.
+fn index_words(text: String) -> List[String] {
+    search.tokenize(search.tokenizer(list.new()), directory_facts.release_terms(text))
+}
+
+fn shares_word(text: String, words: List[String]) -> bool {
+    for w in index_words(text) {
+        if list.contains(words, w) {
+            return true
+        }
+    }
+    false
+}
+
+fn export_doc(export: directory_facts.Export) -> String {
+    match mcp.rpc.object(export.item) {
+        Ok(fields) => match mcp.rpc.field_text(fields, "doc") {
+            Some(text) => text,
+            None => string.new(),
+        },
+        Error(_) => string.new(),
+    }
+}
+
+fn matched(tx: store.Tx, tables: directory.Tables, release_root: String,
+    doc: directory_facts.Document, words: List[String]) -> Result[Option[Matched], ()] {
+    if list.len(words) == 0 {
+        return Ok(None)
+    }
+    if shares_word(doc.identity, words) {
+        return Ok(Some(ByName))
+    }
+    if shares_word(doc.description, words) {
+        return Ok(Some(ByDescription))
+    }
+    let Some(facts) = store.fetch(tx, tables.facts, release_root) ?=> |_| () else {
+        return Ok(None)
+    }
+    let mut state = directory_api.partition()
+    let mut in_doc: Option[Matched] = None
+    let mut doc_found = false
+    for export in facts.exports {
+        let n = directory_api.place(mut state, directory_api.preview(export))
+        let by_name = shares_word(export.name, words)
+        if by_name || (!doc_found && shares_word(export_doc(export), words)) {
+            let url = directory_api.api_url(doc.identity, Some(clone(doc.version)), n,
+                directory_source.symbol_anchor(export.definition))
+            if by_name {
+                return Ok(Some(BySymbol(name: clone(export.name), module: clone(export.module_path),
+                    url: take url)))
+            }
+            in_doc = Some(BySymbolDoc(name: clone(export.name), module: clone(export.module_path),
+                url: take url))
+            doc_found = true
+        }
+    }
+    Ok(take in_doc)
+}
+
+fn matched_line(mut h: html.Writer, why: Matched) {
+    html.p(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "pin why")
+    }, scoped fn(mut p: html.Writer) {
+        match view why {
+            ByName => html.text(mut p, "Matches the package name"),
+            ByDescription => html.text(mut p, "Matches the description"),
+            BySymbol(name, module, url) => {
+                html.text(mut p, "Matches symbol ")
+                symbol_ref(mut p, name, module, url)
+            },
+            BySymbolDoc(name, module, url) => {
+                html.text(mut p, "Matches the docs of ")
+                symbol_ref(mut p, name, module, url)
+            },
+        }
+    })
+}
+
+fn symbol_ref(mut p: html.Writer, name: String, module: String, url: String) {
+    html.a(mut p, scoped fn(mut a: html.Attrs) {
+        html.href(mut a, directory_html.safe_url(url))
+    }, scoped fn(mut link: html.Writer) {
+        html.code_text(mut link, html.plain, directory_html.sanitize(name))
+    })
+    if module != "" {
+        html.text(mut p, " in ")
+        html.code_text(mut p, html.plain, directory_html.sanitize(module))
+    }
+}
+
+fn entry(mut h: html.Writer, doc: directory_facts.Document, current: Option[String], why: Option[
+    Matched]) {
     let (name, major) = identity_parts(doc.identity)
     let tail = leaf(name)
     let scope_len = string.byte_len(name) - string.byte_len(tail)
@@ -1107,6 +1247,9 @@ fn entry(mut h: html.Writer, doc: directory_facts.Document, current: Option[Stri
             html.p_text(mut li, scoped fn(mut a: html.Attrs) {
                 html.class(mut a, "desc")
             }, directory_html.sanitize(doc.description))
+        }
+        if let Some(reason) = view why {
+            matched_line(mut li, reason)
         }
         if let Some(v) = view current {
             if v != doc.version {
@@ -1215,7 +1358,7 @@ fn home(tx: store.Tx, tables: directory.Tables, site: Site, sse: bool) -> Result
                 html.class(mut a, "pkgs")
             }, scoped fn(mut ol: html.Writer) {
                 for doc in latest_docs {
-                    entry(mut ol, doc, None)
+                    entry(mut ol, doc, None, None)
                 }
             })
         }
@@ -1274,13 +1417,14 @@ fn render_search_frame(site: Site, f: Find, status: u16, sse: bool, body: scoped
         false, scoped fn(mut h: html.Writer) {
         directory_rocket.search_state(mut h, key, f.q, f.pure, f.authority, f.depends_on, f.scope,
             url)
+        // Result pages keep only the tabs and the search row; the heading stays for
+        // screen readers and the lead stays in the page description.
         html.div(mut h, scoped fn(mut a: html.Attrs) {
-            html.class(mut a, "hero-doc")
+            html.class(mut a, "hero-doc compact")
         }, scoped fn(mut hero: html.Writer) {
-            html.h1_text(mut hero, html.plain, directory_html.sanitize(heading))
-            html.p_text(mut hero, scoped fn(mut a: html.Attrs) {
-                html.class(mut a, "lead")
-            }, directory_html.sanitize(lead))
+            html.h1_text(mut hero, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "vh")
+            }, directory_html.sanitize(heading))
             tabs(mut hero, f)
             find(mut hero, f)
         })
@@ -1358,14 +1502,21 @@ fn package_results(tx: store.Tx, tables: directory.Tables, site: Site, f: Find, 
         pure_only: Some(f.pure), scope: None, status: None, signature: None, depends_on: None,
         depends_on_identity: clone(f.depends_on), authority: clone(f.authority), limit: None)
     let found = directory_query.packages(tx, tables, args, f.page, PAGE_SIZE) ?=> |_| ()
-    let mut items: List[(directory_facts.Document, Option[String])] = list.new()
+    let words = index_words(f.q)
+    let mut items: List[(directory_facts.Document, Option[String], Option[Matched])] = list.new()
     for doc in found.releases {
         let rows = directory_selection.releases(tx, tables, doc.identity)?
         let current = match directory_selection.latest(rows) {
             Some(i) => Some(string.from(rows[i].1.version)),
             None => None,
         }
-        list.push(mut items, (clone(doc), take current))
+        let mut why: Option[Matched] = None
+        for (release_root, row) in rows {
+            if row.version == doc.version {
+                why = matched(tx, tables, release_root, doc, words)?
+            }
+        }
+        list.push(mut items, (clone(doc), take current, take why))
     }
     Ok(render_search_frame(site, f, 200, sse, scoped fn(mut h: html.Writer) {
         if list.len(items) == 0 {
@@ -1396,8 +1547,8 @@ fn package_results(tx: store.Tx, tables: directory.Tables, site: Site, f: Find, 
             html.ol(mut h, scoped fn(mut a: html.Attrs) {
                 html.class(mut a, "pkgs")
             }, scoped fn(mut ol: html.Writer) {
-                for (doc, current) in items {
-                    entry(mut ol, doc, current)
+                for (doc, current, why) in items {
+                    entry(mut ol, doc, current, why)
                 }
             })
         }

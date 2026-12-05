@@ -8,8 +8,14 @@ const HANDLER_BYTES: u64 = 1073741824
 const SUBMIT_PATH: String = "/v1/submit"
 
 fn json(code: u16, take body: Bytes) -> static.StaticResponse {
-    static.StaticResponse(status: code, content_type: "application/json", cache_control: "no-store",
-        edge_cache_control: None, etag: None, body: take body)
+    static.StaticResponse(
+        status: code,
+        content_type: "application/json",
+        cache_control: "no-store",
+        edge_cache_control: None,
+        etag: None,
+        body: take body,
+    )
 }
 
 fn refusal(e: submit.Error) -> static.StaticResponse {
@@ -34,11 +40,18 @@ type AuthorizationCounts: send {
     doh_disagreement: u64,
 }
 
-fn count_authorization_refusals(take job: (Clock, Receiver[submit.AuthorizationRefusal], Sender[
-    AuthorizationCounts])) waits {
+fn count_authorization_refusals(
+    take job: (Clock, Receiver[submit.AuthorizationRefusal], Sender[AuthorizationCounts]),
+) waits {
     let (clock, take incoming, take snapshots) = take job
-    let mut counts = AuthorizationCounts(authority: 0, denied: 0, role: 0, token_reused: 0,
-        enrollment_refused: 0, doh_disagreement: 0)
+    let mut counts = AuthorizationCounts(
+        authority: 0,
+        denied: 0,
+        role: 0,
+        token_reused: 0,
+        enrollment_refused: 0,
+        doh_disagreement: 0,
+    )
     let mut changed = false
     let mut until = std.clock.deadline_after_ms(host.mono_ns(clock), 60000)
     loop {
@@ -84,17 +97,28 @@ fn count_authorization_refusals(take job: (Clock, Receiver[submit.AuthorizationR
 fn write_authorization_counts(take job: (Stderr, Receiver[AuthorizationCounts])) waits {
     let (err, take snapshots) = take job
     while let Ok(counts) = channel.receive(snapshots) {
-        let _ = stderr.write(err,
-            "registry authorization route=POST:\(SUBMIT_PATH) authority=\(counts.authority) denied=\(counts.denied) role=\(counts.role) token-reused=\(counts.token_reused) enrollment-refused=\(counts.enrollment_refused) doh-disagreement=\(counts.doh_disagreement)\n")
+        let _ = stderr.write(
+            err, "registry authorization route=POST:\(SUBMIT_PATH) authority=\(counts.authority) denied=\(counts.denied) role=\(counts.role) token-reused=\(counts.token_reused) enrollment-refused=\(counts.enrollment_refused) doh-disagreement=\(counts.doh_disagreement)\n",
+        )
     }
 }
 
-fn dispatch(front: Front, deadline: u64, take path: String, take if_none_match: List[String]) ->
-    static.StaticResponse waits {
-    let (reply, rx): (Sender[static.StaticResponse], Receiver[static.StaticResponse]) = channel.new(
-        1)
-    if let Error(_) = channel.try_send(front.tx,
-        Call(query: Get(take path, take if_none_match, take reply), deadline: deadline)) {
+fn dispatch(
+    front: Front,
+    deadline: u64,
+    take path: String,
+    take if_none_match: List[String],
+) -> static.StaticResponse waits {
+    let (
+        reply,
+        rx,
+    ): (Sender[static.StaticResponse], Receiver[static.StaticResponse]) = channel.new(1)
+    if let Error(
+        _,
+    ) = channel.try_send(
+        front.tx,
+        Call(query: Get(take path, take if_none_match, take reply), deadline: deadline),
+    ) {
         return refusal(Unavailable)
     }
     match channel.receive_until(rx, At(front.clock, deadline)) {
@@ -103,16 +127,27 @@ fn dispatch(front: Front, deadline: u64, take path: String, take if_none_match: 
     }
 }
 
-fn read_route(req: std.http.Request, r: Region, mut body: std.http.Responder, front: Front) ->
-    Result[std.http.Outcome, std.http.HandlerError] waits {
+fn read_route(
+    req: std.http.Request,
+    r: Region,
+    mut body: std.http.Responder,
+    front: Front,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let Ok(path) = string.from_utf8(clone(std.http.path(req))) else {
         return Ok(Reply(static.to_http_response(refusal(Invalid("request path must be UTF-8")))?))
     }
     if std.http.target(req) != std.http.path(req) {
-        return Ok(Reply(static.to_http_response(static.StaticResponse(status: 400,
-            content_type: string.from(static.CT_CHECKPOINT),
-            cache_control: string.from(static.CC_NO_STORE), edge_cache_control: None, etag: None,
-            body: list.new()))?))
+        return Ok(Reply(
+            static
+                .to_http_response(static.StaticResponse(
+                status: 400,
+                content_type: string.from(static.CT_CHECKPOINT),
+                cache_control: string.from(static.CC_NO_STORE),
+                edge_cache_control: None,
+                etag: None,
+                body: list.new(),
+            ))?,
+        ))
     }
     let authenticated = match std.http.field_at(req, b"authorization", 0) {
         Some(_) => true,
@@ -145,8 +180,18 @@ type Server: send {
 }
 
 fn http_server(take job: Server) -> Result[(), std.http.ServeError] waits {
-    let Server(profile, listener: take site, clock, tasks, front: take front, handler_bytes, errors,
-        keys: take keys, forges: take forges, jwks: take jwks) = take job
+    let Server(
+        profile,
+        listener: take site,
+        clock,
+        tasks,
+        front: take front,
+        handler_bytes,
+        errors,
+        keys: take keys,
+        forges: take forges,
+        jwks: take jwks,
+    ) = take job
     let mut sites: List[Listener] = list.new()
     list.push(mut sites, take site)
     let mut routes: std.router.Builder[Front] = std.router.builder()
@@ -158,36 +203,96 @@ fn http_server(take job: Server) -> Result[(), std.http.ServeError] waits {
     cfg.handler_bytes = handler_bytes / policy.http_slots(profile)
     cfg.conns_max = policy.http_slots(profile)
     cfg.http_max = policy.http_slots(profile)
-    let keyring = task.spawn(tasks, bytes (2097152 + list.len(forges) * KEY_FETCH_BYTES), Keyring(
-        forges: take forges, clients: take jwks, clock: clock, tasks: tasks, inbox: take keys,
-        back: channel.sender(front.keys)), run_keyring)
-    let result = std.http.serve_with_factory(take sites, clock, tasks, errors, take cfg,
-        result.unwrap(std.router.build(take routes)), 256, scoped fn() -> Front {
-        Front(tx: channel.sender(front.tx), keys: channel.sender(front.keys),
-            proofs: channel.sender(front.proofs), self_checks: channel.sender(front.self_checks),
-            external_checks: channel.sender(front.external_checks), profile: profile, clock: clock,
-            origin: arc.share(front.origin), namespaces: arc.share(front.namespaces),
-            deny: latest.handle(front.deny), refusals: channel.sender(front.refusals))
-    }, None)
+    let keyring = task.spawn(
+        tasks,
+        bytes (2097152 + list.len(forges) * KEY_FETCH_BYTES),
+        Keyring(
+            forges: take forges,
+            clients: take jwks,
+            clock: clock,
+            tasks: tasks,
+            inbox: take keys,
+            back: channel.sender(front.keys),
+        ),
+        run_keyring,
+    )
+    let result = std.http.serve_with_factory(
+        take sites,
+        clock,
+        tasks,
+        errors,
+        take cfg,
+        result.unwrap(std.router.build(take routes)),
+        256,
+        scoped fn() -> Front {
+            Front(
+                tx: channel.sender(front.tx),
+                keys: channel.sender(front.keys),
+                proofs: channel.sender(front.proofs),
+                self_checks: channel.sender(front.self_checks),
+                external_checks: channel.sender(front.external_checks),
+                profile: profile,
+                clock: clock,
+                origin: arc.share(front.origin),
+                namespaces: arc.share(front.namespaces),
+                deny: latest.handle(front.deny),
+                refusals: channel.sender(front.refusals),
+            )
+        },
+        None,
+    )
     let _ = channel.send(front.tx, Call(query: Stop, deadline: 0))
     let _ = task.cancel_join(take keyring)
     take result
 }
 
-pub fn restart(mut seq: commit.Sequencer, mut client: s3.Client, random: Random, deadline: u64,
-    now: scoped fn() -> u64, post: scoped fn(checkpoint.LogKind, u64, String, String, u64) ->
-    Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[(), commit.Error] waits {
+pub fn restart(
+    mut seq: commit.Sequencer,
+    mut client: s3.Client,
+    random: Random,
+    deadline: u64,
+    now: scoped fn() -> u64,
+    post: scoped fn(
+        checkpoint.LogKind,
+        u64,
+        String,
+        String,
+        u64,
+    ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits,
+) -> Result[(), commit.Error] waits {
     commit.init_genesis(mut seq, mut client, random, deadline, now, post)?
-    let _ = commit.recover_pending(mut seq, mut client, Release, random, deadline, now, scoped fn(
-        i: u64, p: String, b: String, by: u64) -> Result[tlog.witness.HttpResponse,
-        tlog.witness.Error] waits {
-        post(Release, i, p, b, by)
-    })?
-    let _ = commit.recover_pending(mut seq, mut client, Status, random, deadline, now, scoped fn(
-        i: u64, p: String, b: String, by: u64) -> Result[tlog.witness.HttpResponse,
-        tlog.witness.Error] waits {
-        post(Status, i, p, b, by)
-    })?
+    let _ = commit.recover_pending(
+        mut seq,
+        mut client,
+        Release,
+        random,
+        deadline,
+        now,
+        scoped fn(
+            i: u64,
+            p: String,
+            b: String,
+            by: u64,
+        ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits {
+            post(Release, i, p, b, by)
+        },
+    )?
+    let _ = commit.recover_pending(
+        mut seq,
+        mut client,
+        Status,
+        random,
+        deadline,
+        now,
+        scoped fn(
+            i: u64,
+            p: String,
+            b: String,
+            by: u64,
+        ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits {
+            post(Status, i, p, b, by)
+        },
+    )?
     // An unconfirmed purge leaves its takedown incomplete. The serving loop repeats it.
     match commit.reconcile_takedowns(mut seq, mut client, deadline) {
         Ok(_) => (),
@@ -212,29 +317,44 @@ type PurgeSecret {
     token: Bytes,
 }
 
-fn log_config(profile: policy.Bound, kind: checkpoint.LogKind, host: String, key: String,
-    signer: Secret, witnesses: checkpoint.WitnessSet[checkpoint.WitnessConfig]) -> Result[
-    checkpoint.LogConfig, submit.Error] {
+fn log_config(
+    profile: policy.Bound,
+    kind: checkpoint.LogKind,
+    host: String,
+    key: String,
+    signer: Secret,
+    witnesses: checkpoint.WitnessSet[checkpoint.WitnessConfig],
+) -> Result[checkpoint.LogConfig, submit.Error] {
     let mut origin = string.from(host)
     string.push(mut origin, "/")
     string.push(mut origin, checkpoint.log_prefix(kind))
     let Ok(vkey) = tlog.note.verifier_key(key) else {
         return Error(Invalid("log verifier key must be canonical"))
     }
-    Ok(checkpoint.LogConfig(witness_fresh_s: policy.witness_fresh_s(profile), kind: kind,
-        origin: take origin, log_key: take vkey, signing_key: secret.share(signer),
-        witnesses: clone(witnesses)))
+    Ok(checkpoint.LogConfig(
+        witness_fresh_s: policy.witness_fresh_s(profile),
+        kind: kind,
+        origin: take origin,
+        log_key: take vkey,
+        signing_key: secret.share(signer),
+        witnesses: clone(witnesses),
+    ))
 }
 
-fn settings(profile: policy.Bound, deploy: deploy_config.RegistryDeploy, release: Secret,
-    status_key: Secret, config: Dir) -> Result[Settings, submit.Error] waits {
+fn settings(
+    profile: policy.Bound,
+    deploy: deploy_config.RegistryDeploy,
+    release: Secret,
+    status_key: Secret,
+    config: Dir,
+) -> Result[Settings, submit.Error] waits {
     let trust = view deploy.trust
-    let host = deploy_config.host_name(trust.origin) ?=> |_| Invalid(
-        "registry origin must be canonical")
+    let host = deploy_config.host_name(trust.origin)
+        ?=> |_| Invalid("registry origin must be canonical")
     let legal = deploy_config.legal_key(trust) ?=> |_| Invalid("legal key must be canonical")
     let mut urls: List[String] = list.new()
-    let pins = deploy_config.witness_pins(trust.witness) ?=> |_| Invalid(
-        "witness pins must be valid")
+    let pins = deploy_config.witness_pins(trust.witness)
+        ?=> |_| Invalid("witness pins must be valid")
     let witnesses: checkpoint.WitnessSet[checkpoint.WitnessConfig] = match take pins {
         Preview => Preview,
         Witnessed(pair) => {
@@ -242,8 +362,10 @@ fn settings(profile: policy.Bound, deploy: deploy_config.RegistryDeploy, release
             let second = view pair.1
             list.push(mut urls, clone(first.url))
             list.push(mut urls, clone(second.url))
-            Witnessed((checkpoint.WitnessConfig(name: clone(first.name), key: clone(first.key)),
-                checkpoint.WitnessConfig(name: clone(second.name), key: clone(second.key))))
+            Witnessed((
+                checkpoint.WitnessConfig(name: clone(first.name), key: clone(first.key)),
+                checkpoint.WitnessConfig(name: clone(second.name), key: clone(second.key)),
+            ))
         },
     }
     let rc = log_config(profile, Release, host, trust.release_key, release, witnesses)?
@@ -265,19 +387,30 @@ fn settings(profile: policy.Bound, deploy: deploy_config.RegistryDeploy, release
             None => None,
             Some(path) => {
                 let mut token: Bytes = list.new()
-                std.file.read_bounded(config, mut token, path, 16384) ?=> |_| Invalid(
-                    "organization credential could not be read")
-                Some(registry_auth.org_credential(row.api_base, take token) ?=> |_| Invalid(
-                    "organization credential does not match the forge API"))
+                std.file.read_bounded(config, mut token, path, 16384)
+                    ?=> |_| Invalid("organization credential could not be read")
+                Some(
+                    registry_auth.org_credential(row.api_base, take token)
+                        ?=> |_| Invalid("organization credential does not match the forge API"),
+                )
             },
         }
-        list.push(mut forges, registry_auth.Forge(kind: kind, issuer: clone(row.issuer),
-            jwks_url: clone(row.jwks_url), allow: take alg, host: clone(row.host),
-            api_base: clone(row.api_base), credential: take credential,
-            max_token_s: match row.max_token_s {
-            Some(n) => n,
-            None => 3600u64
-        }))
+        list.push(
+            mut forges,
+            registry_auth.Forge(
+                kind: kind,
+                issuer: clone(row.issuer),
+                jwks_url: clone(row.jwks_url),
+                allow: take alg,
+                host: clone(row.host),
+                api_base: clone(row.api_base),
+                credential: take credential,
+                max_token_s: match row.max_token_s {
+                    Some(n) => n,
+                    None => 3600u64
+                },
+            ),
+        )
     }
     for value in deploy.namespaces {
         if value != "*" && !std.string.ends_with(value, "/*") {
@@ -298,24 +431,44 @@ fn settings(profile: policy.Bound, deploy: deploy_config.RegistryDeploy, release
         }
         map.insert(mut overrides, clone(row.scope), clone(row.quota))
     }
-    Ok(Settings(admission: submit.Config(forges: take forges, namespaces: clone(deploy.namespaces),
-        deny: submit.deny_register(), quota_overrides: take overrides),
+    Ok(Settings(
+        admission: submit.Config(
+            forges: take forges,
+            namespaces: clone(deploy.namespaces),
+            deny: submit.deny_register(),
+            quota_overrides: take overrides,
+        ),
         bucket: deploy_config.bucket(deploy.storage, false),
         seq: commit.new(profile, take rc, take sc, clone(trust.origin), take legal),
-        urls: take urls, port: deploy.writer_port, purge: None, resolvers: clone(resolvers)))
+        urls: take urls,
+        port: deploy.writer_port,
+        purge: None,
+        resolvers: clone(resolvers),
+    ))
 }
 
-fn witness(cl: std.http_client.Client, base: String, p: String, b: String, deadline: u64) -> Result[
-    tlog.witness.HttpResponse, tlog.witness.Error] waits {
+fn witness(
+    cl: std.http_client.Client,
+    base: String,
+    p: String,
+    b: String,
+    deadline: u64,
+) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits {
     let mut url = string.from(base)
     string.push(mut url, p)
     let mut payload: List[std.http_client.Segment] = list.new()
     list.push(mut payload, Plain(string.into_bytes(string.from(b))))
     let mut headers: List[std.http_client.Header] = list.new()
-    list.push(mut headers,
-        std.http_client.Header(name: "Content-Type", value: Public(b"text/plain")))
-    let req = std.http_client.Fetch(method: "POST", url: take url, headers: take headers,
-        body: take payload)
+    list.push(
+        mut headers,
+        std.http_client.Header(name: "Content-Type", value: Public(b"text/plain")),
+    )
+    let req = std.http_client.Fetch(
+        method: "POST",
+        url: take url,
+        headers: take headers,
+        body: take payload,
+    )
     let mut data: Bytes = list.new()
     let Ok(h) = std.http_client.fetch_all(cl, mut data, req, deadline) else {
         return Error(Transport)
@@ -331,42 +484,76 @@ fn witness(cl: std.http_client.Client, base: String, p: String, b: String, deadl
             }
         }
     }
-    Ok(tlog.witness.HttpResponse(status: std.http_client.status(h), content_type: take ct,
-        body: take data))
+    Ok(tlog.witness.HttpResponse(
+        status: std.http_client.status(h),
+        content_type: take ct,
+        body: take data,
+    ))
 }
 
-fn configuration(argv: Args, err: Stderr, c: Compiler, config: Dir, release_signer: Secret,
-    status_signer: Secret) -> Result[Settings, Exit] waits {
+fn configuration(
+    argv: Args,
+    err: Stderr,
+    c: Compiler,
+    config: Dir,
+    release_signer: Secret,
+    status_signer: Secret,
+) -> Result[Settings, Exit] waits {
     let deploy = deploy_config.read(config) ?=> |reason| policy.report(err, reason)
     let values = policy.arguments(argv, 0) ?=> |reason| policy.report(err, reason)
-    let (profile, purge) = policy.read_with_purge(config, c, values) ?=> |reason| policy.report(err,
-        reason)
+    let (
+        profile,
+        purge,
+    ) = policy.read_with_purge(config, c, values) ?=> |reason| policy.report(err, reason)
     policy.fund_http(profile, HANDLER_BYTES) ?=> |reason| policy.report(err, reason)
-    let mut configured = settings(profile, deploy, release_signer, status_signer,
-        config) ?=> |_| policy.report(err, "invalid RegistryDeploy writer settings")
+    let mut configured = settings(profile, deploy, release_signer, status_signer, config)
+        ?=> |_| policy.report(err, "invalid RegistryDeploy writer settings")
     if let Some(p) = purge {
         let mut token: Bytes = list.new()
-        std.file.read_bounded(config, mut token, p.credential, 65536) ?=> |_| policy.report(err,
-            "cannot read host.registry.purge credential")
+        std.file.read_bounded(config, mut token, p.credential, 65536)
+            ?=> |_| policy.report(err, "cannot read host.registry.purge credential")
         configured.purge = Some(PurgeSecret(endpoint: clone(p.endpoint), token: take token))
     }
     Ok(take configured)
 }
 
-pub fn main(argv: Args, err: Stderr, c: Compiler, n: Net, clock: Clock, random: Random,
-    tasks: Tasks, config: Dir, aws: Cred, release_signer: Secret, status_signer: Secret) -> Result[
-    (), Exit] waits {
+pub fn main(
+    argv: Args,
+    err: Stderr,
+    c: Compiler,
+    n: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    config: Dir,
+    aws: Cred,
+    release_signer: Secret,
+    status_signer: Secret,
+) -> Result[(), Exit] waits {
     let cfg = configuration(argv, err, c, config, release_signer, status_signer)?
     let invalid = Exit(status: 2)
-    let limits = std.data.Limits(input_bytes: 4096, depth: 8, nodes: 16, collection: 4,
-        decoded_bytes: 4096, comparison_bytes: 4096, diagnostics: 4, validation_steps: 0,
-        validation_bytes: 0)
+    let limits = std.data.Limits(
+        input_bytes: 4096,
+        depth: 8,
+        nodes: 16,
+        collection: 4,
+        decoded_bytes: 4096,
+        comparison_bytes: 4096,
+        diagnostics: 4,
+        validation_steps: 0,
+        validation_bytes: 0,
+    )
     let mut input: Bytes = list.new()
-    let refresh = match std.file.read_bounded(config, mut input, "credentials.hcfg",
-        limits.input_bytes) {
+    let refresh = match std.file.read_bounded(
+        config,
+        mut input,
+        "credentials.hcfg",
+        limits.input_bytes,
+    ) {
         Ok(()) => std.cred.read_refresh_settings(input, limits) ?=> |_| invalid,
-        Error(ReadError(Io(NotFound))) => std.cred.RefreshSettings(refresh_lead_s: None,
-            retry_initial_ms: None),
+        Error(
+            ReadError(Io(NotFound)),
+        ) => std.cred.RefreshSettings(refresh_lead_s: None, retry_initial_ms: None),
         Error(_) => return Error(invalid),
     }
     let source = std.cred.refresh_source(aws, refresh) ?=> |_| invalid
@@ -377,9 +564,20 @@ pub fn main(argv: Args, err: Stderr, c: Compiler, n: Net, clock: Clock, random: 
     start(c, n, clock, random, tasks, err, take cfg, take credentials, Some(source), deadline)
 }
 
-pub fn static_main(argv: Args, err: Stderr, c: Compiler, n: Net, clock: Clock, random: Random,
-    tasks: Tasks, config: Dir, vars: Env, bucket_secret: Secret, release_signer: Secret,
-    status_signer: Secret) -> Result[(), Exit] waits {
+pub fn static_main(
+    argv: Args,
+    err: Stderr,
+    c: Compiler,
+    n: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    config: Dir,
+    vars: Env,
+    bucket_secret: Secret,
+    release_signer: Secret,
+    status_signer: Secret,
+) -> Result[(), Exit] waits {
     let cfg = configuration(argv, err, c, config, release_signer, status_signer)?
     let Ok(Some(id)) = env.get(vars, "AWS_ACCESS_KEY_ID") else {
         return Error(Exit(status: 2))
@@ -389,15 +587,43 @@ pub fn static_main(argv: Args, err: Stderr, c: Compiler, n: Net, clock: Clock, r
     start(c, n, clock, random, tasks, err, take cfg, take credentials, None, deadline)
 }
 
-fn start(c: Compiler, n: Net, clock: Clock, random: Random, tasks: Tasks, err: Stderr,
-    take configured: Settings, take credentials: std.cred.Credentials, refresh: Option[
-    std.cred.RefreshSource], deadline: u64) -> Result[(), Exit] waits {
+fn start(
+    c: Compiler,
+    n: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    err: Stderr,
+    take configured: Settings,
+    take credentials: std.cred.Credentials,
+    refresh: Option[std.cred.RefreshSource],
+    deadline: u64,
+) -> Result[(), Exit] waits {
     let down = Exit(status: 1)
-    let Settings(admission: take cfg, bucket: take bucket, seq: take empty, urls: take urls, port,
-        purge: take purge, resolvers: take resolvers) = take configured
+    let Settings(
+        admission: take cfg,
+        bucket: take bucket,
+        seq: take empty,
+        urls: take urls,
+        port,
+        purge: take purge,
+        resolvers: take resolvers,
+    ) = take configured
     let mut seq = take empty
-    let Ok(started) = s3.start(n, tasks, take bucket, take credentials, refresh, System, clock,
-        random, s3.LaneConfig(requested_lanes: 2, lane_bytes: 83886080), deadline) else {
+    let Ok(
+        started,
+    ) = s3.start(
+        n,
+        tasks,
+        take bucket,
+        take credentials,
+        refresh,
+        System,
+        clock,
+        random,
+        s3.LaneConfig(requested_lanes: 2, lane_bytes: 83886080),
+        deadline,
+    ) else {
         return Error(down)
     }
     let mut client = take started
@@ -411,19 +637,38 @@ fn start(c: Compiler, n: Net, clock: Clock, random: Random, tasks: Tasks, err: S
     }
     if let Some(take p) = take purge {
         let PurgeSecret(endpoint: take endpoint, token: take token) = take p
-        let target = cdn.bind(std.http_client.handle(pool), endpoint,
-            take token) ?=> |reason| policy.report(err, reason)
+        let target = cdn.bind(std.http_client.handle(pool), endpoint, take token)
+            ?=> |reason| policy.report(err, reason)
         seq.purge = Some(take target)
     }
-    let post: scoped fn(checkpoint.LogKind, u64, String, String, u64) -> Result[
-        tlog.witness.HttpResponse, tlog.witness.Error] waits = fn(kind: checkpoint.LogKind, i: u64,
-        p: String, b: String, by: u64) -> Result[tlog.witness.HttpResponse,
-        tlog.witness.Error] waits {
+    let post: scoped fn(
+        checkpoint.LogKind,
+        u64,
+        String,
+        String,
+        u64,
+    ) -> Result[
+        tlog.witness.HttpResponse,
+        tlog.witness.Error,
+    ] waits = fn(
+        kind: checkpoint.LogKind,
+        i: u64,
+        p: String,
+        b: String,
+        by: u64,
+    ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits {
         witness(std.http_client.handle(pool), urls[i], p, b, by)
     }
-    if let Error(_) = restart(mut seq, mut client, random, deadline, scoped fn() -> u64 {
-        host.wall_ms(clock) / 1000
-    }, post) {
+    if let Error(_) = restart(
+        mut seq,
+        mut client,
+        random,
+        deadline,
+        scoped fn() -> u64 {
+            host.wall_ms(clock) / 1000
+        },
+        post,
+    ) {
         return Error(down)
     }
     let Ok((site, _)) = host.listen(n, std.net.localhost(port), 32) else {
@@ -433,15 +678,35 @@ fn start(c: Compiler, n: Net, clock: Clock, random: Random, tasks: Tasks, err: S
     if grant.workers < 2 {
         return Error(policy.report(err, "registry requires two compiler worker opportunities"))
     }
-    let compile_bytes = 2 * policy.check_total_bytes(seq.profile) + policy.check_history_bytes(
-        seq.profile) + policy.check_output_bytes(seq.profile) + policy.max_body(seq.profile) +
-        16777216
-    serve(take site, mut seq, mut client, cfg, take lookup, c, c, compiler_worker, clock, random,
-        tasks, err, HANDLER_BYTES, compile_bytes, post)
+    let compile_bytes = 2 * policy.check_total_bytes(seq.profile)
+        + policy.check_history_bytes(seq.profile)
+        + policy.check_output_bytes(seq.profile)
+        + policy.max_body(seq.profile)
+        + 16777216
+    serve(
+        take site,
+        mut seq,
+        mut client,
+        cfg,
+        take lookup,
+        c,
+        c,
+        compiler_worker,
+        clock,
+        random,
+        tasks,
+        err,
+        HANDLER_BYTES,
+        compile_bytes,
+        post,
+    )
 }
 
-fn deny_version(live: Latest[submit.DenySnapshot], settled_policy: u64, requested: String) ->
-    static.StaticResponse {
+fn deny_version(
+    live: Latest[submit.DenySnapshot],
+    settled_policy: u64,
+    requested: String,
+) -> static.StaticResponse {
     let Some(version) = tlog.note.parse_size(requested) else {
         return refusal(Invalid("deny policy version must be a canonical decimal"))
     }
@@ -455,12 +720,29 @@ fn deny_version(live: Latest[submit.DenySnapshot], settled_policy: u64, requeste
     json(200, string.into_bytes("[\"\(version)\",\"\(snapshot.digest)\"]"))
 }
 
-pub fn serve[C: send](take site: Listener, mut seq: commit.Sequencer, mut client: s3.Client,
-    cfg: submit.Config, take initial_lookup: registry_auth.Lookup, take self_context: C,
-    take external_context: C, worker: CompilerWorker[C], clock: Clock, random: Random, tasks: Tasks,
-    err: Stderr, handler_bytes: u64, compile_bytes: u64, post: scoped fn(checkpoint.LogKind, u64,
-    String, String, u64) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits) -> Result[
-    (), Exit] waits {
+pub fn serve[C: send](
+    take site: Listener,
+    mut seq: commit.Sequencer,
+    mut client: s3.Client,
+    cfg: submit.Config,
+    take initial_lookup: registry_auth.Lookup,
+    take self_context: C,
+    take external_context: C,
+    worker: CompilerWorker[C],
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    err: Stderr,
+    handler_bytes: u64,
+    compile_bytes: u64,
+    post: scoped fn(
+        checkpoint.LogKind,
+        u64,
+        String,
+        String,
+        u64,
+    ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits,
+) -> Result[(), Exit] waits {
     let down = Exit(status: 1)
     let profile = seq.profile
     policy.fund_http(profile, handler_bytes) ?=> |_| down
@@ -488,36 +770,104 @@ pub fn serve[C: send](take site: Listener, mut seq: commit.Sequencer, mut client
     let mut settled_policy = latest.read(cfg.deny).version
     seq.deny_dirty = map.new()
     let (take lookup_owner, take lookup_lane) = registry_auth.split_lookup(take initial_lookup)
-    let proof_worker = task.spawn(tasks, bytes 16777216,
-        ProofWorker(lookup: take lookup_lane, jobs: take proof_jobs, clock: clock), check_proofs)
+    let proof_worker = task.spawn(
+        tasks,
+        bytes 16777216,
+        ProofWorker(lookup: take lookup_lane, jobs: take proof_jobs, clock: clock),
+        check_proofs,
+    )
     let (self_checks, self_jobs): (Sender[Upload], Receiver[Upload]) = channel.new(slots - 6)
-    let (external_checks, external_jobs): (Sender[Upload], Receiver[Upload]) = channel.new(slots -
-        6)
-    let self_worker = task.spawn(tasks, bytes compile_bytes, CheckWorker(context: take self_context,
-        check: worker, profile: profile, uploads: take self_jobs, tx: channel.sender(tx),
-        objects: s3.opener(client), clock: clock), check_uploads)
-    let external_worker = task.spawn(tasks, bytes compile_bytes, CheckWorker(
-        context: take external_context, check: worker, profile: profile,
-        uploads: take external_jobs, tx: channel.sender(tx), objects: s3.opener(client),
-        clock: clock), check_uploads)
-    let (refusals, incoming): (Sender[submit.AuthorizationRefusal], Receiver[
-        submit.AuthorizationRefusal]) = channel.new(slots)
-    let (snapshots, output): (Sender[AuthorizationCounts], Receiver[AuthorizationCounts]) =
-        channel.new(1)
-    let diagnostics = task.spawn(tasks, bytes 65536, (clock, take incoming, take snapshots),
-        count_authorization_refusals)
-    let diagnostic_output = task.spawn(tasks, bytes 65536, (err, take output),
-        write_authorization_counts)
-    let http = task.spawn(tasks, bytes (handler_bytes + 2097152 + list.len(forges) *
-        KEY_FETCH_BYTES + 16777216), Server(profile, listener: take site, clock: clock,
-        tasks: tasks, front: Front(tx: take tx, keys: take keys, proofs: take proofs,
-        self_checks: take self_checks, external_checks: take external_checks, profile: profile,
-        clock: clock, origin: arc.new(clone(seq.registry_origin)),
-        namespaces: arc.new(clone(cfg.namespaces)), deny: latest.handle(cfg.deny),
-        refusals: channel.sender(refusals)), handler_bytes: handler_bytes, errors: err,
-        keys: take key_jobs, forges: take forges, jwks: take jwks), http_server)
-    let mut pending = CapacityPool(active: map.new(), self_bytes: 0, external_bytes: 0,
-        self_count: 0, external_count: 0)
+    let (
+        external_checks,
+        external_jobs,
+    ): (Sender[Upload], Receiver[Upload]) = channel.new(slots - 6)
+    let self_worker = task.spawn(
+        tasks,
+        bytes compile_bytes,
+        CheckWorker(
+            context: take self_context,
+            check: worker,
+            profile: profile,
+            uploads: take self_jobs,
+            tx: channel.sender(tx),
+            objects: s3.opener(client),
+            clock: clock,
+        ),
+        check_uploads,
+    )
+    let external_worker = task.spawn(
+        tasks,
+        bytes compile_bytes,
+        CheckWorker(
+            context: take external_context,
+            check: worker,
+            profile: profile,
+            uploads: take external_jobs,
+            tx: channel.sender(tx),
+            objects: s3.opener(client),
+            clock: clock,
+        ),
+        check_uploads,
+    )
+    let (
+        refusals,
+        incoming,
+    ): (
+        Sender[submit.AuthorizationRefusal],
+        Receiver[submit.AuthorizationRefusal],
+    ) = channel.new(slots)
+    let (
+        snapshots,
+        output,
+    ): (Sender[AuthorizationCounts], Receiver[AuthorizationCounts]) = channel.new(1)
+    let diagnostics = task.spawn(
+        tasks,
+        bytes 65536,
+        (clock, take incoming, take snapshots),
+        count_authorization_refusals,
+    )
+    let diagnostic_output = task.spawn(
+        tasks,
+        bytes 65536,
+        (err, take output),
+        write_authorization_counts,
+    )
+    let http = task.spawn(
+        tasks,
+        bytes (handler_bytes + 2097152 + list.len(forges) * KEY_FETCH_BYTES + 16777216),
+        Server(
+            profile,
+            listener: take site,
+            clock: clock,
+            tasks: tasks,
+            front: Front(
+                tx: take tx,
+                keys: take keys,
+                proofs: take proofs,
+                self_checks: take self_checks,
+                external_checks: take external_checks,
+                profile: profile,
+                clock: clock,
+                origin: arc.new(clone(seq.registry_origin)),
+                namespaces: arc.new(clone(cfg.namespaces)),
+                deny: latest.handle(cfg.deny),
+                refusals: channel.sender(refusals),
+            ),
+            handler_bytes: handler_bytes,
+            errors: err,
+            keys: take key_jobs,
+            forges: take forges,
+            jwks: take jwks,
+        ),
+        http_server,
+    )
+    let mut pending = CapacityPool(
+        active: map.new(),
+        self_bytes: 0,
+        external_bytes: 0,
+        self_count: 0,
+        external_count: 0,
+    )
     let mut attempts: Inline[List[Attempt], 3] = [list.new(), list.new(), list.new()]
     let mut next_refresh = host.mono_ns(clock)
     let mut next_purge = next_refresh
@@ -528,22 +878,36 @@ pub fn serve[C: send](take site: Listener, mut seq: commit.Sequencer, mut client
             let mut refreshed = true
             let kinds: Inline[checkpoint.LogKind, 2] = [Release, Status]
             for kind in kinds {
-                let result = commit.heartbeat(mut seq, mut client, kind, random, until,
+                let result = commit.heartbeat(
+                    mut seq,
+                    mut client,
+                    kind,
+                    random,
+                    until,
                     scoped fn() -> u64 {
-                    host.wall_ms(clock) / 1000
-                }, scoped fn(i: u64, p: String, b: String, by: u64) -> Result[
-                    tlog.witness.HttpResponse, tlog.witness.Error] waits {
-                    post(kind, i, p, b, by)
-                })
+                        host.wall_ms(clock) / 1000
+                    },
+                    scoped fn(
+                        i: u64,
+                        p: String,
+                        b: String,
+                        by: u64,
+                    ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits {
+                        post(kind, i, p, b, by)
+                    },
+                )
                 if let Error(_) = result {
                     refreshed = false
                 }
             }
-            next_refresh = std.clock.deadline_after_ms(host.mono_ns(clock), if refreshed {
-                43200000u64
-            } else {
-                60000u64
-            })
+            next_refresh = std.clock.deadline_after_ms(
+                host.mono_ns(clock),
+                if refreshed {
+                    43200000u64
+                } else {
+                    60000u64
+                },
+            )
         }
         let now = host.mono_ns(clock)
         if commit.withdrawals_pending(seq) && now >= next_purge {
@@ -556,8 +920,11 @@ pub fn serve[C: send](take site: Listener, mut seq: commit.Sequencer, mut client
             let _ = submit.refresh_denials(mut client, cfg.deny, false, until)
             if commit.purge_enabled(seq) {
                 // Pick up a committed withdrawal even if its writer died before cleanup.
-                let _ = commit.sync_status(mut seq, mut client,
-                    std.clock.deadline_after_ms(host.mono_ns(clock), 1000))
+                let _ = commit.sync_status(
+                    mut seq,
+                    mut client,
+                    std.clock.deadline_after_ms(host.mono_ns(clock), 1000),
+                )
             }
             let snapshot = latest.read(cfg.deny)
             if settled_policy != snapshot.version {
@@ -567,13 +934,26 @@ pub fn serve[C: send](take site: Listener, mut seq: commit.Sequencer, mut client
                 let mut settled = true
                 let kinds: Inline[checkpoint.LogKind, 2] = [Release, Status]
                 for kind in kinds {
-                    if let Error(_) = commit.recover_pending(mut seq, mut client, kind, random,
-                        settle_deadline, scoped fn() -> u64 {
-                        host.wall_ms(clock) / 1000
-                    }, scoped fn(i: u64, p: String, b: String, by: u64) -> Result[
-                        tlog.witness.HttpResponse, tlog.witness.Error] waits {
-                        post(kind, i, p, b, by)
-                    }) {
+                    if let Error(
+                        _,
+                    ) = commit.recover_pending(
+                        mut seq,
+                        mut client,
+                        kind,
+                        random,
+                        settle_deadline,
+                        scoped fn() -> u64 {
+                            host.wall_ms(clock) / 1000
+                        },
+                        scoped fn(
+                            i: u64,
+                            p: String,
+                            b: String,
+                            by: u64,
+                        ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits {
+                            post(kind, i, p, b, by)
+                        },
+                    ) {
                         settled = false
                         break
                     }
@@ -619,14 +999,24 @@ pub fn serve[C: send](take site: Listener, mut seq: commit.Sequencer, mut client
                         None => {
                             if let Some(scope) = deny_snapshot.scope_from_path(path) {
                                 if let Ok(Some(_)) = commit.sync_release(mut seq, mut client, end) {
-                                    static.serve_denials(seq, latest.read(cfg.deny).rules, scope,
-                                        handler_bytes / slots - 65536)
+                                    static.serve_denials(
+                                        seq,
+                                        latest.read(cfg.deny).rules,
+                                        scope,
+                                        handler_bytes / slots - 65536,
+                                    )
                                 } else {
                                     refusal(Unavailable)
                                 }
                             } else {
-                                static.serve_get_conditional(mut seq, mut client, path, end,
-                                    handler_bytes / slots - 65536, if_none_match)
+                                static.serve_get_conditional(
+                                    mut seq,
+                                    mut client,
+                                    path,
+                                    end,
+                                    handler_bytes / slots - 65536,
+                                    if_none_match,
+                                )
                             }
                         },
                     }
@@ -651,13 +1041,28 @@ pub fn serve[C: send](take site: Listener, mut seq: commit.Sequencer, mut client
                 let _ = channel.try_send(reply, take permit)
             },
             Commit(take job) => {
-                let CommitJob(submission: take s, verified: take verified, prepared: take prepared,
-                    permit: take permit, reply: take reply) = take job
+                let CommitJob(
+                    submission: take s,
+                    verified: take verified,
+                    prepared: take prepared,
+                    permit: take permit,
+                    reply: take reply,
+                ) = take job
                 let response = if host.mono_ns(clock) >= end {
                     json(504, list.new())
                 } else {
-                    match submit.apply_queued(mut seq, mut client, cfg, s, verified, take prepared,
-                        clock, random, end, post) {
+                    match submit.apply_queued(
+                        mut seq,
+                        mut client,
+                        cfg,
+                        s,
+                        verified,
+                        take prepared,
+                        clock,
+                        random,
+                        end,
+                        post,
+                    ) {
                         Ok(r) => json(200, submit.locator(r)),
                         Error(e) => {
                             count_submission_refusal(refusals, e)

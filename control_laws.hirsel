@@ -10,22 +10,57 @@ type WithdrawalOrigin: send {
 }
 
 fn withdrawal_origin(take job: WithdrawalOrigin) waits {
-    let WithdrawalOrigin(site: take site, endpoint: take endpoint, network, clock, random, tasks,
-        seq: take sequencer, witnesses: take pair) = take job
+    let WithdrawalOrigin(
+        site: take site,
+        endpoint: take endpoint,
+        network,
+        clock,
+        random,
+        tasks,
+        seq: take sequencer,
+        witnesses: take pair,
+    ) = take job
     let mut seq = take sequencer
     let mut w = take pair
     let mut store = connect_client(endpoint, tasks, clock, 30137)
     let lookup = result.unwrap(registry_auth.lookup(network, clock, tasks, resolvers(), list.new()))
     let (errors, _) = provide.stderr(bytes 0, None)
-    let cfg = submit.Config(forges: list.new(), namespaces: namespaces(),
-        deny: submit.deny_register(), quota_overrides: map.new())
-    let _ = main.serve(take site, mut seq, mut store, cfg, take lookup, (), (), fn(mut _context: (),
-        _request: compiler.CheckLibrary) -> Result[compiler.CheckedLibrary, compiler.Refusal] {
-        Error(Rejected("withdrawal does not compile"))
-    }, clock, random, tasks, errors, 4194304, 4194304, scoped fn(k: checkpoint.LogKind, i: u64,
-        p: String, b: String, _by: u64) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] {
-        post_pair(mut w, k, i, p, b, random)
-    })
+    let cfg = submit.Config(
+        forges: list.new(),
+        namespaces: namespaces(),
+        deny: submit.deny_register(),
+        quota_overrides: map.new(),
+    )
+    let _ = main.serve(
+        take site,
+        mut seq,
+        mut store,
+        cfg,
+        take lookup,
+        (),
+        (),
+        fn(
+            mut _context: (),
+            _request: compiler.CheckLibrary,
+        ) -> Result[compiler.CheckedLibrary, compiler.Refusal] {
+            Error(Rejected("withdrawal does not compile"))
+        },
+        clock,
+        random,
+        tasks,
+        errors,
+        4194304,
+        4194304,
+        scoped fn(
+            k: checkpoint.LogKind,
+            i: u64,
+            p: String,
+            b: String,
+            _by: u64,
+        ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] {
+            post_pair(mut w, k, i, p, b, random)
+        },
+    )
 }
 
 @test
@@ -39,13 +74,25 @@ fn http_repeat_takedown(tasks: Tasks, random: Random) -> Result[(), String] wait
     seq.profile = result.unwrap(policy.resolve(budget))
     let mut w = new_witness_pair(1369353600)
     do_init_pair(mut seq, mut store, mut w, random)
-    let release = build_publish_req("acme.dev", "acme.dev/item@1", "1.0.0", "withdrawal", 0,
-        Some(subjects_one(SUB_A)), SUB_A, false)
+    let release = build_publish_req(
+        "acme.dev",
+        "acme.dev/item@1",
+        "1.0.0",
+        "withdrawal",
+        0,
+        Some(subjects_one(SUB_A)),
+        SUB_A,
+        false,
+    )
     let _ = result.unwrap(do_pub(mut seq, mut store, mut w, clone(release), None, random))
     let path = "/c/\(release.root).zst"
     let (events, inbox): (Sender[EdgeEvent], Receiver[EdgeEvent]) = channel.new(8)
-    let cache = task.spawn(tasks, bytes 1048576, EdgeCache(events: take inbox,
-        url: "https://pkg.example\(path)"), edge_cache)
+    let cache = task.spawn(
+        tasks,
+        bytes 1048576,
+        EdgeCache(events: take inbox, url: "https://pkg.example\(path)"),
+        edge_cache,
+    )
     let (network, link, take edge) = edge_network(tasks, bucket.clock, events)
     let mut limits = std.http_client.limits(1048576)
     limits.redirects = Return
@@ -53,12 +100,26 @@ fn http_repeat_takedown(tasks: Tasks, random: Random) -> Result[(), String] wait
     let client = std.http_client.handle(pool)
     let (site, _) = result.unwrap(host.listen(network, std.net.localhost(3370), 8))
     seq.purge = edge_target(pool)
-    let mut serving = task.spawn(tasks, bytes 100663296, WithdrawalOrigin(site: take site,
-        endpoint: clone(bucket.endpoint), network, clock: bucket.clock, random, tasks,
-        seq: take seq, witnesses: take w), withdrawal_origin)
+    let mut serving = task.spawn(
+        tasks,
+        bytes 100663296,
+        WithdrawalOrigin(
+            site: take site,
+            endpoint: clone(bucket.endpoint),
+            network,
+            clock: bucket.clock,
+            random,
+            tasks,
+            seq: take seq,
+            witnesses: take w,
+        ),
+        withdrawal_origin,
+    )
     let (early_head, early_frame) = exchange_head(client, "GET", path, list.new())?
-    require(std.http_client.status(early_head) == 200 && early_frame ==
-        release.frames[0].compressed, "HTTP read of the published frame")?
+    require(
+        std.http_client.status(early_head) == 200 && early_frame == release.frames[0].compressed,
+        "HTTP read of the published frame",
+    )?
     let key = "https://pkg.example\(path)"
     let Some(take downstream) = response_field(early_head, b"cache-control") else {
         return Error("the frame omitted Cache-Control")
@@ -66,24 +127,42 @@ fn http_repeat_takedown(tasks: Tasks, random: Random) -> Result[(), String] wait
     let Some(take edge_header) = response_field(early_head, b"cloudflare-cdn-cache-control") else {
         return Error("the frame omitted the purgeable edge header")
     }
-    require(downstream == b"public, max-age=0, must-revalidate" && edge_header ==
-        b"public, max-age=31536000, must-revalidate", "only the purgeable edge gets a year TTL")?
-    result.unwrap(channel.send(events, Fill(clone(key), 100, static.StaticResponse(status: 200,
-        content_type: string.from(static.CT_FRAME),
-        cache_control: result.unwrap(string.from_utf8(take downstream)),
-        edge_cache_control: Some(result.unwrap(string.from_utf8(take edge_header))), etag: None,
-        body: clone(early_frame)))))
+    require(
+        downstream == b"public, max-age=0, must-revalidate"
+            && edge_header == b"public, max-age=31536000, must-revalidate",
+        "only the purgeable edge gets a year TTL",
+    )?
+    result
+        .unwrap(channel.send(
+        events,
+        Fill(
+            clone(key),
+            100,
+            static.StaticResponse(
+                status: 200,
+                content_type: string.from(static.CT_FRAME),
+                cache_control: result.unwrap(string.from_utf8(take downstream)),
+                edge_cache_control: Some(result.unwrap(string.from_utf8(take edge_header))),
+                etag: None,
+                body: clone(early_frame),
+            ),
+        ),
+    ))
     let (confirmed, completion): (Sender[bool], Receiver[bool]) = channel.new(1)
     result.unwrap(channel.send(events, Block(take confirmed)))
     let request = takedown_packet(release.root, random)
     let (initial, _) = exchange(client, "POST", "/v1/submit", clone(request))?
     require(initial == 503, "the initial takedown must wait for confirmed eviction")?
     let (origin, reason) = exchange(client, "GET", path, list.new())?
-    require(origin == 410 && reason == b"[\"takedown\",\"legal\",\"removed\"]",
-        "the takedown committed before the repeated submission")?
+    require(
+        origin == 410 && reason == b"[\"takedown\",\"legal\",\"removed\"]",
+        "the takedown committed before the repeated submission",
+    )?
     let (repeat, _) = exchange(client, "POST", "/v1/submit", clone(request))?
-    require(repeat == 503,
-        "a committed-repeat takedown must wait for confirmed eviction (HTTP \(repeat))")?
+    require(
+        repeat
+            == 503, "a committed-repeat takedown must wait for confirmed eviction (HTTP \(repeat))",
+    )?
     let Some(stale) = cached_frame(events, key, 101) else {
         return Error("a failed purge lost the warm edge frame")
     }
@@ -97,12 +176,17 @@ fn http_repeat_takedown(tasks: Tasks, random: Random) -> Result[(), String] wait
         return Error("the confirmed purge left the warm frame cached")
     }
     let (withdrawn, gone_body) = exchange(client, "GET", path, list.new())?
-    require(withdrawn == 410 && gone_body == b"[\"takedown\",\"legal\",\"removed\"]",
-        "the edge fetch after confirmed eviction gets the legal withdrawal")?
+    require(
+        withdrawn == 410 && gone_body == b"[\"takedown\",\"legal\",\"removed\"]",
+        "the edge fetch after confirmed eviction gets the legal withdrawal",
+    )?
     let (done, receipt) = exchange(client, "POST", "/v1/submit", take request)?
-    require(done == 200 && receipt == string.as_bytes(
-        "[\"pkg.example/status\",\"0\",\"1\",\"\(release.root)\"]"),
-        "a repeat returns the original committed receipt after eviction")?
+    require(
+        done == 200
+            && receipt
+                == string.as_bytes("[\"pkg.example/status\",\"0\",\"1\",\"\(release.root)\"]"),
+        "a repeat returns the original committed receipt after eviction",
+    )?
     task.cancel(mut serving)
     let _ = task.join(take serving)
     let _ = take client
@@ -126,44 +210,76 @@ fn http_deny_follows_grants(c: Compiler, tasks: Tasks, random: Random) -> Result
     let bucket = start_bucket(tasks, 30164, list.new())
     let mut store = connect_client(bucket.endpoint, tasks, bucket.clock, 30164)
     let deny = string.into_bytes(
-        "[\"1\",[[\"subject\",\(SUB_B),\"blocked owner\"],[\"subject\",\(SUB_C),\"another denial\"]]]")
+        "[\"1\",[[\"subject\",\(SUB_B),\"blocked owner\"],[\"subject\",\(SUB_C),\"another denial\"]]]",
+    )
     let (written, _) = s3.store(mut store, "policy/deny.json", take deny, DEADLINE)
     let _ = result.unwrap(take written)
     let (network, link, docs) = document_network(tasks, bucket.clock)
     let serving = start_deny_writer(c, network, bucket, tasks, random)
-    let pool = result.unwrap(
-        std.http_client.pool(network, bucket.clock, tasks, System, std.http_client.limits(1048576)))
+    let pool = result
+        .unwrap(std.http_client.pool(
+        network,
+        bucket.clock,
+        tasks,
+        System,
+        std.http_client.limits(1048576),
+    ))
     let client = std.http_client.handle(pool)
     let path = "/deny/\(SELF_SCOPE_AB).json"
     let (before, _) = exchange_head(client, "GET", path, list.new())?
-    require(std.http_client.status(before) == 404 && response_field(before, b"cache-control") ==
-        Some(b"no-store"), "the negative response must not be cached")?
+    require(
+        std.http_client.status(before) == 404
+            && response_field(before, b"cache-control") == Some(b"no-store"),
+        "the negative response must not be cached",
+    )?
     let grants = subjects_two(SUB_A, SUB_B)
-    let (bind_code, _) = exchange(client, "POST", "/v1/submit",
-        signed_enroll_packet(SELF_SCOPE_AB, grants, random))?
+    let (
+        bind_code,
+        _,
+    ) = exchange(client, "POST", "/v1/submit", signed_enroll_packet(SELF_SCOPE_AB, grants, random))?
     require(bind_code == 200, "the admitted owner binds a scope with a denied co-owner")?
     let (first, rows) = exchange_head(client, "GET", path, list.new())?
-    require(std.http_client.status(first) == 200 && rows == string.as_bytes(
-        "[[\"subject\",\(SUB_B),\"blocked owner\"]]"), "bind must publish the subject denial")?
-    require(response_field(first, b"cache-control") == Some(b"no-store"),
-        "the edge must re-fetch deny responses")?
+    require(
+        std.http_client.status(first) == 200
+            && rows == string.as_bytes("[[\"subject\",\(SUB_B),\"blocked owner\"]]"),
+        "bind must publish the subject denial",
+    )?
+    require(
+        response_field(first, b"cache-control") == Some(b"no-store"),
+        "the edge must re-fetch deny responses",
+    )?
     let first_tag = option.unwrap(response_field(first, b"etag"))
     let next = result.unwrap(registry_auth.parse_grant_set(subjects_two(SUB_A, SUB_C)))
-    let rebind = registry_auth.Intent(origin: "https://pkg.example", scope: clone(SELF_SCOPE_AB),
-        generation: 1, action: Rebind(take next))
-    let (rebound, _) = exchange(client, "POST", "/v1/submit", signed_control_packet(rebind,
-        random))?
+    let rebind = registry_auth.Intent(
+        origin: "https://pkg.example",
+        scope: clone(SELF_SCOPE_AB),
+        generation: 1,
+        action: Rebind(take next),
+    )
+    let (
+        rebound,
+        _,
+    ) = exchange(client, "POST", "/v1/submit", signed_control_packet(rebind, random))?
     require(rebound == 200, "the authorized owner changes grants")?
     let (changed, changed_rows) = exchange_head(client, "GET", path, list.new())?
-    require(std.http_client.status(changed) == 200 && changed_rows == string.as_bytes(
-        "[[\"subject\",\(SUB_C),\"another denial\"]]"), "rebind must replace the denied subject")?
+    require(
+        std.http_client.status(changed) == 200
+            && changed_rows == string.as_bytes("[[\"subject\",\(SUB_C),\"another denial\"]]"),
+        "rebind must replace the denied subject",
+    )?
     let changed_tag = option.unwrap(response_field(changed, b"etag"))
     require(changed_tag != first_tag, "a changed deny representation requires a new validator")?
     let alone = result.unwrap(registry_auth.parse_grant_set(subjects_one(SUB_A)))
-    let remove = registry_auth.Intent(origin: "https://pkg.example", scope: clone(SELF_SCOPE_AB),
-        generation: 2, action: Rebind(take alone))
-    let (removed, _) = exchange(client, "POST", "/v1/submit", signed_control_packet(remove,
-        random))?
+    let remove = registry_auth.Intent(
+        origin: "https://pkg.example",
+        scope: clone(SELF_SCOPE_AB),
+        generation: 2,
+        action: Rebind(take alone),
+    )
+    let (
+        removed,
+        _,
+    ) = exchange(client, "POST", "/v1/submit", signed_control_packet(remove, random))?
     require(removed == 200, "the owner removes the final denied grant")?
     let (after, _) = exchange(client, "GET", path, list.new())?
     require(after == 404, "rebind must remove the stale subject denial")?
@@ -203,110 +319,214 @@ fn http_hot_denial(c: Compiler, tasks: Tasks, random: Random) -> Result[(), Stri
     let (release, latch): (Sender[()], Receiver[()]) = channel.new(1)
     let (errors, take capture) = provide.stderr(bytes 4096, None)
     let (logs, summaries): (Sender[String], Receiver[String]) = channel.new(1)
-    let reader = task.spawn(tasks, bytes 65536, (take capture, take logs),
-        capture_authorization_counts)
-    let mut serving = task.spawn(tasks, bytes 100663296, (Origin(site: take site,
-        endpoint: clone(bucket.endpoint), net: network, clock: bucket.clock, c: c, tasks: tasks,
-        random: random, queue: Some(
-        CompileGate(reached: take seen, release: take latch, self_certified: false, reject: false)),
-        quota_seed: 0, bind_seed: false), errors), serve_test_origin)
-    let pool = result.unwrap(
-        std.http_client.pool(network, bucket.clock, tasks, System, std.http_client.limits(1048576)))
+    let reader = task.spawn(
+        tasks,
+        bytes 65536,
+        (take capture, take logs),
+        capture_authorization_counts,
+    )
+    let mut serving = task.spawn(
+        tasks,
+        bytes 100663296,
+        (
+            Origin(
+                site: take site,
+                endpoint: clone(bucket.endpoint),
+                net: network,
+                clock: bucket.clock,
+                c: c,
+                tasks: tasks,
+                random: random,
+                queue: Some(CompileGate(
+                    reached: take seen,
+                    release: take latch,
+                    self_certified: false,
+                    reject: false,
+                )),
+                quota_seed: 0,
+                bind_seed: false,
+            ),
+            errors,
+        ),
+        serve_test_origin,
+    )
+    let pool = result
+        .unwrap(std.http_client.pool(
+        network,
+        bucket.clock,
+        tasks,
+        System,
+        std.http_client.limits(1048576),
+    ))
     let client = std.http_client.handle(pool)
     for origin in ["https://first.example", "https://second.example"] {
         let mut foreign = string.new()
         std.string.push_replaced(mut foreign, FIRST_KEY_META, "https://pkg.example", origin)
         let (code, body) = exchange(client, "POST", "/v1/submit", packet(foreign, list.new()))?
-        require(code == 403 && body ==
-            b"[\"authority\",\"no grant authorizes the signer, or its proof fails\"]",
-            "a foreign origin keeps the authorization refusal")?
+        require(
+            code == 403
+                && body
+                    == b"[\"authority\",\"no grant authorizes the signer, or its proof fails\"]",
+            "a foreign origin keeps the authorization refusal",
+        )?
     }
     let (invalid, _) = exchange(client, "POST", "/v1/submit", b"\x00\x00\x00\x02[]")?
     require(invalid == 422, "malformed metadata still answers 422")?
-    let (private_status, private_body) = exchange(client, "GET", "/log/pending/private-path",
-        list.new())?
+    let (
+        private_status,
+        private_body,
+    ) = exchange(client, "GET", "/log/pending/private-path", list.new())?
     require(private_status == 403 && private_body == b"", "the private log path still answers 403")?
     let candidate = queued_packet("acme.dev", "leaf", FIRST_ROOT, FIRST_C, random)
     let mut store = connect_client(bucket.endpoint, tasks, bucket.clock, 30136)
-    let first = task.spawn(tasks, bytes 2097152, PostJob(client: std.http_client.handle(pool),
-        url: "http://127.0.0.1:3370/v1/submit", body: clone(candidate), deadline: DEADLINE),
-        post_response)
+    let first = task.spawn(
+        tasks,
+        bytes 2097152,
+        PostJob(
+            client: std.http_client.handle(pool),
+            url: "http://127.0.0.1:3370/v1/submit",
+            body: clone(candidate),
+            deadline: DEADLINE,
+        ),
+        post_response,
+    )
     let until = std.clock.deadline_after_ms(host.mono_ns(bucket.clock), 5000)
     let Ok(compiling) = channel.receive_until(reached, At(bucket.clock, until)) else {
         return Error("the signed publish never reached its compiler")
     }
-    require(compiling == FIRST_ROOT,
-        "the signed publish must reach its compiler before the policy write")?
-    let (written, _) = s3.store(mut store, "policy/deny.json",
-        b"[\"1\",[[\"scope\",\"acme.dev\",\"publishing suspended\"]]]", DEADLINE)
+    require(
+        compiling == FIRST_ROOT,
+        "the signed publish must reach its compiler before the policy write",
+    )?
+    let (
+        written,
+        _,
+    ) = s3.store(
+        mut store,
+        "policy/deny.json",
+        b"[\"1\",[[\"scope\",\"acme.dev\",\"publishing suspended\"]]]",
+        DEADLINE,
+    )
     let _ = result.unwrap(take written)
     result.unwrap(channel.send(release, ()))
     let (first_code, first_body) = result.unwrap(task.join(take first))?
-    require(first_code == 403 && first_body == b"[\"denied\",\"publishing suspended\"]",
-        "the in-flight publish must recheck the new deny policy before commit (HTTP \(first_code))")?
-    let (enroll, enroll_body) = exchange(client, "POST", "/v1/submit",
-        packet(ENROLL_META, list.new()))?
-    require(enroll == 403 && coded_body(take enroll_body) == Some("denied"),
-        "the live policy denies new enrollment")?
+    require(
+        first_code == 403
+            && first_body
+                == b"[\"denied\",\"publishing suspended\"]", "the in-flight publish must recheck the new deny policy before commit (HTTP \(first_code))",
+    )?
+    let (
+        enroll,
+        enroll_body,
+    ) = exchange(client, "POST", "/v1/submit", packet(ENROLL_META, list.new()))?
+    require(
+        enroll == 403 && coded_body(take enroll_body) == Some("denied"),
+        "the live policy denies new enrollment",
+    )?
     std.clock.sleep_ns(bucket.clock, 6000000000)
     let (projected, rows) = exchange(client, "GET", "/deny/acme.dev.json", list.new())?
-    require(projected == 200 && rows == b"[[\"scope\",\"acme.dev\",\"publishing suspended\"]]",
-        "public scope reasons update while the writer serves")?
+    require(
+        projected == 200 && rows == b"[[\"scope\",\"acme.dev\",\"publishing suspended\"]]",
+        "public scope reasons update while the writer serves",
+    )?
     let (broken, _) = s3.store(mut store, "policy/deny.json", b"{", DEADLINE)
     let _ = result.unwrap(take broken)
     std.clock.sleep_ns(bucket.clock, 6000000000)
     let (ack, _) = exchange(client, "GET", "/v1/deny-version/2", list.new())?
     require(ack == 503, "a malformed policy cannot acknowledge a new version")?
     let (refused, retained_body) = exchange(client, "POST", "/v1/submit", clone(candidate))?
-    require(refused == 403 && coded_body(take retained_body) == Some("denied"),
-        "a malformed policy retains the last deny rows")?
+    require(
+        refused == 403 && coded_body(take retained_body) == Some("denied"),
+        "a malformed policy retains the last deny rows",
+    )?
     result.unwrap(s3.erase(mut store, "policy/deny.json", DEADLINE))
     std.clock.sleep_ns(bucket.clock, 6000000000)
     let (missing, missing_body) = exchange(client, "POST", "/v1/submit", clone(candidate))?
-    require(missing == 403 && coded_body(take missing_body) == Some("denied"),
-        "a missing policy also retains the last deny rows")?
-    let seed = build_publish_req("acme.dev", "acme.dev/seed@1", "1.0.0", "seed", 0, Some(
-        "[[\"owner\",\(SUB_A)]]"), SUB_A, false)
-    let (rebind_code, rebind_body) = exchange(client, "POST", "/v1/submit",
-        control_rebind("acme.dev", 1, subjects_one(SUB_B), random))?
-    require(rebind_code == 403 && coded_body(take rebind_body) == Some("denied"),
-        "the live policy denies a valid scope rebind")?
-    let (status_code, status_body) = exchange(client, "POST", "/v1/submit",
-        control_status("acme.dev", 1, seed.root, None, Retire("deprecated", "retired"), random))?
-    require(status_code == 403 && coded_body(take status_body) == Some("denied"),
-        "the live policy denies a valid status change")?
+    require(
+        missing == 403 && coded_body(take missing_body) == Some("denied"),
+        "a missing policy also retains the last deny rows",
+    )?
+    let seed = build_publish_req(
+        "acme.dev",
+        "acme.dev/seed@1",
+        "1.0.0",
+        "seed",
+        0,
+        Some("[[\"owner\",\(SUB_A)]]"),
+        SUB_A,
+        false,
+    )
+    let (
+        rebind_code,
+        rebind_body,
+    ) = exchange(
+        client,
+        "POST",
+        "/v1/submit",
+        control_rebind("acme.dev", 1, subjects_one(SUB_B), random),
+    )?
+    require(
+        rebind_code == 403 && coded_body(take rebind_body) == Some("denied"),
+        "the live policy denies a valid scope rebind",
+    )?
+    let (
+        status_code,
+        status_body,
+    ) = exchange(
+        client,
+        "POST",
+        "/v1/submit",
+        control_status("acme.dev", 1, seed.root, None, Retire("deprecated", "retired"), random),
+    )?
+    require(
+        status_code == 403 && coded_body(take status_body) == Some("denied"),
+        "the live policy denies a valid status change",
+    )?
     let path = "/c/\(seed.root).zst"
     let (read, frame) = exchange_head(client, "GET", path, list.new())?
-    require(std.http_client.status(read) == 200 && frame == seed.frames[0].compressed,
-        "suspension preserves frame reads")?
-    require(response_field(read, b"cache-control") == Some(b"public, max-age=0, must-revalidate") &&
-        response_field(read, b"cloudflare-cdn-cache-control") == None,
-        "a frame without a purge target omits the CDN header")?
+    require(
+        std.http_client.status(read) == 200 && frame == seed.frames[0].compressed,
+        "suspension preserves frame reads",
+    )?
+    require(
+        response_field(read, b"cache-control") == Some(b"public, max-age=0, must-revalidate")
+            && response_field(read, b"cloudflare-cdn-cache-control") == None,
+        "a frame without a purge target omits the CDN header",
+    )?
     let (legal, _) = exchange(client, "POST", "/v1/submit", takedown_packet(seed.root, random))?
     require(legal == 200, "the legal takedown remains available during suspension")?
     let (removed, reason) = exchange(client, "GET", path, list.new())?
-    require(removed == 410 && reason == b"[\"takedown\",\"legal\",\"removed\"]",
-        "the legal takedown changed the frame read")?
+    require(
+        removed == 410 && reason == b"[\"takedown\",\"legal\",\"removed\"]",
+        "the legal takedown changed the frame read",
+    )?
     let (lifted, _) = s3.store(mut store, "policy/deny.json", b"[\"2\",[]]", DEADLINE)
     let _ = result.unwrap(take lifted)
     std.clock.sleep_ns(bucket.clock, 6000000000)
     let (ack_lift, ack_body) = exchange(client, "GET", "/v1/deny-version/2", list.new())?
-    require(ack_lift == 200 && ack_body ==
-        b"[\"2\",\"b910eb696e2aae6ad394661224b308b6dd14d752db30e9e82a5f6ddf78349237\"]",
-        "the writer acknowledges the exact enforced policy bytes")?
+    require(
+        ack_lift == 200
+            && ack_body
+                == b"[\"2\",\"b910eb696e2aae6ad394661224b308b6dd14d752db30e9e82a5f6ddf78349237\"]",
+        "the writer acknowledges the exact enforced policy bytes",
+    )?
     let (withdrawn, _) = exchange(client, "GET", "/deny/acme.dev.json", list.new())?
     require(withdrawn == 404, "a lifted suspension removes the public scope snapshot")?
     let (released, locator) = exchange(client, "POST", "/v1/submit", take candidate)?
-    require(released == 200 && locator == string.as_bytes(
-        "[\"pkg.example/log\",\"4\",\"5\",\"\(FIRST_ROOT)\"]"),
-        "lifting the suspension admits the original publish without a restart")?
+    require(
+        released == 200
+            && locator == string.as_bytes("[\"pkg.example/log\",\"4\",\"5\",\"\(FIRST_ROOT)\"]"),
+        "lifting the suspension admits the original publish without a restart",
+    )?
     let summary_deadline = std.clock.deadline_after_ms(host.mono_ns(bucket.clock), 65000)
     let Ok(summary) = channel.receive_until(summaries, At(bucket.clock, summary_deadline)) else {
         return Error("writer did not emit authorization counters")
     }
-    require(summary ==
-        "registry authorization route=POST:/v1/submit authority=2 denied=6 role=0 token-reused=0 enrollment-refused=0 doh-disagreement=0\n",
-        "writer must aggregate early and commit refusals using only fixed route and class labels")?
+    require(
+        summary
+            == "registry authorization route=POST:/v1/submit authority=2 denied=6 role=0 token-reused=0 enrollment-refused=0 doh-disagreement=0\n",
+        "writer must aggregate early and commit refusals using only fixed route and class labels",
+    )?
     result.unwrap(task.join(take reader))
     task.cancel(mut serving)
     let _ = task.join(take serving)
@@ -334,7 +554,11 @@ fn signed_control_packet(i: registry_auth.Intent, random: Random) -> Bytes {
 
 fn signed_enroll_packet(scope: String, grants: String, random: Random) -> Bytes {
     let set = result.unwrap(registry_auth.parse_grant_set(grants))
-    let i = registry_auth.Intent(origin: "https://pkg.example", scope: clone(scope), generation: 0,
-        action: Enroll(take set))
+    let i = registry_auth.Intent(
+        origin: "https://pkg.example",
+        scope: clone(scope),
+        generation: 0,
+        action: Enroll(take set),
+    )
     signed_control_packet(i, random)
 }

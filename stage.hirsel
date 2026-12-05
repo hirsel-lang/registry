@@ -35,52 +35,81 @@ pub type Error: send = Storage(IoError) | Invalid(pending.PendingError) | Limit 
 
 /// The caller supplies an exclusive, private stage directory and an owned charge.
 /// The file loses its directory entry before any payload can reach it.
-pub fn begin[Quota: send](d: Dir, take charge: Quota, profile: policy.Bound, compressed_cap: u64) ->
-    Result[Builder[Quota], Error] waits {
+pub fn begin[Quota: send](
+    d: Dir,
+    take charge: Quota,
+    profile: policy.Bound,
+    compressed_cap: u64,
+) -> Result[Builder[Quota], Error] waits {
     let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES + 7)
     string.push(mut name, "upload-")
     let sink = std.file.create_temp(d, mut name) ?=> Storage
     let opened = std.file.open(d, name, Read)
     std.file.remove(d, name) ?=> Storage
     let source = (take opened) ?=> Storage
-    Ok(Builder(charge: take charge, source: take source, sink: take sink, profile,
-        compressed_cap: order.min(compressed_cap, policy.upload_total_bytes(profile)), stored: 0,
-        expanded: 0, entries: list.new(), failed: false))
+    Ok(Builder(
+        charge: take charge,
+        source: take source,
+        sink: take sink,
+        profile,
+        compressed_cap: order.min(compressed_cap, policy.upload_total_bytes(profile)),
+        stored: 0,
+        expanded: 0,
+        entries: list.new(),
+        failed: false,
+    ))
 }
 
 /// Stores exactly one compressed frame, authenticating its expanded length and root.
-pub fn append[Quota: send](mut stage: Builder[Quota], root: String, size: u64, read: scoped fn(
-    mut Bytes) -> Result[u64, pending.PendingError] waits) -> Result[(), Error] waits {
+pub fn append[Quota: send](
+    mut stage: Builder[Quota],
+    root: String,
+    size: u64,
+    read: scoped fn(mut Bytes) -> Result[u64, pending.PendingError] waits,
+) -> Result[(), Error] waits {
     if stage.failed {
         return Error(State)
     }
-    if list.len(stage.entries) >= policy.check_packages(stage.profile) || size >
-        policy.upload_frame_bytes(stage.profile) || size > stage.compressed_cap - stage.stored {
+    if list.len(stage.entries) >= policy.check_packages(stage.profile)
+        || size > policy.upload_frame_bytes(stage.profile)
+        || size > stage.compressed_cap - stage.stored {
         return Error(Limit)
     }
-    let expanded_cap = order.min(policy.check_raw_bytes(stage.profile),
-        policy.check_total_bytes(stage.profile) - stage.expanded)
+    let expanded_cap = order.min(
+        policy.check_raw_bytes(stage.profile),
+        policy.check_total_bytes(stage.profile) - stage.expanded,
+    )
     let mut received: u64 = 0
     let mut checksum: u32 = 0
     stage.failed = true
-    let expanded = pending.verify_stream(stage.profile, size, root, expanded_cap, scoped fn(
-        mut slab: Bytes) -> Result[u64, pending.PendingError] waits {
-        let start = list.len(slab)
-        let n = read(mut slab)?
-        if n > size - received {
-            return Error(FrameRead)
-        }
-        let part = list.slice(slab, start, list.len(slab))
-        if n != 0 {
-            std.file.write_all(mut stage.sink, part) ?=> |_| FrameRead
-            checksum = crc32c.update(checksum, part)
-        }
-        received += n
-        Ok(n)
-    }) ?=> Invalid
-    list.push(mut stage.entries, Extent(
-        entry: Entry(root: clone(root), compressed: size, expanded: expanded, crc32c: checksum),
-        offset: stage.stored))
+    let expanded = pending.verify_stream(
+        stage.profile,
+        size,
+        root,
+        expanded_cap,
+        scoped fn(mut slab: Bytes) -> Result[u64, pending.PendingError] waits {
+            let start = list.len(slab)
+            let n = read(mut slab)?
+            if n > size - received {
+                return Error(FrameRead)
+            }
+            let part = list.slice(slab, start, list.len(slab))
+            if n != 0 {
+                std.file.write_all(mut stage.sink, part) ?=> |_| FrameRead
+                checksum = crc32c.update(checksum, part)
+            }
+            received += n
+            Ok(n)
+        },
+    )
+        ?=> Invalid
+    list.push(
+        mut stage.entries,
+        Extent(
+            entry: Entry(root: clone(root), compressed: size, expanded: expanded, crc32c: checksum),
+            offset: stage.stored,
+        ),
+    )
     stage.stored += size
     stage.expanded += expanded
     stage.failed = false
@@ -91,8 +120,14 @@ pub fn seal[Quota: send](take stage: Builder[Quota]) -> Result[Sealed[Quota], Er
     if stage.failed || list.len(stage.entries) == 0 {
         return Error(State)
     }
-    let Builder(charge: take charge, source: take source, sink: take sink, profile,
-        entries: take entries, ..) = take stage
+    let Builder(
+        charge: take charge,
+        source: take source,
+        sink: take sink,
+        profile,
+        entries: take entries,
+        ..,
+    ) = take stage
     std.file.close(take sink) ?=> Storage
     Ok(Sealed(charge: take charge, source: take source, profile, entries: take entries))
 }
@@ -105,8 +140,12 @@ pub fn manifest[Quota: send](stage: Sealed[Quota]) -> List[Entry] {
     take entries
 }
 
-fn read_prefix(mut file: HostFile, offset: u64, remaining: u64, mut out: Bytes) -> Result[u64,
-    pending.PendingError] waits {
+fn read_prefix(
+    mut file: HostFile,
+    offset: u64,
+    remaining: u64,
+    mut out: Bytes,
+) -> Result[u64, pending.PendingError] waits {
     if remaining == 0 {
         return Ok(0)
     }
@@ -121,8 +160,12 @@ fn read_prefix(mut file: HostFile, offset: u64, remaining: u64, mut out: Bytes) 
 }
 
 /// Supplies the same compressed bytes on every PUT attempt. Offset is relative to the extent.
-pub fn read_compressed[Quota: send](mut stage: Sealed[Quota], ordinal: u64, offset: u64,
-    mut out: Bytes) -> Result[u64, Error] waits {
+pub fn read_compressed[Quota: send](
+    mut stage: Sealed[Quota],
+    ordinal: u64,
+    offset: u64,
+    mut out: Bytes,
+) -> Result[u64, Error] waits {
     if ordinal >= list.len(stage.entries) {
         return Error(State)
     }
@@ -135,21 +178,34 @@ pub fn read_compressed[Quota: send](mut stage: Sealed[Quota], ordinal: u64, offs
 
 /// Replays the authenticated extent as nonempty expanded chunks up to 64 KiB.
 /// The task calling this function must own the stage while it can block in storage I/O.
-pub fn expand[Quota: send](mut stage: Sealed[Quota], ordinal: u64, write: scoped fn(Bytes) ->
-    Result[(), pending.PendingError] waits) -> Result[(), Error] waits {
+pub fn expand[Quota: send](
+    mut stage: Sealed[Quota],
+    ordinal: u64,
+    write: scoped fn(Bytes) -> Result[(), pending.PendingError] waits,
+) -> Result[(), Error] waits {
     if ordinal >= list.len(stage.entries) {
         return Error(State)
     }
     let extent: Extent = clone(stage.entries[ordinal])
     let mut read: u64 = 0
-    let expanded = pending.expand_stream(stage.profile, extent.entry.compressed, extent.entry.root,
-        extent.entry.expanded, scoped fn(mut buf: Bytes) -> Result[u64,
-        pending.PendingError] waits {
-        let n = read_prefix(mut stage.source, extent.offset + read, extent.entry.compressed - read,
-            mut buf)?
-        read += n
-        Ok(n)
-    }, write) ?=> Invalid
+    let expanded = pending.expand_stream(
+        stage.profile,
+        extent.entry.compressed,
+        extent.entry.root,
+        extent.entry.expanded,
+        scoped fn(mut buf: Bytes) -> Result[u64, pending.PendingError] waits {
+            let n = read_prefix(
+                mut stage.source,
+                extent.offset + read,
+                extent.entry.compressed - read,
+                mut buf,
+            )?
+            read += n
+            Ok(n)
+        },
+        write,
+    )
+        ?=> Invalid
     if expanded != extent.entry.expanded {
         return Error(State)
     }

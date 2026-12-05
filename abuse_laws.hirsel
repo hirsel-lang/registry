@@ -8,9 +8,12 @@ fn dns_answer(head: String, txt: Option[String]) -> Option[Bytes] {
         return None
     }
     let mut query: Bytes = list.new()
-    if !std.base64.decode_url(mut query,
-        string.as_bytes(string.from(string.slice(head, at + 5, end))), false) || list.len(query) <
-        12 {
+    if !std.base64.decode_url(
+        mut query,
+        string.as_bytes(string.from(string.slice(head, at + 5, end))),
+        false,
+    )
+        || list.len(query) < 12 {
         return None
     }
     let mut answer: Bytes = clone(list.slice(query, 0, 2))
@@ -19,11 +22,14 @@ fn dns_answer(head: String, txt: Option[String]) -> Option[Bytes] {
     list.push(mut answer, 128u8)
     list.push(mut answer, 0u8)
     list.push(mut answer, 1u8)
-    list.put_word_be(mut answer, if txt == None {
-        0u16
-    } else {
-        1u16
-    })
+    list.put_word_be(
+        mut answer,
+        if txt == None {
+            0u16
+        } else {
+            1u16
+        },
+    )
     list.put_word_be(mut answer, 0u32)
     list.append(mut answer, list.slice(query, 12, list.len(query)))
     if let Some(line) = view txt {
@@ -57,8 +63,8 @@ fn document_reply(head: String, fault: Option[DocumentFault]) -> Bytes {
         false
     }
     let txt = if let Some(SplitDns) = fault {
-        if std.string.find(head, 0, "\r\nHost: issuer.example\r\n") != None || std.string.find(head,
-            0, "\r\nhost: issuer.example\r\n") != None {
+        if std.string.find(head, 0, "\r\nHost: issuer.example\r\n") != None
+            || std.string.find(head, 0, "\r\nhost: issuer.example\r\n") != None {
             Some(string.from(SERVICE_ENROLLMENT))
         } else {
             None
@@ -66,8 +72,14 @@ fn document_reply(head: String, fault: Option[DocumentFault]) -> Bytes {
     } else {
         None
     }
-    let (kind, data): (String, Bytes) = if std.string.starts_with(head, "GET /jwks ") ||
-        std.string.starts_with(head, "GET /stalled-jwks ") {
+    let (
+        kind,
+        data,
+    ): (
+        String,
+        Bytes,
+    ) = if std.string.starts_with(head, "GET /jwks ")
+        || std.string.starts_with(head, "GET /stalled-jwks ") {
         (string.from("application/json"), string.into_bytes(string.from(SERVICE_JWKS)))
     } else if std.string.starts_with(head, "GET /.well-known/hirsel-enroll ") {
         (string.from("text/plain"), string.into_bytes("\(SERVICE_ENROLLMENT)\n"))
@@ -75,8 +87,8 @@ fn document_reply(head: String, fault: Option[DocumentFault]) -> Bytes {
         return clone(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
     } else if std.string.starts_with(head, "GET /api/v4/users?username=") {
         (string.from("application/json"), string.into_bytes(mock_gitlab_users(head)))
-    } else if std.string.starts_with(head, "GET /api/v4/users/1") || std.string.starts_with(head,
-        "GET /api/v4/users/200/keys ") {
+    } else if std.string.starts_with(head, "GET /api/v4/users/1")
+        || std.string.starts_with(head, "GET /api/v4/users/200/keys ") {
         (string.from("application/json"), string.into_bytes(string.from(ENROLLER_KEYS)))
     } else if std.string.starts_with(head, "GET /api/v4/users/40/keys ") {
         (string.from("application/json"), string.into_bytes(string.from(GITLAB_SERVICE_KEYS)))
@@ -129,8 +141,12 @@ fn post_response(take job: PostJob) -> Result[(u16, Bytes), String] waits {
     let PostJob(client, url: take url, body: take body, deadline) = take job
     let mut payload: List[std.http_client.Segment] = list.new()
     list.push(mut payload, Plain(take body))
-    let req = std.http_client.Fetch(method: "POST", url: take url, headers: list.new(),
-        body: take payload)
+    let req = std.http_client.Fetch(
+        method: "POST",
+        url: take url,
+        headers: list.new(),
+        body: take payload,
+    )
     let mut out: Bytes = list.new()
     let resp = std.http_client.fetch_all(client, mut out, req, deadline) ?=> post_fault
     Ok((std.http_client.status(resp), take out))
@@ -148,33 +164,75 @@ type AbuseOrigin {
 
 fn gitlab_fixture_forge() -> List[registry_auth.Forge] {
     let mut forges: List[registry_auth.Forge] = list.new()
-    list.push(mut forges, registry_auth.Forge(kind: Gitlab, issuer: "https://gitlab.com",
-        jwks_url: "https://gitlab.com/jwks", allow: std.jwt.allow(EdDsa), host: "gitlab.com",
-        api_base: "https://gitlab.com", credential: None, max_token_s: 3600))
+    list.push(
+        mut forges,
+        registry_auth.Forge(
+            kind: Gitlab,
+            issuer: "https://gitlab.com",
+            jwks_url: "https://gitlab.com/jwks",
+            allow: std.jwt.allow(EdDsa),
+            host: "gitlab.com",
+            api_base: "https://gitlab.com",
+            credential: None,
+            max_token_s: 3600,
+        ),
+    )
     take forges
 }
 
-fn start_abuse_origin(c: Compiler, tasks: Tasks, random: Random, take bucket: SimBucket,
-    fault: Option[DocumentFault], take forges: List[registry_auth.Forge], take seed_scopes: List[(
-    String, String)]) -> AbuseOrigin waits {
+fn start_abuse_origin(
+    c: Compiler,
+    tasks: Tasks,
+    random: Random,
+    take bucket: SimBucket,
+    fault: Option[DocumentFault],
+    take forges: List[registry_auth.Forge],
+    take seed_scopes: List[(String, String)],
+) -> AbuseOrigin waits {
     let (trace, requests): (Sender[String], Receiver[String]) = channel.new(512)
     let clock = bucket.clock
     let (network, link, documents) = document_network_with(tasks, clock, fault, Some(take trace))
     let (site, _) = result.unwrap(host.listen(network, std.net.localhost(3370), 16))
-    let server = task.spawn(tasks, bytes 100663296, ForgeOrigin(site: take site,
-        endpoint: clone(bucket.endpoint), net: network, clock, c, tasks, random,
-        forges: take forges, seed_scopes: take seed_scopes), serve_forge_origin)
+    let server = task.spawn(
+        tasks,
+        bytes 100663296,
+        ForgeOrigin(
+            site: take site,
+            endpoint: clone(bucket.endpoint),
+            net: network,
+            clock,
+            c,
+            tasks,
+            random,
+            forges: take forges,
+            seed_scopes: take seed_scopes,
+        ),
+        serve_forge_origin,
+    )
     let mut limits = std.http_client.limits(1048576)
     limits.conns_max = 4
     let pool = result.unwrap(std.http_client.pool(network, clock, tasks, System, limits))
-    AbuseOrigin(bucket: take bucket, network, link: take link, documents: take documents,
-        server: take server, pool: take pool, requests: take requests)
+    AbuseOrigin(
+        bucket: take bucket,
+        network,
+        link: take link,
+        documents: take documents,
+        server: take server,
+        pool: take pool,
+        requests: take requests,
+    )
 }
 
 fn finish_abuse_origin(take origin: AbuseOrigin) -> s3.sim.Report waits {
-    let AbuseOrigin(bucket: take bucket, network: take network, link: take link,
-        documents: take documents, server: take server, pool: take pool, requests: take requests) =
-        take origin
+    let AbuseOrigin(
+        bucket: take bucket,
+        network: take network,
+        link: take link,
+        documents: take documents,
+        server: take server,
+        pool: take pool,
+        requests: take requests,
+    ) = take origin
     let _ = std.task.cancel_join(take server)
     let _ = take pool
     let _ = std.task.cancel_join(take documents)
@@ -187,8 +245,12 @@ fn finish_abuse_origin(take origin: AbuseOrigin) -> s3.sim.Report waits {
 fn no_genesis(report: s3.sim.Report, scope: String) -> Result[(), String] {
     for row in report.requests {
         if row.method == "PUT" {
-            require(row.key != "s/\(scope)" && !std.string.starts_with(row.key, "log/pending/") &&
-                !std.string.starts_with(row.key, "e/"), "a refused proof left a bucket write")?
+            require(
+                row.key != "s/\(scope)"
+                    && !std.string.starts_with(row.key, "log/pending/")
+                    && !std.string.starts_with(row.key, "e/"),
+                "a refused proof left a bucket write",
+            )?
         }
     }
     Ok(())
@@ -196,12 +258,28 @@ fn no_genesis(report: s3.sim.Report, scope: String) -> Result[(), String] {
 
 @test
 fn g14_doh_disagreement(c: Compiler, tasks: Tasks, random: Random) -> Result[(), String] waits {
-    let origin = start_abuse_origin(c, tasks, random, start_bucket(tasks, 519204, list.new()),
-        Some(SplitDns), list.new(), list.new())
-    let (status, body) = exchange(std.http_client.handle(origin.pool), "POST", "/v1/submit",
-        packet(ENROLL_META, list.new()))?
-    require(status == 403 && coded_body(clone(body)) == Some("enrollment-refused"),
-        "the split DoH answer must refuse enrollment")?
+    let origin = start_abuse_origin(
+        c,
+        tasks,
+        random,
+        start_bucket(tasks, 519204, list.new()),
+        Some(SplitDns),
+        list.new(),
+        list.new(),
+    )
+    let (
+        status,
+        body,
+    ) = exchange(
+        std.http_client.handle(origin.pool),
+        "POST",
+        "/v1/submit",
+        packet(ENROLL_META, list.new()),
+    )?
+    require(
+        status == 403 && coded_body(clone(body)) == Some("enrollment-refused"),
+        "the split DoH answer must refuse enrollment",
+    )?
     for path in ["GET /dns-query?dns=", "GET /dns-query?dns="] {
         let Ok(head) = channel.try_receive(origin.requests) else {
             return Error("the enrollment did not query both DoH resolvers")
@@ -214,17 +292,34 @@ fn g14_doh_disagreement(c: Compiler, tasks: Tasks, random: Random) -> Result[(),
     no_genesis(finish_abuse_origin(take origin), "acme.dev")?
     // SHA-256 of the independently encoded RFC 1035 one-answer and zero-answer messages.
     let response = result.unwrap(string.from_utf8(take body))
-    require(std.string.find(response, 0,
-        "issuer.example ed0522dbd9f30e75396748bdbbe52d6bb180ffbd409b7e8772bb948843d6e454") !=
-        None && std.string.find(response, 0,
-        "dns2.example f936cb064b8eb9a998b57880dcf7249821a0972070c21438528f99add7335ba7") != None,
-        "the refusal must identify both resolver responses")
+    require(
+        std.string.find(
+            response,
+            0,
+            "issuer.example ed0522dbd9f30e75396748bdbbe52d6bb180ffbd409b7e8772bb948843d6e454",
+        )
+            != None
+            && std.string.find(
+                response,
+                0,
+                "dns2.example f936cb064b8eb9a998b57880dcf7249821a0972070c21438528f99add7335ba7",
+            )
+                != None,
+        "the refusal must identify both resolver responses",
+    )
 }
 
 @test
 fn g14_forge_429(c: Compiler, tasks: Tasks, random: Random) -> Result[(), String] waits {
-    let origin = start_abuse_origin(c, tasks, random, start_bucket(tasks, 519205, list.new()),
-        Some(Forge429), gitlab_fixture_forge(), list.new())
+    let origin = start_abuse_origin(
+        c,
+        tasks,
+        random,
+        start_bucket(tasks, 519205, list.new()),
+        Some(Forge429),
+        gitlab_fixture_forge(),
+        list.new(),
+    )
     let client = std.http_client.handle(origin.pool)
     let mut first: u64 = 0
     let mut typed = true
@@ -234,16 +329,21 @@ fn g14_forge_429(c: Compiler, tasks: Tasks, random: Random) -> Result[(), String
         if attempt == 2 {
             host.sleep_until(origin.bucket.clock, first + 6000000000)
         }
-        let (status, body) = exchange(client, "POST", "/v1/submit",
-            packet(GITLAB_ENROLL_META, list.new()))?
+        let (
+            status,
+            body,
+        ) = exchange(client, "POST", "/v1/submit", packet(GITLAB_ENROLL_META, list.new()))?
         require(status == 503, "a 429 at the signing keys must refuse enrollment")?
         typed = typed && body == b"[\"rate-limited\"]"
         if attempt == 0 {
             first = host.mono_ns(origin.bucket.clock)
         }
         if attempt != 1 {
-            for path in ["GET /api/v4/groups/alice ", "GET /api/v4/users?username=alice ",
-                "GET /api/v4/users/40/keys "] {
+            for path in [
+                "GET /api/v4/groups/alice ",
+                "GET /api/v4/users?username=alice ",
+                "GET /api/v4/users/40/keys ",
+            ] {
                 let Ok(head) = channel.try_receive(origin.requests) else {
                     return Error("the retry did not read the forge account from scratch")
                 }
@@ -260,19 +360,34 @@ fn g14_forge_429(c: Compiler, tasks: Tasks, random: Random) -> Result[(), String
 }
 
 @test
-fn g14_enrollment_miss_value(c: Compiler, tasks: Tasks, random: Random) -> Result[(),
-    String] waits {
-    let origin = start_abuse_origin(c, tasks, random, start_bucket(tasks, 30163, list.new()), None,
-        list.new(), list.new())
+fn g14_enrollment_miss_value(
+    c: Compiler,
+    tasks: Tasks,
+    random: Random,
+) -> Result[(), String] waits {
+    let origin = start_abuse_origin(
+        c,
+        tasks,
+        random,
+        start_bucket(tasks, 30163, list.new()),
+        None,
+        list.new(),
+        list.new(),
+    )
     let client = std.http_client.handle(origin.pool)
     let draft = signed_enroll_packet("acme.dev", subjects_one(SUB_A), random)
     for pass in 0u64 .. 2 {
         let (status, body) = exchange(client, "POST", "/v1/submit", clone(draft))?
-        require(status == 403 && coded_body(take body) == Some("enrollment-refused"),
-            "an enrollment draft lacks a published proof for its grant set")?
+        require(
+            status == 403 && coded_body(take body) == Some("enrollment-refused"),
+            "an enrollment draft lacks a published proof for its grant set",
+        )?
         if pass == 0 {
-            for path in ["GET /dns-query?dns=", "GET /dns-query?dns=",
-                "GET /.well-known/hirsel-enroll "] {
+            for path in [
+                "GET /dns-query?dns=",
+                "GET /dns-query?dns=",
+                "GET /.well-known/hirsel-enroll ",
+            ] {
                 let Ok(head) = channel.try_receive(origin.requests) else {
                     return Error("the initial proof lookup skipped a source")
                 }
@@ -284,24 +399,49 @@ fn g14_enrollment_miss_value(c: Compiler, tasks: Tasks, random: Random) -> Resul
         }
     }
     let (status, receipt) = exchange(client, "POST", "/v1/submit", packet(ENROLL_META, list.new()))?
-    require(status == 200 && receipt == b"[\"pkg.example/log\",\"0\",\"1\",null]",
-        "the published grant set enrolls after a miss for a different draft")?
+    require(
+        status == 200 && receipt == b"[\"pkg.example/log\",\"0\",\"1\",null]",
+        "the published grant set enrolls after a miss for a different draft",
+    )?
     let _ = take client
     let report = finish_abuse_origin(take origin)
-    require(map.contains(report.objects, "log/pending/0") && !map.contains(report.objects,
-        "log/pending/1"), "only the proven enrollment commits")
+    require(
+        map.contains(report.objects, "log/pending/0")
+            && !map.contains(report.objects, "log/pending/1"),
+        "only the proven enrollment commits",
+    )
 }
 
 fn control_rebind(scope: String, generation: u64, grants: String, random: Random) -> Bytes {
     let set = result.unwrap(registry_auth.parse_grant_set(grants))
-    signed_control_packet(registry_auth.Intent(origin: "https://pkg.example", scope: clone(scope),
-        generation: generation, action: Rebind(take set)), random)
+    signed_control_packet(
+        registry_auth.Intent(
+            origin: "https://pkg.example",
+            scope: clone(scope),
+            generation: generation,
+            action: Rebind(take set),
+        ),
+        random,
+    )
 }
 
-fn control_status(scope: String, generation: u64, root: String, take prev: Option[String],
-    take action: registry_auth.Status, random: Random) -> Bytes {
-    signed_control_packet(registry_auth.Intent(origin: "https://pkg.example", scope: clone(scope),
-        generation: generation, action: ChangeStatus(clone(root), take prev, take action)), random)
+fn control_status(
+    scope: String,
+    generation: u64,
+    root: String,
+    take prev: Option[String],
+    take action: registry_auth.Status,
+    random: Random,
+) -> Bytes {
+    signed_control_packet(
+        registry_auth.Intent(
+            origin: "https://pkg.example",
+            scope: clone(scope),
+            generation: generation,
+            action: ChangeStatus(clone(root), take prev, take action),
+        ),
+        random,
+    )
 }
 
 @test
@@ -313,18 +453,42 @@ fn g14_control_quotas(tasks: Tasks, random: Random) -> Result[(), String] waits 
     input.upload = Some(test_upload_limits())
     input.max_body = Some(3145728)
     input.attempts_per_subject = Some(3)
-    input.quota = Some(registry_policy.Quota(releases: Some(1), bytes_day: None, bytes_total: None,
-        frame: None, scopes_subject: None, scopes_self_certified: None, scopes_external: None))
+    input
+        .quota = Some(registry_policy.Quota(
+        releases: Some(1),
+        bytes_day: None,
+        bytes_total: None,
+        frame: None,
+        scopes_subject: None,
+        scopes_self_certified: None,
+        scopes_external: None,
+    ))
     let profile = result.unwrap(policy.resolve(input))
     seq.profile = profile
     let mut w = new_witness_pair(1369353600)
     do_init_pair(mut seq, mut store, mut w, random)
     let original = subjects_one(SUB_A)
     let updated = subjects_two(SUB_A, SUB_B)
-    let mut a = build_publish_req("acme.dev", "acme.dev/seed@1", "1.0.0", "seed a", 0,
-        Some(clone(original)), SUB_A, false)
-    let mut b = build_publish_req("example.net", "example.net/seed@1", "1.0.0", "seed b", 0,
-        Some(clone(original)), SUB_A, false)
+    let mut a = build_publish_req(
+        "acme.dev",
+        "acme.dev/seed@1",
+        "1.0.0",
+        "seed a",
+        0,
+        Some(clone(original)),
+        SUB_A,
+        false,
+    )
+    let mut b = build_publish_req(
+        "example.net",
+        "example.net/seed@1",
+        "1.0.0",
+        "seed b",
+        0,
+        Some(clone(original)),
+        SUB_A,
+        false,
+    )
     date_seed(mut a, host.wall_ms(bucket.clock) / 1000)
     date_seed(mut b, host.wall_ms(bucket.clock) / 1000)
     let _ = result.unwrap(do_pub(mut seq, mut store, mut w, clone(a), None, random))
@@ -334,52 +498,112 @@ fn g14_control_quotas(tasks: Tasks, random: Random) -> Result[(), String] waits 
     // The writer reads the seeded releases from their committed checkpoints.
     seq = new_sequencer()
     seq.profile = profile
-    let serving = task.spawn(tasks, bytes 100663296, WithdrawalOrigin(site: take site,
-        endpoint: clone(bucket.endpoint), network, clock: bucket.clock, random, tasks,
-        seq: take seq, witnesses: take w), withdrawal_origin)
-    let pool = result.unwrap(
-        std.http_client.pool(network, bucket.clock, tasks, System, std.http_client.limits(1048576)))
+    let serving = task.spawn(
+        tasks,
+        bytes 100663296,
+        WithdrawalOrigin(
+            site: take site,
+            endpoint: clone(bucket.endpoint),
+            network,
+            clock: bucket.clock,
+            random,
+            tasks,
+            seq: take seq,
+            witnesses: take w,
+        ),
+        withdrawal_origin,
+    )
+    let pool = result
+        .unwrap(std.http_client.pool(
+        network,
+        bucket.clock,
+        tasks,
+        System,
+        std.http_client.limits(1048576),
+    ))
     let client = std.http_client.handle(pool)
-    let (unchanged_code, unchanged_refusal) = exchange(client, "POST", "/v1/submit",
-        control_rebind("acme.dev", 1, original, random))?
-    require(unchanged_code == 422 && coded_body(take unchanged_refusal) == Some("invalid"),
-        "an unchanged grant set cannot consume the current generation or its attempt")?
+    let (
+        unchanged_code,
+        unchanged_refusal,
+    ) = exchange(client, "POST", "/v1/submit", control_rebind("acme.dev", 1, original, random))?
+    require(
+        unchanged_code == 422 && coded_body(take unchanged_refusal) == Some("invalid"),
+        "an unchanged grant set cannot consume the current generation or its attempt",
+    )?
     let rebind = control_rebind("acme.dev", 1, updated, random)
     let (changed_code, receipt) = exchange(client, "POST", "/v1/submit", clone(rebind))?
-    require(changed_code == 200 && receipt == b"[\"pkg.example/log\",\"4\",\"5\",null]",
-        "a changed grant set commits once at the original generation")?
-    let (rebind_scope_code, rebind_scope_refusal) = exchange(client, "POST", "/v1/submit",
-        control_rebind("acme.dev", 2, original, random))?
-    require(rebind_scope_code == 429 && rebind_scope_refusal ==
-        b"[\"quota\",\"control-scope\",\"1\"]", "the rebind exhausted the committed scope quota")?
-    let (rebind_subject_code, rebind_subject_refusal) = exchange(client, "POST", "/v1/submit",
-        control_rebind("example.net", 1, updated, random))?
-    require(rebind_subject_code == 429 && rebind_subject_refusal ==
-        b"[\"quota\",\"control-subject\",\"1\"]", "the rebind charged the signer across scopes")?
-    let retire = control_status("acme.dev", 2, a.root, None, Retire("deprecated", "retired"),
-        random)
+    require(
+        changed_code == 200 && receipt == b"[\"pkg.example/log\",\"4\",\"5\",null]",
+        "a changed grant set commits once at the original generation",
+    )?
+    let (
+        rebind_scope_code,
+        rebind_scope_refusal,
+    ) = exchange(client, "POST", "/v1/submit", control_rebind("acme.dev", 2, original, random))?
+    require(
+        rebind_scope_code == 429 && rebind_scope_refusal == b"[\"quota\",\"control-scope\",\"1\"]",
+        "the rebind exhausted the committed scope quota",
+    )?
+    let (
+        rebind_subject_code,
+        rebind_subject_refusal,
+    ) = exchange(client, "POST", "/v1/submit", control_rebind("example.net", 1, updated, random))?
+    require(
+        rebind_subject_code == 429
+            && rebind_subject_refusal == b"[\"quota\",\"control-subject\",\"1\"]",
+        "the rebind charged the signer across scopes",
+    )?
+    let retire = control_status(
+        "acme.dev",
+        2,
+        a.root,
+        None,
+        Retire("deprecated", "retired"),
+        random,
+    )
     let (retired_code, _) = exchange(client, "POST", "/v1/submit", clone(retire))?
     require(retired_code == 200, "status changes have their own committed budget")?
-    let (status_tile_code, status) = exchange(client, "GET", "/status/tile/entries/000.p/1",
-        list.new())?
+    let (
+        status_tile_code,
+        status,
+    ) = exchange(client, "GET", "/status/tile/entries/000.p/1", list.new())?
     require(status_tile_code == 200, "the retirement committed")?
     let status_rows = result.unwrap(pending.decode_entry_bundle(status, 1))
     let previous = pending.hash_to_hex(tlog.leaf_hash(status_rows[0u64]))
-    let (status_scope_code, status_scope_refusal) = exchange(client, "POST", "/v1/submit",
-        control_status("acme.dev", 2, a.root, Some(take previous), Reinstate("available"), random))?
-    require(status_scope_code == 429 && status_scope_refusal ==
-        b"[\"quota\",\"control-scope\",\"1\"]",
-        "the retirement exhausted the committed status budget for its scope")?
-    let (status_subject_code, status_subject_refusal) = exchange(client, "POST", "/v1/submit",
-        control_status("example.net", 1, b.root, None, Retire("deprecated", "retired"), random))?
-    require(status_subject_code == 429 && status_subject_refusal ==
-        b"[\"quota\",\"control-subject\",\"1\"]",
-        "the retirement charged the signer across scopes")?
+    let (
+        status_scope_code,
+        status_scope_refusal,
+    ) = exchange(
+        client,
+        "POST",
+        "/v1/submit",
+        control_status("acme.dev", 2, a.root, Some(take previous), Reinstate("available"), random),
+    )?
+    require(
+        status_scope_code == 429 && status_scope_refusal == b"[\"quota\",\"control-scope\",\"1\"]",
+        "the retirement exhausted the committed status budget for its scope",
+    )?
+    let (
+        status_subject_code,
+        status_subject_refusal,
+    ) = exchange(
+        client,
+        "POST",
+        "/v1/submit",
+        control_status("example.net", 1, b.root, None, Retire("deprecated", "retired"), random),
+    )?
+    require(
+        status_subject_code == 429
+            && status_subject_refusal == b"[\"quota\",\"control-subject\",\"1\"]",
+        "the retirement charged the signer across scopes",
+    )?
     let (repeated_code, _) = exchange(client, "POST", "/v1/submit", take retire)?
     require(repeated_code == 200, "an authenticated retry returns the committed retirement")?
     let (attempt_code, attempt_refusal) = exchange(client, "POST", "/v1/submit", take rebind)?
-    require(attempt_code == 429 && attempt_refusal == b"[\"quota\",\"attempts-subject\",\"3\"]",
-        "rebind and status requests share the verified signer's attempt budget")?
+    require(
+        attempt_code == 429 && attempt_refusal == b"[\"quota\",\"attempts-subject\",\"3\"]",
+        "rebind and status requests share the verified signer's attempt budget",
+    )?
     let _ = std.task.cancel_join(take serving)
     let _ = take client
     let _ = take pool
@@ -388,8 +612,11 @@ fn g14_control_quotas(tasks: Tasks, random: Random) -> Result[(), String] waits 
     let _ = std.task.cancel_join(take link)
     let _ = take store
     let report = finish_bucket(take bucket)
-    require(!map.contains(report.objects, "log/pending/5") && !map.contains(report.objects,
-        "status/pending/1"), "the refusals left the logs unchanged")
+    require(
+        !map.contains(report.objects, "log/pending/5")
+            && !map.contains(report.objects, "status/pending/1"),
+        "the refusals left the logs unchanged",
+    )
 }
 
 @test
@@ -403,23 +630,52 @@ fn g14_uncommitted_frame_is_private(tasks: Tasks, random: Random) -> Result[(), 
     seq.profile = result.unwrap(policy.resolve(budget))
     let mut w = new_witness_pair(1369353600)
     do_init_pair(mut seq, mut store, mut w, random)
-    let draft = build_publish_req("acme.dev", "acme.dev/draft@1", "1.0.0", "staged frame", 0,
-        Some(subjects_one(SUB_A)), SUB_A, false)
+    let draft = build_publish_req(
+        "acme.dev",
+        "acme.dev/draft@1",
+        "1.0.0",
+        "staged frame",
+        0,
+        Some(subjects_one(SUB_A)),
+        SUB_A,
+        false,
+    )
     let stopped = do_pub(mut seq, mut store, mut w, clone(draft), Some(AfterBlobPut), random)
     require(err_tag(stopped) == 8, "stop the publisher after storing its frame")?
     let (network, link, docs) = document_network(tasks, bucket.clock)
     let (site, _) = result.unwrap(host.listen(network, std.net.localhost(3370), 8))
-    let serving = task.spawn(tasks, bytes 100663296, WithdrawalOrigin(site: take site,
-        endpoint: clone(bucket.endpoint), network, clock: bucket.clock, random, tasks,
-        seq: take seq, witnesses: take w), withdrawal_origin)
-    let pool = result.unwrap(
-        std.http_client.pool(network, bucket.clock, tasks, System, std.http_client.limits(1048576)))
+    let serving = task.spawn(
+        tasks,
+        bytes 100663296,
+        WithdrawalOrigin(
+            site: take site,
+            endpoint: clone(bucket.endpoint),
+            network,
+            clock: bucket.clock,
+            random,
+            tasks,
+            seq: take seq,
+            witnesses: take w,
+        ),
+        withdrawal_origin,
+    )
+    let pool = result
+        .unwrap(std.http_client.pool(
+        network,
+        bucket.clock,
+        tasks,
+        System,
+        std.http_client.limits(1048576),
+    ))
     let client = std.http_client.handle(pool)
     let key = "c/\(draft.root).zst"
     let (response, body) = exchange_head(client, "GET", "/\(key)", list.new())?
-    require(std.http_client.status(response) == 404 && list.len(body) == 0 && response_field(
-        response, b"cloudflare-cdn-cache-control") == None,
-        "an uncommitted frame has no public body or edge cache policy")?
+    require(
+        std.http_client.status(response) == 404
+            && list.len(body) == 0
+            && response_field(response, b"cloudflare-cdn-cache-control") == None,
+        "an uncommitted frame has no public body or edge cache policy",
+    )?
     let _ = std.task.cancel_join(take serving)
     let _ = take client
     let _ = take pool
@@ -428,8 +684,10 @@ fn g14_uncommitted_frame_is_private(tasks: Tasks, random: Random) -> Result[(), 
     let _ = std.task.cancel_join(take link)
     let _ = take store
     let report = finish_bucket(take bucket)
-    require(map.contains(report.objects, key) && !map.contains(report.objects, "log/pending/0"),
-        "the stored bytes exist only in the interrupted publisher's staging state")
+    require(
+        map.contains(report.objects, key) && !map.contains(report.objects, "log/pending/0"),
+        "the stored bytes exist only in the interrupted publisher's staging state",
+    )
 }
 
 type RawPostWriter: send {
@@ -444,8 +702,12 @@ fn drive_raw_post_writer(take job: RawPostWriter) waits {
     let mut writer = take tx
     let mut sent = 0u64
     while sent < list.len(req) {
-        match host.send_pair(mut writer, list.slice(req, sent, list.len(req)), b"",
-            At(clock, deadline)) {
+        match host.send_pair(
+            mut writer,
+            list.slice(req, sent, list.len(req)),
+            b"",
+            At(clock, deadline),
+        ) {
             Ok(n) => {
                 sent += n
             },
@@ -454,25 +716,40 @@ fn drive_raw_post_writer(take job: RawPostWriter) waits {
     }
 }
 
-fn raw_post_status(tasks: Tasks, network: Net, clock: Clock, content_length: u64, partial: Bytes,
-    deadline: u64) -> Result[(u16, String), String] waits {
-    let sock = host.connect(network, std.net.localhost(3370), At(clock,
-        deadline)) ?=> |_| "cannot connect raw submit socket"
+fn raw_post_status(
+    tasks: Tasks,
+    network: Net,
+    clock: Clock,
+    content_length: u64,
+    partial: Bytes,
+    deadline: u64,
+) -> Result[(u16, String), String] waits {
+    let sock = host.connect(network, std.net.localhost(3370), At(clock, deadline))
+        ?=> |_| "cannot connect raw submit socket"
     let (rx, tx) = net.split(take sock)
     let mut reader = take rx
     let mut head = string.from(
-        "POST /v1/submit HTTP/1.1\r\nHost: 127.0.0.1:3370\r\nContent-Length: ")
+        "POST /v1/submit HTTP/1.1\r\nHost: 127.0.0.1:3370\r\nContent-Length: ",
+    )
     string.push_u64(mut head, content_length)
     string.push(mut head, "\r\n\r\n")
     let mut req = string.into_bytes(take head)
     list.append(mut req, partial)
-    let sender = task.spawn(tasks, bytes 262144,
-        RawPostWriter(writer: take tx, req: take req, clock, deadline), drive_raw_post_writer)
+    let sender = task.spawn(
+        tasks,
+        bytes 262144,
+        RawPostWriter(writer: take tx, req: take req, clock, deadline),
+        drive_raw_post_writer,
+    )
     let mut reply: Bytes = list.with_capacity(4096)
     let mut read_err: Option[String] = None
     loop {
-        match host.recv_bounded(mut reader, mut reply, 4096 - list.len(reply), At(clock,
-            deadline)) {
+        match host.recv_bounded(
+            mut reader,
+            mut reply,
+            4096 - list.len(reply),
+            At(clock, deadline),
+        ) {
             Ok(0u64) => break,
             Ok(_) => {},
             Error(TimedOut) => {
@@ -523,27 +800,58 @@ fn g14_refusal_drain_bounded(tasks: Tasks, random: Random) -> Result[(), String]
     do_init_pair(mut seq, mut store, mut w, random)
     let (network, link, docs) = document_network(tasks, bucket.clock)
     let (site, _) = result.unwrap(host.listen(network, std.net.localhost(3370), 8))
-    let serving = task.spawn(tasks, bytes 100663296, WithdrawalOrigin(site: take site,
-        endpoint: clone(bucket.endpoint), network, clock: bucket.clock, random, tasks,
-        seq: take seq, witnesses: take w), withdrawal_origin)
+    let serving = task.spawn(
+        tasks,
+        bytes 100663296,
+        WithdrawalOrigin(
+            site: take site,
+            endpoint: clone(bucket.endpoint),
+            network,
+            clock: bucket.clock,
+            random,
+            tasks,
+            seq: take seq,
+            witnesses: take w,
+        ),
+        withdrawal_origin,
+    )
     // Declare a 256 KiB upload (> 64 KiB cap) and send only 8 invalid bytes; the server must
     // reply 422 with Connection: close immediately instead of stalling to drain 256 KiB.
     let short_deadline = std.clock.deadline_after_ms(host.mono_ns(bucket.clock), 1000)
-    let (code, raw_reply) = raw_post_status(tasks, network, bucket.clock, 262144,
-        b"\x00\x00\x00\x04bad!", short_deadline)?
+    let (
+        code,
+        raw_reply,
+    ) = raw_post_status(
+        tasks,
+        network,
+        bucket.clock,
+        262144,
+        b"\x00\x00\x00\x04bad!",
+        short_deadline,
+    )?
     require(code == 422, "invalid large upload refuses with 422 without draining past 64 KiB")?
-    require(std.string.find(raw_reply, 0, "Connection: close\r\n") != None || std.string.find(
-        raw_reply, 0, "connection: close\r\n") != None,
-        "oversized refusal closes the connection instead of draining the remaining body")?
+    require(
+        std.string.find(raw_reply, 0, "Connection: close\r\n") != None
+            || std.string.find(raw_reply, 0, "connection: close\r\n") != None,
+        "oversized refusal closes the connection instead of draining the remaining body",
+    )?
     // A small refused upload (<= 64 KiB) drains cleanly and preserves keep-alive reuse.
-    let pool = result.unwrap(
-        std.http_client.pool(network, bucket.clock, tasks, System, std.http_client.limits(1048576)))
+    let pool = result
+        .unwrap(std.http_client.pool(
+        network,
+        bucket.clock,
+        tasks,
+        System,
+        std.http_client.limits(1048576),
+    ))
     let client = std.http_client.handle(pool)
     let mut small_bad: Bytes = clone(b"\x00\x00\x00\x04bad!")
     let _ = list.fill_within(mut small_bad, 4096, 65u8)
     let (small_code, small_body) = exchange(client, "POST", "/v1/submit", take small_bad)?
-    require(small_code == 422 && coded_body(take small_body) == Some("invalid"),
-        "small invalid upload drains its trailing bytes and returns 422")?
+    require(
+        small_code == 422 && coded_body(take small_body) == Some("invalid"),
+        "small invalid upload drains its trailing bytes and returns 422",
+    )?
     let (after_code, _) = exchange(client, "GET", "/log/checkpoint", list.new())?
     require(after_code == 200, "keep-alive stays usable after a small drained refusal")?
     let _ = std.task.cancel_join(take serving)
@@ -560,36 +868,64 @@ fn g14_refusal_drain_bounded(tasks: Tasks, random: Random) -> Result[(), String]
 fn refusal_detail(mut failures: List[String], code: u16, take body: Bytes, wanted: String) {
     if code != 422 || body != string.as_bytes(wanted) {
         let actual = result.unwrap(string.from_utf8(take body))
-        list.push(mut failures,
-            "expected \(wanted), got HTTP \(pending.decimal(int.widen(code))) \(actual)")
+        list.push(
+            mut failures, "expected \(wanted), got HTTP \(pending.decimal(int.widen(code))) \(actual)",
+        )
     }
 }
 
-fn publish_refusal_details(client: std.http_client.Client, take unpublished: (u16, Bytes)) ->
-    Result[(), String] waits {
+fn publish_refusal_details(
+    client: std.http_client.Client,
+    take unpublished: (u16, Bytes),
+) -> Result[(), String] waits {
     let rows = result.unwrap(submit.parts(CHILD_META))
     let prefix = "[\(rows[0]),\(rows[1]),\(rows[2])"
     let wrong = "[[\"acme.dev/leaf@1\",\"1.0.0\",\"\(ADMIN_EXTRA_ROOT)\",\"1\"]]"
     let mut floor_frames = blob(CHILD_C)
     list.push(mut floor_frames, clone(blob(FIRST_C)[0]))
-    let cases: List[(String, List[Bytes], String)] = [
-        ("\(prefix),\(rows[3]),\(wrong)]", blob(CHILD_C),
-            "[\"invalid\",\"dependency acme.dev/leaf@1 version 1.0.0 expects root sha256:\(ADMIN_EXTRA_ROOT), but the release log has sha256:\(FIRST_ROOT)\"]"),
-        ("\(prefix),[\"\(CHILD_ROOT)\",\"\(FIRST_ROOT)\"],[]]", take floor_frames,
-            "[\"check-failed\",\"floor binding dep in acme.dev/consumer@1 requires verified release history for acme.dev/leaf@1 (sha256:\(FIRST_ROOT))\"]"),
-        (WRONG_FLOOR_META, blob(WRONG_FLOOR_C),
-            "[\"check-failed\",\"floor binding dep in acme.dev/consumer@1 requires acme.dev/leaf@1 at tested version 1.1.0, but the package header declares 1.0.0\"]"),
-        ("\(prefix),\(rows[3]),[]]", blob(CHILD_C),
-            "[\"check-failed\",\"dependency acme.dev/leaf@1 (sha256:\(FIRST_ROOT)) is missing a verified release hint or frame for https://pkg.example\"]"),
-        (CHILD_META, blob(FIRST_C),
-            "[\"invalid\",\"frame expects root sha256:\(CHILD_ROOT), but expands to sha256:\(FIRST_ROOT)\"]"),
-        ("[\(rows[0]),\(rows[1]),{\"private-proof-fixture\":true},\(rows[3]),\(rows[4])]",
-            list.new(), "[\"invalid\",\"proof must be a canonical JSON string\"]"),
+    let cases: List[
+        (String, List[Bytes], String),
+    ] = [
+        (
+            "\(prefix),\(rows[3]),\(wrong)]",
+            blob(
+                CHILD_C,
+            ), "[\"invalid\",\"dependency acme.dev/leaf@1 version 1.0.0 expects root sha256:\(ADMIN_EXTRA_ROOT), but the release log has sha256:\(FIRST_ROOT)\"]",
+        ),
+        (
+            "\(prefix),[\"\(CHILD_ROOT)\",\"\(FIRST_ROOT)\"],[]]",
+            take floor_frames, "[\"check-failed\",\"floor binding dep in acme.dev/consumer@1 requires verified release history for acme.dev/leaf@1 (sha256:\(FIRST_ROOT))\"]",
+        ),
+        (
+            WRONG_FLOOR_META,
+            blob(WRONG_FLOOR_C),
+            "[\"check-failed\",\"floor binding dep in acme.dev/consumer@1 requires acme.dev/leaf@1 at tested version 1.1.0, but the package header declares 1.0.0\"]",
+        ),
+        (
+            "\(prefix),\(rows[3]),[]]",
+            blob(
+                CHILD_C,
+            ), "[\"check-failed\",\"dependency acme.dev/leaf@1 (sha256:\(FIRST_ROOT)) is missing a verified release hint or frame for https://pkg.example\"]",
+        ),
+        (
+            CHILD_META,
+            blob(
+                FIRST_C,
+            ), "[\"invalid\",\"frame expects root sha256:\(CHILD_ROOT), but expands to sha256:\(FIRST_ROOT)\"]",
+        ),
+        (
+            "[\(rows[0]),\(rows[1]),{\"private-proof-fixture\":true},\(rows[3]),\(rows[4])]",
+            list.new(),
+            "[\"invalid\",\"proof must be a canonical JSON string\"]",
+        ),
     ]
     let mut failures: List[String] = list.new()
     let (missing_code, missing_body) = take unpublished
-    refusal_detail(mut failures, missing_code, take missing_body,
-        "[\"invalid\",\"dependency acme.dev/leaf@1 version 1.0.0 (sha256:\(FIRST_ROOT)) is not published on https://pkg.example at release index 1\"]")
+    refusal_detail(
+        mut failures,
+        missing_code,
+        take missing_body, "[\"invalid\",\"dependency acme.dev/leaf@1 version 1.0.0 (sha256:\(FIRST_ROOT)) is not published on https://pkg.example at release index 1\"]",
+    )
     for (meta, frames, wanted) in cases {
         let (code, body) = exchange(client, "POST", "/v1/submit", packet(meta, clone(frames)))?
         refusal_detail(mut failures, code, take body, wanted)
@@ -610,14 +946,26 @@ fn g14_exact_dep_frame_takedown(tasks: Tasks, random: Random) -> Result[(), Stri
     seq.profile = result.unwrap(policy.resolve(budget))
     let mut w = new_witness_pair(1369353600)
     do_init_pair(mut seq, mut store, mut w, random)
-    let mut seed = build_publish_req("acme.dev", "acme.dev/seed@1", "1.0.0", "seed", 0,
-        Some(subjects_one(SUB_A)), SUB_A, false)
+    let mut seed = build_publish_req(
+        "acme.dev",
+        "acme.dev/seed@1",
+        "1.0.0",
+        "seed",
+        0,
+        Some(subjects_one(SUB_A)),
+        SUB_A,
+        false,
+    )
     date_seed(mut seed, host.wall_ms(bucket.clock) / 1000)
     let _ = result.unwrap(do_pub(mut seq, mut store, mut w, clone(seed), None, random))
     let (events, inbox): (Sender[EdgeEvent], Receiver[EdgeEvent]) = channel.new(8)
     let child_path = "/c/\(seed.root).zst"
-    let cache = task.spawn(tasks, bytes 1048576, EdgeCache(events: take inbox,
-        url: "https://pkg.example\(child_path)"), edge_cache)
+    let cache = task.spawn(
+        tasks,
+        bytes 1048576,
+        EdgeCache(events: take inbox, url: "https://pkg.example\(child_path)"),
+        edge_cache,
+    )
     let (network, link, take edge) = edge_network(tasks, bucket.clock, events)
     let mut limits = std.http_client.limits(1048576)
     limits.redirects = Return
@@ -625,46 +973,71 @@ fn g14_exact_dep_frame_takedown(tasks: Tasks, random: Random) -> Result[(), Stri
     let client = std.http_client.handle(pool)
     let (site, _) = result.unwrap(host.listen(network, std.net.localhost(3370), 8))
     seq.purge = edge_target(pool)
-    let serving = task.spawn(tasks, bytes 100663296, WithdrawalOrigin(site: take site,
-        endpoint: clone(bucket.endpoint), network, clock: bucket.clock, random, tasks,
-        seq: take seq, witnesses: take w), withdrawal_origin)
+    let serving = task.spawn(
+        tasks,
+        bytes 100663296,
+        WithdrawalOrigin(
+            site: take site,
+            endpoint: clone(bucket.endpoint),
+            network,
+            clock: bucket.clock,
+            random,
+            tasks,
+            seq: take seq,
+            witnesses: take w,
+        ),
+        withdrawal_origin,
+    )
     // An unlogged child frame must be refused and must never be persisted or served.
-    let intent =
-        "[\"hirsel-intent-v1\",\"https://pkg.example\",\"publish\",\"acme.dev\",\"1\",\"\(FIRST_ROOT)\",[\"publish-v3\",\"acme.dev/app@1\",\"1.0.0\",\"0.4.4\",\"unlogged dep\",null,null,[]]]"
+    let intent = "[\"hirsel-intent-v1\",\"https://pkg.example\",\"publish\",\"acme.dev\",\"1\",\"\(FIRST_ROOT)\",[\"publish-v3\",\"acme.dev/app@1\",\"1.0.0\",\"0.4.4\",\"unlogged dep\",null,null,[]]]"
     let key = ed25519_secret(RELEASE_PKCS8)
     let mut sig_raw: Bytes = list.with_capacity(64)
     result.unwrap(secret.sign(key, Ed25519, random, string.as_bytes(intent), mut sig_raw))
     let mut sig = string.new()
     std.base64.encode(mut sig, sig_raw)
-    let meta =
-        "[\(intent),\(SUB_A),\(pending.quoted(sig)),[\"\(FIRST_ROOT)\",\"\(CHILD_ROOT)\"],[]]"
+    let meta = "[\(intent),\(SUB_A),\(pending.quoted(sig)),[\"\(FIRST_ROOT)\",\"\(CHILD_ROOT)\"],[]]"
     let mut frames: List[Bytes] = list.new()
     let head_blob = blob(FIRST_C)
     let child_blob = blob(CHILD_C)
     list.push(mut frames, clone(head_blob[0u64]))
     list.push(mut frames, clone(child_blob[0u64]))
     let (bad_code, bad_body) = exchange(client, "POST", "/v1/submit", packet(meta, take frames))?
-    let expected =
-        "[\"invalid\",\"dependency acme.dev/consumer@1 (sha256:\(CHILD_ROOT)) is not published on https://pkg.example\"]"
+    let expected = "[\"invalid\",\"dependency acme.dev/consumer@1 (sha256:\(CHILD_ROOT)) is not published on https://pkg.example\"]"
     let actual = result.unwrap(string.from_utf8(take bad_body))
-    require(bad_code == 422 && actual == expected,
-        "expected \(expected), got HTTP \(pending.decimal(int.widen(bad_code))) \(actual)")?
+    require(
+        bad_code == 422
+            && actual
+                == expected, "expected \(expected), got HTTP \(pending.decimal(int.widen(bad_code))) \(actual)",
+    )?
     let (unlogged_get, _) = exchange(client, "GET", "/c/\(CHILD_ROOT).zst", list.new())?
     require(unlogged_get == 404, "an unlogged child frame root is never served")?
     // A committed release root (eligible as an Exact dep) IS indexed, cached, and purged on
     // legal Takedown.
     let (head, frame_bytes) = exchange_head(client, "GET", child_path, list.new())?
-    require(std.http_client.status(head) == 200 && frame_bytes == seed.frames[0].compressed,
-        "committed release frame is served before takedown")?
+    require(
+        std.http_client.status(head) == 200 && frame_bytes == seed.frames[0].compressed,
+        "committed release frame is served before takedown",
+    )?
     let Some(take edge_hdr) = response_field(head, b"cloudflare-cdn-cache-control") else {
         return Error("missing CDN cache header on committed frame")
     }
     let edge_key = "https://pkg.example\(child_path)"
-    result.unwrap(channel.send(events, Fill(clone(edge_key), 100, static.StaticResponse(status: 200,
-        content_type: string.from(static.CT_FRAME),
-        cache_control: string.from("public, max-age=0, must-revalidate"),
-        edge_cache_control: Some(result.unwrap(string.from_utf8(take edge_hdr))), etag: None,
-        body: clone(frame_bytes)))))
+    result
+        .unwrap(channel.send(
+        events,
+        Fill(
+            clone(edge_key),
+            100,
+            static.StaticResponse(
+                status: 200,
+                content_type: string.from(static.CT_FRAME),
+                cache_control: string.from("public, max-age=0, must-revalidate"),
+                edge_cache_control: Some(result.unwrap(string.from_utf8(take edge_hdr))),
+                etag: None,
+                body: clone(frame_bytes),
+            ),
+        ),
+    ))
     result.unwrap(channel.send(events, Recover))
     let td_req = takedown_packet(seed.root, random)
     // EdgeCache refuses the first purge attempt once, then confirms on retry.
@@ -676,8 +1049,10 @@ fn g14_exact_dep_frame_takedown(tasks: Tasks, random: Random) -> Result[(), Stri
         return Error("takedown purged the frame from edge cache")
     }
     let (gone_code, gone_body) = exchange(client, "GET", child_path, list.new())?
-    require(gone_code == 410 && gone_body == b"[\"takedown\",\"legal\",\"removed\"]",
-        "origin serves 410 after takedown")?
+    require(
+        gone_code == 410 && gone_body == b"[\"takedown\",\"legal\",\"removed\"]",
+        "origin serves 410 after takedown",
+    )?
     let _ = std.task.cancel_join(take serving)
     let _ = take client
     let _ = take pool
@@ -688,8 +1063,10 @@ fn g14_exact_dep_frame_takedown(tasks: Tasks, random: Random) -> Result[(), Stri
     let _ = task.join(take cache)
     let _ = take store
     let report = finish_bucket(take bucket)
-    require(!map.contains(report.objects, "c/\(CHILD_ROOT).zst"),
-        "unlogged child frame was never written to storage")?
+    require(
+        !map.contains(report.objects, "c/\(CHILD_ROOT).zst"),
+        "unlogged child frame was never written to storage",
+    )?
     let Some(marker) = map.get(report.objects, "c/\(seed.root).zst") else {
         return Error("taken-down root missing deletion marker")
     }
@@ -697,57 +1074,88 @@ fn g14_exact_dep_frame_takedown(tasks: Tasks, random: Random) -> Result[(), Stri
 }
 
 @test
-fn g14_recovered_bind_token_single_use(c: Compiler, tasks: Tasks, random: Random) -> Result[(),
-    String] waits {
+fn g14_recovered_bind_token_single_use(
+    c: Compiler,
+    tasks: Tasks,
+    random: Random,
+) -> Result[(), String] waits {
     let token_hash = registry_auth.digest(FIXED_SERVICE_TOKEN)
-    let bind_intent_1 =
-        "[\"hirsel-intent-v1\",\"https://pkg.example\",\"enroll\",\"example.net\",\"0\",null,[[\"owner\",\(SUB_A)]]]"
+    let bind_intent_1 = "[\"hirsel-intent-v1\",\"https://pkg.example\",\"enroll\",\"example.net\",\"0\",null,[[\"owner\",\(SUB_A)]]]"
     let bind_digest_1 = registry_auth.digest(bind_intent_1)
-    let bind_auth_1 =
-        "[\(FIXED_CI_JOB),\(pending.quoted(bind_digest_1)),\(pending.quoted(token_hash)),null]"
+    let bind_auth_1 = "[\(FIXED_CI_JOB),\(pending.quoted(bind_digest_1)),\(pending.quoted(token_hash)),null]"
     let saved_bind_1 = string.into_bytes(
-        "[\"scope-bind\",\"example.net\",[[\"owner\",\(SUB_A)]],\"\(FIXED_ROOT_1)\",\"1730000000\",\(bind_auth_1)]")
+        "[\"scope-bind\",\"example.net\",[[\"owner\",\(SUB_A)]],\"\(FIXED_ROOT_1)\",\"1730000000\",\(bind_auth_1)]",
+    )
     // Part 1: Replay must reject two distinct intents sharing one fixed-audience token_sha256,
     // both across committed state and within a single candidate batch.
     let rel_intent = fixed_intent("example.net", FIXED_ROOT_1)
     let rel_digest = registry_auth.digest(rel_intent)
-    let rel_auth =
-        "[\(FIXED_CI_JOB),\(pending.quoted(rel_digest)),\(pending.quoted(token_hash)),null]"
+    let rel_auth = "[\(FIXED_CI_JOB),\(pending.quoted(rel_digest)),\(pending.quoted(token_hash)),null]"
     let rel_entry = string.into_bytes(
-        "[\"release\",\"example.net/leaf@1\",\"1.0.0\",\"0.4.4\",\"\(FIXED_ROOT_1)\",\"fixture\",null,\"1730000000\",\"1\",\"0000000000000000000000000000000000000000000000000000000000000001\",\"\(FIXED_ROOT_1)\",\"10\",\(rel_auth)]")
+        "[\"release\",\"example.net/leaf@1\",\"1.0.0\",\"0.4.4\",\"\(FIXED_ROOT_1)\",\"fixture\",null,\"1730000000\",\"1\",\"0000000000000000000000000000000000000000000000000000000000000001\",\"\(FIXED_ROOT_1)\",\"10\",\(rel_auth)]",
+    )
     let mut batch_delta = pending.empty_fold()
     let empty = pending.empty_fold()
     result.unwrap(pending.fold_release(mut batch_delta, empty, 0, 2, clone(saved_bind_1)))
     require(
         pending.fold_release(mut batch_delta, empty, 1, 2, clone(rel_entry)) == Error(TokenReused),
-        "same-batch bind and release cannot reuse one token across two intents")?
+        "same-batch bind and release cannot reuse one token across two intents",
+    )?
     let mut committed = pending.empty_fold()
     let mut first_delta = pending.empty_fold()
     result.unwrap(pending.fold_release(mut first_delta, committed, 0, 1, clone(saved_bind_1)))
     pending.apply_fold(mut committed, take first_delta)
     let mut second_delta = pending.empty_fold()
-    require(pending.fold_release(mut second_delta, committed, 1, 2, take rel_entry) == Error(
-        TokenReused), "replay rejects a later intent reusing a committed token_sha256")?
+    require(
+        pending.fold_release(mut second_delta, committed, 1, 2, take rel_entry)
+            == Error(TokenReused),
+        "replay rejects a later intent reusing a committed token_sha256",
+    )?
     // Part 2: Spend FIXED_SERVICE_TOKEN on ci0.test over HTTP, then seed an orphaned
     // log/pending/3 proposal carrying saved_bind_1 (reusing the same token on a distinct intent).
     // Both HTTP admission and commit.recover_pending must reject the reused token without
     // advancing the log.
     let bucket = start_bucket(tasks, 30168, list.new())
     let mut grants: List[(String, String)] = list.new()
-    list.push(mut grants, (string.from("ci0.test"),
-        "[[\"owner\",\(SUB_A)],[\"publisher\",\(FIXED_CI_JOB),null,[\"publish\"]]]"))
-    list.push(mut grants, (string.from("ci1.test"),
-        "[[\"owner\",\(SUB_A)],[\"publisher\",\(FIXED_CI_JOB),null,[\"publish\"]]]"))
-    let origin = start_abuse_origin(c, tasks, random, take bucket, None, gitlab_fixture_forge(),
-        take grants)
+    list.push(
+        mut grants,
+        (
+            string.from(
+                "ci0.test",
+            ), "[[\"owner\",\(SUB_A)],[\"publisher\",\(FIXED_CI_JOB),null,[\"publish\"]]]",
+        ),
+    )
+    list.push(
+        mut grants,
+        (
+            string.from(
+                "ci1.test",
+            ), "[[\"owner\",\(SUB_A)],[\"publisher\",\(FIXED_CI_JOB),null,[\"publish\"]]]",
+        ),
+    )
+    let origin = start_abuse_origin(
+        c,
+        tasks,
+        random,
+        take bucket,
+        None,
+        gitlab_fixture_forge(),
+        take grants,
+    )
     let client = std.http_client.handle(origin.pool)
-    let (won_code, _) = exchange(client, "POST", "/v1/submit",
-        fixed_packet("ci0.test", FIXED_ROOT_0))?
+    let (
+        won_code,
+        _,
+    ) = exchange(client, "POST", "/v1/submit", fixed_packet("ci0.test", FIXED_ROOT_0))?
     require(won_code == 200, "first use of fixed-audience token commits on ci0.test")?
-    let (reused_code, reused_body) = exchange(client, "POST", "/v1/submit",
-        fixed_packet("ci1.test", FIXED_ROOT_1))?
-    require(reused_code == 403 && coded_body(take reused_body) == Some("token-reused"),
-        "a second intent reusing the committed token must refuse with token-reused")?
+    let (
+        reused_code,
+        reused_body,
+    ) = exchange(client, "POST", "/v1/submit", fixed_packet("ci1.test", FIXED_ROOT_1))?
+    require(
+        reused_code == 403 && coded_body(take reused_body) == Some("token-reused"),
+        "a second intent reusing the committed token must refuse with token-reused",
+    )?
     let mut store = connect_client(origin.bucket.endpoint, tasks, origin.bucket.clock, 30169)
     let mut seq = service_sequencer()
     let Some(parent) = result.unwrap(commit.sync_release(mut seq, mut store, DEADLINE)) else {
@@ -757,27 +1165,52 @@ fn g14_recovered_bind_token_single_use(c: Compiler, tasks: Tasks, random: Random
     let parent_hash = pending.hash_to_hex(tlog.note.tree_root(parent.head))
     let mut bad_batch: List[Bytes] = list.new()
     list.push(mut bad_batch, take saved_bind_1)
-    let bad_prop = result.unwrap(pending.encode_proposal(string.from(seq.logs.release.cfg.origin),
-        parent_size, parent_hash, take bad_batch))
-    result.unwrap(checkpoint.put_no_clobber_readback(mut store,
-        checkpoint.pending_key(Release, parent_size), take bad_prop, 1048576, DEADLINE))
+    let bad_prop = result
+        .unwrap(pending.encode_proposal(
+        string.from(seq.logs.release.cfg.origin),
+        parent_size,
+        parent_hash,
+        take bad_batch,
+    ))
+    result
+        .unwrap(checkpoint.put_no_clobber_readback(
+        mut store,
+        checkpoint.pending_key(Release, parent_size),
+        take bad_prop,
+        1048576,
+        DEADLINE,
+    ))
     let mut w = new_witness_pair(1369353600)
-    let recovered = commit.recover_pending(mut seq, mut store, Release, random, DEADLINE,
+    let recovered = commit.recover_pending(
+        mut seq,
+        mut store,
+        Release,
+        random,
+        DEADLINE,
         scoped fn() -> u64 {
-        1730000001u64
-    }, scoped fn(i: u64, p: String, b: String, by: u64) -> Result[tlog.witness.HttpResponse,
-        tlog.witness.Error] {
-        post_pair(mut w, Release, i, p, b, random)
-    })
+            1730000001u64
+        },
+        scoped fn(
+            i: u64,
+            p: String,
+            b: String,
+            by: u64,
+        ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] {
+            post_pair(mut w, Release, i, p, b, random)
+        },
+    )
     let Error(IntegrityFailure) = recovered else {
         return Error(
-            "recover_pending must reject an orphaned scope-bind proposal reusing a committed token")
+            "recover_pending must reject an orphaned scope-bind proposal reusing a committed token",
+        )
     }
     let Some(after) = result.unwrap(commit.sync_release(mut seq, mut store, DEADLINE)) else {
         return Error("release checkpoint missing after rejected recovery")
     }
-    require(tlog.note.tree_size(after.head) == parent_size,
-        "rejected token-reusing proposal must not advance the checkpoint")?
+    require(
+        tlog.note.tree_size(after.head) == parent_size,
+        "rejected token-reusing proposal must not advance the checkpoint",
+    )?
     let _ = take store
     let _ = take client
     let _ = finish_abuse_origin(take origin)
@@ -795,16 +1228,32 @@ fn post_contender(take job: Contender) -> Result[(u16, Bytes), String] waits {
     post_response(take request)
 }
 
-fn contend(tasks: Tasks, pool: std.http_client.Pool, take bodies: List[Bytes]) -> List[Task[Result[(
-    u16, Bytes), String]]] waits {
+fn contend(
+    tasks: Tasks,
+    pool: std.http_client.Pool,
+    take bodies: List[Bytes],
+) -> List[Task[Result[(u16, Bytes), String]]] waits {
     let mut gates: List[Sender[()]] = list.with_capacity(list.len(bodies))
     let mut posts: List[Task[Result[(u16, Bytes), String]]] = list.with_capacity(list.len(bodies))
     for take body in take bodies {
         let (go, start): (Sender[()], Receiver[()]) = channel.new(1)
-        list.push(mut posts, task.spawn(tasks, bytes 1048576, Contender(start: take start,
-            request: PostJob(client: std.http_client.handle(pool),
-            url: "http://127.0.0.1:3370/v1/submit", body: take body, deadline: DEADLINE)),
-            post_contender))
+        list.push(
+            mut posts,
+            task.spawn(
+                tasks,
+                bytes 1048576,
+                Contender(
+                    start: take start,
+                    request: PostJob(
+                        client: std.http_client.handle(pool),
+                        url: "http://127.0.0.1:3370/v1/submit",
+                        body: take body,
+                        deadline: DEADLINE,
+                    ),
+                ),
+                post_contender,
+            ),
+        )
         list.push(mut gates, take go)
     }
     for take go in take gates {
@@ -831,8 +1280,8 @@ fn load_grants(scope: String) -> String {
 
 fn assert_scope_grants(entries: List[Bytes], scope: String, grants: String) -> Result[(), String] {
     for raw in entries {
-        let row = submit.parts(result.unwrap(string.from_utf8(clone(
-            raw)))) ?=> |_| "invalid log JSON"
+        let row = submit.parts(result.unwrap(string.from_utf8(clone(raw))))
+            ?=> |_| "invalid log JSON"
         if row[0u64] == "\"scope-bind\"" && row[1u64] == pending.quoted(scope) {
             return require(row[2u64] == grants, "the owner and publisher grants changed")
         }
@@ -847,12 +1296,19 @@ type RebindPost: send {
 
 fn post_rebind(take job: RebindPost) -> Result[(u16, Bytes), String] waits {
     let RebindPost(request: take request, sent: take sent) = take job
-    let mut upload = std.http_client.upload(request.client, "POST", request.url, list.new(),
-        Some(list.len(request.body)), request.deadline) ?=> |_| "cannot open publisher upload"
+    let mut upload = std.http_client.upload(
+        request.client,
+        "POST",
+        request.url,
+        list.new(),
+        Some(list.len(request.body)),
+        request.deadline,
+    )
+        ?=> |_| "cannot open publisher upload"
     std.http_client.upload_write(mut upload, request.body) ?=> |_| "cannot send publisher rebind"
     result.unwrap(channel.send(sent, ()))
-    let mut response = std.http_client.upload_finish(
-        take upload) ?=> |_| "cannot read rebind response"
+    let mut response = std.http_client.upload_finish(take upload)
+        ?=> |_| "cannot read rebind response"
     let status = std.http_client.status(std.http_client.fetch_head(response))
     let mut out: Bytes = list.with_capacity(4096)
     loop {
@@ -867,52 +1323,99 @@ fn post_rebind(take job: RebindPost) -> Result[(u16, Bytes), String] waits {
 }
 
 @test
-fn g14_publisher_rebind_under_load(c: Compiler, tasks: Tasks, random: Random) -> Result[(),
-    String] waits {
+fn g14_publisher_rebind_under_load(
+    c: Compiler,
+    tasks: Tasks,
+    random: Random,
+) -> Result[(), String] waits {
     let bucket = start_bucket(tasks, 519203, list.new())
     let (network, link, docs) = document_network(tasks, bucket.clock)
     let (site, _) = result.unwrap(host.listen(network, std.net.localhost(3370), 8))
     let (seen, reached): (Sender[String], Receiver[String]) = channel.new(8)
     let (release, latch): (Sender[()], Receiver[()]) = channel.new(1)
-    let serving = task.spawn(tasks, bytes 100663296, Origin(site: take site,
-        endpoint: clone(bucket.endpoint), net: network, clock: bucket.clock, c, tasks, random,
-        queue: Some(
-        CompileGate(reached: take seen, release: take latch, self_certified: false, reject: true)),
-        quota_seed: 0, bind_seed: false), test_origin)
-    let pool = result.unwrap(
-        std.http_client.pool(network, bucket.clock, tasks, System, std.http_client.limits(1048576)))
+    let serving = task.spawn(
+        tasks,
+        bytes 100663296,
+        Origin(
+            site: take site,
+            endpoint: clone(bucket.endpoint),
+            net: network,
+            clock: bucket.clock,
+            c,
+            tasks,
+            random,
+            queue: Some(CompileGate(
+                reached: take seen,
+                release: take latch,
+                self_certified: false,
+                reject: true,
+            )),
+            quota_seed: 0,
+            bind_seed: false,
+        ),
+        test_origin,
+    )
+    let pool = result
+        .unwrap(std.http_client.pool(
+        network,
+        bucket.clock,
+        tasks,
+        System,
+        std.http_client.limits(1048576),
+    ))
     let client = std.http_client.handle(pool)
     let url = "http://127.0.0.1:3370/v1/submit"
-    let compile = task.spawn(tasks, bytes 2097152, PostJob(client: std.http_client.handle(pool),
-        url: clone(url),
-        body: queued_packet("github.com/example", "candidate", CHILD_ROOT, CHILD_C, random),
-        deadline: DEADLINE), run_post)
+    let compile = task.spawn(
+        tasks,
+        bytes 2097152,
+        PostJob(
+            client: std.http_client.handle(pool),
+            url: clone(url),
+            body: queued_packet("github.com/example", "candidate", CHILD_ROOT, CHILD_C, random),
+            deadline: DEADLINE,
+        ),
+        run_post,
+    )
     let Ok(root) = channel.receive_until(reached, At(bucket.clock, DEADLINE)) else {
         return Error("the other scope did not reach the compile seat")
     }
     require(root == CHILD_ROOT, "another scope holds the compile seat")?
-    let wire =
-        "[\"hirsel-intent-v1\",\"https://pkg.example\",\"scope-rebind\",\"acme.dev\",\"1\",null,[[\"owner\",\(SUB_B)]]]"
+    let wire = "[\"hirsel-intent-v1\",\"https://pkg.example\",\"scope-rebind\",\"acme.dev\",\"1\",null,[[\"owner\",\(SUB_B)]]]"
     let change = signed_packet(wire, SUB_B, STATUS_PKCS8, random)
     let (sent, in_flight): (Sender[()], Receiver[()]) = channel.new(1)
-    let attempt = task.spawn(tasks, bytes 1048576, RebindPost(request: PostJob(
-        client: std.http_client.handle(pool), url: clone(url), body: take change,
-        deadline: DEADLINE), sent: take sent), post_rebind)
+    let attempt = task.spawn(
+        tasks,
+        bytes 1048576,
+        RebindPost(
+            request: PostJob(
+                client: std.http_client.handle(pool),
+                url: clone(url),
+                body: take change,
+                deadline: DEADLINE,
+            ),
+            sent: take sent,
+        ),
+        post_rebind,
+    )
     let Ok(()) = channel.receive_until(in_flight, At(bucket.clock, DEADLINE)) else {
         return Error("the signed rebind must be in flight while the other scope compiles")
     }
     result.unwrap(channel.send(release, ()))
     let (status, body) = result.unwrap(task.join(take attempt))?
-    require(status == 403 && coded_body(take body) == Some("role"),
-        "a valid publisher signature must refuse a rebind with role")?
+    require(
+        status == 403 && coded_body(take body) == Some("role"),
+        "a valid publisher signature must refuse a rebind with role",
+    )?
     require(result.unwrap(task.join(take compile)) == Ok(422u16), "the queued compile completed")?
     // Two seeded scopes make two bind/release batches of two leaves. The fourth leaf is
     // still the other scope's seed release, and the next pending parent must remain absent.
     let (code, encoded) = exchange(client, "GET", "/log/tile/entries/000.p/4", list.new())?
     require(code == 200, "the original scope grants are still committed")?
     let entries = result.unwrap(pending.decode_entry_bundle(encoded, 4))
-    assert_scope_grants(entries, "acme.dev",
-        "[[\"owner\",\(SUB_A)],[\"publisher\",\(SUB_B),null,[\"publish\"]]]")?
+    assert_scope_grants(
+        entries,
+        "acme.dev", "[[\"owner\",\(SUB_A)],[\"publisher\",\(SUB_B),null,[\"publish\"]]]",
+    )?
     let _ = std.task.cancel_join(take serving)
     let _ = take client
     let _ = take pool
@@ -920,8 +1423,10 @@ fn g14_publisher_rebind_under_load(c: Compiler, tasks: Tasks, random: Random) ->
     let _ = take network
     let _ = task.join(take link)
     let report = finish_bucket(take bucket)
-    require(!map.contains(report.objects, "log/pending/4"),
-        "the publisher's rebind left no pending proposal")
+    require(
+        !map.contains(report.objects, "log/pending/4"),
+        "the publisher's rebind left no pending proposal",
+    )
 }
 
 const FIXED_CI_JOB: String = "[\"oidc\",\"https://gitlab.com\",\"77\",\".gitlab-ci.yml\",null]"
@@ -936,8 +1441,7 @@ fn fixed_packet(scope: String, root: String) -> Bytes {
     std.hex.encode(mut scope_hex, string.as_bytes(scope))
     let mut content = string.new()
     std.string.push_replaced(mut content, FIRST_C, "61636d652e646576", scope_hex)
-    let meta =
-        "[\(fixed_intent(scope, root)),\(FIXED_CI_JOB),\"\(FIXED_SERVICE_TOKEN)\",[\"\(root)\"],[]]"
+    let meta = "[\(fixed_intent(scope, root)),\(FIXED_CI_JOB),\"\(FIXED_SERVICE_TOKEN)\",[\"\(root)\"],[]]"
     packet(meta, blob(content))
 }
 
@@ -948,12 +1452,25 @@ fn g14_fixed_audience_race(c: Compiler, tasks: Tasks, random: Random) -> Result[
     let scopes: Inline[String, 4] = ["ci0.test", "ci1.test", "ci2.test", "ci3.test"]
     let roots: Inline[String, 4] = [FIXED_ROOT_0, FIXED_ROOT_1, FIXED_ROOT_2, FIXED_ROOT_3]
     for i in 0u64 .. 4 {
-        list.push(mut grants, (clone(scopes[i]),
-            "[[\"owner\",\(SUB_A)],[\"publisher\",\(FIXED_CI_JOB),null,[\"publish\"]]]"))
+        list.push(
+            mut grants,
+            (
+                clone(
+                    scopes[i],
+                ), "[[\"owner\",\(SUB_A)],[\"publisher\",\(FIXED_CI_JOB),null,[\"publish\"]]]",
+            ),
+        )
         list.push(mut bodies, fixed_packet(scopes[i], roots[i]))
     }
-    let origin = start_abuse_origin(c, tasks, random, start_bucket(tasks, 519202, list.new()), None,
-        gitlab_fixture_forge(), take grants)
+    let origin = start_abuse_origin(
+        c,
+        tasks,
+        random,
+        start_bucket(tasks, 519202, list.new()),
+        None,
+        gitlab_fixture_forge(),
+        take grants,
+    )
     let posts = contend(tasks, origin.pool, take bodies)
     let mut winner: Option[u64] = None
     let mut contender = 0u64
@@ -962,8 +1479,10 @@ fn g14_fixed_audience_race(c: Compiler, tasks: Tasks, random: Random) -> Result[
         if status == 200 {
             require(winner == None, "two distinct intents received committed receipts")?
             let receipt = result.unwrap(string.from_utf8(take body))
-            require(receipt == "[\"pkg.example/log\",\"8\",\"9\",\"\(roots[contender])\"]",
-                "the receipt names the winning root and the first post-seed log leaf")?
+            require(
+                receipt == "[\"pkg.example/log\",\"8\",\"9\",\"\(roots[contender])\"]",
+                "the receipt names the winning root and the first post-seed log leaf",
+            )?
             winner = Some(contender)
         } else {
             let busy = status == 503 && body == b"[\"busy\"]"
@@ -979,10 +1498,14 @@ fn g14_fixed_audience_race(c: Compiler, tasks: Tasks, random: Random) -> Result[
     let client = std.http_client.handle(origin.pool)
     for i in 0u64 .. 4 {
         if i != won {
-            let (status, body) = exchange(client, "POST", "/v1/submit",
-                fixed_packet(scopes[i], roots[i]))?
-            require(status == 403 && coded_body(take body) == Some("token-reused"),
-                "a verified retry cannot use the winning token for another intent")?
+            let (
+                status,
+                body,
+            ) = exchange(client, "POST", "/v1/submit", fixed_packet(scopes[i], roots[i]))?
+            require(
+                status == 403 && coded_body(take body) == Some("token-reused"),
+                "a verified retry cannot use the winning token for another intent",
+            )?
         }
     }
     let _ = take client
@@ -1000,8 +1523,7 @@ fn enroller_packet(i: u64, random: Random) -> Bytes {
     } else {
         (SUB_B, STATUS_PKCS8)
     }
-    let wire =
-        "[\"hirsel-intent-v1\",\"https://pkg.example\",\"enroll\",\"\(enroller_scope(i))\",\"0\",null,[[\"owner\",\(subject)]]]"
+    let wire = "[\"hirsel-intent-v1\",\"https://pkg.example\",\"enroll\",\"\(enroller_scope(i))\",\"0\",null,[[\"owner\",\(subject)]]]"
     signed_packet(wire, subject, pkcs8, random)
 }
 
@@ -1012,20 +1534,41 @@ fn g14_concurrent_enrollers(c: Compiler, tasks: Tasks, random: Random) -> Result
     let denial = b"[[\"scope\",\"gitlab.com/enroller0\",\"fixture enrollment suspended\"]]"
     let deny_policy =
         b"[\"1\",[[\"scope\",\"gitlab.com/enroller0\",\"fixture enrollment suspended\"]]]"
-    result.unwrap(checkpoint.put_no_clobber_readback(mut store, "policy/deny.json", deny_policy,
-        1048576, DEADLINE))
+    result
+        .unwrap(checkpoint.put_no_clobber_readback(
+        mut store,
+        "policy/deny.json",
+        deny_policy,
+        1048576,
+        DEADLINE,
+    ))
     let _ = take store
-    let origin = start_abuse_origin(c, tasks, random, take bucket, None, gitlab_fixture_forge(),
-        list.new())
+    let origin = start_abuse_origin(
+        c,
+        tasks,
+        random,
+        take bucket,
+        None,
+        gitlab_fixture_forge(),
+        list.new(),
+    )
     let client = std.http_client.handle(origin.pool)
-    let (deny_status, deny_body) = exchange(client, "POST", "/v1/submit",
-        enroller_packet(0, random))?
-    require(deny_status == 403 && deny_body == b"[\"denied\",\"fixture enrollment suspended\"]",
-        "the scope policy refusal names its deny row")?
-    let (read_status, rows) = exchange(client, "GET", "/deny/gitlab.com/enroller0.json",
-        list.new())?
-    require(read_status == 200 && rows == denial,
-        "the public denial names the same scope and reason")?
+    let (
+        deny_status,
+        deny_body,
+    ) = exchange(client, "POST", "/v1/submit", enroller_packet(0, random))?
+    require(
+        deny_status == 403 && deny_body == b"[\"denied\",\"fixture enrollment suspended\"]",
+        "the scope policy refusal names its deny row",
+    )?
+    let (
+        read_status,
+        rows,
+    ) = exchange(client, "GET", "/deny/gitlab.com/enroller0.json", list.new())?
+    require(
+        read_status == 200 && rows == denial,
+        "the public denial names the same scope and reason",
+    )?
     let mut bodies: List[Bytes] = list.with_capacity(100)
     for i in 1u64 .. 101 {
         list.push(mut bodies, enroller_packet(i, random))
@@ -1049,15 +1592,19 @@ fn g14_concurrent_enrollers(c: Compiler, tasks: Tasks, random: Random) -> Result
     for i in 101u64 .. 109 {
         let (status, body) = exchange(client, "POST", "/v1/submit", enroller_packet(i, random))?
         if status != 200 {
-            require(status == 429 && body == b"[\"quota\",\"scopes-subject\",\"3\"]",
-                "a fresh request must commit or reach the signer quota")?
+            require(
+                status == 429 && body == b"[\"quota\",\"scopes-subject\",\"3\"]",
+                "a fresh request must commit or reach the signer quota",
+            )?
             quota_denied[i % 2] = true
         }
         list.push(mut admitted, status == 200)
     }
     require(quota_denied[0u64] && quota_denied[1u64], "both signers reached the committed limit")?
-    let (entries_status, encoded) = exchange(client, "GET", "/log/tile/entries/000.p/6",
-        list.new())?
+    let (
+        entries_status,
+        encoded,
+    ) = exchange(client, "GET", "/log/tile/entries/000.p/6", list.new())?
     require(entries_status == 200, "both subjects use their full three-scope quota")?
     let entries = result.unwrap(pending.decode_entry_bundle(encoded, 6))
     let _ = take client
@@ -1067,8 +1614,10 @@ fn g14_concurrent_enrollers(c: Compiler, tasks: Tasks, random: Random) -> Result
     let mut odd = 0u64
     for i in 1u64 .. 109 {
         let scope = enroller_scope(i)
-        require(std.set.contains(binds, scope) == admitted[i - 1],
-            "the committed bind disagrees with the HTTP result")?
+        require(
+            std.set.contains(binds, scope) == admitted[i - 1],
+            "the committed bind disagrees with the HTTP result",
+        )?
         if admitted[i - 1] {
             let subject = if i % 2 == 0 {
                 even += 1
@@ -1080,7 +1629,9 @@ fn g14_concurrent_enrollers(c: Compiler, tasks: Tasks, random: Random) -> Result
             assert_scope_grants(entries, scope, "[[\"owner\",\(subject)]]")?
         }
     }
-    require(!std.set.contains(binds, "gitlab.com/enroller0"),
-        "the policy refusal committed no bind")?
+    require(
+        !std.set.contains(binds, "gitlab.com/enroller0"),
+        "the policy refusal committed no bind",
+    )?
     require(even == 3 && odd == 3, "one signer cannot consume the other signer's quota")
 }

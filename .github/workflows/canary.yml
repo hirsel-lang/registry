@@ -1,0 +1,49 @@
+name: Registry canary
+
+# Scheduled windows probe the live edge. A deploy workflow calls this with
+# `mode: post-deploy` after `fly deploy`; a red canary is a red deploy.
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_call:
+    inputs:
+      mode:
+        type: string
+        default: post-deploy
+    secrets:
+      CANARY_HOST:
+        required: true
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  toolchain:
+    uses: ./.github/workflows/toolchain.yml
+
+  canary:
+    needs: toolchain
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: hirsel-toolchain
+          path: ${{ runner.temp }}
+      - name: Install the pinned toolchain
+        run: |
+          mkdir "$RUNNER_TEMP/hirsel"
+          tar --zstd -xf "$RUNNER_TEMP/hirsel.tar.zst" -C "$RUNNER_TEMP/hirsel"
+      - name: Test the canary probe
+        run: python3 -I deploy/test_canary.py
+      - name: Probe the read-only edge
+        env:
+          CANARY_HOST: ${{ secrets.CANARY_HOST }}
+          MODE: ${{ inputs.mode || 'scheduled' }}
+        run: |
+          test -n "$CANARY_HOST" || { echo 'CANARY_HOST secret is not set' >&2; exit 1; }
+          python3 -I deploy/canary.py --mode "$MODE" --hirsel "$RUNNER_TEMP/hirsel/hirsel"

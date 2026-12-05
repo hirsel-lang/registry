@@ -1700,8 +1700,9 @@ fn code_band_model(worker: Compiler, parent: Dir, clock: Clock, random: Random, 
 // logical bytes at idle stay within a bound derived from search's codec
 // (README "Posting blocks" and "Mentions") and Store's row charge
 // 62 + o6_r8(4 + key) + o6_r8(value), over counts the law takes from the rows it
-// writes; during a merge they stay within 2.5 times it. Per-posting rows or
-// leaked generations exceed it.
+// writes, over the generations Store keeps at idle (o6_bound); during a
+// merge they stay within 2.5 times it. Per-posting rows or a generation held
+// past both projector pin slots exceed it.
 const O6_UNITS: u64 = 48
 
 const O6_BATCH: u64 = 8
@@ -1783,31 +1784,43 @@ type TermCount {
     entries: u64
 }
 
-// The bound: per unit a mention row; per term at most one TermMeta per live
-// generation (G <= floor(log2(R + 1)) at idle), and posting data no larger
-// than its keys' front-coding worst case and its postings at the widest
-// column widths. A term of one block in every generation is inline; a larger
-// term's blocks close only when full, so it has at most one open block per
-// generation plus one per 128 keys, per 1,024 postings and per 2,043 bytes
-// of data, each a row and a fence.
-fn o6_bound(units: u64) -> (u64, u64) {
-    let mut generations = 0u64
-    while (1u64 << (generations + 1)) <= units + 1 {
-        generations += 1
-    }
-    let mut terms: Map[String, TermCount] = map.new()
-    let mut mentions = 0u64
-    let mut line_pairs = 0u64
-    let mut raw_max = 0u64
-    let mut escaped_max = 0u64
+fn o6_term() -> TermCount {
+    TermCount(keys: 0, postings: 0, max_passage: 0, max_tf: 0, max_length: 0, entries: 0)
+}
+
+// One unit's charges: its mention row, and per term its postings and the
+// bytes of its key entry in a posting block.
+type O6Unit {
+    mention: u64,
+    terms: Map[String, TermCount]
+}
+
+// The counted pairs of the first `units` units: each unit's charges, each
+// term's widest columns over all of them, and the widest raw and escaped keys.
+type O6Slice {
+    units: List[O6Unit],
+    widths: Map[String, TermCount],
+    raw_max: u64,
+    escaped_max: u64,
+    line_pairs: u64
+}
+
+fn o6_slice(units: u64) -> O6Slice {
+    let mut slice = O6Slice(
+        units: list.new(),
+        widths: map.new(),
+        raw_max: 0,
+        escaped_max: 0,
+        line_pairs: 0,
+    )
     for u in 0u64 .. units {
         let block = o6_block(u)
         let root = o6_root(u)
         let raw = string.byte_len(root) + 2 + 16
         let zeros = 2 + o6_zeros(u % O6_BATCH) + o6_zeros(0)
         let key = o6_escaped(raw, zeros)
-        raw_max = order.max(raw_max, raw)
-        escaped_max = order.max(escaped_max, key)
+        slice.raw_max = order.max(slice.raw_max, raw)
+        slice.escaped_max = order.max(slice.escaped_max, key)
         let mut passages = 0u64
         let mut previous = 0u64
         let mut packed = 0u64
@@ -1834,9 +1847,14 @@ fn o6_bound(units: u64) -> (u64, u64) {
                 if !map.contains(tf, term) {
                     list.push(mut seen, clone(term))
                 }
-                map.update_or_insert(mut tf, take term, 0u64, scoped fn(mut n: u64) {
-                    n += 1
-                })
+                map.update_or_insert(
+                    mut tf,
+                    take term,
+                    0u64,
+                    scoped fn(mut n: u64) {
+                        n += 1
+                    },
+                )
             }
             for term in seen {
                 let count = option.unwrap(map.get(tf, term))
@@ -1844,22 +1862,28 @@ fn o6_bound(units: u64) -> (u64, u64) {
                     list.push(mut order_of, clone(term))
                     map.insert(mut occurs, clone(term), list.new())
                 }
-                map.update_or_insert(mut occurs, clone(term), list.new(), scoped fn(mut held: List[
-                    (u64, u64)]) {
-                    list.push(mut held, (i, count))
-                })
-                map.update_or_insert(mut terms, clone(term), TermCount(keys: 0, postings: 0,
-                    max_passage: 0, max_tf: 0, max_length: 0, entries: 0), scoped fn(
-                    mut c: TermCount) {
-                    c.postings += 1
-                    c.max_passage = order.max(c.max_passage, i)
-                    c.max_tf = order.max(c.max_tf, count)
-                    c.max_length = order.max(c.max_length, list.len(atoms))
-                })
-                line_pairs += 1
+                map.update_or_insert(
+                    mut occurs,
+                    clone(term),
+                    list.new(),
+                    scoped fn(mut held: List[(u64, u64)]) {
+                        list.push(mut held, (i, count))
+                    },
+                )
+                map.update_or_insert(
+                    mut slice.widths,
+                    clone(term),
+                    o6_term(),
+                    scoped fn(mut c: TermCount) {
+                        c.max_tf = order.max(c.max_tf, count)
+                        c.max_length = order.max(c.max_length, list.len(atoms))
+                    },
+                )
+                slice.line_pairs += 1
             }
         }
         packed = o6_leb(passages) + packed + o6_leb(list.len(order_of))
+        let mut terms: Map[String, TermCount] = map.new()
         for term in order_of {
             let held = option.unwrap(map.get(occurs, term))
             packed += o6_leb(string.byte_len(term)) + string.byte_len(term) + o6_leb(list.len(held))
@@ -1870,34 +1894,151 @@ fn o6_bound(units: u64) -> (u64, u64) {
                     held[k].0 - held[k - 1].0 - 1
                 }
                 packed += o6_leb(code) + o6_leb(held[k].1 - 1)
+                map.update_or_insert(
+                    mut slice.widths,
+                    clone(term),
+                    o6_term(),
+                    scoped fn(mut c: TermCount) {
+                        c.max_passage = order.max(c.max_passage, code)
+                    },
+                )
             }
-            map.update_or_insert(mut terms, clone(term), TermCount(keys: 0, postings: 0,
-                max_passage: 0, max_tf: 0, max_length: 0, entries: 0), scoped fn(
-                mut c: TermCount) {
-                c.keys += 1
-                c.entries += 2 * o6_leb(raw) + raw + o6_leb(list.len(held))
-            })
+            let mut c = o6_term()
+            c.keys = 1
+            c.postings = list.len(held)
+            c.entries = 2 * o6_leb(raw) + raw + o6_leb(list.len(held))
+            map.insert(mut terms, clone(term), take c)
         }
-        mentions += o6_charge(4 + 4 + key, 11 + packed)
+        list.push(
+            mut slice.units,
+            O6Unit(mention: o6_charge(4 + 4 + key, 11 + packed), terms: take terms),
+        )
+    }
+    take slice
+}
+
+// One generation over units [lo, hi): a mention row per unit, and per term
+// one TermMeta and posting data no larger than its keys' front-coding worst
+// case and its postings at the term's widest column widths. The passage
+// column holds a key's first passage, then each gap less one (search README
+// "Posting blocks"), so its width is that of the largest such code. A
+// frontier holds at most eight (tf, least token count) pairs, one per
+// distinct tf, so a term with tf at most t has at most min(8, t), each two
+// fixed-width u64s (std codec), 16 B fewer per pair it cannot have. A term of one
+// block is inline; a larger term's blocks close only when full, so it has at
+// most one open block plus one per 128 keys, per 1,024 postings and per
+// 2,043 bytes of data, each a row and a fence.
+fn o6_generation(slice: O6Slice, lo: u64, hi: u64) -> u64 {
+    let mut mentions = 0u64
+    let mut terms: Map[String, TermCount] = map.new()
+    for u in lo .. hi {
+        let unit = view slice.units[u]
+        mentions += unit.mention
+        for (term, t) in unit.terms {
+            map.update_or_insert(
+                mut terms,
+                clone(term),
+                o6_term(),
+                scoped fn(mut c: TermCount) {
+                    c.keys += t.keys
+                    c.postings += t.postings
+                    c.entries += t.entries
+                },
+            )
+        }
     }
     let mut postings_bytes = 0u64
     for (term, c) in terms {
+        let w = option.unwrap(map.get(slice.widths, term))
         let length = string.byte_len(term)
-        let width = o6_bits(c.max_passage) + o6_bits(c.max_tf - 1) + o6_bits(c.max_length)
+        let width = o6_bits(w.max_passage) + o6_bits(w.max_tf - 1) + o6_bits(w.max_length)
         let data = c.entries + (c.postings * width + 7) / 8
-        let metas = order.min(generations, c.keys)
-        let meta_row = o6_charge(4 + 4 + length + 2, 1 + 10 + 171 + 10 + 56 + 3) + 7
+        let frontier = 171 - 16 * (8 - order.min(8, w.max_tf))
+        let meta_row = o6_charge(4 + 4 + length + 2, 1 + 10 + frontier + 10 + 56 + 3) + 7
         if c.keys <= 128 && c.postings <= 1024 && data + 56 <= 2043 {
-            postings_bytes += metas * meta_row + data
+            postings_bytes += meta_row + data
         } else {
-            let blocks = metas + c.keys / 128 + c.postings / 1024 + data / 2043
-            let block_row = o6_charge(4 + 4 + length + 2 + escaped_max + 8, 10 + 56 + 3) + 7
-            let fence = 10 + raw_max + 10 + 10 + 171 + 16
-            postings_bytes += metas * meta_row + blocks * (block_row + fence) + data
+            let blocks = 1 + c.keys / 128 + c.postings / 1024 + data / 2043
+            let block_row = o6_charge(4 + 4 + length + 2 + slice.escaped_max + 8, 10 + 56 + 3) + 7
+            let fence = 10 + slice.raw_max + 10 + 10 + frontier + 16
+            postings_bytes += meta_row + blocks * (block_row + fence) + data
         }
     }
-    let projection = o6_charge(64, 256 + 48 * (generations + 2) + 2 * (raw_max + 10))
-    (3 * 126 + projection + mentions + postings_bytes, line_pairs)
+    mentions + postings_bytes
+}
+
+// The live generations, as unit ranges oldest first, at each idle of the
+// law's replay: one delta generation per batch, then STORE-SPEC §1.14's
+// merges at the default cadence (ratio 1) until none is due.
+fn o6_idles(batches: u64) -> List[List[(u64, u64)]] {
+    let mut idles: List[List[(u64, u64)]] = list.new()
+    let mut live: List[(u64, u64)] = list.new()
+    for b in 0u64 .. batches {
+        list.push(mut live, (b * O6_BATCH, (b + 1) * O6_BATCH))
+        loop {
+            let m = list.len(live)
+            let mut start = m
+            let mut newer = 0u64
+            let mut k = m
+            while k >= 2 {
+                k -= 1
+                newer += live[k].1 - live[k].0
+                if live[k - 1].1 - live[k - 1].0 <= newer {
+                    start = k - 1
+                }
+            }
+            if start == m {
+                break
+            }
+            let s = start
+            let mut merged: List[(u64, u64)] = list.new()
+            for i in 0u64 .. s {
+                list.push(mut merged, (live[i].0, live[i].1))
+            }
+            list.push(mut merged, (live[s].0, live[m - 1].1))
+            live = take merged
+        }
+        list.push(mut idles, clone(live))
+    }
+    take idles
+}
+
+// The bound at the idle after `units` units. STORE-SPEC §1.14 "Publishing":
+// a Local projector pins each delta pass's target, taken before its fold, in
+// the slot the image does not use, and the other slot's pin stays until the
+// next publish overwrites it. So at idle the Store keeps the rows reachable
+// from the head and from both pins: the live generations of this idle and
+// of the two before it, each distinct generation counted once, and the
+// projection row as each of those three roots holds it. A generation a merge
+// dropped stays resident until two later publishes have overwritten both
+// slots. This tightens to the head and one pin if S&R's T4 (30312) releases
+// the stale slot.
+fn o6_bound(units: u64) -> (u64, u64) {
+    let slice = o6_slice(units)
+    let idles = o6_idles(units / O6_BATCH)
+    let n = list.len(idles)
+    let mut held: List[(u64, u64)] = list.new()
+    let mut projection = 0u64
+    for i in int.saturating_sub(n, 3) .. n {
+        let gens = view idles[i]
+        projection += o6_charge(64, 256 + 48 * (list.len(gens) + 2) + 2 * (slice.raw_max + 10))
+        for g in gens {
+            let mut fresh = true
+            for h in held {
+                if h.0 == g.0 && h.1 == g.1 {
+                    fresh = false
+                }
+            }
+            if fresh {
+                list.push(mut held, (g.0, g.1))
+            }
+        }
+    }
+    let mut generations = 0u64
+    for g in held {
+        generations += o6_generation(slice, g.0, g.1)
+    }
+    (3 * 126 + projection + generations, slice.line_pairs)
 }
 
 fn o6_rows(mut tx: store.Tx, env: (directory.Tables, u64)) -> Result[(), store.Error] {

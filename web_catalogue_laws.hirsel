@@ -70,3 +70,140 @@ fn check_matched(w: WebDb) -> Result[(), String] waits {
     require(!std.string.contains(quiet, "Matches"),
         "a hit with the word in no field makes no field claim")
 }
+
+// The identity and shown version of each catalogue row, in page order.
+fn catalogue_rows_of(body: String) -> List[(String, String)] {
+    let mut rows: List[(String, String)] = list.new()
+    let mut at = 0u64
+    while let Some(start) = std.string.find(body, at, "class=\"pkg-name\" href=\"/p/") {
+        let from = start + string.byte_len("class=\"pkg-name\" href=\"/p/")
+        let Some(end) = std.string.find(body, from, "\"") else {
+            break
+        }
+        let id = string.from(string.slice(body, from, end))
+        let mut version = string.new()
+        if let Some(v) = std.string.find(body, end, "<span class=\"ver\">") {
+            let vf = v + string.byte_len("<span class=\"ver\">")
+            if let Some(ve) = std.string.find(body, vf, "</span>") {
+                version = string.from(string.slice(body, vf, ve))
+            }
+        }
+        list.push(mut rows, (take id, take version))
+        at = end
+    }
+    take rows
+}
+
+// Every row reached by following Next from the first page.
+fn walk(w: WebDb, first_query: String) -> Result[List[(String, String)], String] waits {
+    let mut rows: List[(String, String)] = list.new()
+    let mut reply = if first_query == "" {
+        web_get(w, "/", "")
+    } else {
+        web_get(w, "/search", first_query)
+    }
+    for _ in 0u64 .. 10 {
+        require(reply.status == 200, "a catalogue page answers 200")?
+        for row in catalogue_rows_of(reply.body) {
+            list.push(mut rows, clone(row))
+        }
+        if !std.string.contains(reply.body, "data-rel=\"next\"") {
+            return Ok(take rows)
+        }
+        let next = href_of(reply.body, "next")?
+        let Some(q) = std.string.find(next, 0, "?") else {
+            return Error("a Next link without a query")
+        }
+        reply = web_get(w, "/search", string.from(string.slice(next, q + 1, string.byte_len(next))))
+    }
+    Error("the catalogue pager did not end")
+}
+
+fn identities_of(rows: List[(String, String)]) -> List[String] {
+    let mut out: List[String] = list.new()
+    for (id, _) in rows {
+        list.push(mut out, clone(id))
+    }
+    std.list.sort_ordered(mut out)
+    take out
+}
+
+fn filler_id(i: u64) -> String {
+    let mut id = string.from("acme.dev/pkg_")
+    if i < 10 {
+        string.push(mut id, "0")
+    }
+    string.push_u64(mut id, i)
+    string.push(mut id, "@1")
+    take id
+}
+
+/// bug: a catalogue count that counts releases instead of packages, counts retired or filtered
+/// packages, or disagrees with the rows its pages walk; a recent order that sorts by a release
+/// the row does not show; or a sorted or later page that falls back to the first page by name.
+/// oracle: a hand-counted fixture: 53 fillers plus alpha (two active releases), bravo (reaches
+/// Net), charlie (retired only) and delta (newest release retired), so 56 packages, 55 pure
+/// and 1 reaching Net; recent order is fixed by hand-chosen leaves.
+@test
+fn web_catalogue_lists_every_package(parent: Dir, clock: Clock, random: Random, tasks: Tasks) ->
+    Result[(), String] waits {
+    let mut rows: List[WebRow] = list.new()
+    list.push(mut rows,
+        web_row(web_doc("acme.dev/alpha@1", "1.0.0", 1, Active, "First"), web_facts(list.new())))
+    list.push(mut rows,
+        web_row(web_doc("acme.dev/alpha@1", "1.1.0", 9, Active, "First"), web_facts(list.new())))
+    let net: List[String] = ["Net"]
+    list.push(mut rows,
+        web_row(reached_doc("acme.dev/bravo@1", "1.0.0", 5, net), web_facts(list.new())))
+    list.push(mut rows, web_row(
+        web_doc("acme.dev/charlie@1", "1.0.0", 7, Retired("gone", ""), "Retired"),
+        web_facts(list.new())))
+    list.push(mut rows,
+        web_row(web_doc("acme.dev/delta@1", "1.0.0", 2, Active, "Fourth"), web_facts(list.new())))
+    list.push(mut rows, web_row(
+        web_doc("acme.dev/delta@1", "1.1.0", 8, Retired("bad", ""), "Fourth"),
+        web_facts(list.new())))
+    for i in 0u64 .. 53 {
+        list.push(mut rows, web_row(web_doc(filler_id(i), "1.0.0", 20 + i, Active, "Filler"),
+            web_facts(list.new())))
+    }
+    let w = web_db(parent, clock, random, tasks, take rows)
+    let checked = check_catalogue(w)
+    web_close(parent, take w)
+    checked
+}
+
+fn check_catalogue(w: WebDb) -> Result[(), String] waits {
+    let home = web_get(w, "/", "")
+    require(std.string.contains(home.body, "All packages <span class=\"n\">(56)</span>"),
+        "the homepage counts every active package once")?
+    let by_name = walk(w, "")?
+    require(list.len(by_name) == 56, "the name order walks exactly the counted packages")?
+    require(by_name[0] == ("acme.dev/alpha@1", "1.1.0") && by_name[1].0 == "acme.dev/bravo@1" &&
+        by_name[2] == ("acme.dev/delta@1", "1.0.0") && by_name[3].0 == filler_id(0),
+        "the name order starts alphabetically and shows each package's preferred active release")?
+    let by_recent = walk(w, "sort=recent")?
+    require(list.len(by_recent) == 56 && identities_of(by_recent) == identities_of(by_name),
+        "both orders list the same packages")?
+    require(by_recent[0].0 == filler_id(52) && by_recent[52].0 == filler_id(0) && by_recent[53].0 ==
+        "acme.dev/alpha@1" && by_recent[54].0 == "acme.dev/bravo@1" && by_recent[55].0 ==
+        "acme.dev/delta@1", "the recent order follows the release each row shows")?
+    let second = web_get(w, "/search", "page=2")
+    let second_rows = catalogue_rows_of(second.body)
+    require(list.len(second_rows) == 6 && second_rows[0].0 == filler_id(47),
+        "page two of the catalogue is not the homepage")?
+    let net = web_get(w, "/search", "authority=Net")
+    require(std.string.contains(net.body, "Matching packages <span class=\"n\">(1)</span>") &&
+        list.len(catalogue_rows_of(net.body)) == 1, "a filtered count matches its rows")?
+    let pure = walk(w, "pure=1")?
+    require(list.len(pure) == 55 && !list.contains(identities_of(pure), "acme.dev/bravo@1"),
+        "the pure catalogue drops exactly the package that reaches Net")?
+    let kept = web_get(w, "/search", "sort=recent&pure=1")
+    require(std.string.contains(kept.body, "name=\"sort\" value=\"recent\"") && std.string.contains(
+        kept.body, "Matching packages <span class=\"n\">(55)</span>"),
+        "a filter change keeps the recent order")?
+    for query in ["sort=bogus", "tab=symbols&q=x&sort=recent", "page=41"] {
+        require(web_get(w, "/search", query).status == 400, cat2("expected 400 for ", query))?
+    }
+    Ok(())
+}

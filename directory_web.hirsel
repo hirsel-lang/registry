@@ -15,7 +15,8 @@ pub type Find: send {
     pure: bool,
     authority: Option[String],
     depends_on: Option[String],
-    scope: Option[String]
+    scope: Option[String],
+    sort: directory_query.Sort
 }
 
 pub type Page: send =
@@ -41,7 +42,10 @@ const MAX_Q: u64 = 200
 
 const MAX_PAGE: u64 = 5
 
-const HOME_SCAN: u64 = 200
+// The package list (an empty package query) pages through every package.
+const CATALOGUE_PAGE: u64 = 50
+
+const CATALOGUE_MAX_PAGE: u64 = 40
 
 const USED_BY_SHOWN: u64 = 8
 
@@ -342,8 +346,18 @@ fn draft(query: Bytes) -> Find {
             scope = Some(clone(id))
         }
     }
+    let sort: directory_query.Sort = if first_param(query, "sort") == Some(string.from("recent")) {
+        Newest
+    } else {
+        Alphabetical
+    }
     Find(tab, q: take q, page: 1, pure, authority: take authority, depends_on: take depends_on,
-        scope: take scope)
+        scope: take scope, sort)
+}
+
+// An empty package query lists the catalogue rather than ranking hits.
+fn lists_catalogue(f: Find) -> bool {
+    tab_key(f.tab) == "packages" && f.q == "" && f.depends_on == None
 }
 
 fn blank(q: String) -> bool noalloc {
@@ -384,10 +398,7 @@ fn search_page(query: Bytes, sse: bool) -> Result[Page, directory_html.Html] {
         return Error(search_refused("The tab is packages, symbols or code.", back, sse))
     }
     let Ok(page) = number(query, "page", 1, 1) else {
-        return Error(search_refused("Results run from page 1 to page 5.", back, sse))
-    }
-    if page > MAX_PAGE {
-        return Error(search_refused("Results run from page 1 to page 5.", back, sse))
+        return Error(search_refused("The page is a whole number from 1.", back, sse))
     }
     let Ok(pure_param) = param(query, "pure") else {
         return Error(search_refused("The pure filter is malformed or repeated.", back, sse))
@@ -426,7 +437,31 @@ fn search_page(query: Bytes, sse: bool) -> Result[Page, directory_html.Html] {
                 sse))
         }
     }
+    let Ok(sort_param) = param(query, "sort") else {
+        return Error(search_refused("The sort is malformed or repeated.", back, sse))
+    }
+    let sort: directory_query.Sort = match view sort_param {
+        None => Alphabetical,
+        Some(v) if v == "name" => Alphabetical,
+        Some(v) if v == "recent" => Newest,
+        _ => return Error(search_refused("The package list sorts by name or recent.", back, sse)),
+    }
     let filtered = pure || authority != None || depends_on != None
+    let catalogue = tab_key(tab) == "packages" && q == "" && depends_on == None
+    let last_page = if catalogue {
+        CATALOGUE_MAX_PAGE
+    } else {
+        MAX_PAGE
+    }
+    if page > last_page {
+        let mut why = string.from("Results run from page 1 to page ")
+        string.push(mut why, pending.decimal(last_page))
+        string.push(mut why, ".")
+        return Error(search_refused(why, back, sse))
+    }
+    if sort_param != None && tab_key(tab) != "packages" {
+        return Error(search_refused("Only the package list sorts.", back, sse))
+    }
     match view tab {
         Packages => {
             if scope != None {
@@ -434,7 +469,7 @@ fn search_page(query: Bytes, sse: bool) -> Result[Page, directory_html.Html] {
                     "Package search has no package scope. Search its symbols or code instead.",
                     back, sse))
             }
-            if q == "" && !filtered {
+            if q == "" && !filtered && page == 1 && sort == directory_query.Alphabetical {
                 return Ok(Home)
             }
         },
@@ -458,7 +493,7 @@ fn search_page(query: Bytes, sse: bool) -> Result[Page, directory_html.Html] {
         }
     }
     Ok(Search(Find(tab: take tab, q: take q, page, pure, authority: take authority,
-        depends_on: take depends_on, scope: take scope)))
+        depends_on: take depends_on, scope: take scope, sort)))
 }
 
 fn valid_name(name: String) -> bool {
@@ -654,6 +689,9 @@ fn search_url_in(tab: Tab, f: Find, page: u64, keep_scope: bool) -> String {
             add_param(mut url, "in", id)
         }
     }
+    if key == "packages" && f.q == "" && f.depends_on == None && f.sort == directory_query.Newest {
+        add_param(mut url, "sort", "recent")
+    }
     if page > 1 {
         add_param(mut url, "page", pending.decimal(page))
     }
@@ -681,7 +719,7 @@ fn src_url(identity: String, version: String, path: String, window: u64, files: 
 // Shared UI pieces
 fn blank_find(q: String) -> Find {
     Find(tab: Packages, q: string.from(q), page: 1, pure: false, authority: None, depends_on: None,
-        scope: None)
+        scope: None, sort: Alphabetical)
 }
 
 fn tabs(mut h: html.Writer, f: Find) {
@@ -718,6 +756,13 @@ fn find(mut h: html.Writer, f: Find) {
                 html.input_type(mut a, Hidden)
                 html.attr(mut a, FieldName, "tab")
                 html.attr(mut a, Value, key)
+            })
+        }
+        if key == "packages" && f.sort == directory_query.Newest {
+            html.input(mut form, scoped fn(mut a: html.Attrs) {
+                html.input_type(mut a, Hidden)
+                html.attr(mut a, FieldName, "sort")
+                html.attr(mut a, Value, "recent")
             })
         }
         let (ph, aria_lbl) = if key == "symbols" {
@@ -1283,30 +1328,8 @@ fn entry(mut h: html.Writer, doc: directory_facts.Document, current: Option[Stri
 // Home and search
 fn home(tx: store.Tx, tables: directory.Tables, site: Site, sse: bool) -> Result[
     directory_html.Html, ()] {
-    let Ok(cursor) = store.lookup(tx, tables.recent, Unbounded, Unbounded) else {
-        return Error(())
-    }
-    let mut iter = take cursor
-    let mut identities: List[String] = list.new()
-    let mut scanned = 0u64
-    while scanned < HOME_SCAN && list.len(identities) < PAGE_SIZE {
-        match store.next_indexed(mut iter) {
-            Ok(Some((_, doc))) => if !list.contains(identities, doc.identity) {
-                list.push(mut identities, clone(doc.identity))
-            },
-            Ok(None) => break,
-            Error(_) => return Error(()),
-        }
-        scanned += 1
-    }
-    let mut latest_docs: List[directory_facts.Document] = list.new()
-    for identity in identities {
-        let rows = directory_selection.releases(tx, tables, identity)?
-        if let Some(i) = directory_selection.latest(rows) {
-            list.push(mut latest_docs, clone(rows[i].1))
-        }
-    }
     let f = blank_find("")
+    let (listed, items) = catalogue_rows(tx, tables, f)?
     Ok(directory_html.render_view(sse, 200, TITLE, LEAD, site.trust.origin, "/", site.trust.witness,
         false, scoped fn(mut h: html.Writer) {
         directory_rocket.search_state(mut h, "packages", "", false, None, None, None, "/")
@@ -1337,7 +1360,7 @@ fn home(tx: store.Tx, tables: directory.Tables, site: Site, sse: bool) -> Result
             tabs(mut hero, f)
             find(mut hero, f)
         })
-        if list.len(latest_docs) == 0 {
+        if listed.total == 0 {
             html.p_text(mut h, scoped fn(mut a: html.Attrs) {
                 html.class(mut a, "empty")
             }, "Nothing has been published yet.")
@@ -1351,18 +1374,121 @@ fn home(tx: store.Tx, tables: directory.Tables, site: Site, sse: bool) -> Result
                 html.text(mut p, " to ship the first package.")
             })
         } else {
-            html.p_text(mut h, scoped fn(mut a: html.Attrs) {
-                html.class(mut a, "count")
-            }, "Recently published")
-            html.ol(mut h, scoped fn(mut a: html.Attrs) {
-                html.class(mut a, "pkgs")
-            }, scoped fn(mut ol: html.Writer) {
-                for doc in latest_docs {
-                    entry(mut ol, doc, None, None)
-                }
-            })
+            catalogue_list(mut h, f, listed, items)
         }
     }))
+}
+
+type Row = (directory_facts.Document, Option[String], Option[Matched])
+
+// The version an identity's page leads with, when a filter picked an older release.
+fn current_version(tx: store.Tx, tables: directory.Tables, identity: String) -> Result[Option[
+    String], ()] {
+    let rows = directory_selection.releases(tx, tables, identity)?
+    Ok(match directory_selection.latest(rows) {
+        Some(i) => Some(string.from(rows[i].1.version)),
+        None => None,
+    })
+}
+
+fn catalogue_rows(tx: store.Tx, tables: directory.Tables, f: Find) -> Result[(
+    directory_query.Catalogue, List[Row]), ()] {
+    let args = directory_query.SearchArgs(query: "", authority_within: None, pure_only: Some(
+        f.pure), scope: None, status: None, signature: None, depends_on: None,
+        depends_on_identity: None, authority: clone(f.authority), limit: None)
+    let listed = directory_query.catalogue(tx, tables, args, clone(f.sort), f.page,
+        CATALOGUE_PAGE) ?=> |_| ()
+    let mut items: List[Row] = list.new()
+    for doc in listed.releases {
+        let current = current_version(tx, tables, doc.identity)?
+        list.push(mut items, (clone(doc), take current, None))
+    }
+    Ok((take listed, take items))
+}
+
+fn sort_link(mut nav: html.Writer, f: Find, sort: directory_query.Sort, label: String) {
+    let mut target: Find = clone(f)
+    target.sort = clone(sort)
+    let url = search_url(Packages, target, 1)
+    let active = sort == f.sort
+    html.a_text(mut nav, scoped fn(mut a: html.Attrs) {
+        directory_rocket.live_href(mut a, url)
+        if active {
+            html.aria(mut a, ARIA_CURRENT, "true")
+        }
+    }, label)
+}
+
+// "All packages (N)" with its order switch, the rows and the pager.
+fn catalogue_list(mut h: html.Writer, f: Find, listed: directory_query.Catalogue, items: List[
+    Row]) {
+    let filtered = f.pure || f.authority != None
+    html.div(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "list-head")
+    }, scoped fn(mut head: html.Writer) {
+        html.h2(mut head, html.plain, scoped fn(mut h2: html.Writer) {
+            html.text(mut h2, if filtered {
+                "Matching packages "
+            } else {
+                "All packages "
+            })
+            html.span(mut h2, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "n")
+            }, scoped fn(mut sp: html.Writer) {
+                html.text(mut sp, "(")
+                directory_html.num(mut sp, listed.total)
+                if listed.truncated {
+                    html.text(mut sp, "+")
+                }
+                html.text(mut sp, ")")
+            })
+        })
+        html.nav(mut head, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "sort")
+            html.aria(mut a, ARIA_LABEL, "Sort packages")
+        }, scoped fn(mut nav: html.Writer) {
+            html.span_text(mut nav, html.plain, "Sort by")
+            sort_link(mut nav, f, directory_query.Alphabetical, "Name")
+            sort_link(mut nav, f, directory_query.Newest, "Recent")
+        })
+    })
+    rows_list(mut h, items)
+    pager(mut h, f, listed.has_more)
+}
+
+fn rows_list(mut h: html.Writer, items: List[Row]) {
+    html.ol(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "pkgs")
+    }, scoped fn(mut ol: html.Writer) {
+        for (doc, current, why) in items {
+            entry(mut ol, doc, current, why)
+        }
+    })
+}
+
+fn catalogue_results(tx: store.Tx, tables: directory.Tables, site: Site, f: Find, sse: bool) ->
+    Result[directory_html.Html, ()] {
+    let (listed, items) = catalogue_rows(tx, tables, f)?
+    Ok(render_search_frame(site, f, 200, sse, scoped fn(mut h: html.Writer) {
+        if listed.total == 0 {
+            no_filter_matches(mut h)
+        } else {
+            catalogue_list(mut h, f, listed, items)
+        }
+    }))
+}
+
+fn no_filter_matches(mut h: html.Writer) {
+    html.p_text(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "empty")
+    }, "No packages match these filters.")
+    html.p(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "hint")
+    }, scoped fn(mut p: html.Writer) {
+        html.a_text(mut p, scoped fn(mut a: html.Attrs) {
+            directory_rocket.live_href(mut a, "/")
+        }, "Clear filters and see all packages")
+    })
 }
 
 fn search_meta(f: Find) -> (String, String, String, String) {
@@ -1498,12 +1624,15 @@ fn search_unavailable(site: Site, f: Find, sse: bool) -> directory_html.Html {
 
 fn package_results(tx: store.Tx, tables: directory.Tables, site: Site, f: Find, sse: bool) ->
     Result[directory_html.Html, ()] {
+    if lists_catalogue(f) {
+        return catalogue_results(tx, tables, site, f, sse)
+    }
     let args = directory_query.SearchArgs(query: clone(f.q), authority_within: None,
         pure_only: Some(f.pure), scope: None, status: None, signature: None, depends_on: None,
         depends_on_identity: clone(f.depends_on), authority: clone(f.authority), limit: None)
     let found = directory_query.packages(tx, tables, args, f.page, PAGE_SIZE) ?=> |_| ()
     let words = index_words(f.q)
-    let mut items: List[(directory_facts.Document, Option[String], Option[Matched])] = list.new()
+    let mut items: List[Row] = list.new()
     for doc in found.releases {
         let rows = directory_selection.releases(tx, tables, doc.identity)?
         let current = match directory_selection.latest(rows) {
@@ -1521,16 +1650,7 @@ fn package_results(tx: store.Tx, tables: directory.Tables, site: Site, f: Find, 
     Ok(render_search_frame(site, f, 200, sse, scoped fn(mut h: html.Writer) {
         if list.len(items) == 0 {
             if f.q == "" {
-                html.p_text(mut h, scoped fn(mut a: html.Attrs) {
-                    html.class(mut a, "empty")
-                }, "No packages match these filters.")
-                html.p(mut h, scoped fn(mut a: html.Attrs) {
-                    html.class(mut a, "hint")
-                }, scoped fn(mut p: html.Writer) {
-                    html.a_text(mut p, scoped fn(mut a: html.Attrs) {
-                        directory_rocket.live_href(mut a, "/")
-                    }, "Clear filters and see all packages")
-                })
+                no_filter_matches(mut h)
             } else {
                 html.p(mut h, scoped fn(mut a: html.Attrs) {
                     html.class(mut a, "empty")
@@ -1544,13 +1664,7 @@ fn package_results(tx: store.Tx, tables: directory.Tables, site: Site, f: Find, 
                 }, "Try one word, a function name, or a type.")
             }
         } else {
-            html.ol(mut h, scoped fn(mut a: html.Attrs) {
-                html.class(mut a, "pkgs")
-            }, scoped fn(mut ol: html.Writer) {
-                for (doc, current, why) in items {
-                    entry(mut ol, doc, current, why)
-                }
-            })
+            rows_list(mut h, items)
         }
         pager(mut h, f, found.has_more)
     }))

@@ -334,6 +334,79 @@ pub type PackagePage: send {
     has_more: bool
 }
 
+pub type Sort: key + send = Alphabetical | Newest
+
+/// Browse rows the catalogue reads before it stops counting; past this the total
+/// is a lower bound.
+pub const CATALOGUE_SCAN: u64 = 2000
+
+pub type Catalogue: send {
+    releases: List[directory_facts.Document],
+    total: u64,
+    truncated: bool,
+    has_more: bool
+}
+
+/// Every package with a release the filters allow, one row per identity showing its
+/// preferred allowed release. The count and both orders come from one scan, so the
+/// total equals the rows the pages walk under either order.
+pub fn catalogue(tx: store.Tx, tables: directory.Tables, q: SearchArgs, sort: Sort, page: u64,
+    limit: u64) -> Result[Catalogue, store.Error] {
+    if limit == 0 || page == 0 || page > CATALOGUE_SCAN / limit {
+        return Error(Limit(Transaction))
+    }
+    let mut cursor = browse(tx, tables, q)?
+    // (identity, leaf of the shown release, its root), in identity order.
+    let mut rows: List[(String, u64, String)] = list.new()
+    let mut shown: Option[directory_facts.Document] = None
+    let mut scanned = 0u64
+    let mut truncated = false
+    while let Some((root, take doc)) = store.next_indexed(mut cursor)? {
+        if scanned == CATALOGUE_SCAN {
+            truncated = true
+            break
+        }
+        scanned += 1
+        if !allows(doc, q) {
+            continue
+        }
+        // Browse rows arrive grouped by identity; keep the preferred allowed release.
+        let replaces = match view shown {
+            Some(incumbent) if incumbent.identity == doc.identity => Some(
+                directory_selection.preferred(doc, incumbent)),
+            _ => None,
+        }
+        let row: (String, u64, String) = (clone(doc.identity), doc.leaf_index, clone(root))
+        match replaces {
+            Some(false) => {},
+            Some(true) => {
+                let n = list.len(rows)
+                rows[n - 1] = take row
+                shown = Some(take doc)
+            },
+            None => {
+                list.push(mut rows, take row)
+                shown = Some(take doc)
+            },
+        }
+    }
+    match sort {
+        Newest => std.list.sort(mut rows, scoped fn(a: (String, u64, String), b: (String, u64,
+            String)) -> Order {
+            order.compare(b.1, a.1)
+        }),
+        Alphabetical => {},
+    }
+    let total = list.len(rows)
+    let last = page * limit
+    let mut shown_docs: List[directory_facts.Document] = list.new()
+    for i in order.min(last - limit, total) .. order.min(last, total) {
+        let doc = store.fetch(tx, tables.docs, rows[i].2)? ?=> |_| NotFound
+        list.push(mut shown_docs, take doc)
+    }
+    Ok(Catalogue(releases: take shown_docs, total, truncated, has_more: total > last))
+}
+
 pub fn packages(tx: store.Tx, tables: directory.Tables, q: SearchArgs, page: u64, limit: u64) ->
     Result[PackagePage, store.Error] {
     if limit == 0 || limit > 100 || page == 0 || page > 100 / limit {
@@ -367,28 +440,9 @@ pub fn packages(tx: store.Tx, tables: directory.Tables, q: SearchArgs, page: u64
             }
             return Ok(PackagePage(releases: take selected, has_more: false))
         }
-        let mut cursor = browse(tx, tables, q)?
-        let mut chosen: List[directory_facts.Document] = list.new()
-        while let Some((_, take doc)) = store.next_indexed(mut cursor)? {
-            if !allows(doc, q) {
-                continue
-            }
-            let n = list.len(chosen)
-            if n > 0 && chosen[n - 1].identity == doc.identity {
-                if directory_selection.preferred(doc, chosen[n - 1]) {
-                    chosen[n - 1] = take doc
-                }
-            } else if n == k {
-                break
-            } else {
-                list.push(mut chosen, take doc)
-            }
-        }
-        let mut shown: List[directory_facts.Document] = list.new()
-        for i in order.min(last - limit, list.len(chosen)) .. order.min(last, list.len(chosen)) {
-            list.push(mut shown, clone(chosen[i]))
-        }
-        return Ok(PackagePage(releases: take shown, has_more: list.len(chosen) > last))
+        let Catalogue(releases: take shown_docs, has_more, ..) = catalogue(tx, tables, q,
+            Alphabetical, page, limit)?
+        return Ok(PackagePage(releases: take shown_docs, has_more))
     }
     let hits = search.query_groups(tx, tables.text_index, directory_facts.release_terms(q.query), k,
         search.defaults(), scoped fn(root: String) -> Result[search.Membership, store.Error] {

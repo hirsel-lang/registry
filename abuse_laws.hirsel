@@ -1062,12 +1062,13 @@ fn g14_concurrent_enrollers(c: Compiler, tasks: Tasks, random: Random) -> Result
     let entries = result.unwrap(pending.decode_entry_bundle(encoded, 6))
     let _ = take client
     let report = finish_abuse_origin(take origin)
+    let binds = committed_binds(report.objects)?
     let mut even = 0u64
     let mut odd = 0u64
     for i in 1u64 .. 109 {
         let scope = enroller_scope(i)
-        let reserved = map.contains(report.objects, "s/\(scope)")
-        require(reserved == admitted[i - 1], "the reservation disagrees with the HTTP result")?
+        require(std.set.contains(binds, scope) == admitted[i - 1],
+            "the committed bind disagrees with the HTTP result")?
         if admitted[i - 1] {
             let subject = if i % 2 == 0 {
                 even += 1
@@ -1079,7 +1080,7 @@ fn g14_concurrent_enrollers(c: Compiler, tasks: Tasks, random: Random) -> Result
             assert_scope_grants(entries, scope, "[[\"owner\",\(subject)]]")?
         }
     }
-    require(!map.contains(report.objects, "s/gitlab.com/enroller0"),
-        "the policy refusal left no reservation")?
+    require(!std.set.contains(binds, "gitlab.com/enroller0"),
+        "the policy refusal committed no bind")?
     require(even == 3 && odd == 3, "one signer cannot consume the other signer's quota")
 }

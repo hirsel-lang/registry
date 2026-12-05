@@ -356,6 +356,48 @@ fn finish_bucket(take b: SimBucket) -> s3.sim.Report waits {
     take report
 }
 
+// The signed release log is the only record of an enrollment: R-Sec-2 removed the
+// `s/<scope>` pre-reservation, and the fold decides scope uniqueness. Return every scope
+// the stored checkpoint commits a bind for, after rebuilding its root from the stored
+// entry bundles.
+fn committed_binds(objects: Map[String, s3.sim.Object]) -> Result[std.set.Set[String], String] {
+    let Some(cp) = map.get(objects, checkpoint.checkpoint_key(Release)) else {
+        return Error("the bucket holds no release checkpoint")
+    }
+    let Ok(note) = string.from_utf8(clone(cp.data)) else {
+        return Error("the release checkpoint was not text")
+    }
+    let key = result.unwrap(tlog.note.verifier_key(RELEASE_VKEY))
+    let Ok(head) = tlog.note.verify(RELEASE_ORIGIN, key, note) else {
+        return Error("the release checkpoint signature did not verify")
+    }
+    let size = tlog.note.tree_size(head)
+    let mut log = tlog.empty()
+    let mut scopes: std.set.Set[String] = std.set.new()
+    if size == 0 {
+        return Ok(take scopes)
+    }
+    for b in 0u64 .. (size - 1) / 256 + 1 {
+        let width = order.min(256u64, size - b * 256)
+        let tile = checkpoint.tile_key(Release, option.unwrap(tlog.tiles.path(Entries, b, width)))
+        let Some(obj) = map.get(objects, tile) else {
+            return Error("the bucket is missing a committed entry bundle")
+        }
+        let Ok(chunk) = pending.decode_entry_bundle(obj.data, width) else {
+            return Error("a committed entry bundle did not decode")
+        }
+        for e in chunk {
+            if let Ok(ScopeBind(scope, _, _, _, _)) = pending.decode_release_entry(e) {
+                let _ = std.set.insert(mut scopes, take scope)
+            }
+            let _ = result.unwrap(tlog.append(mut log, clone(e)))
+        }
+    }
+    require(tlog.root_at(log, size) == Some(tlog.note.tree_root(head)),
+        "the stored entries do not match the signed release head")?
+    Ok(take scopes)
+}
+
 fn make_zstd_raw_alt(data: Bytes) -> Bytes {
     let n = list.len(data)
     let mut out: Bytes = list.with_capacity(n + 16)

@@ -21,6 +21,10 @@ pub type GuideArgs: codec + send {
 
 const FLAG_DATA: html.Name = option.unwrap(html.name("flag"))
 
+const ARIA_LABEL: html.Name = option.unwrap(html.name("label"))
+
+const ARIA_CURRENT: html.Name = option.unwrap(html.name("current"))
+
 fn step(heading: String, text: String, commands: String) -> Step {
     let mut lines: List[String] = list.new()
     let mut at = 0u64
@@ -151,6 +155,23 @@ pub fn guide_render(site: directory_web.Site, g: Guide, sse: bool) -> directory_
     directory_html.render_view(sse, 200, g.title, g.lead, site.trust.origin, path,
         site.trust.witness, false, scoped fn(mut h: html.Writer) {
         hero(mut h, "Registry", g.title, g.lead)
+        html.nav(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "tabs")
+            html.aria(mut a, ARIA_LABEL, "Publishing")
+        }, scoped fn(mut nav: html.Writer) {
+            let all: Inline[(String, String), 2] = [("enroll", "Publish"), ("policy", "Policy")]
+            for (topic, label) in all {
+                let mut href = string.from("/")
+                string.push(mut href, topic)
+                let active = topic == g.topic
+                html.a_text(mut nav, scoped fn(mut a: html.Attrs) {
+                    html.href(mut a, directory_html.safe_url(href))
+                    if active {
+                        html.aria(mut a, ARIA_CURRENT, "page")
+                    }
+                }, label)
+            }
+        })
         if g.topic == "enroll" {
             html.section(mut h, scoped fn(mut a: html.Attrs) {
                 html.class(mut a, "block")
@@ -324,9 +345,14 @@ fn flag_note(mut h: html.Writer, f: directory_scope.Flag) {
     })
 }
 
+/// The Hirsel project's own scope. Its releases show an Official badge in place of the
+/// young-scope note; every other scope keeps the note. Display only: admission is unchanged.
+const FIRST_PARTY_SCOPE: String = "hirsel.ai"
+
 /// The authority card's scope line and anomaly flags (DESIGN §7.6); display only.
 pub fn card_notes(mut h: html.Writer, tx: store.Tx, tables: directory.Tables,
     doc: directory_facts.Document) -> Result[(), ()] {
+    let official = doc.scope == FIRST_PARTY_SCOPE
     let Ok(row) = store.fetch(tx, tables.scopes, doc.scope) else {
         return Error(())
     }
@@ -346,10 +372,18 @@ pub fn card_notes(mut h: html.Writer, tx: store.Tx, tables: directory.Tables,
                     html.class(mut a, "badge")
                 }, "Post-quantum owners")
             }
+            if official {
+                html.span_text(mut p, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "badge official")
+                    html.attr(mut a, Title, "Published by the Hirsel project")
+                }, "Official · first-party")
+            }
         })
     }
     for f in directory_scope.flags(tx, tables, doc)? {
-        flag_note(mut h, f)
+        if !(official && f.flag == "young-scope") {
+            flag_note(mut h, f)
+        }
     }
     Ok(())
 }

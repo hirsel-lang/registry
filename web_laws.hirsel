@@ -85,33 +85,35 @@ fn web_escape_roundtrip() -> Result[(), ()] {
     std.prop.check(c, std.prop.string_of(std.prop.one_of(take parts), 0, 64), escape_law)
 }
 
-/// bug: curl or probes getting HTML, q=0 treated as acceptance, or substring matching.
-/// oracle: RFC 9110 §12.5.1 by hand, and the byte-exact preview text nginx served before.
+/// bug: browsers, */* or API clients getting the machine label instead of the page; q=0
+/// treated as acceptance; substring matching; text winning over an explicit HTML range.
+/// oracle: RFC 9110 §12.5.1 by hand, and the byte-exact preview label the CLI also prints.
 @test
 fn web_root_negotiation() -> Result[(), String] {
-    let html: Inline[String, 3] = ["text/html,application/xhtml+xml,*/*;q=0.8",
-        "application/xhtml+xml", "TEXT/HTML"]
+    let html: Inline[String, 10] = ["text/html,application/xhtml+xml,*/*;q=0.8",
+        "application/xhtml+xml", "TEXT/HTML", "*/*", "", "application/json", "text/plain;q=0",
+        "text/plainx", "text/plain, text/html", "text/*"]
     for accept in html {
-        let mut fields: List[String] = list.new()
-        list.push(mut fields, string.from(accept))
-        if let Some(_) = directory_web.root(fields, Preview) {
-            return Error(cat2("expected HTML for ", accept))
-        }
-    }
-    let text: Inline[String, 6] = ["*/*", "", "text/plain", "application/json", "text/html;q=0",
-        "text/htmlx"]
-    for accept in text {
         let mut fields: List[String] = list.new()
         if accept != "" {
             list.push(mut fields, string.from(accept))
         }
+        if let Some(_) = directory_web.root(fields, Preview) {
+            return Error(cat2("expected HTML for ", accept))
+        }
+    }
+    let text: Inline[String, 4] = ["text/plain", "TEXT/PLAIN;q=0.5", "text/plain, */*;q=0.1",
+        "text/html;q=0, text/plain"]
+    for accept in text {
+        let mut fields: List[String] = list.new()
+        list.push(mut fields, string.from(accept))
         let Some(reply) = directory_web.root(fields, Preview) else {
-            return Error(cat2("expected the text notice for ", accept))
+            return Error(cat2("expected the text label for ", accept))
         }
         require(reply.status == 200 && reply.content_type == "text/plain" && reply.body ==
             "single-operator signed-log wipeable preview (quorum 0), unwitnessed\n",
-            cat2("text notice differs for ", accept))?
-        require(list.contains(reply.fields, ("vary", "Accept")), "text notice lacks Vary")?
+            cat2("text label differs for ", accept))?
+        require(list.contains(reply.fields, ("vary", "Accept")), "text label lacks Vary")?
     }
     let page = directory_web.bad_request("x")
     let reply = directory_web.html_reply(take page, true, Private)
@@ -1229,8 +1231,9 @@ const SPEC_BOOT: String =
 
 // The links of pkg.hirsel.ai's header, left to right: the brand, Docs, Packages, Publish (/enroll),
 // Gallery and Blog, then X and GitHub. The theme switch closes the row.
+// hirsel.ai's own header links (site layout.site_nav_links), then Search docs and the icons.
 const HEADER_HREFS: String =
-    " https://hirsel.ai/ https://hirsel.ai/docs/ / /enroll https://hirsel.ai/gallery/ https://hirsel.ai/blog/ https://x.com/hirselai https://github.com/hirsel-lang/hirsel"
+    " https://hirsel.ai/ https://hirsel.ai/docs/ https://hirsel.ai/docs/std/ https://hirsel.ai/docs/spec/ / https://hirsel.ai/gallery/ https://hirsel.ai/releases/ https://hirsel.ai/blog/ https://hirsel.ai/docs/ https://x.com/hirselai https://github.com/hirsel-lang/hirsel"
 
 fn hex_digit(b: u8) -> bool {
     (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f') || (b >= b'A' && b <= b'F')
@@ -1318,7 +1321,8 @@ fn hrefs(markup: String) -> String {
     take out
 }
 
-// One page's theme contract; answers its header so every route can be compared.
+// One page's theme contract; answers its header, minus the current mark, so every route can be
+// compared.
 fn themed(reply: directory_web.Reply, page: String) -> Result[String, String] {
     let body = view reply.body
     require(reply.content_type == "text/html; charset=utf-8", cat2(page, " is not HTML"))?
@@ -1361,7 +1365,10 @@ fn themed(reply: directory_web.Reply, page: String) -> Result[String, String] {
     if let Some(literal) = colour_literal(outside_tokens(css)?) {
         return Error(cat3(page, " writes a colour outside the token blocks: ", literal))
     }
-    Ok(string.from(head))
+    // Which link is current varies by page (checked by web_rocket_assets_and_zero_cdn).
+    let mut shape = string.new()
+    std.string.push_replaced(mut shape, head, " aria-current=\"page\"", "")
+    Ok(take shape)
 }
 
 // Concrete requests for one published GET pattern. A pattern added to the router without
@@ -1888,8 +1895,10 @@ fn flag_case(mut rows: List[WebRow], mut cases: List[(String, String, String)],
 /// bug: an anomaly flag that appears when its condition fails or is missing when it holds: a
 /// new kind compared against a newer or no version, a young scope judged at 30 days or for a
 /// kind outside Exec, Foreign and Cred, or a look-alike judged at exactly ten times the
-/// dependents, on the skeleton before `-` removal, or against the scope itself.
-/// oracle: registry.md:538-545, with each fixture release on one side of its boundary.
+/// dependents, on the skeleton before `-` removal, or against the scope itself; or the
+/// first-party exemption leaking past exactly `hirsel.ai` or into the JSON twin.
+/// oracle: registry.md:538-545, with each fixture release on one side of its boundary; G-40:
+/// the page shows hirsel.ai as Official in place of its young-scope note.
 @test
 fn web_flags_exactly_when_conditions_hold(parent: Dir, clock: Clock, random: Random,
     tasks: Tasks) -> Result[(), String] waits {
@@ -1911,12 +1920,15 @@ fn web_flags_exactly_when_conditions_hold(parent: Dir, clock: Clock, random: Ran
         "")
     flag_case(mut rows, mut cases, reached_doc("young.dev/c@1", "1.0.0", 11, kinds_of(net, 1)), 0,
         "")
+    flag_case(mut rows, mut cases, reached_doc("hirsel.ai/a@1", "1.0.0", 37, kinds_of(exec, 2)), 0,
+        "young-scope:Exec")
     flag_case(mut rows, mut cases, reached_doc("acrne.dev/x@1", "1.0.0", 50, list.new()), 0,
         "confusable>ac-me.dev,confusable>acme.dev")
     flag_case(mut rows, mut cases, reached_doc("ac-me.dev/y@1", "1.0.0", 51, list.new()), 2, "")
     let mut scopes: List[directory_scope.Scope] = list.new()
     list.push(mut scopes, acme_scope("acme.dev", 0))
     list.push(mut scopes, acme_scope("young.dev", 1764374400 + 10 * day))
+    list.push(mut scopes, acme_scope("hirsel.ai", 1764374400 + 10 * day))
     list.push(mut scopes, acme_scope("acrne.dev", 0))
     list.push(mut scopes, acme_scope("ac-me.dev", 0))
     let w = web_db_scoped(parent, clock, random, tasks, take rows, take scopes)
@@ -1936,11 +1948,15 @@ fn web_flags_exactly_when_conditions_hold(parent: Dir, clock: Clock, random: Ran
         let mut joined = string.new()
         std.string.join(mut joined, got, ",")
         require(joined == cases[i].2, cat3(cases[i].1, " flags ", joined))?
+        let official = std.string.starts_with(cases[i].1, "/p/hirsel.ai/")
         for name in ["new-kind", "young-scope", "confusable"] {
-            require(std.string.contains(cases[i].2, name) == std.string.contains(html,
-                cat3("data-flag=\"", name, "\"")),
+            let shown = std.string.contains(cases[i].2, name) && !(official && name ==
+                "young-scope")
+            require(shown == std.string.contains(html, cat3("data-flag=\"", name, "\"")),
                 cat3(cases[i].1, " renders flags unlike its twin: ", name))?
         }
+        require(official == std.string.contains(html, "Official · first-party"),
+            cat2(cases[i].1, " Official badge on the wrong scope"))?
     }
     Ok(())
 }

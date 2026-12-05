@@ -258,6 +258,17 @@ fn web_rocket_assets_and_zero_cdn(parent: Dir, net: Net, clock: Clock, random: R
             let html = string.from_utf8(take body) ?=> |_| cat2("HTML not UTF-8: ", path)
             require(std.string.starts_with(html, "<!doctype html>"),
                 cat2("missing doctype on ", path))?
+            // The header marks Packages current on catalogue pages only; the guides use local tabs.
+            let Some((_, top)) = std.string.split_once(html, "<header") else {
+                return Error(cat2("missing header on ", path))
+            }
+            let Some((head, _)) = std.string.split_once(top, "</header>") else {
+                return Error(cat2("unclosed header on ", path))
+            }
+            let guide = path == "/enroll" || path == "/policy"
+            require(std.string.contains(head, "href=\"/\" aria-current=\"page\">Packages") !=
+                guide && std.string.contains(head, "aria-current") != guide,
+                cat2("header current link wrong on ", path))?
             require(std.string.contains(html,
                 "<script src=\"/p/register.js\" type=\"module\"></script>"),
                 cat2("missing same-origin Rocket mount on ", path))?
@@ -268,13 +279,13 @@ fn web_rocket_assets_and_zero_cdn(parent: Dir, net: Net, clock: Clock, random: R
             check_no_cdn(path, html, true)?
         }
         // 3. Progressive non-JS / API content negotiation & JSON twin parity.
-        let mut json_accept: List[(String, String)] = list.new()
-        list.push(mut json_accept, ("Accept", "application/json"))
+        let mut plain_accept: List[(String, String)] = list.new()
+        list.push(mut plain_accept, ("Accept", "text/plain"))
         let (ts, tct, _, _, _, tbody) = fetch_with_headers(client, "GET", cat2(base, "/"),
-            json_accept, list.new(), deadline)?
+            plain_accept, list.new(), deadline)?
         require(ts == 200 && tct == "text/plain" && tbody ==
             b"single-operator signed-log wipeable preview (quorum 0), unwitnessed\n",
-            "Accept: application/json root fallback broke")?
+            "Accept: text/plain root label broke")?
         let (js, jct, _, _, _, jbody) = fetch_with_headers(client, "POST",
             cat2(base, "/v1/discovery/search"), list.new(), b"{\"query\":\"codec\"}", deadline)?
         let jtext = string.from_utf8(take jbody) ?=> |_| "search twin not UTF-8"
@@ -345,10 +356,9 @@ fn web_onboarding_metadata_and_recovery(parent: Dir, clock: Clock, random: Rando
     // P0-4: Home CTA, nav & footer links to /enroll and /policy, and empty-state hint to /enroll.
     require(home.status == 200 && std.string.contains(home.body,
         "href=\"/enroll\">Publish a package</a>") && std.string.contains(home.body,
-        "href=\"/enroll\">Publish</a>") && std.string.contains(home.body,
         "href=\"/enroll\">Enroll</a>") && std.string.contains(home.body,
         "href=\"/policy\">Policy</a>"),
-        "home must link Publish CTA, nav /enroll, and footer /enroll + /policy")?
+        "home must link the Publish CTA and footer /enroll + /policy")?
     require(empty_home.status == 200 && std.string.contains(empty_home.body,
         "href=\"/enroll\">publish and enrollment guide</a>") && !std.string.contains(
         empty_home.body, "Registry spec</a> describes how to publish."),

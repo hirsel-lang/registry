@@ -97,13 +97,12 @@ fn positive_q(data: Bytes) -> bool noalloc {
     false
 }
 
-fn selects_html(range: String) -> bool noalloc {
+/// True iff the media range names `media` (case-insensitively) with a q absent or above zero.
+fn selects(range: String, media: String) -> bool noalloc {
     let Some((kind, next)) = std.string.next_split(range, 0, ";") else {
         return false
     }
-    let media = std.http1.trim_ows(string.as_bytes(kind))
-    if !std.http1.equal_ascii(media, string.as_bytes("text/html")) && !std.http1.equal_ascii(media,
-        string.as_bytes("application/xhtml+xml")) {
+    if !std.http1.equal_ascii(std.http1.trim_ows(string.as_bytes(kind)), string.as_bytes(media)) {
         return false
     }
     let mut at = next
@@ -118,23 +117,32 @@ fn selects_html(range: String) -> bool noalloc {
     true
 }
 
-/// True iff one Accept field names text/html or application/xhtml+xml with a
-/// q absent or above zero. */* alone keeps the text answer.
-pub fn negotiate(accept: String) -> bool noalloc {
-    let mut at = 0u64
-    while let Some((item, next)) = std.string.next_split(accept, at, ",") {
-        if selects_html(item) {
-            return true
+/// True iff some Accept field selects text/plain and none selects text/html or
+/// application/xhtml+xml. Browsers, */*, an absent Accept and any other type get the page.
+fn wants_text(accept: List[String]) -> bool noalloc {
+    let mut text = false
+    for field in accept {
+        let mut at = 0u64
+        while let Some((item, next)) = std.string.next_split(field, at, ",") {
+            if selects(item, "text/html") || selects(item, "application/xhtml+xml") {
+                return false
+            }
+            if selects(item, "text/plain") {
+                text = true
+            }
+            at = next
         }
-        at = next
     }
-    false
+    text
 }
 
 pub const PREVIEW_LABEL: String =
     "single-operator signed-log wipeable preview (quorum 0), unwitnessed"
 
 pub const WITNESSED_LABEL: String = "witnessed signed log (quorum 2)"
+
+/// The visible notice a preview deployment shows readers under the catalogue heading.
+pub const PREVIEW_NOTICE: String = "Preview: packages may be removed before 1.0."
 
 fn root_text(witness: deploy_config.WitnessPolicy) -> String {
     let mut body = string.from(if !deploy_config.preview(witness) {
@@ -146,12 +154,10 @@ fn root_text(witness: deploy_config.WitnessPolicy) -> String {
     take body
 }
 
-/// The text answer for GET /, or None when an Accept field selects HTML.
+/// The machine trust label for GET / when the client asks for text/plain; None means the page.
 pub fn root(accept: List[String], witness: deploy_config.WitnessPolicy) -> Option[Reply] {
-    for field in accept {
-        if negotiate(field) {
-            return None
-        }
+    if !wants_text(accept) {
+        return None
     }
     let mut fields: List[(String, String)] = list.new()
     list.push(mut fields, ("vary", "Accept"))
@@ -1164,12 +1170,12 @@ fn home(tx: store.Tx, tables: directory.Tables, site: Site, sse: bool) -> Result
         html.div(mut h, scoped fn(mut a: html.Attrs) {
             html.class(mut a, "hero-doc home")
         }, scoped fn(mut hero: html.Writer) {
+            html.h1_text(mut hero, html.plain, "Packages")
             if deploy_config.preview(site.trust.witness) {
                 html.p_text(mut hero, scoped fn(mut a: html.Attrs) {
                     html.class(mut a, "preview-note")
-                }, "Preview registry · may be reset before launch")
+                }, PREVIEW_NOTICE)
             }
-            html.h1_text(mut hero, html.plain, "Packages")
             html.p_text(mut hero, scoped fn(mut a: html.Attrs) {
                 html.class(mut a, "lead")
             }, LEAD)

@@ -413,6 +413,16 @@ fn discovery_open_retry_recovers_and_cancels(parent: Dir, wall: Clock, tasks: Ta
         if arm == 0 {
             result.unwrap(store.close(take held))
             clock.advance_to(mut hand, expected[0])
+            // A failed reopen parks the worker on this clock, so report it instead of joining.
+            if let Some(due) = clock.idle(mut hand) {
+                let reason = match channel.try_receive(failures) {
+                    Ok(take reason) => take reason,
+                    Error(_) => string.from("no reported failure"),
+                }
+                let _ = std.task.cancel_join(take worker)
+                return Error(
+                    "refresh did not reopen after the writer closed; it waits for \(due): \(reason)")
+            }
             require(result.unwrap(task.join(take worker))? == true, "refresh did not reopen")?
         } else if arm == 1 {
             match std.task.cancel_join(take worker) {

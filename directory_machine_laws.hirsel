@@ -58,6 +58,20 @@ fn machine_http(client: std.http_client.Client, base: String, clock: Clock, path
     Ok(take body)
 }
 
+// The exact-version page is anonymous Directory HTML: briefly shared and servable stale, still
+// without a validator, while its metadata.json and overview.md stay no-store.
+fn page_http(client: std.http_client.Client, base: String, clock: Clock, path: String) -> Result[
+    Bytes, String] waits {
+    let mut headers: List[(String, String)] = list.new()
+    list.push(mut headers, ("If-None-Match", "*"))
+    let (status, cache, etag, _, body) = http_get_headers(client, base, path, headers,
+        std.clock.deadline_after_ms(host.mono_ns(clock), 7000))?
+    require(status == 200, "unexpected status \(status) for \(path)")?
+    require(cache == directory_web.LIVE_PAGE_CACHE && etag == None,
+        "anonymous exact-version page lost its live cache policy or gained a validator")?
+    Ok(take body)
+}
+
 fn index_json(client: std.http_client.Client, base: String, clock: Clock, path: String,
     want: u16) -> Result[mcp.rpc.Fields, String] waits {
     let body = machine_http(client, base, clock, path, want)?
@@ -325,7 +339,7 @@ fn exact_arm(parent: Dir, net: Net, host_clock: Clock, random: Random, tasks: Ta
     let base = loopback(addr)
     let path = "\(prefix)1.0.0/metadata.json"
     let checked = scoped fn(mut hand: ClockHand) -> Result[(), String] waits {
-        let html = machine_http(client, base, host_clock, "\(prefix)1.0.0", 200)?
+        let html = page_http(client, base, host_clock, "\(prefix)1.0.0")?
         let html_text = string.view_utf8(html) ?=> |_| "HTML UTF-8"
         require(std.string.contains(html_text, "Version one"), "HTML selected a different version")?
         check_exact_json(client, base, host_clock, path, "cooldown", anchor, first, witness !=
@@ -343,7 +357,7 @@ fn exact_arm(parent: Dir, net: Net, host_clock: Clock, random: Random, tasks: Ta
         let text = string.view_utf8(md) ?=> |_| "overview UTF-8"
         require(std.string.starts_with(text, "# Registry overview") && std.string.contains(text,
             "    pub fn example() -> u64"), "Markdown representation lost its checked export")?
-        require(machine_http(client, base, host_clock, "\(prefix)1.0.0", 200)? == html,
+        require(page_http(client, base, host_clock, "\(prefix)1.0.0")? == html,
             "machine requests changed HTML representation")?
         check_exact_json(client, base, host_clock, "\(prefix)1.1.0/metadata.json", "retired",
             anchor, first + 1, witness != None)?

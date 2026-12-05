@@ -466,8 +466,16 @@ fn ingest(mut db: store.Db, tables: Tables, reader: store.Reader, history: direc
 
 const SERVING: String = "registry-complete"
 
-fn projection_limits() -> store.Limits {
-    store.Limits(rows: 128, byte_limit: 1048576)
+// A page of a projector's fold or merge. Code rows are 32 KiB source blocks
+// of up to hundreds of line passages, so a code page holds at most 4 of them
+// (VERDICT-STORE-BM25-CODE-SEARCH §3.4) until the store meters postings.
+pub fn projection_limits(projection: String) -> store.Limits {
+    let rows = if projection == "code_text" {
+        4u64
+    } else {
+        128u64
+    }
+    store.Limits(rows: rows, byte_limit: 1048576)
 }
 
 fn project_error(take error: store.ProjectError[store.Error]) -> Error {
@@ -544,7 +552,7 @@ fn replay_stages(tasks: Tasks, clock: Clock, mut db: store.Db, tables: Tables,
     for projection in store.projector_names(db) {
         loop {
             let step = store.project_fold_step(mut db, projection,
-                projection_limits()) ?=> project_error
+                projection_limits(projection)) ?=> project_error
             if let Idle = step {
                 break
             }
@@ -609,7 +617,8 @@ pub fn maintain(clock: Clock, mut db: store.Db, control: ReplayControl) -> Resul
     Error] waits {
     let mut worked = false
     for projection in store.projector_names(db) {
-        let step = store.project_step(mut db, projection, projection_limits()) ?=> project_error
+        let step = store.project_step(mut db, projection,
+            projection_limits(projection)) ?=> project_error
         if let Idle = step {
             continue
         }
@@ -628,7 +637,7 @@ pub fn maintain(clock: Clock, mut db: store.Db, control: ReplayControl) -> Resul
 
 // Schema and analyzer revisions select the disposable Directory beneath the grant.
 pub fn generation_name() -> String {
-    let mut name = string.from("registry-search-v10-format-")
+    let mut name = string.from("registry-search-v11-format-")
     string.push_u64(mut name, store.format.DISK_FORMAT)
     take name
 }

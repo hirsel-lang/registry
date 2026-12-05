@@ -77,27 +77,27 @@ fn column(text: String, byte: u64) -> u64 noalloc {
     n
 }
 
-fn code_hit(tx: store.Tx, tables: directory.Tables, key: directory_index.LineKey, wanted: List[
-    directory_code.Atom]) -> Result[directory_index.CodeHit, store.Error] {
-    let row = store.fetch(tx, tables.index.lines, key)? ?=> |_| NotFound
-    let block = source_block(tx, tables.index, key, row.block_number)?
-    let source = line_text(block, key.2)?
+fn code_hit(tx: store.Tx, tables: directory.Tables, key: directory_index.LineKey, passage: u64,
+    wanted: List[directory_code.Atom]) -> Result[directory_index.CodeHit, store.Error] {
+    let block = store.fetch(tx, tables.index.blocks, key)? ?=> |_| NotFound
+    let line = block.first_line + passage
+    let source = line_text(block, line)?
     let Some(matches) = directory_code.verify(source, wanted) else {
         return Error(NotFound)
     }
     let file = store.fetch(tx, tables.index.files, (clone(key.0), key.1))? ?=> |_| NotFound
     let doc = store.fetch(tx, tables.docs, key.0)? ?=> |_| NotFound
-    let url = directory_source.source_url(doc.identity, doc.version, file.path, key.2,
-        row.window) ?=> |_| NotFound
+    let url = directory_source.source_url(doc.identity, doc.version, file.path, line,
+        directory_index.window(block, line)) ?=> |_| NotFound
     let mut context: List[directory_source.Context] = list.new()
-    for n in order.max(1u64, key.2 - 1) .. order.min(file.lines, key.2 + 1) + 1 {
-        if n == key.2 {
+    for n in order.max(1u64, line - 1) .. order.min(file.lines, line + 1) + 1 {
+        if n == line {
             list.push(mut context, directory_source.context(n, source, matches))
         } else if n < block.first_line || n >= block.first_line + list.len(block.offsets) {
-            let adjacent = if n < key.2 {
-                row.block_number - 1
+            let adjacent = if n < line {
+                key.2 - 1
             } else {
-                row.block_number + 1
+                key.2 + 1
             }
             let other = source_block(tx, tables.index, key, adjacent)?
             let adjacent_text = line_text(other, n)?
@@ -108,7 +108,7 @@ fn code_hit(tx: store.Tx, tables: directory.Tables, key: directory_index.LineKey
         }
     }
     Ok(directory_index.CodeHit(identity: clone(doc.identity), version: clone(doc.version),
-        root: clone(key.0), path: clone(file.path), line: key.2,
+        root: clone(key.0), path: clone(file.path), line: line,
         column: column(source, matches[0].start), context: take context, source_url: take url))
 }
 
@@ -117,32 +117,41 @@ pub fn code_search(tx: store.Tx, tables: directory.Tables, q: directory_query.Co
     code_search_in(tx, tables, q, None)
 }
 
-/// code_search over one release's lines when root names its content root.
-pub fn code_search_in(tx: store.Tx, tables: directory.Tables, q: directory_query.CodeArgs,
-    root: Option[String]) -> Result[directory_index.Hits[directory_index.CodeHit], String] {
-    let page = window(q.page, q.limit)?
-    let wanted = directory_code.query(q.query)?
-    let info = coverage(tx, tables, Code)?
-    let hits = search.query_rarest(tx, tables.index.code_text, directory_code.terms(wanted),
-        page.want, search.defaults(), scoped fn(key: directory_index.LineKey) -> Result[
+/// The code band: the lines that hold every atom of `wanted` as `verify` reads
+/// them, in `root` alone when it is set, ranked by BM25 on the query's rarest
+/// term with whole-corpus statistics. A hit is a source block's key and the
+/// passage of its line, the line less the block's first line.
+pub fn code_band(tx: store.Tx, tables: directory.Tables, wanted: List[directory_code.Atom],
+    root: Option[String], k: u64) -> Result[List[search.Hit[directory_index.LineKey]],
+    store.Error] {
+    search.query_rarest(tx, tables.index.code_text, directory_code.terms(wanted), k,
+        search.defaults(), scoped fn(key: directory_index.LineKey, passage: u64) -> Result[
         search.Membership, store.Error] {
         if let Some(r) = view root {
             if key.0 != r {
                 return Ok(Excluded)
             }
         }
-        let row = store.fetch(tx, tables.index.lines, key)? ?=> |_| NotFound
-        let block = source_block(tx, tables.index, key, row.block_number)?
-        let source = line_text(block, key.2)?
+        let block = store.fetch(tx, tables.index.blocks, key)? ?=> |_| NotFound
+        let source = line_text(block, block.first_line + passage)?
         if let Some(_) = directory_code.verify(source, wanted) {
             return Ok(Individual)
         }
         Ok(Excluded)
-    }) ?=> |_| "code search unavailable"
+    })
+}
+
+/// code_search over one release's lines when root names its content root.
+pub fn code_search_in(tx: store.Tx, tables: directory.Tables, q: directory_query.CodeArgs,
+    root: Option[String]) -> Result[directory_index.Hits[directory_index.CodeHit], String] {
+    let page = window(q.page, q.limit)?
+    let wanted = directory_code.query(q.query)?
+    let info = coverage(tx, tables, Code)?
+    let hits = code_band(tx, tables, wanted, root, page.want) ?=> |_| "code search unavailable"
     let mut result: List[directory_index.CodeHit] = list.new()
     for i in order.min(page.start, list.len(hits)) .. order.min(page.stop, list.len(hits)) {
-        list.push(mut result,
-            code_hit(tx, tables, hits[i].key, wanted) ?=> |_| "source lookup failed")
+        list.push(mut result, code_hit(tx, tables, hits[i].key, hits[i].passage,
+            wanted) ?=> |_| "source lookup failed")
     }
     Ok(directory_index.Hits(hits: take result, page: page.page, has_more: list.len(hits) >
         page.stop, coverage: take info))
@@ -251,6 +260,48 @@ pub fn grams(text: String, inventory: bool, remaining: u64) -> Result[(String, u
     Ok((take words, used))
 }
 
+/// The signature band: every eligible symbol whose case-folded signature
+/// holds `folded` and that the name, definition and lexical bands left out,
+/// ranked by BM25 over the query's widest grams with whole-table statistics.
+/// `held` receives each admitted symbol's hit, so the band reads a symbol once.
+pub fn gram_band(tx: store.Tx, tables: directory.Tables, q: directory_query.SymbolArgs,
+    root: Option[String], folded: String, words: List[directory_code.Atom], k: u64,
+    mut held: Map[directory_index.SymbolKey, directory_index.SymbolHit]) -> Result[List[
+    search.Hit[directory_index.SymbolKey]], String] {
+    let (gram_query, _) = grams(folded, false, 200)?
+    let mut signature = string.new()
+    let ranked = search.query_groups(tx, tables.index.symbol_grams, gram_query, k,
+        search.defaults(), scoped fn(key: directory_index.SymbolKey, _passage: u64) -> Result[
+        search.Membership, store.Error] {
+        let row = store.fetch(tx, tables.index.symbols, key)? ?=> |_| NotFound
+        if !eligible(row, q, root) {
+            return Ok(Excluded)
+        }
+        std.string.clear(mut signature)
+        std.string.push_case_fold(mut signature, row.hit.signature)
+        if std.string.find(signature, 0, folded) == None || rank_band(row, folded) != 2 ||
+            lexical_match(row, words) {
+            return Ok(Excluded)
+        }
+        map.insert(mut held, clone(key), clone(row.hit))
+        Ok(Individual)
+    }) ?=> |_| "signature search unavailable"
+    Ok(take ranked)
+}
+
+// Appends the ranked hits, in rank order, from the hits their qualify admitted.
+fn take_hits(ranked: List[search.Hit[directory_index.SymbolKey]], mut held: Map[
+    directory_index.SymbolKey, directory_index.SymbolHit], mut hits: List[
+    directory_index.SymbolHit]) -> Result[(), String] {
+    for hit in ranked {
+        let Some(found) = map.remove(mut held, hit.key) else {
+            return Error("symbol lookup failed")
+        }
+        list.push(mut hits, take found)
+    }
+    Ok(())
+}
+
 pub fn symbol_search(tx: store.Tx, tables: directory.Tables, q: directory_query.SymbolArgs) ->
     Result[directory_index.Hits[directory_index.SymbolHit], String] {
     symbol_search_in(tx, tables, q, None)
@@ -282,52 +333,32 @@ pub fn symbol_search_in(tx: store.Tx, tables: directory.Tables, q: directory_que
         if structural {
             string.push(mut candidates, " fnshape")
         }
+        let mut held: Map[directory_index.SymbolKey, directory_index.SymbolHit] = map.new()
         let ranked = search.query_groups(tx, tables.index.symbol_text, candidates, page.want -
-            list.len(hits), search.defaults(), scoped fn(key: directory_index.SymbolKey) -> Result[
-            search.Membership, store.Error] {
+            list.len(hits), search.defaults(), scoped fn(key: directory_index.SymbolKey,
+            _passage: u64) -> Result[search.Membership, store.Error] {
             let row = store.fetch(tx, tables.index.symbols, key)? ?=> |_| NotFound
             if rank_band(row, folded) != 2 || !eligible(row, q, root) {
                 return Ok(Excluded)
             }
-            if structural {
-                if directory_signature.symbol_matches(row.hit.signature, q.query) {
-                    return Ok(Individual)
-                }
-            } else if lexical_match(row, words) {
-                return Ok(Individual)
+            let admitted = if structural {
+                directory_signature.symbol_matches(row.hit.signature, q.query)
+            } else {
+                lexical_match(row, words)
             }
-            Ok(Excluded)
+            if !admitted {
+                return Ok(Excluded)
+            }
+            map.insert(mut held, clone(key), clone(row.hit))
+            Ok(Individual)
         }) ?=> |_| "symbol search unavailable"
-        for hit in ranked {
-            let Some(row) = store.fetch(tx, tables.index.symbols,
-                hit.key) ?=> |_| "symbol lookup failed" else {
-                return Error("symbol lookup failed")
-            }
-            list.push(mut hits, clone(row.hit))
-        }
+        take_hits(ranked, mut held, mut hits)?
     }
     if !structural && folded != "" && list.len(hits) < page.want {
-        let (gram_query, _) = grams(folded, false, 200)?
-        let ranked = search.query_groups(tx, tables.index.symbol_grams, gram_query, page.want -
-            list.len(hits), search.defaults(), scoped fn(key: directory_index.SymbolKey) -> Result[
-            search.Membership, store.Error] {
-            let row = store.fetch(tx, tables.index.symbols, key)? ?=> |_| NotFound
-            if eligible(row, q, root) && rank_band(row, folded) == 2 && !lexical_match(row, words) {
-                let mut signature = string.new()
-                std.string.push_case_fold(mut signature, row.hit.signature)
-                if std.string.find(signature, 0, folded) != None {
-                    return Ok(Individual)
-                }
-            }
-            Ok(Excluded)
-        }) ?=> |_| "signature search unavailable"
-        for hit in ranked {
-            let Some(row) = store.fetch(tx, tables.index.symbols,
-                hit.key) ?=> |_| "symbol lookup failed" else {
-                return Error("symbol lookup failed")
-            }
-            list.push(mut hits, clone(row.hit))
-        }
+        let mut held: Map[directory_index.SymbolKey, directory_index.SymbolHit] = map.new()
+        let ranked = gram_band(tx, tables, q, root, folded, words, page.want - list.len(hits),
+            mut held)?
+        take_hits(ranked, mut held, mut hits)?
     }
     let mut shown: List[directory_index.SymbolHit] = list.new()
     for i in order.min(page.start, list.len(hits)) .. order.min(page.stop, list.len(hits)) {

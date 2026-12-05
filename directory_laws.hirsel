@@ -888,53 +888,6 @@ fn directory_projection_catchup(worker: Compiler, parent: Dir, clock: Clock, ran
     Ok(())
 }
 
-// STORE-SPEC §1.1 charges the cut output and 16,715,776-byte cut step beside resident rows.
-// A 488 MiB pack leaves less than 9 MiB for rows at a 512 MiB share. Each distinct
-// (line, term) has a posting, score and block row, each charged at least 62 bytes
-// plus the 64-byte root in its full-key base (§§1.3, 1.11). 576 * 48 * 3 * 126 > 9 MiB.
-@test
-fn directory_projection_budget(worker: Compiler, parent: Dir, clock: Clock, random: Random,
-    tasks: Tasks) -> Result[(), String] waits {
-    let mib = 1048576u64
-    let mut topic = string.from("fixture")
-    for _ in 0u64 .. 576 {
-        string.push(mut topic, "\n//")
-        for word in 0u64 .. 48 {
-            string.push(mut topic, " term")
-            string.push_u64(mut topic, word)
-        }
-    }
-    let release = discovery_publish(worker, latency_archive("acme.dev/budget@1", 0, topic, 1, true),
-        None, true, false)?
-    let mut fixture = empty_catchup_fixture()
-    add_catchup_release(mut fixture, release)?
-    let mut name = string.from("registry-budget-")
-    string.reserve(mut name, host.TEMP_NAME_SPARE_BYTES)
-    let destination = result.unwrap(host.mkdtemp(parent, mut name))
-    let mut opening = directory.opening(576 * mib)
-    opening.settings.pack_bytes = Some(488 * mib)
-    let mut db = store.open(tasks, destination, clock, random,
-        opening) ?=> |e| discovery.replay_error(Database(take e))
-    let tables = result.unwrap(store.bind_declaration(mut db, Migrate, directory.schema))
-    let mut history = directory_log.empty()
-    let mut head = 2u64
-    replay_catchup(tasks, clock, worker, mut db, tables, mut history, fixture, 2, mut head, random,
-        directory.uninterrupted)?
-    let logical = store.accounts(db).logical
-    require(logical >= 576 * 48 * 3 * 126 && logical < 512 * mib,
-        "completed fold must contain the posting rows within the steady Directory budget")?
-    result.unwrap(store.close(take db))
-    let reopened = result.unwrap(
-        store.open(tasks, destination, clock, random, directory.opening(640 * mib)))
-    let captured = result.unwrap(directory.open_serving(destination, clock, 640 * mib))
-    let schema = result.unwrap(store.bind_read_only(captured, directory.schema))
-    complete_catalog(result.unwrap(store.read_only_reader(captured, 0)),
-        store.read_only_snapshot(captured), schema, fixture, 1)?
-    result.unwrap(store.close(take reopened))
-    result.unwrap(std.dir.remove_all(parent, name))
-    Ok(())
-}
-
 fn dense_projection_content() -> Bytes {
     let mut archive: Bytes = clone(
         b"\x05\x00\x04\x04\x0eacme.dev/dense\x01\x00\x00\x00\x09charge-v1\x00\x03")
@@ -1015,4 +968,1035 @@ fn dense_source_projection(worker: Compiler, parent: Dir, clock: Clock, random: 
     result.unwrap(store.close(take db))
     result.unwrap(std.dir.remove_all(parent, name))
     verdict
+}
+// O8, gram half (VERDICT-STORE-BM25-CODE-SEARCH §2.3(4), §4.3). The gram slice
+// is three releases of one module whose signatures share substrings: `List[String]`
+// in every release, repeated grams within a signature, identical signatures across
+// releases (ties), symbols that hold the query grams without the substring, and one
+// effectful release that `pure_only` excludes. The model reads every symbol row,
+// counts its grams by splitting `grams` on spaces, and scores BM25 itself.
+fn gram_slice_content(name: String, effectful: bool) -> Bytes {
+    let mut content: Bytes = list.new()
+    list.append(mut content, b"\x05\x00\x04\x04")
+    list.push(mut content, int.narrow(string.byte_len(name)))
+    list.append(mut content, string.as_bytes(name))
+    list.append(mut content, b"\x01\x00\x00\x00\x09charge-v1\x00\x01")
+    let mut source = string.from("/// gram slice\n")
+    string.push(mut source, "pub fn tabulate(rows: List[String]) -> u64 { 1 }\n")
+    string.push(mut source, "pub fn merge_strings(left: List[String], right: List[String]) -> u64 { 1 }\n")
+    string.push(mut source, "pub fn ringing(stringy: String, strung: String) -> u64 { 1 }\n")
+    string.push(mut source, "pub fn trinity(t: u64, r: u64, i: u64) -> u64 { t + r + i }\n")
+    string.push(mut source, "pub fn plain(n: u64) -> u64 { n }\n")
+    if name == "acme.dev/gramb" {
+        string.push(mut source, "pub fn nested(lists: List[List[String]]) -> u64 { 1 }\n")
+    }
+    if effectful {
+        string.push(mut source,
+            "pub fn probe(n: Net, addr: Addr) -> u64 waits { let _ = host.listen(n, addr, 1); 1 }\n")
+    }
+    fixture_member(mut content, "gram.hirsel", "gram", source)
+    list.push(mut content, 0)
+    take content
+}
+
+// The query's grams as `symbol_rows` writes a row's: each window of the widest
+// width (at most three scalars) of the case-folded text, hex-encoded behind `g`.
+fn model_query_grams(folded: String) -> List[String] {
+    let mut offsets: List[u64] = list.new()
+    list.push(mut offsets, 0u64)
+    let mut at = 0u64
+    while let Some((_, next)) = string.next_scalar(folded, at) {
+        list.push(mut offsets, next)
+        at = next
+    }
+    let size = list.len(offsets) - 1
+    let width = order.min(size, 3u64)
+    let mut out: List[String] = list.new()
+    if width == 0 {
+        return take out
+    }
+    for i in 0u64 .. size - width + 1 {
+        let mut gram = string.from("g")
+        std.hex.encode(mut gram, string.as_bytes(string.slice(folded, offsets[i], offsets[i +
+            width])))
+        if !list.contains(out, gram) {
+            list.push(mut out, take gram)
+        }
+    }
+    take out
+}
+
+type ModelRow {
+    key: directory_index.SymbolKey,
+    counts: Map[String, u64],
+    length: u64,
+    hit: bool
+}
+
+type ModelHit {
+    key: directory_index.SymbolKey,
+    score: f64
+}
+
+fn key_before(a: directory_index.SymbolKey, b: directory_index.SymbolKey) -> bool {
+    let first = list.compare_bytes(string.as_bytes(a.0), string.as_bytes(b.0))
+    if first != Equal {
+        return first == Less
+    }
+    list.compare_bytes(string.as_bytes(a.1), string.as_bytes(b.1)) == Less
+}
+
+// BM25 with k1 = 1.2 and b = 0.75, written out: idf = ln(1 + (N - df + 0.5) / (df + 0.5)),
+// each term adds idf * tf / (tf / (k1 + 1) + k1 / (k1 + 1) * (1 - b + b * len / mean)),
+// summed in the query's first-appearance order. Ties rank by increasing key.
+fn gram_model(tx: store.Tx, tables: directory.Tables, folded: String, pure_only: bool) -> Result[
+    List[ModelHit], String] {
+    let query = model_query_grams(folded)
+    let mut rows: List[ModelRow] = list.new()
+    let mut total = 0u64
+    let mut df: Map[String, u64] = map.new()
+    let mut cursor = store.range(tx, tables.index.symbols, Unbounded,
+        Unbounded) ?=> |_| "model cannot range symbols"
+    while let Some((key, row)) = store.next_in(tx, mut cursor) ?=> |_| "model cannot read symbol" {
+        let mut counts: Map[String, u64] = map.new()
+        let mut length = 0u64
+        let mut at = 0u64
+        loop {
+            let (piece, next) = match std.string.next_split(row.grams, at, " ") {
+                Some((piece, next)) => (string.from(piece), next),
+                None => (string.from(string.slice(row.grams, at, string.byte_len(row.grams))),
+                    string.byte_len(row.grams) + 1),
+            }
+            if piece != "" {
+                length += 1
+                if !map.contains(counts, piece) {
+                    map.update_or_insert(mut df, clone(piece), 0u64, scoped fn(mut n: u64) {
+                        n += 1
+                    })
+                }
+                map.update_or_insert(mut counts, take piece, 0u64, scoped fn(mut n: u64) {
+                    n += 1
+                })
+            }
+            if next > string.byte_len(row.grams) {
+                break
+            }
+            at = next
+        }
+        total += length
+        let mut signature = string.new()
+        std.string.push_case_fold(mut signature, row.hit.signature)
+        let hit = std.string.contains(signature, folded) && (!pure_only || row.pure)
+        list.push(mut rows, ModelRow(key: clone(key), counts: take counts, length: length,
+            hit: hit))
+    }
+    let n = list.len(rows)
+    let mut hits: List[ModelHit] = list.new()
+    if n == 0 || total == 0 {
+        return Ok(take hits)
+    }
+    let k1: f64 = 1.2
+    let b: f64 = 0.75
+    let mean: f64 = float.from_int(total) / float.from_int(n)
+    for row in rows {
+        if !row.hit {
+            continue
+        }
+        let size: f64 = float.from_int(row.length)
+        let norm = 1.0 - b + b * (size / mean)
+        let mut score: Option[f64] = None
+        for gram in query {
+            let Some(found) = map.get(df, gram) else {
+                continue
+            }
+            let Some(tf) = map.get(row.counts, gram) else {
+                continue
+            }
+            let documents: f64 = float.from_int(found)
+            let absent: f64 = float.from_int(n - found)
+            let idf = float.log1p((absent + 0.5) / (documents + 0.5))
+            let frequency: f64 = float.from_int(tf)
+            let scale = k1 + 1.0
+            let add = idf * (frequency / (frequency / scale + (k1 / scale) * norm))
+            score = Some(match score {
+                Some(sum) => sum + add,
+                None => add,
+            })
+        }
+        if let Some(s) = score {
+            list.push(mut hits, ModelHit(key: clone(row.key), score: s))
+        }
+    }
+    // Insertion sort: best score first, then the smaller key.
+    let mut sorted: List[ModelHit] = list.new()
+    for take hit in take hits {
+        let mut slot = list.len(sorted)
+        for i in 0u64 .. list.len(sorted) {
+            let other = view sorted[i]
+            if float.gt(hit.score, other.score) || (float.eq(hit.score, other.score) && key_before(
+                hit.key, other.key)) {
+                slot = i
+                break
+            }
+        }
+        list.insert(mut sorted, slot, take hit)
+    }
+    Ok(take sorted)
+}
+
+fn gram_band_parity(tx: store.Tx, env: (directory.Tables, String, bool)) -> Result[u64, String] {
+    let (tables, text, pure_only) = view env
+    let mut folded = string.new()
+    std.string.push_case_fold(mut folded, std.string.trim_ascii(text))
+    let model = gram_model(tx, tables, folded, pure_only)?
+    let q = directory_query.SymbolArgs(query: clone(text), pure_only: if pure_only {
+        Some(true)
+    } else {
+        None
+    }, authority: None, page: None, limit: None)
+    let words = directory_code.query(text)?
+    let mut held: Map[directory_index.SymbolKey, directory_index.SymbolHit] = map.new()
+    let band = directory_hits.gram_band(tx, tables, q, None, folded, words, 100, mut held)?
+    require(list.len(band) == list.len(model), "gram band found \(list.len(band)) symbols for \(text), the model \(list.len(model))")?
+    for i in 0u64 .. list.len(model) {
+        require(band[i].key.0 == model[i].key.0 && band[i].key.1 == model[i].key.1,
+            "gram band ranked another symbol at \(i) for \(text)")?
+        require(float.to_bits64(band[i].score) == float.to_bits64(model[i].score),
+            "gram band score bits differ from the model at \(i) for \(text)")?
+    }
+    Ok(list.len(model))
+}
+
+fn symbol_page(db: store.Db, tables: directory.Tables, text: String, pure_only: bool, page: u64,
+    limit: u64) -> Result[directory_index.Hits[directory_index.SymbolHit], String] waits {
+    let mut args = cat2("{\"query\":", pending.quoted(text))
+    if pure_only {
+        string.push(mut args, ",\"pure_only\":true")
+    }
+    string.push(mut args, ",\"page\":\(page),\"limit\":\(limit)}")
+    let format: std.json.Format[directory_index.Hits[directory_index.SymbolHit]] = result.unwrap(
+        std.json.interop())
+    let data = read_query(db, tables, "symbol_search", args)?
+    let hits = std.json.from_string(format, data, 1048576) ?=> |_| "invalid symbol_search reply"
+    Ok(take hits)
+}
+
+fn gram_model_keys(db: store.Db, tables: directory.Tables, text: String, pure_only: bool) ->
+    Result[List[ModelHit], String] waits {
+    let r = store.reader(db, 0) ?=> |_| "gram model reader"
+    let mut folded = string.new()
+    std.string.push_case_fold(mut folded, std.string.trim_ascii(text))
+    let Ok(Seen(seen)) = store.look(r, store.snapshot(db), None, (store.copy_env(tables), take folded,
+        pure_only), scoped_gram_model) else {
+        return Error("gram model read failed")
+    }
+    let store.Seen(value: take value, ..) = take seen
+    take value
+}
+
+fn scoped_gram_model(tx: store.Tx, env: (directory.Tables, String, bool)) -> Result[List[ModelHit],
+    String] {
+    let (tables, folded, pure_only) = view env
+    gram_model(tx, tables, folded, pure_only)
+}
+
+@test
+fn symbol_gram_band_model(worker: Compiler, parent: Dir, clock: Clock, random: Random,
+    tasks: Tasks) -> Result[(), String] waits {
+    let mut fixture = empty_catchup_fixture()
+    let names: Inline[String, 3] = ["acme.dev/grama", "acme.dev/gramb", "acme.dev/gramc"]
+    for i in 0u64 .. 3 {
+        let release = discovery_publish(worker, gram_slice_content(names[i], i == 2), None, i == 0,
+            false)?
+        add_catchup_release(mut fixture, release)?
+    }
+    let mut name = string.from("registry-gram-model-")
+    string.reserve(mut name, host.TEMP_NAME_SPARE_BYTES)
+    let destination = host.mkdtemp(parent, mut name) ?=> |_| "create gram model Store"
+    let mut db = store.open(tasks, destination, clock, random, directory.opening(
+        536870912)) ?=> |_| "open gram model Store"
+    let tables = store.bind_declaration(mut db, Migrate,
+        directory.schema) ?=> |_| "bind gram model schema"
+    let mut history = directory_log.empty()
+    let mut head = 0u64
+    replay_catchup(tasks, clock, worker, mut db, tables, mut history, fixture, 4, mut head, random,
+        directory.uninterrupted)?
+    let checked = scoped fn() -> Result[(), String] waits {
+        // Mid-word substrings: no symbol is named by them and no signature holds
+        // their atoms, so every hit comes from the gram band.
+        let queries: Inline[(String, bool), 6] = [("tring", false), ("ist[s", false),
+            ("ing, s", false), ("u6", false), ("e", false), ("tring", true)]
+        let r = store.reader(db, 0) ?=> |_| "gram band reader"
+        let mut reached = 0u64
+        for (text, pure_only) in queries {
+            let Ok(Seen(seen)) = store.look(r, store.snapshot(db), None, (store.copy_env(tables),
+                clone(text), pure_only), gram_band_parity) else {
+                return Error("gram band read failed")
+            }
+            let store.Seen(value: take value, ..) = take seen
+            let found = (take value)?
+            require(found > 0, "the gram slice has no substring match for \(text)")?
+            reached += 1
+            let model = gram_model_keys(db, tables, text, pure_only)?
+            // The full window, then pages that cut the ranking.
+            let full = symbol_page(db, tables, text, pure_only, 1, 100)?
+            require(list.len(full.hits) == list.len(model) && !full.has_more,
+                "symbol_search returned \(list.len(full.hits)) symbols for \(text), the model \(list.len(model))")?
+            for i in 0u64 .. list.len(model) {
+                require(full.hits[i].root == model[i].key.0 && full.hits[i].definition ==
+                    model[i].key.1, "symbol_search ranked another symbol at \(i) for \(text)")?
+            }
+            let limit = 2u64
+            let mut page = 1u64
+            while (page - 1) * limit < list.len(model) {
+                let cut = symbol_page(db, tables, text, pure_only, page, limit)?
+                let start = (page - 1) * limit
+                let stop = order.min(start + limit, list.len(model))
+                require(list.len(cut.hits) == stop - start && cut.has_more == (stop < list.len(
+                    model)), "page \(page) of \(text) cut the ranking wrongly")?
+                for i in start .. stop {
+                    require(cut.hits[i - start].root == model[i].key.0 && cut.hits[i -
+                        start].definition == model[i].key.1,
+                        "page \(page) of \(text) ranked another symbol at \(i)")?
+                }
+                page += 1
+            }
+        }
+        require(reached == 6, "a query never reached the gram band")
+    }
+    let verdict = checked()
+    result.unwrap(store.close(take db))
+    result.unwrap(std.dir.remove_all(parent, name))
+    verdict
+}
+
+// §2.3 "T3's limit": every symbol whose signature holds the query is a
+// candidate the band fetches and checks. 4,711 exports with about 150
+// signature bytes each are today's corpus; at ten times that, the worst query
+// (one scalar that every signature holds) must still finish inside the
+// serving read's step bound over the folded projections, or the band needs a
+// candidate filter.
+const STEP_BOUND_SYMBOLS: u64 = 47110
+
+const STEP_BOUND_BATCH: u64 = 1000
+
+fn step_bound_rows(mut tx: store.Tx, env: (directory.Tables, u64)) -> Result[(), store.Error] {
+    let (tables, first) = view env
+    for i in first .. order.min(first + STEP_BOUND_BATCH, STEP_BOUND_SYMBOLS) {
+        let mut root = string.from("r")
+        string.push_u64(mut root, i / 50)
+        let mut name = string.from("convert_")
+        string.push_u64(mut name, i)
+        let mut definition = string.from("scale/")
+        string.push(mut definition, name)
+        let mut signature = string.from("pub fn ")
+        string.push(mut signature, name)
+        string.push(mut signature,
+            "(take input: List[Record], limit: u64, codec: Map[String, Bytes]) -> Result[Option[Summary], DecodeError]")
+        let (grams, _) = result.unwrap(directory_hits.grams(signature, true,
+            directory_source.MAX_SYMBOL_TERMS))
+        let hit = directory_index.SymbolHit(identity: "acme.dev/scale@1", version: "1.0.0",
+            root: clone(root), module: "scale", name: clone(name), definition: clone(definition),
+            signature: take signature, package_authority: "pure", api_url: string.new(),
+            location: None)
+        let row = directory_index.Symbol(hit: take hit, lexical: take name, grams: take grams,
+            doc: "Decode records into a summary.", kind: "function", pure: true,
+            reached: list.new())
+        store.put(mut tx, tables.index.symbols, (take root, take definition), row)?
+    }
+    Ok(())
+}
+
+fn step_bound_query(tx: store.Tx, env: (directory.Tables, String)) -> Result[u64, String] {
+    let (tables, text) = view env
+    let q = directory_query.SymbolArgs(query: clone(text), pure_only: None, authority: None,
+        page: None, limit: None)
+    let words = directory_code.query(text)?
+    let mut held: Map[directory_index.SymbolKey, directory_index.SymbolHit] = map.new()
+    let band = directory_hits.gram_band(tx, tables, q, None, text, words, 100, mut held)?
+    Ok(list.len(band))
+}
+
+@test
+fn symbol_gram_band_step_bound(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[
+    (), String] waits {
+    let mut name = string.from("registry-gram-steps-")
+    string.reserve(mut name, host.TEMP_NAME_SPARE_BYTES)
+    let destination = host.mkdtemp(parent, mut name) ?=> |_| "create step bound Store"
+    let mut db = store.open(tasks, destination, clock, random, directory.opening(
+        1610612736)) ?=> |_| "open step bound Store"
+    let tables = store.bind_declaration(mut db, Migrate,
+        directory.schema) ?=> |_| "bind step bound schema"
+    let mut first = 0u64
+    let mut verdict: Result[(), String] = Ok(())
+    while first < STEP_BOUND_SYMBOLS {
+        if let Error(e) = directory.commit_value(store.run(mut db, None, (store.copy_env(tables),
+            first), step_bound_rows), "step bound rows") {
+            verdict = Error(take e)
+            break
+        }
+        first += STEP_BOUND_BATCH
+    }
+    // The gram band reads only symbol_grams, so only that projection is folded.
+    while verdict == Ok(()) {
+        match store.project_step(mut db, "symbol_grams", directory.projection_limits(
+            "symbol_grams")) {
+            Ok(Idle) => break,
+            Ok(_) => {},
+            Error(_) => {
+                verdict = Error("step bound projection failed")
+            },
+        }
+    }
+    if verdict == Ok(()) {
+        let r = result.unwrap(store.reader(db, 0))
+        verdict = match store.look(r, store.snapshot(db), Some(directory_service.LOOK_STEPS), (
+            store.copy_env(tables), string.from("e")), step_bound_query) {
+            Ok(Seen(store.Seen(value: Ok(found), ..))) => require(found == 100,
+                "the worst gram query matched \(found) of \(STEP_BOUND_SYMBOLS) symbols"),
+            Ok(Seen(store.Seen(value: Error(e), ..))) => Error(take e),
+            Ok(Stopped(_, _)) => Error(
+                "the gram band over \(STEP_BOUND_SYMBOLS) symbols passed the serving step bound"),
+            _ => Error("the step bound read failed"),
+        }
+    }
+    result.unwrap(store.close(take db))
+    result.unwrap(std.dir.remove_all(parent, name))
+    verdict
+}
+
+// O8, code half (VERDICT-STORE-BM25-CODE-SEARCH §2.3(1)-(3)). The model reads
+// the slice's sources itself, not the index: a passage is a source line with
+// at least one atom, so N, tokens and df are counts over those lines. It
+// applies the rarest-term rule (a term with df 0 empties the query; the least
+// df wins, the first on a tie), keeps the lines that hold that term and pass
+// `verify`, and scores BM25 written out. Equal scores rank by root bytes, file
+// ordinal, then line, the order of a block key and its passage.
+type CodeSource: send {
+    root: String,
+    path: String,
+    source: String
+}
+
+type ModelLine {
+    root: String,
+    ordinal: u64,
+    path: String,
+    line: u64,
+    window: u64,
+    text: String,
+    length: u64,
+    counts: Map[String, u64]
+}
+
+type CodeModelHit: send {
+    root: String,
+    ordinal: u64,
+    path: String,
+    line: u64,
+    window: u64,
+    score: f64
+}
+
+// A code atom's search term: `term_word` less its leading separator.
+fn model_term(atom: String) -> String {
+    let word = directory_code.term_word(atom)
+    string.from(string.slice(word, 1, string.byte_len(word)))
+}
+
+fn code_model_lines(tx: store.Tx, tables: directory.Tables, sources: List[CodeSource]) -> Result[
+    List[ModelLine], String] {
+    let mut out: List[ModelLine] = list.new()
+    let mut files = 0u64
+    let mut cursor = store.range(tx, tables.index.files, Unbounded,
+        Unbounded) ?=> |_| "model cannot range files"
+    while let Some((key, file)) = store.next_in(tx, mut cursor) ?=> |_| "model cannot read file" {
+        files += 1
+        let mut found: Option[String] = None
+        for s in sources {
+            if s.root == key.0 && s.path == file.path {
+                found = Some(clone(s.source))
+            }
+        }
+        let Some(source) = take found else {
+            return Error("the code model has no source for an indexed file")
+        }
+        for line in directory_source.lines(source, directory_source.MAX_LINES)? {
+            let text = string.slice(source, line.span.start, line.span.end)
+            let atoms = directory_code.atoms(text, true)
+            if list.len(atoms) == 0 {
+                continue
+            }
+            let mut counts: Map[String, u64] = map.new()
+            for atom in atoms {
+                map.update_or_insert(mut counts, model_term(atom.word), 0u64, scoped fn(mut n: u64) {
+                    n += 1
+                })
+            }
+            list.push(mut out, ModelLine(root: clone(key.0), ordinal: key.1, path: clone(file.path),
+                line: line.number, window: line.window, text: string.from(text),
+                length: list.len(atoms), counts: take counts))
+        }
+    }
+    require(files == list.len(sources), "the slice indexed \(files) of \(list.len(sources)) files")?
+    Ok(take out)
+}
+
+fn code_before(a: CodeModelHit, b: CodeModelHit) -> bool {
+    let root = list.compare_bytes(string.as_bytes(a.root), string.as_bytes(b.root))
+    if root != Equal {
+        return root == Less
+    }
+    if a.ordinal != b.ordinal {
+        return a.ordinal < b.ordinal
+    }
+    a.line < b.line
+}
+
+// BM25 with k1 = 1.2 and b = 0.75 on the rarest term alone: idf = ln(1 + (N - df + 0.5) /
+// (df + 0.5)), times tf / (tf / (k1 + 1) + k1 / (k1 + 1) * (1 - b + b * len / mean)).
+fn code_model(lines: List[ModelLine], text: String) -> Result[List[CodeModelHit], String] {
+    let wanted = directory_code.query(text)?
+    let mut hits: List[CodeModelHit] = list.new()
+    let n = list.len(lines)
+    let mut total = 0u64
+    for l in lines {
+        total += l.length
+    }
+    let mut rarest: Option[(String, u64)] = None
+    for atom in wanted {
+        let term = model_term(atom.word)
+        let mut df = 0u64
+        for l in lines {
+            if map.contains(l.counts, term) {
+                df += 1
+            }
+        }
+        if df == 0 {
+            return Ok(take hits)
+        }
+        if let Some((_, smallest)) = view rarest {
+            if df >= smallest {
+                continue
+            }
+        }
+        rarest = Some((take term, df))
+    }
+    let Some((term, df)) = take rarest else {
+        return Ok(take hits)
+    }
+    let k1: f64 = 1.2
+    let b: f64 = 0.75
+    let mean: f64 = float.from_int(total) / float.from_int(n)
+    let documents: f64 = float.from_int(df)
+    let absent: f64 = float.from_int(n - df)
+    let idf = float.log1p((absent + 0.5) / (documents + 0.5))
+    for l in lines {
+        let Some(tf) = map.get(l.counts, term) else {
+            continue
+        }
+        let Some(_) = directory_code.verify(l.text, wanted) else {
+            continue
+        }
+        let size: f64 = float.from_int(l.length)
+        let norm = 1.0 - b + b * (size / mean)
+        let frequency: f64 = float.from_int(tf)
+        let scale = k1 + 1.0
+        let score = idf * (frequency / (frequency / scale + (k1 / scale) * norm))
+        list.push(mut hits, CodeModelHit(root: clone(l.root), ordinal: l.ordinal,
+            path: clone(l.path), line: l.line, window: l.window, score: score))
+    }
+    let mut sorted: List[CodeModelHit] = list.new()
+    for take hit in take hits {
+        let mut slot = list.len(sorted)
+        for i in 0u64 .. list.len(sorted) {
+            let other = view sorted[i]
+            if float.gt(hit.score, other.score) || (float.eq(hit.score, other.score) && code_before(
+                hit, other)) {
+                slot = i
+                break
+            }
+        }
+        list.insert(mut sorted, slot, take hit)
+    }
+    Ok(take sorted)
+}
+
+fn code_band_parity(tx: store.Tx, env: (directory.Tables, List[CodeSource], String)) -> Result[List[
+    CodeModelHit], String] {
+    let (tables, sources, text) = view env
+    let lines = code_model_lines(tx, tables, sources)?
+    let model = code_model(lines, text)?
+    let wanted = directory_code.query(text)?
+    let band = directory_hits.code_band(tx, tables, wanted, None,
+        100) ?=> |_| "code band unavailable"
+    let shown = order.min(list.len(model), 100u64)
+    require(list.len(band) == shown, "code band found \(list.len(band)) lines for \(text), the model \(shown)")?
+    for i in 0u64 .. shown {
+        let Some(block) = store.fetch(tx, tables.index.blocks,
+            band[i].key) ?=> |_| "code band block unreadable" else {
+            return Error("code band named a missing block")
+        }
+        let line = block.first_line + band[i].passage
+        require(band[i].key.0 == model[i].root && band[i].key.1 == model[i].ordinal && line ==
+            model[i].line, "code band ranked another line at \(i) for \(text)")?
+        require(float.to_bits64(band[i].score) == float.to_bits64(model[i].score),
+            "code band score bits differ from the model at \(i) for \(text)")?
+        require(directory_index.window(block, line) == model[i].window,
+            "block \(band[i].key.2) gives line \(line) another window")?
+    }
+    Ok(take model)
+}
+
+fn code_page(db: store.Db, tables: directory.Tables, text: String, page: u64, limit: u64) ->
+    Result[directory_index.Hits[directory_index.CodeHit], String] waits {
+    let args = cat2(cat2("{\"query\":", pending.quoted(text)),
+        ",\"page\":\(page),\"limit\":\(limit)}")
+    let format: std.json.Format[directory_index.Hits[directory_index.CodeHit]] = result.unwrap(
+        std.json.interop())
+    let data = read_query(db, tables, "code_search", args)?
+    let hits = std.json.from_string(format, data, 4194304) ?=> |_| "invalid code_search reply"
+    Ok(take hits)
+}
+
+fn code_hit_matches(hit: directory_index.CodeHit, model: CodeModelHit) -> Result[bool, String] {
+    let url = directory_source.source_url(hit.identity, hit.version, model.path, model.line,
+        model.window)?
+    Ok(hit.root == model.root && hit.path == model.path && hit.line == model.line &&
+        hit.source_url == url)
+}
+
+// A line of the wide file: 400 bytes, so its 150 lines take two source blocks
+// (lines 1-81 and 82-150) and two source windows (from lines 1 and 123), and
+// the second block starts inside the first window.
+fn wide_line(i: u64) -> String {
+    let mut line = string.from("// line\(i) alpha")
+    if i % 3 == 0 {
+        string.push(mut line, " alpha alpha")
+    }
+    if i % 7 == 0 {
+        string.push(mut line, " beta_gamma(delta)")
+    }
+    if i % 10 == 0 {
+        string.push(mut line, " beacon")
+    }
+    string.push(mut line, " ")
+    while string.byte_len(line) < 400 {
+        string.push(mut line, "q")
+    }
+    string.push(mut line, "\n")
+    take line
+}
+
+fn code_slice_content(name: String, files: List[(String, String)]) -> Bytes {
+    let mut content: Bytes = list.new()
+    list.append(mut content, b"\x05\x00\x04\x04")
+    list.push(mut content, int.narrow(string.byte_len(name)))
+    list.append(mut content, string.as_bytes(name))
+    list.append(mut content, b"\x01\x00\x00\x00\x09charge-v1\x00")
+    list.push(mut content, int.narrow(list.len(files)))
+    for (path, source) in files {
+        let Some((module_name, _)) = std.string.split_once(path, ".") else {
+            fail("fixture path")
+        }
+        fixture_member(mut content, path, module_name, source)
+    }
+    list.push(mut content, 0)
+    take content
+}
+
+@test
+fn code_band_model(worker: Compiler, parent: Dir, clock: Clock, random: Random, tasks: Tasks) ->
+    Result[(), String] waits {
+    let mut wide = string.new()
+    for i in 1u64 .. 151 {
+        string.push(mut wide, wide_line(i))
+    }
+    let small =
+        "/// small\npub fn alpha(n: u64) -> u64 { n }\n// beacon beta_gamma\n// alpha beacon beacon\n// alpha\n"
+    let other =
+        "pub fn beacon(x: u64) -> u64 { x }\n// alpha\n// alpha\n// beta_gamma(delta) beacon\n// gammaDelta beacon\n"
+    let mut a_files: List[(String, String)] = list.new()
+    list.push(mut a_files, (string.from("small.hirsel"), string.from(small)))
+    list.push(mut a_files, (string.from("wide.hirsel"), clone(wide)))
+    let mut b_files: List[(String, String)] = list.new()
+    list.push(mut b_files, (string.from("other.hirsel"), string.from(other)))
+    let mut fixture = empty_catchup_fixture()
+    let mut sources: List[CodeSource] = list.new()
+    let first = discovery_publish(worker, code_slice_content("acme.dev/codea", a_files), None,
+        true, false)?
+    for (path, source) in a_files {
+        list.push(mut sources, CodeSource(root: clone(first.root), path: clone(path),
+            source: clone(source)))
+    }
+    add_catchup_release(mut fixture, first)?
+    let second = discovery_publish(worker, code_slice_content("acme.dev/codeb", b_files), None,
+        false, false)?
+    for (path, source) in b_files {
+        list.push(mut sources, CodeSource(root: clone(second.root), path: clone(path),
+            source: clone(source)))
+    }
+    add_catchup_release(mut fixture, second)?
+    let mut name = string.from("registry-code-model-")
+    string.reserve(mut name, host.TEMP_NAME_SPARE_BYTES)
+    let destination = host.mkdtemp(parent, mut name) ?=> |_| "create code model Store"
+    let mut db = store.open(tasks, destination, clock, random, directory.opening(
+        536870912)) ?=> |_| "open code model Store"
+    let tables = store.bind_declaration(mut db, Migrate,
+        directory.schema) ?=> |_| "bind code model schema"
+    let mut history = directory_log.empty()
+    let mut head = 0u64
+    replay_catchup(tasks, clock, worker, mut db, tables, mut history, fixture, 3, mut head, random,
+        directory.uninterrupted)?
+    let checked = scoped fn() -> Result[(), String] waits {
+        let queries: Inline[String, 7] = ["beacon", "alpha", "beta_gamma(delta)", "gamma delta",
+            "line123", "line100 alpha", "nosuchatom"]
+        let r = store.reader(db, 0) ?=> |_| "code band reader"
+        let mut windows = 0u64
+        for text in queries {
+            let Ok(Seen(seen)) = store.look(r, store.snapshot(db), None, (store.copy_env(tables),
+                clone(sources), clone(text)), code_band_parity) else {
+                return Error("code band read failed")
+            }
+            let store.Seen(value: take value, ..) = take seen
+            let model = (take value)?
+            let shown = order.min(list.len(model), 100u64)
+            for i in 0u64 .. shown {
+                if model[i].window > 1 || (model[i].path == "wide.hirsel" && model[i].line > 81) {
+                    windows += 1
+                }
+            }
+            let full = code_page(db, tables, text, 1, 100)?
+            require(list.len(full.hits) == shown && !full.has_more,
+                "code_search returned \(list.len(full.hits)) lines for \(text), the model \(shown)")?
+            for i in 0u64 .. shown {
+                require(code_hit_matches(full.hits[i], model[i])?,
+                    "code_search showed another line or link at \(i) for \(text)")?
+            }
+            let limit = 2u64
+            let mut page = 1u64
+            while page <= 5 && (page - 1) * limit < shown {
+                let cut = code_page(db, tables, text, page, limit)?
+                let start = (page - 1) * limit
+                let stop = order.min(start + limit, shown)
+                require(list.len(cut.hits) == stop - start && cut.has_more == (stop < list.len(
+                    model)), "page \(page) of \(text) cut the ranking wrongly")?
+                for i in start .. stop {
+                    require(code_hit_matches(cut.hits[i - start], model[i])?,
+                        "page \(page) of \(text) showed another line at \(i)")?
+                }
+                page += 1
+            }
+        }
+        require(windows > 0, "no hit fell in the second block or window")
+    }
+    let verdict = checked()
+    result.unwrap(store.close(take db))
+    result.unwrap(std.dir.remove_all(parent, name))
+    verdict
+}
+
+// O6 (VERDICT-STORE-BM25-CODE-SEARCH §4.3, I1): the code projection's
+// logical bytes at idle stay within a bound derived from search's codec
+// (README "Posting blocks" and "Mentions") and Store's row charge
+// 62 + o6_r8(4 + key) + o6_r8(value), over counts the law takes from the rows it
+// writes; during a merge they stay within 2.5 times it. Per-posting rows or
+// leaked generations exceed it.
+const O6_UNITS: u64 = 48
+
+const O6_BATCH: u64 = 8
+
+const O6_LINES: u64 = 400
+
+fn o6_r8(n: u64) -> u64 {
+    (n + 7) / 8 * 8
+}
+
+fn o6_charge(key: u64, value: u64) -> u64 {
+    62 + o6_r8(4 + key) + o6_r8(value)
+}
+
+fn o6_leb(x: u64) -> u64 {
+    let mut n = 1u64
+    let mut v = x >> 7
+    while v != 0 {
+        n += 1
+        v = v >> 7
+    }
+    n
+}
+
+fn o6_bits(x: u64) -> u64 {
+    let mut n = 0u64
+    let mut v = x
+    while v != 0 {
+        n += 1
+        v = v >> 1
+    }
+    n
+}
+
+fn o6_root(u: u64) -> String {
+    "o6root\(u / O6_BATCH)"
+}
+
+fn o6_block(u: u64) -> directory_index.Block {
+    let mut text = string.new()
+    let mut offsets: List[directory_source.Span] = list.new()
+    for j in 0u64 .. O6_LINES {
+        let start = string.byte_len(text)
+        string.push(mut text, "let common\(j % 5) = term\(j % 3) + rare_u\(u)_\(j % 11)(value)")
+        if j % 4 == 0 {
+            string.push(mut text, " + common\(j % 5)")
+        }
+        list.push(mut offsets, directory_source.Span(start: start, end: string.byte_len(text)))
+        string.push(mut text, "\n")
+    }
+    let mut windows: List[u64] = list.new()
+    list.push(mut windows, 1u64)
+    directory_index.Block(first_line: 1, text: take text, offsets: take offsets,
+        windows: take windows)
+}
+
+// A key's bytes inside a key component: each zero byte escaped, then a
+// two-byte terminator.
+fn o6_escaped(raw: u64, zeros: u64) -> u64 {
+    raw + zeros + 2
+}
+
+fn o6_zeros(x: u64) -> u64 {
+    let mut n = 0u64
+    for i in 0u64 .. 8 {
+        if (x >> (8 * i)) & 0xff == 0 {
+            n += 1
+        }
+    }
+    n
+}
+
+type TermCount {
+    keys: u64,
+    postings: u64,
+    max_passage: u64,
+    max_tf: u64,
+    max_length: u64,
+    entries: u64
+}
+
+// The bound: per unit a mention row; per term at most one TermMeta per live
+// generation (G <= floor(log2(R + 1)) at idle), and posting data no larger
+// than its keys' front-coding worst case and its postings at the widest
+// column widths. A term of one block in every generation is inline; a larger
+// term's blocks close only when full, so it has at most one open block per
+// generation plus one per 128 keys, per 1,024 postings and per 2,043 bytes
+// of data, each a row and a fence.
+fn o6_bound(units: u64) -> (u64, u64) {
+    let mut generations = 0u64
+    while (1u64 << (generations + 1)) <= units + 1 {
+        generations += 1
+    }
+    let mut terms: Map[String, TermCount] = map.new()
+    let mut mentions = 0u64
+    let mut line_pairs = 0u64
+    let mut raw_max = 0u64
+    let mut escaped_max = 0u64
+    for u in 0u64 .. units {
+        let block = o6_block(u)
+        let root = o6_root(u)
+        let raw = string.byte_len(root) + 2 + 16
+        let zeros = 2 + o6_zeros(u % O6_BATCH) + o6_zeros(0)
+        let key = o6_escaped(raw, zeros)
+        raw_max = order.max(raw_max, raw)
+        escaped_max = order.max(escaped_max, key)
+        let mut passages = 0u64
+        let mut previous = 0u64
+        let mut packed = 0u64
+        let mut order_of: List[String] = list.new()
+        let mut occurs: Map[String, List[(u64, u64)]] = map.new()
+        for i in 0u64 .. list.len(block.offsets) {
+            let span = view block.offsets[i]
+            let atoms = directory_code.atoms(string.slice(block.text, span.start, span.end), true)
+            if list.len(atoms) == 0 {
+                continue
+            }
+            let code = if passages == 0 {
+                i
+            } else {
+                i - previous - 1
+            }
+            packed += o6_leb(code) + o6_leb(list.len(atoms))
+            passages += 1
+            previous = i
+            let mut tf: Map[String, u64] = map.new()
+            let mut seen: List[String] = list.new()
+            for atom in atoms {
+                let term = model_term(atom.word)
+                if !map.contains(tf, term) {
+                    list.push(mut seen, clone(term))
+                }
+                map.update_or_insert(mut tf, take term, 0u64, scoped fn(mut n: u64) {
+                    n += 1
+                })
+            }
+            for term in seen {
+                let count = option.unwrap(map.get(tf, term))
+                if !map.contains(occurs, term) {
+                    list.push(mut order_of, clone(term))
+                    map.insert(mut occurs, clone(term), list.new())
+                }
+                map.update_or_insert(mut occurs, clone(term), list.new(), scoped fn(mut held: List[
+                    (u64, u64)]) {
+                    list.push(mut held, (i, count))
+                })
+                map.update_or_insert(mut terms, clone(term), TermCount(keys: 0, postings: 0,
+                    max_passage: 0, max_tf: 0, max_length: 0, entries: 0), scoped fn(
+                    mut c: TermCount) {
+                    c.postings += 1
+                    c.max_passage = order.max(c.max_passage, i)
+                    c.max_tf = order.max(c.max_tf, count)
+                    c.max_length = order.max(c.max_length, list.len(atoms))
+                })
+                line_pairs += 1
+            }
+        }
+        packed = o6_leb(passages) + packed + o6_leb(list.len(order_of))
+        for term in order_of {
+            let held = option.unwrap(map.get(occurs, term))
+            packed += o6_leb(string.byte_len(term)) + string.byte_len(term) + o6_leb(list.len(held))
+            for k in 0u64 .. list.len(held) {
+                let code = if k == 0 {
+                    held[k].0
+                } else {
+                    held[k].0 - held[k - 1].0 - 1
+                }
+                packed += o6_leb(code) + o6_leb(held[k].1 - 1)
+            }
+            map.update_or_insert(mut terms, clone(term), TermCount(keys: 0, postings: 0,
+                max_passage: 0, max_tf: 0, max_length: 0, entries: 0), scoped fn(
+                mut c: TermCount) {
+                c.keys += 1
+                c.entries += 2 * o6_leb(raw) + raw + o6_leb(list.len(held))
+            })
+        }
+        mentions += o6_charge(4 + 4 + key, 11 + packed)
+    }
+    let mut postings_bytes = 0u64
+    for (term, c) in terms {
+        let length = string.byte_len(term)
+        let width = o6_bits(c.max_passage) + o6_bits(c.max_tf - 1) + o6_bits(c.max_length)
+        let data = c.entries + (c.postings * width + 7) / 8
+        let metas = order.min(generations, c.keys)
+        let meta_row = o6_charge(4 + 4 + length + 2, 1 + 10 + 171 + 10 + 56 + 3) + 7
+        if c.keys <= 128 && c.postings <= 1024 && data + 56 <= 2043 {
+            postings_bytes += metas * meta_row + data
+        } else {
+            let blocks = metas + c.keys / 128 + c.postings / 1024 + data / 2043
+            let block_row = o6_charge(4 + 4 + length + 2 + escaped_max + 8, 10 + 56 + 3) + 7
+            let fence = 10 + raw_max + 10 + 10 + 171 + 16
+            postings_bytes += metas * meta_row + blocks * (block_row + fence) + data
+        }
+    }
+    let projection = o6_charge(64, 256 + 48 * (generations + 2) + 2 * (raw_max + 10))
+    (3 * 126 + projection + mentions + postings_bytes, line_pairs)
+}
+
+fn o6_rows(mut tx: store.Tx, env: (directory.Tables, u64)) -> Result[(), store.Error] {
+    let (tables, first) = view env
+    for u in first .. first + O6_BATCH {
+        store.put(mut tx, tables.index.blocks, (o6_root(u), u % O6_BATCH, 0u64), o6_block(u))?
+    }
+    Ok(())
+}
+
+// Opens the O6 Store in `space`, bound to the Directory schema.
+fn o6_open(space: Dir, tasks: Tasks, clock: Clock, random: Random) -> Result[(store.Db,
+    directory.Tables), String] waits {
+    let mut db = store.open(tasks, space, clock, random, directory.opening(
+        536870912)) ?=> |_| "open O6 Store"
+    let tables = store.bind_declaration(mut db, Migrate, directory.schema) ?=> |_| "bind O6 schema"
+    Ok((take db, take tables))
+}
+
+// The O6 Store's logical bytes once reopened: a fold leaves an older head
+// retained until the Store reopens, and Store's account is exact only
+// without one.
+fn o6_settled(take db: store.Db, space: Dir, tasks: Tasks, clock: Clock, random: Random) -> Result[(store.Db, directory.Tables, u64), String] waits {
+    let _ = store.close(take db)
+    let (reopened, tables) = o6_open(space, tasks, clock, random)?
+    if !store.accounts(reopened).exact {
+        let _ = store.close(take reopened)
+        return Error("a reopened O6 Store kept an inexact account")
+    }
+    let logical = store.accounts(reopened).logical
+    Ok((take reopened, take tables, logical))
+}
+
+// Two Stores take the same source blocks; only `folded` runs the code_text
+// projection. Their settled difference is what the projection holds, so
+// rows the put itself writes (the block, its statistics) cancel. The
+// in-flight peak also counts retained versions; the merge allowance bounds it.
+@test
+fn code_text_bytes(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(), String]
+    waits {
+    let (bound, line_pairs) = o6_bound(O6_UNITS)
+    require(bound < 126 * line_pairs,
+        "the O6 slice cannot tell per-posting rows (\(126 * line_pairs) B) from the bound (\(bound) B)")?
+    let mut folded_name = string.from("registry-code-bytes-")
+    string.reserve(mut folded_name, host.TEMP_NAME_SPARE_BYTES)
+    let folded_space = host.mkdtemp(parent, mut folded_name) ?=> |_| "create O6 Store"
+    let mut plain_name = string.from("registry-code-plain-")
+    string.reserve(mut plain_name, host.TEMP_NAME_SPARE_BYTES)
+    let plain_space = host.mkdtemp(parent, mut plain_name) ?=> |_| "create O6 twin Store"
+    let (folded_db, folded_bound) = o6_open(folded_space, tasks, clock, random)?
+    let mut folded = take folded_db
+    let mut folded_tables = take folded_bound
+    let (plain_db, plain_bound) = o6_open(plain_space, tasks, clock, random)?
+    let mut plain = take plain_db
+    let mut plain_tables = take plain_bound
+    let folded_start = store.accounts(folded).logical
+    let plain_start = store.accounts(plain).logical
+    let limits = directory.projection_limits("code_text")
+    let mut peak = 0u64
+    let mut derived = 0u64
+    let mut first = 0u64
+    while first < O6_UNITS {
+        directory.commit_value(store.run(mut plain, None, (store.copy_env(plain_tables), first),
+            o6_rows), "O6 twin rows")?
+        let (p, pt, plain_bytes) = o6_settled(take plain, plain_space, tasks, clock, random)?
+        plain = take p
+        plain_tables = take pt
+        let base = folded_start + int.saturating_sub(plain_bytes, plain_start)
+        directory.commit_value(store.run(mut folded, None, (store.copy_env(folded_tables), first),
+            o6_rows), "O6 rows")?
+        loop {
+            let mut worked = false
+            loop {
+                let step = store.project_step(mut folded, "code_text",
+                    limits) ?=> |_| "O6 projection step"
+                peak = order.max(peak, int.saturating_sub(store.accounts(folded).logical, base))
+                if let Idle = step {
+                    break
+                }
+                worked = true
+            }
+            let (f, ft, folded_bytes) = o6_settled(take folded, folded_space, tasks, clock, random)?
+            folded = take f
+            folded_tables = take ft
+            derived = int.saturating_sub(folded_bytes, base)
+            if !worked {
+                break
+            }
+        }
+        let (held, _) = o6_bound(first + O6_BATCH)
+        require(derived <= held,
+            "code_text holds \(derived) B at idle after \(first + O6_BATCH) units over a bound of \(held) B")?
+        first += O6_BATCH
+    }
+    let _ = store.close(take folded)
+    let _ = store.close(take plain)
+    std.dir.remove_all(parent, folded_name) ?=> |_| "remove O6 Store"
+    std.dir.remove_all(parent, plain_name) ?=> |_| "remove O6 twin Store"
+    require(derived > 0, "O6 folded no code_text rows")?
+    require(2 * peak <= 5 * bound,
+        "code_text reached \(peak) B during a merge over 2.5 times its \(bound) B bound")
 }

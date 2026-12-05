@@ -1,7 +1,6 @@
 pub type SourceRow: send =
     FileRow(directory_source.File)
     | BlockRow(u64, u64, directory_index.Block)
-    | CodeRow(u64, u64, directory_index.Code)
     | SymbolRow(directory_index.Symbol)
 
 pub type YieldRow = scoped fn(take SourceRow, u64) -> Result[(), String] waits
@@ -61,6 +60,7 @@ fn source_rows(inventory: List[compiler.IndexedMember], write_row: YieldRow) -> 
             let start = positions[first].span.start
             let mut end = start
             let mut offsets: List[directory_source.Span] = list.new()
+            let mut windows: List[u64] = list.new()
             while at < list.len(positions) {
                 let line = view positions[at]
                 let next = if at + 1 < list.len(positions) {
@@ -73,27 +73,23 @@ fn source_rows(inventory: List[compiler.IndexedMember], write_row: YieldRow) -> 
                 }
                 list.push(mut offsets, directory_source.Span(start: line.span.start - start,
                     end: line.span.end - start))
+                let held = list.len(windows)
+                if held == 0 || windows[held - 1] != line.window {
+                    list.push(mut windows, line.window)
+                }
                 let text = string.slice(member.source, line.span.start, line.span.end)
-                let atoms = directory_code.atoms(text, true)
-                let count = list.len(atoms)
+                let count = list.len(directory_code.atoms(text, true))
                 if count > remaining {
                     return Error("code atoms")
                 }
                 remaining -= count
-                if count != 0 {
-                    let lexical = directory_code.terms(atoms)
-                    let cost = string.byte_len(lexical) + 128
-                    write_row(CodeRow(file.ordinal, line.number, directory_index.Code(
-                        block_number: block_number, lexical: take lexical, window: line.window)),
-                        cost)?
-                }
                 at += 1
                 end = next
             }
-            let cost = end - start + list.len(offsets) * 16 + 128
+            let cost = end - start + list.len(offsets) * 16 + list.len(windows) * 8 + 128
             write_row(BlockRow(file.ordinal, block_number, directory_index.Block(first_line: first +
                 1, text: string.from(string.slice(member.source, start, end)),
-                offsets: take offsets)), cost)?
+                offsets: take offsets, windows: take windows)), cost)?
             block_number += 1
         }
     }
@@ -226,8 +222,6 @@ fn store_rows(mut tx: store.Tx, tables: directory.Tables, identity: String, root
             FileRow(file) => store.put(mut tx, idx.files, (clone(root), file.ordinal), file)?,
             BlockRow(ordinal, number, block) => store.put(mut tx, idx.blocks, (clone(root), ordinal,
                 number), block)?,
-            CodeRow(ordinal, line, code) => store.put(mut tx, idx.lines, (clone(root), ordinal,
-                line), code)?,
             SymbolRow(symbol) => store.put(mut tx, idx.symbols,
                 (clone(root), clone(symbol.hit.definition)), symbol)?,
         }
@@ -301,7 +295,6 @@ fn erase[K: key, V: codec + send](mut db: store.Db, table: store.Table[K, V], ro
 
 fn drop_code(mut db: store.Db, idx: directory_index.Index, root: String,
     control: directory.ReplayControl) -> Result[(), String] waits {
-    erase(mut db, idx.lines, root, control)?
     erase(mut db, idx.blocks, root, control)?
     erase(mut db, idx.files, root, control)
 }

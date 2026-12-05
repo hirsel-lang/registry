@@ -111,3 +111,46 @@ pub fn api_url(identity: String, version: Option[String], n: u64, anchor: String
     string.push(mut url, anchor)
     take url
 }
+
+// One module of the public API: its export count across every window and the
+// window its first export falls in.
+pub type Module: send {
+    path: String,
+    count: u64,
+    window: u64,
+    anchor: String
+}
+
+pub fn module_anchor(path: String) -> String {
+    let mut anchor = string.from("mod-")
+    string.push(mut anchor, pending.sha256_hex(string.as_bytes(path)))
+    take anchor
+}
+
+// Every module in export order, placed by the same partition as window.
+pub fn modules(facts: directory_facts.Facts) -> List[Module] {
+    let mut out: List[Module] = list.new()
+    let mut state = partition()
+    let mut path = string.new()
+    let mut count = 0u64
+    let mut first = 0u64
+    for export in facts.exports {
+        let n = place(mut state, preview(export))
+        if count > 0 && export.module_path == path {
+            count += 1
+            continue
+        }
+        if count > 0 {
+            list.push(mut out,
+                Module(path: clone(path), count, window: first, anchor: module_anchor(path)))
+        }
+        path = clone(export.module_path)
+        count = 1
+        first = n
+    }
+    if count > 0 {
+        list.push(mut out,
+            Module(path: clone(path), count, window: first, anchor: module_anchor(path)))
+    }
+    take out
+}

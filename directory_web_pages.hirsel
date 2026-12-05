@@ -60,20 +60,125 @@ fn collect_exports(tx: store.Tx, tables: directory.Tables, content: String,
     Ok(take out)
 }
 
-fn public_api(mut h: html.Writer, items: List[ExportView], identity: String, version: Option[
-    String], n: u64, win: directory_api.Window) {
+// The module index links each module to the window that shows it: this one when
+// the module has exports here, otherwise the window its first export falls in.
+fn module_index(mut h: html.Writer, modules: List[directory_api.Module], items: List[ExportView],
+    identity: String, version: Option[String], n: u64) {
+    if list.len(modules) < 2 {
+        return
+    }
+    html.nav(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "mod-index")
+        html.aria(mut a, ARIA_LABEL, "Modules")
+    }, scoped fn(mut nav: html.Writer) {
+        html.ol(mut nav, html.plain, scoped fn(mut ol: html.Writer) {
+            for m in modules {
+                let mut here = false
+                for ev in items {
+                    if ev.entry.module_path == m.path {
+                        here = true
+                        break
+                    }
+                }
+                let href = if here {
+                    let mut s = string.from("#")
+                    string.push(mut s, m.anchor)
+                    take s
+                } else {
+                    directory_api.api_url(identity, clone(version), m.window, m.anchor)
+                }
+                html.li(mut ol, html.plain, scoped fn(mut li: html.Writer) {
+                    html.a(mut li, scoped fn(mut a: html.Attrs) {
+                        html.href(mut a, directory_html.safe_url(href))
+                    }, scoped fn(mut link: html.Writer) {
+                        html.code_text(mut link, html.plain, directory_html.sanitize(m.path))
+                        html.text(mut link, " ")
+                        html.span(mut link, scoped fn(mut a: html.Attrs) {
+                            html.class(mut a, "n")
+                        }, scoped fn(mut sp: html.Writer) {
+                            directory_html.num(mut sp, m.count)
+                        })
+                    })
+                })
+            }
+        })
+    })
+}
+
+fn export_item(mut ul: html.Writer, ev: ExportView) {
+    let export = view ev.entry
+    let anchor_id = directory_html.id_of(export.anchor)
+    let mut hash_href = string.from("#")
+    string.push(mut hash_href, export.anchor)
+    html.li(mut ul, scoped fn(mut a: html.Attrs) {
+        html.set_id(mut a, anchor_id)
+    }, scoped fn(mut li: html.Writer) {
+        html.div(mut li, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "sym")
+        }, scoped fn(mut sym: html.Writer) {
+            let name = directory_sections.symbol_name(export.signature)
+            let label = if name == "" {
+                directory_html.sanitize(export.definition)
+            } else {
+                directory_html.sanitize(name)
+            }
+            html.a_text(mut sym, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "name")
+                html.href(mut a, directory_html.safe_url(hash_href))
+            }, label)
+            if let Some(at) = view ev.location {
+                html.a(mut sym, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "src")
+                    html.href(mut a, directory_html.safe_url(at.source_url))
+                }, scoped fn(mut link: html.Writer) {
+                    directory_html.put(mut link, at.path)
+                    html.text(mut link, ":")
+                    directory_html.num(mut link, at.line)
+                })
+            }
+        })
+        directory_html.signature(mut li, export.signature)
+        if export.clipped {
+            html.p(mut li, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "hint")
+            }, scoped fn(mut p: html.Writer) {
+                html.text(mut p, "Signature shortened here. The ")
+                html.code_text(mut p, html.plain, "interface")
+                html.text(mut p, " discovery tool returns it in full.")
+            })
+        }
+        if export.doc != "" {
+            html.p(mut li, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "doc")
+            }, scoped fn(mut p: html.Writer) {
+                directory_html.inline_doc(mut p, export.doc)
+            })
+        }
+    })
+}
+
+// Modules start closed so the page opens on the index; a link to a symbol opens
+// its module, and the open state survives pager morphs.
+fn public_api(mut h: html.Writer, items: List[ExportView], modules: List[directory_api.Module],
+    identity: String, version: Option[String], n: u64, win: directory_api.Window) {
     html.section(mut h, scoped fn(mut a: html.Attrs) {
         html.class(mut a, "block")
         html.set_id(mut a, directory_html.id_of("api"))
     }, scoped fn(mut sec: html.Writer) {
-        html.h2(mut sec, html.plain, scoped fn(mut h2: html.Writer) {
-            html.text(mut h2, "Public API ")
-            html.span(mut h2, scoped fn(mut a: html.Attrs) {
-                html.class(mut a, "n")
-            }, scoped fn(mut sp: html.Writer) {
-                directory_html.num(mut sp, win.total)
+        html.div(mut sec, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "api-head")
+        }, scoped fn(mut head: html.Writer) {
+            html.h2(mut head, html.plain, scoped fn(mut h2: html.Writer) {
+                html.text(mut h2, "Public API ")
+                html.span(mut h2, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "n")
+                }, scoped fn(mut sp: html.Writer) {
+                    directory_html.num(mut sp, win.total)
+                })
             })
+            package_find(mut head, identity)
         })
+        module_index(mut sec, modules, items, identity, clone(version), n)
         api_nav(mut sec, identity, clone(version), n, win)
         let mut idx = 0u64
         let count = list.len(items)
@@ -83,64 +188,29 @@ fn public_api(mut h: html.Writer, items: List[ExportView], identity: String, ver
             while end < count && items[end].entry.module_path == module {
                 end += 1
             }
-            html.h3_text(mut sec, scoped fn(mut a: html.Attrs) {
-                html.class(mut a, "mod")
-            }, directory_html.sanitize(module))
-            html.ul(mut sec, scoped fn(mut a: html.Attrs) {
-                html.class(mut a, "api")
-            }, scoped fn(mut ul: html.Writer) {
-                for j in idx .. end {
-                    let ev = view items[j]
-                    let export = view ev.entry
-                    let anchor_id = directory_html.id_of(export.anchor)
-                    let mut hash_href = string.from("#")
-                    string.push(mut hash_href, export.anchor)
-                    html.li(mut ul, scoped fn(mut a: html.Attrs) {
-                        html.set_id(mut a, anchor_id)
-                    }, scoped fn(mut li: html.Writer) {
-                        html.div(mut li, scoped fn(mut a: html.Attrs) {
-                            html.class(mut a, "sym")
-                        }, scoped fn(mut sym: html.Writer) {
-                            let name = directory_sections.symbol_name(export.signature)
-                            let label = if name == "" {
-                                directory_html.sanitize(export.definition)
-                            } else {
-                                directory_html.sanitize(name)
-                            }
-                            html.a_text(mut sym, scoped fn(mut a: html.Attrs) {
-                                html.class(mut a, "name")
-                                html.href(mut a, directory_html.safe_url(hash_href))
-                            }, label)
-                            if let Some(at) = view ev.location {
-                                html.a(mut sym, scoped fn(mut a: html.Attrs) {
-                                    html.class(mut a, "src")
-                                    html.href(mut a, directory_html.safe_url(at.source_url))
-                                }, scoped fn(mut link: html.Writer) {
-                                    directory_html.put(mut link, at.path)
-                                    html.text(mut link, ":")
-                                    directory_html.num(mut link, at.line)
-                                })
-                            }
-                        })
-                        directory_html.signature(mut li, export.signature)
-                        if export.clipped {
-                            html.p(mut li, scoped fn(mut a: html.Attrs) {
-                                html.class(mut a, "hint")
-                            }, scoped fn(mut p: html.Writer) {
-                                html.text(mut p, "Signature shortened here. The ")
-                                html.code_text(mut p, html.plain, "interface")
-                                html.text(mut p, " discovery tool returns it in full.")
-                            })
-                        }
-                        if export.doc != "" {
-                            html.p(mut li, scoped fn(mut a: html.Attrs) {
-                                html.class(mut a, "doc")
-                            }, scoped fn(mut p: html.Writer) {
-                                directory_html.inline_doc(mut p, export.doc)
-                            })
-                        }
+            let group_id = directory_html.id_of(directory_api.module_anchor(module))
+            html.details(mut sec, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "mod-group")
+                html.set_id(mut a, group_id)
+                directory_rocket.keep_open(mut a)
+            }, scoped fn(mut det: html.Writer) {
+                html.summary(mut det, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "mod")
+                }, scoped fn(mut sum: html.Writer) {
+                    directory_html.put(mut sum, module)
+                    html.span(mut sum, scoped fn(mut a: html.Attrs) {
+                        html.class(mut a, "n")
+                    }, scoped fn(mut sp: html.Writer) {
+                        directory_html.num(mut sp, end - idx)
                     })
-                }
+                })
+                html.ul(mut det, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "api")
+                }, scoped fn(mut ul: html.Writer) {
+                    for j in idx .. end {
+                        export_item(mut ul, items[j])
+                    }
+                })
             })
             idx = end
         }
@@ -539,6 +609,7 @@ fn package(tx: store.Tx, tables: directory.Tables, site: Site, name: String, maj
         return Ok(missing_view(sse))
     }
     let export_items = collect_exports(tx, tables, content_root, win)?
+    let api_modules = directory_api.modules(facts)
     let file_listing = directory_hits.files(tx, tables.index, content_root, 0, None) ?=> |_| ()
     if api > 1 {
         add_param(mut canonical, "api", pending.decimal(api))
@@ -554,7 +625,7 @@ fn package(tx: store.Tx, tables: directory.Tables, site: Site, name: String, maj
     }
     let mut card_err = false
     let rendered = directory_html.render_view(sse, 200, title, doc.description, site.trust.origin,
-        canonical, site.trust.witness, false, scoped fn(mut h: html.Writer) {
+        canonical, site.trust.witness, true, scoped fn(mut h: html.Writer) {
         directory_rocket.switcher(mut h, "package", canonical, doc.version, identity)
         html.div(mut h, scoped fn(mut a: html.Attrs) {
             html.class(mut a, "hero-doc")
@@ -578,14 +649,13 @@ fn package(tx: store.Tx, tables: directory.Tables, site: Site, name: String, maj
                 html.aria(mut a, ARIA_LABEL, "On this page")
             }, scoped fn(mut nav: html.Writer) {
                 for (href, label) in [("#authority", "Authority"), ("#api", "Public API"), (
-                    "#source", "Source"), ("#deps", "Depends on"), ("#used-by", "Used by"), (
-                    "#versions", "Versions"), ("#release", "Release")] {
+                    "#source", "Source"), ("#versions", "Versions"), ("#deps", "Depends on"), (
+                    "#used-by", "Used by"), ("#release", "Release")] {
                     html.a_text(mut nav, scoped fn(mut a: html.Attrs) {
                         html.href(mut a, directory_html.safe_url(href))
                     }, label)
                 }
             })
-            package_find(mut div, identity)
         })
         if let Some(n) = newest {
             if n != selected {
@@ -616,55 +686,74 @@ fn package(tx: store.Tx, tables: directory.Tables, site: Site, name: String, maj
                 directory_html.put(mut p, directory_sections.advisory_summary(osv))
             })
         }
-        directory_sections.install(mut h, identity, plain_name, pinned, if site.builtin_route {
-            None
-        } else {
-            Some(route_block(site))
-        })
-        if let Error(()) = directory_sections.authority_card(mut h, doc, scoped fn(
-            mut c: html.Writer) -> Result[(), ()] {
-            directory_scope_web.card_notes(mut c, tx, tables, doc)
-        }) {
-            card_err = true
-        }
-        public_api(mut h, export_items, identity, clone(version), api, win)
-        browse_source(mut h, file_listing, identity, doc.version)
-        depends_section(mut h, tx, tables, content_root, identity, clone(version), deps)
-        used_by(mut h, tx, tables, identity, version != None)
-        directory_sections.versions(mut h, rows, selected)
-        html.section(mut h, scoped fn(mut a: html.Attrs) {
-            html.class(mut a, "block")
-            html.set_id(mut a, directory_html.id_of("release"))
-        }, scoped fn(mut sec: html.Writer) {
-            html.h2_text(mut sec, html.plain, "Release")
-            html.dl(mut sec, scoped fn(mut a: html.Attrs) {
-                html.class(mut a, "details")
-            }, scoped fn(mut dl: html.Writer) {
-                html.dt_text(mut dl, html.plain, "Content root")
-                html.dd(mut dl, html.plain, scoped fn(mut dd: html.Writer) {
-                    html.code(mut dd, scoped fn(mut a: html.Attrs) {
-                        html.class(mut a, "hash")
-                    }, scoped fn(mut code: html.Writer) {
-                        html.text(mut code, "sha256:")
-                        directory_html.put(mut code, content_root)
-                    })
+        // At 1100px and wider, top and rest form the right rail beside main;
+        // narrower, install and authority come before the API.
+        html.div(mut h, scoped fn(mut a: html.Attrs) {
+            html.class(mut a, "pkg")
+        }, scoped fn(mut grid: html.Writer) {
+            html.div(mut grid, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "pkg-top")
+            }, scoped fn(mut top: html.Writer) {
+                directory_sections.install(mut top, identity, plain_name, pinned,
+                    if site.builtin_route {
+                    None
+                } else {
+                    Some(route_block(site))
                 })
-                if let Some(commit) = view doc.source_commit {
-                    html.dt_text(mut dl, html.plain, "Source commit")
-                    html.dd(mut dl, html.plain, scoped fn(mut dd: html.Writer) {
-                        html.code_text(mut dd, scoped fn(mut a: html.Attrs) {
-                            html.class(mut a, "hash")
-                        }, directory_html.sanitize(commit))
-                    })
+                if let Error(()) = directory_sections.authority_card(mut top, doc, scoped fn(
+                    mut c: html.Writer) -> Result[(), ()] {
+                    directory_scope_web.card_notes(mut c, tx, tables, doc)
+                }) {
+                    card_err = true
                 }
-                html.dt_text(mut dl, html.plain, "Release log")
-                html.dd(mut dl, html.plain, scoped fn(mut dd: html.Writer) {
-                    html.text(mut dd, "entry #")
-                    directory_html.num(mut dd, doc.leaf_index)
-                    html.text(mut dd, " of ")
-                    html.a_text(mut dd, scoped fn(mut a: html.Attrs) {
-                        html.href(mut a, directory_html.safe_url("/log/checkpoint"))
-                    }, "the release log")
+            })
+            html.div(mut grid, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "pkg-main")
+            }, scoped fn(mut main: html.Writer) {
+                public_api(mut main, export_items, api_modules, identity, clone(version), api, win)
+            })
+            html.div(mut grid, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "pkg-rest")
+            }, scoped fn(mut rest: html.Writer) {
+                browse_source(mut rest, file_listing, identity, doc.version)
+                directory_sections.versions(mut rest, rows, selected)
+                depends_section(mut rest, tx, tables, content_root, identity, clone(version), deps)
+                used_by(mut rest, tx, tables, identity, version != None)
+                html.section(mut rest, scoped fn(mut a: html.Attrs) {
+                    html.class(mut a, "block")
+                    html.set_id(mut a, directory_html.id_of("release"))
+                }, scoped fn(mut sec: html.Writer) {
+                    html.h2_text(mut sec, html.plain, "Release")
+                    html.dl(mut sec, scoped fn(mut a: html.Attrs) {
+                        html.class(mut a, "details")
+                    }, scoped fn(mut dl: html.Writer) {
+                        html.dt_text(mut dl, html.plain, "Content root")
+                        html.dd(mut dl, html.plain, scoped fn(mut dd: html.Writer) {
+                            html.code(mut dd, scoped fn(mut a: html.Attrs) {
+                                html.class(mut a, "hash")
+                            }, scoped fn(mut code: html.Writer) {
+                                html.text(mut code, "sha256:")
+                                directory_html.put(mut code, content_root)
+                            })
+                        })
+                        if let Some(commit) = view doc.source_commit {
+                            html.dt_text(mut dl, html.plain, "Source commit")
+                            html.dd(mut dl, html.plain, scoped fn(mut dd: html.Writer) {
+                                html.code_text(mut dd, scoped fn(mut a: html.Attrs) {
+                                    html.class(mut a, "hash")
+                                }, directory_html.sanitize(commit))
+                            })
+                        }
+                        html.dt_text(mut dl, html.plain, "Release log")
+                        html.dd(mut dl, html.plain, scoped fn(mut dd: html.Writer) {
+                            html.text(mut dd, "entry #")
+                            directory_html.num(mut dd, doc.leaf_index)
+                            html.text(mut dd, " of ")
+                            html.a_text(mut dd, scoped fn(mut a: html.Attrs) {
+                                html.href(mut a, directory_html.safe_url("/log/checkpoint"))
+                            }, "the release log")
+                        })
+                    })
                 })
             })
         })

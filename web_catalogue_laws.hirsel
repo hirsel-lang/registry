@@ -207,3 +207,91 @@ fn check_catalogue(w: WebDb) -> Result[(), String] waits {
     }
     Ok(())
 }
+
+// Each module index entry as (href, module path, export count), in page order.
+fn index_entries(body: String) -> Result[List[(String, String, String)], String] {
+    let nav = between(body, "aria-label=\"Modules\"", "</nav>")?
+    let mut out: List[(String, String, String)] = list.new()
+    let mut at = 0u64
+    while let Some(start) = std.string.find(nav, at, "<li>") {
+        let Some(end) = std.string.find(nav, start, "</li>") else {
+            break
+        }
+        let item = string.from(string.slice(nav, start, end))
+        list.push(mut out, (between(item, "href=\"", "\"")?, between(item, "<code>", "</code>")?,
+            between(item, "class=\"n\">", "</span>")?))
+        at = end
+    }
+    Ok(take out)
+}
+
+fn split_target(href: String) -> (String, String, String) {
+    let hash = match std.string.find(href, 0, "#") {
+        Some(i) => i,
+        None => string.byte_len(href),
+    }
+    let fragment = if hash < string.byte_len(href) {
+        string.from(string.slice(href, hash + 1, string.byte_len(href)))
+    } else {
+        string.new()
+    }
+    let target = string.from(string.slice(href, 0, hash))
+    match std.string.find(target, 0, "?") {
+        Some(q) => (string.from(string.slice(target, 0, q)), string.from(
+            string.slice(target, q + 1, string.byte_len(target))), take fragment),
+        None => (clone(target), string.new(), take fragment),
+    }
+}
+
+// The text of the element holding id, up to the end of its disclosure.
+fn module_body(body: String, id: String) -> Result[String, String] {
+    between(body, cat3("id=\"", id, "\""), "</details>")
+}
+
+/// bug: a module index built from the current API window alone, counting a module's exports in
+/// one window, or linking a module to a window that does not show it.
+/// oracle: hand counts: 100 exports in lattice/pad fill the first window and spill into the
+/// second, which also holds lattice/rows' one export, weave; links are followed to the module.
+@test
+fn web_api_index_reaches_every_module(parent: Dir, clock: Clock, random: Random, tasks: Tasks) ->
+    Result[(), String] waits {
+    let mut exports: List[directory_facts.Export] = list.new()
+    for i in 0u64 .. 100 {
+        let mut name = string.from("filler")
+        string.push_u64(mut name, i)
+        list.push(mut exports, web_export("lattice/pad", name, "pub fn f()", "Unrelated padding."))
+    }
+    list.push(mut exports,
+        web_export("lattice/rows", "weave", "pub fn weave()", "Interleave two lists of rows."))
+    let lattice = web_doc("acme.dev/lattice@1", "1.0.0", 1, Active, "Grid helpers")
+    let rows: List[WebRow] = [web_row(take lattice, web_facts(take exports))]
+    let w = web_db(parent, clock, random, tasks, take rows)
+    let checked = check_module_index(w)
+    web_close(parent, take w)
+    checked
+}
+
+fn check_module_index(w: WebDb) -> Result[(), String] waits {
+    let first = web_get(w, "/p/acme.dev/lattice@1", "")
+    let entries = index_entries(first.body)?
+    require(list.len(entries) == 2 && entries[0].1 == "lattice/pad" && entries[0].2 == "100" &&
+        entries[1].1 == "lattice/rows" && entries[1].2 == "1",
+        "the first window's index names every module with its whole export count")?
+    let weave = anchor_of("lattice/rows.weave")
+    require(!std.string.contains(first.body, cat3("id=\"", weave, "\"")),
+        "the fixture puts weave outside the first window")?
+    let (pad_path, _, pad_id) = split_target(entries[0].0)
+    require(pad_path == "" && std.string.contains(module_body(first.body, pad_id)?,
+        "<li id=\"sym-"), "a module shown in this window links to its exports here")?
+    let (rows_path, rows_query, rows_id) = split_target(entries[1].0)
+    require(rows_path != "", "a module outside this window links to another window")?
+    let second = web_get(w, rows_path, rows_query)
+    require(second.status == 200 && std.string.contains(module_body(second.body, rows_id)?,
+        cat3("<li id=\"", weave, "\"")), "the module link opens the window holding the module")?
+    let later = index_entries(second.body)?
+    require(list.len(later) == 2 && later[0].2 == "100",
+        "a later window's index keeps whole export counts")?
+    let (spill_path, _, spill_id) = split_target(later[0].0)
+    require(spill_path == "" && std.string.contains(module_body(second.body, spill_id)?,
+        "<li id=\"sym-"), "a module that spills into this window links here")
+}

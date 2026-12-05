@@ -2,6 +2,8 @@
 // card, install steps, version table, API names and source and search lines.
 const MAX_VERSIONS: u64 = 100
 
+const VERSIONS_FIRST: u64 = 6
+
 const MAX_SUMMARY: u64 = 200
 
 const ARIA_CURRENT: html.Name = option.unwrap(html.name("current"))
@@ -241,74 +243,101 @@ pub fn authority_card(mut h: html.Writer, doc: directory_facts.Document, notes: 
     Ok(())
 }
 
+fn version_rows(mut tbl: html.Writer, rows: List[(String, directory_facts.Document)], order_: List[
+    u64], from: u64, to: u64, selected: u64) {
+    html.tbody(mut tbl, html.plain, scoped fn(mut tb: html.Writer) {
+        for j in from .. to {
+            let i = order_[j]
+            let doc = view rows[i].1
+            let url = directory_graph.package_url(doc.identity, Some(clone(doc.version)))
+            html.tr(mut tb, scoped fn(mut a: html.Attrs) {
+                if i == selected {
+                    html.aria(mut a, ARIA_CURRENT, "true")
+                }
+            }, scoped fn(mut tr: html.Writer) {
+                html.td(mut tr, html.plain, scoped fn(mut td: html.Writer) {
+                    html.a_text(mut td, scoped fn(mut a: html.Attrs) {
+                        directory_rocket.live_href(mut a, url)
+                    }, directory_html.sanitize(doc.version))
+                    if doc.lifecycle != Active {
+                        html.span_text(mut td, scoped fn(mut a: html.Attrs) {
+                            html.class(mut a, "st")
+                        }, directory_html.sanitize(pending.lifecycle_tag(doc.lifecycle)))
+                    }
+                })
+                html.td(mut tr, html.plain, scoped fn(mut td: html.Writer) {
+                    directory_html.day(mut td, doc.published)
+                })
+            })
+        }
+    })
+}
+
+fn version_table(mut h: html.Writer, rows: List[(String, directory_facts.Document)], order_: List[
+    u64], from: u64, to: u64, selected: u64) {
+    html.table(mut h, scoped fn(mut a: html.Attrs) {
+        html.class(mut a, "versions")
+    }, scoped fn(mut tbl: html.Writer) {
+        html.thead(mut tbl, html.plain, scoped fn(mut th_wrap: html.Writer) {
+            html.tr(mut th_wrap, html.plain, scoped fn(mut tr: html.Writer) {
+                html.th_text(mut tr, html.plain, "Version")
+                html.th_text(mut tr, html.plain, "Published")
+            })
+        })
+        version_rows(mut tbl, rows, order_, from, to, selected)
+    })
+}
+
+// The newest few versions show; older ones sit behind a disclosure that opens
+// when it holds the version on view.
 pub fn versions(mut h: html.Writer, rows: List[(String, directory_facts.Document)], selected: u64) {
     let mut order_: List[u64] = list.new()
     for i in 0u64 .. list.len(rows) {
         list.push(mut order_, i)
     }
     std.list.sort(mut order_, scoped fn(a: u64, b: u64) -> Order {
-        directory_selection.precedence(rows[b].1 .version, rows[a].1 .version)
+        directory_selection.precedence(rows[b].1.version, rows[a].1.version)
     })
     let shown = order.min(list.len(order_), MAX_VERSIONS)
+    let first = order.min(shown, VERSIONS_FIRST)
+    let mut older_selected = false
+    for j in first .. shown {
+        if order_[j] == selected {
+            older_selected = true
+        }
+    }
     html.section(mut h, scoped fn(mut a: html.Attrs) {
         html.class(mut a, "block")
         html.set_id(mut a, directory_html.id_of("versions"))
     }, scoped fn(mut s: html.Writer) {
-        html.h2_text(mut s, html.plain, "Versions")
-        html.table(mut s, scoped fn(mut a: html.Attrs) {
-            html.class(mut a, "versions")
-        }, scoped fn(mut tbl: html.Writer) {
-            html.thead(mut tbl, html.plain, scoped fn(mut th_wrap: html.Writer) {
-                html.tr(mut th_wrap, html.plain, scoped fn(mut tr: html.Writer) {
-                    html.th_text(mut tr, html.plain, "Version")
-                    html.th_text(mut tr, html.plain, "Published")
-                    html.th_text(mut tr, scoped fn(mut a: html.Attrs) {
-                        html.class(mut a, "num")
-                    }, "Log index")
-                    html.th_text(mut tr, html.plain, "Status")
-                })
-            })
-            html.tbody(mut tbl, html.plain, scoped fn(mut tb: html.Writer) {
-                for j in 0u64 .. shown {
-                    let i = order_[j]
-                    let doc = view rows[i].1
-                    let url = directory_graph.package_url(doc.identity, Some(clone(doc.version)))
-                    html.tr(mut tb, scoped fn(mut a: html.Attrs) {
-                        if i == selected {
-                            html.aria(mut a, ARIA_CURRENT, "true")
-                        }
-                    }, scoped fn(mut tr: html.Writer) {
-                        html.td(mut tr, html.plain, scoped fn(mut td: html.Writer) {
-                            html.a_text(mut td, scoped fn(mut a: html.Attrs) {
-                                directory_rocket.live_href(mut a, url)
-                            }, directory_html.sanitize(doc.version))
-                        })
-                        html.td(mut tr, html.plain, scoped fn(mut td: html.Writer) {
-                            directory_html.day(mut td, doc.published)
-                        })
-                        html.td(mut tr, scoped fn(mut a: html.Attrs) {
-                            html.class(mut a, "num")
-                        }, scoped fn(mut td: html.Writer) {
-                            html.text(mut td, "#")
-                            directory_html.num(mut td, doc.leaf_index)
-                        })
-                        html.td(mut tr, scoped fn(mut a: html.Attrs) {
-                            html.class(mut a, "st")
-                        }, scoped fn(mut td: html.Writer) {
-                            if doc.lifecycle != Active {
-                                directory_html.put(mut td, pending.lifecycle_tag(doc.lifecycle))
-                            }
-                        })
-                    })
-                }
+        html.h2(mut s, html.plain, scoped fn(mut h2: html.Writer) {
+            html.text(mut h2, "Versions ")
+            html.span(mut h2, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "n")
+            }, scoped fn(mut sp: html.Writer) {
+                directory_html.num(mut sp, list.len(order_))
             })
         })
+        version_table(mut s, rows, order_, 0, first, selected)
+        if shown > first {
+            html.details(mut s, scoped fn(mut a: html.Attrs) {
+                html.class(mut a, "more-versions")
+                html.flag(mut a, Open, older_selected)
+                directory_rocket.keep_open(mut a)
+            }, scoped fn(mut det: html.Writer) {
+                html.summary(mut det, html.plain, scoped fn(mut sum: html.Writer) {
+                    directory_html.num(mut sum, shown - first)
+                    html.text(mut sum, " older")
+                })
+                version_table(mut det, rows, order_, first, shown, selected)
+            })
+        }
         if list.len(order_) > shown {
             html.p(mut s, scoped fn(mut a: html.Attrs) {
                 html.class(mut a, "hint")
             }, scoped fn(mut p: html.Writer) {
                 directory_html.num(mut p, list.len(order_) - shown)
-                html.text(mut p, " older versions.")
+                html.text(mut p, " older versions are not listed.")
             })
         }
     })

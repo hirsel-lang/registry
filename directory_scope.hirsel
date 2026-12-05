@@ -76,8 +76,12 @@ pub const YOUNG_SECONDS: u64 = 2592000
 pub const RELEASE_ROWS: u64 = 100
 
 fn known_channel(c: String) -> bool noalloc {
-    c == "dns" || c == "https" || c == "forge-keys" || c == "forge-bio" || c == "forge-org" || c ==
-        "self-certified"
+    c == "dns"
+        || c == "https"
+        || c == "forge-keys"
+        || c == "forge-bio"
+        || c == "forge-org"
+        || c == "self-certified"
 }
 
 fn sensitive_kind(k: String) -> bool noalloc {
@@ -125,11 +129,23 @@ pub fn fingerprint(s: registry_auth.Subject) -> String {
     }
 }
 
-fn subject_row(role: String, s: registry_auth.Subject, packages: Option[List[String]],
-    actions: List[String]) -> Holder {
-    let mut row = Holder(role: clone(role), kind: string.new(), fingerprint: fingerprint(s),
-        packages: clone(packages), actions: clone(actions), issuer: None, repo_id: None,
-        workflow: None, environment: None)
+fn subject_row(
+    role: String,
+    s: registry_auth.Subject,
+    packages: Option[List[String]],
+    actions: List[String],
+) -> Holder {
+    let mut row = Holder(
+        role: clone(role),
+        kind: string.new(),
+        fingerprint: fingerprint(s),
+        packages: clone(packages),
+        actions: clone(actions),
+        issuer: None,
+        repo_id: None,
+        workflow: None,
+        environment: None,
+    )
     match s {
         MlDsaKey(_) => {
             row.kind = "ml-dsa-65"
@@ -196,8 +212,10 @@ pub fn proof(raw: Bytes, scope: String) -> Result[Proof, String] {
         return Error("malformed scope evidence")
     }
     match view matched {
-        Some(l) if channel != "forge-keys" || (l != "signing" && l != "login") => return Error(
-            "invalid key list"),
+        Some(
+            l,
+        ) if channel != "forge-keys"
+            || (l != "signing" && l != "login") => return Error("invalid key list"),
         None if channel == "forge-keys" => return Error("invalid key list"),
         _ => {},
     }
@@ -210,8 +228,15 @@ pub fn proof(raw: Bytes, scope: String) -> Result[Proof, String] {
         if list.len(parts) != 3 {
             return Error("malformed proof account")
         }
-        let (Ok(kind), Ok(api_base), Ok(id)) = (pending.decode_json_string(parts[0]),
-            pending.decode_json_string(parts[1]), pending.decode_json_string(parts[2])) else {
+        let (
+            Ok(kind),
+            Ok(api_base),
+            Ok(id),
+        ) = (
+            pending.decode_json_string(parts[0]),
+            pending.decode_json_string(parts[1]),
+            pending.decode_json_string(parts[2]),
+        ) else {
             return Error("malformed proof account")
         }
         Some(Account(kind: take kind, api_base: take api_base, id: take id))
@@ -222,8 +247,10 @@ pub fn proof(raw: Bytes, scope: String) -> Result[Proof, String] {
     if list.len(value) != 4 {
         return Error("malformed enrollment value")
     }
-    let (Ok(tag), Ok(named)) = (pending.decode_json_string(value[0]), pending.decode_json_string(
-        value[2])) else {
+    let (
+        Ok(tag),
+        Ok(named),
+    ) = (pending.decode_json_string(value[0]), pending.decode_json_string(value[2])) else {
         return Error("malformed enrollment value")
     }
     if tag != "hirsel-enroll-v1" || named != scope {
@@ -291,24 +318,35 @@ pub type Version: codec + send {
     reached: List[String]
 }
 
-fn predecessor(tx: store.Tx, tables: directory.Tables, identity: String, version: String) -> Result[
-    Option[Version], ()] {
+fn predecessor(
+    tx: store.Tx,
+    tables: directory.Tables,
+    identity: String,
+    version: String,
+) -> Result[Option[Version], ()] {
     let Ok(parsed) = registry_auth.semver.parse(version) else {
         return Error(())
     }
     let key = registry_auth.semver.precedence_key(parsed)
     let low: (String, Bytes) = (clone(identity), list.new())
     let high: (String, Bytes) = (clone(identity), take key)
-    let mut rows = store.range_reverse(tx, tables.versions, Included(take low), Excluded(
-        take high)) ?=> |_| ()
+    let mut rows = store.range_reverse(tx, tables.versions, Included(take low), Excluded(take high))
+        ?=> |_| ()
     match store.next_in(tx, mut rows) ?=> |_| () {
         Some((_, take row)) => Ok(Some(take row)),
         None => Ok(None),
     }
 }
 
-fn release_flags(tx: store.Tx, tables: directory.Tables, identity: String, version: String,
-    reached: List[String], published: u64, enrolled: Option[u64]) -> Result[List[Flag], ()] {
+fn release_flags(
+    tx: store.Tx,
+    tables: directory.Tables,
+    identity: String,
+    version: String,
+    reached: List[String],
+    published: u64,
+    enrolled: Option[u64],
+) -> Result[List[Flag], ()] {
     let mut out: List[Flag] = list.new()
     if let Some(p) = predecessor(tx, tables, identity, version)? {
         let mut added: List[String] = list.new()
@@ -318,8 +356,10 @@ fn release_flags(tx: store.Tx, tables: directory.Tables, identity: String, versi
             }
         }
         if list.len(added) > 0 {
-            list.push(mut out, Flag(flag: "new-kind", kinds: take added, against: Some(clone(
-                p.version))))
+            list.push(
+                mut out,
+                Flag(flag: "new-kind", kinds: take added, against: Some(clone(p.version))),
+            )
         }
     }
     if let Some(time) = enrolled {
@@ -343,8 +383,13 @@ fn confusables(tx: store.Tx, tables: directory.Tables, scope: String) -> Result[
     }
     let key = skeleton(scope)
     let threshold = int.saturating_mul(10u64, mine)
-    let mut matches = store.entries(tx, tables.skeletons, Excluded((clone(key), threshold)),
-        Included((take key, 18446744073709551615u64))) ?=> |_| ()
+    let mut matches = store.entries(
+        tx,
+        tables.skeletons,
+        Excluded((clone(key), threshold)),
+        Included((take key, 18446744073709551615u64)),
+    )
+        ?=> |_| ()
     let mut names: List[String] = list.new()
     while let Some((_, name, _)) = store.next_entry(mut matches) ?=> |_| () {
         list.push(mut names, take name)
@@ -358,14 +403,24 @@ fn confusables(tx: store.Tx, tables: directory.Tables, scope: String) -> Result[
 }
 
 /// The display-only flags of DOC, as defined in the Registry spec.
-pub fn flags(tx: store.Tx, tables: directory.Tables, doc: directory_facts.Document) -> Result[List[
-    Flag], ()] {
+pub fn flags(
+    tx: store.Tx,
+    tables: directory.Tables,
+    doc: directory_facts.Document,
+) -> Result[List[Flag], ()] {
     let enrolled = match store.fetch(tx, tables.scopes, doc.scope) ?=> |_| () {
         Some(s) => Some(s.enrolled),
         None => None,
     }
-    let mut out = release_flags(tx, tables, doc.identity, doc.version, doc.reached, doc.published,
-        enrolled)?
+    let mut out = release_flags(
+        tx,
+        tables,
+        doc.identity,
+        doc.version,
+        doc.reached,
+        doc.published,
+        enrolled,
+    )?
     for take flag in confusables(tx, tables, doc.scope)? {
         list.push(mut out, take flag)
     }
@@ -373,8 +428,12 @@ pub fn flags(tx: store.Tx, tables: directory.Tables, doc: directory_facts.Docume
 }
 
 /// The scope page's data: the scope row and its newest releases in log order.
-pub fn scope_view(tx: store.Tx, tables: directory.Tables, scope: String, denials: List[Denial]) ->
-    Result[Option[View], ()] {
+pub fn scope_view(
+    tx: store.Tx,
+    tables: directory.Tables,
+    scope: String,
+    denials: List[Denial],
+) -> Result[Option[View], ()] {
     let Ok(scope_row) = store.fetch(tx, tables.scopes, scope) else {
         return Error(())
     }
@@ -383,24 +442,52 @@ pub fn scope_view(tx: store.Tx, tables: directory.Tables, scope: String, denials
     }
     let low: (String, u64) = (clone(scope), 0u64)
     let high: (String, u64) = (clone(scope), 18446744073709551615u64)
-    let mut rows = store.range_reverse(tx, tables.scope_releases, Included(take low), Included(
-        take high)) ?=> |_| ()
+    let mut rows = store.range_reverse(
+        tx,
+        tables.scope_releases,
+        Included(take low),
+        Included(take high),
+    )
+        ?=> |_| ()
     let common = confusables(tx, tables, scope)?
     let mut newest: List[Release] = list.new()
     while list.len(newest) < RELEASE_ROWS {
         let Some(((_, leaf_index), row)) = store.next_in(tx, mut rows) ?=> |_| () else {
             break
         }
-        let mut release_marks = release_flags(tx, tables, row.identity, row.version, row.reached,
-            row.published, Some(s.enrolled))?
+        let mut release_marks = release_flags(
+            tx,
+            tables,
+            row.identity,
+            row.version,
+            row.reached,
+            row.published,
+            Some(s.enrolled),
+        )?
         for mark in common {
             list.push(mut release_marks, clone(mark))
         }
-        let ReleaseRow(root: take root, identity: take identity, version: take version, published,
-            reached: take reached, status: take status) = take row
-        list.push(mut newest, Release(identity: take identity, version: take version,
-            root: take root, published, leaf_index, reached: take reached, status: take status,
-            flags: take release_marks))
+        let ReleaseRow(
+            root: take root,
+            identity: take identity,
+            version: take version,
+            published,
+            reached: take reached,
+            status: take status,
+        ) = take row
+        list.push(
+            mut newest,
+            Release(
+                identity: take identity,
+                version: take version,
+                root: take root,
+                published,
+                leaf_index,
+                reached: take reached,
+                status: take status,
+                flags: take release_marks,
+            ),
+        )
     }
     let mut releases: List[Release] = list.with_capacity(list.len(newest))
     while let Some(take row) = list.pop(mut newest) {
@@ -408,8 +495,13 @@ pub fn scope_view(tx: store.Tx, tables: directory.Tables, scope: String, denials
     }
     let pq = pq_owner(s)
     let login = login_key(s)
-    Ok(Some(View(scope: take s, pq_owner: pq, login_key: login, denials: clone(denials),
-        releases: take releases)))
+    Ok(Some(View(
+        scope: take s,
+        pq_owner: pq,
+        login_key: login,
+        denials: clone(denials),
+        releases: take releases,
+    )))
 }
 
 /// `scope` tool arguments.
@@ -447,13 +539,17 @@ pub fn valid_fingerprint(key: String) -> bool {
     std.base64.decode(mut decoded, string.as_bytes(padded)) && list.len(decoded) == 32
 }
 
-pub fn subject_scopes_json(tx: store.Tx, tables: directory.Tables, key: String) -> Result[String,
-    String] {
-    let mut cursor = store.range_prefix(tx, tables.subject_scopes, key,
-        std.codec.key_string()) ?=> |_| "subject scope lookup failed"
+pub fn subject_scopes_json(
+    tx: store.Tx,
+    tables: directory.Tables,
+    key: String,
+) -> Result[String, String] {
+    let mut cursor = store.range_prefix(tx, tables.subject_scopes, key, std.codec.key_string())
+        ?=> |_| "subject scope lookup failed"
     let mut scopes: List[SubjectScope] = list.new()
-    while let Some(((_, scope), (role, bind_leaf_index))) = store.next_in(tx,
-        mut cursor) ?=> |_| "subject scope lookup failed" {
+    while let Some(
+        ((_, scope), (role, bind_leaf_index)),
+    ) = store.next_in(tx, mut cursor) ?=> |_| "subject scope lookup failed" {
         if list.len(scopes) == 100 {
             return Error(SUBJECT_SCOPES_LIMIT_REFUSAL)
         }
@@ -467,8 +563,12 @@ pub type FlagArgs: codec + send {
     root: String
 }
 
-pub fn scope_json(tx: store.Tx, tables: directory.Tables, scope: String, denials: List[Denial]) ->
-    Result[String, String] {
+pub fn scope_json(
+    tx: store.Tx,
+    tables: directory.Tables,
+    scope: String,
+    denials: List[Denial],
+) -> Result[String, String] {
     match scope_view(tx, tables, scope, denials) {
         Ok(Some(v)) => Ok(mcp.rpc.typed_json(v)),
         Ok(None) => Error("unknown scope"),

@@ -66,30 +66,62 @@ fn group_schema(mut schema: std.codec.Schema) -> Result[(), std.codec.EncodeErro
 }
 
 pub fn declare(mut decl: store.Declare) -> Result[State, store.Error] {
-    let mut roots = store.declare_table(mut decl, "root_coverage", std.codec.key_string(),
-        (std.codec.of() : std.codec.Codec[Outcomes]))?
-    let coverage = store.aggregate(mut decl, mut roots, "coverage", code.describe(coverage_group),
-        std.codec.key_make(code.describe(put_group), code.describe(read_group), code.describe(
-        group_schema)))?
-    Ok(State(versions: directory_index.table(mut decl, "active_versions")?,
+    let mut roots = store.declare_table(
+        mut decl,
+        "root_coverage",
+        std.codec.key_string(),
+        (std.codec.of() : std.codec.Codec[Outcomes]),
+    )?
+    let coverage = store.aggregate(
+        mut decl,
+        mut roots,
+        "coverage",
+        code.describe(coverage_group),
+        std.codec.key_make(
+            code.describe(put_group),
+            code.describe(read_group),
+            code.describe(group_schema),
+        ),
+    )?
+    Ok(State(
+        versions: directory_index.table(mut decl, "active_versions")?,
         active_edges: directory_index.table(mut decl, "active_edges")?,
-        current: directory_index.table(mut decl, "current")?, root_coverage: store.finish(mut decl,
-        take roots)?, coverage: take coverage, dirty_roots: directory_index.table(mut decl,
-        "dirty_roots")?, dirty_identities: directory_index.table(mut decl, "dirty_identities")?))
+        current: directory_index.table(mut decl, "current")?,
+        root_coverage: store.finish(mut decl, take roots)?,
+        coverage: take coverage,
+        dirty_roots: directory_index.table(mut decl, "dirty_roots")?,
+        dirty_identities: directory_index.table(mut decl, "dirty_identities")?,
+    ))
 }
 
 pub fn rank(version: String) -> Result[Rank, store.Error] {
     let parsed = registry_auth.semver.parse(version) ?=> |_| MigrationFault
-    Ok(std.codec.Desc(value: (!directory_selection.prerelease(version),
-        registry_auth.semver.precedence_key(parsed))))
+    Ok(std.codec.Desc(
+        value: (
+            !directory_selection.prerelease(version),
+            registry_auth.semver.precedence_key(parsed),
+        ),
+    ))
 }
 
-pub fn changed(mut tx: store.Tx, tables: directory.Tables, root: String,
-    doc: directory_facts.Document) -> Result[(), store.Error] {
+pub fn changed(
+    mut tx: store.Tx,
+    tables: directory.Tables,
+    root: String,
+    doc: directory_facts.Document,
+) -> Result[(), store.Error] {
     let key: VersionKey = (clone(doc.identity), rank(doc.version)?, clone(root))
     if doc.lifecycle == Active {
-        store.put(mut tx, tables.graph.versions, take key, directory_graph.Link(identity: clone(
-            doc.identity), version: clone(doc.version), root: clone(root)))?
+        store.put(
+            mut tx,
+            tables.graph.versions,
+            take key,
+            directory_graph.Link(
+                identity: clone(doc.identity),
+                version: clone(doc.version),
+                root: clone(root),
+            ),
+        )?
     } else {
         let _ = store.delete(mut tx, tables.graph.versions, key)?
     }
@@ -97,8 +129,14 @@ pub fn changed(mut tx: store.Tx, tables: directory.Tables, root: String,
     store.put(mut tx, tables.graph.dirty_identities, clone(doc.identity), 0u64)
 }
 
-fn member(mut tx: store.Tx, tables: directory.Tables, target: String, link: directory_graph.Link,
-    r: Rank, active: bool) -> Result[(), store.Error] {
+fn member(
+    mut tx: store.Tx,
+    tables: directory.Tables,
+    target: String,
+    link: directory_graph.Link,
+    r: Rank,
+    active: bool,
+) -> Result[(), store.Error] {
     let pair: (String, String) = (clone(target), clone(link.identity))
     let key: EdgeKey = (clone(target), clone(link.identity), clone(r), clone(link.root))
     if active {
@@ -107,8 +145,12 @@ fn member(mut tx: store.Tx, tables: directory.Tables, target: String, link: dire
         let _ = store.delete(mut tx, tables.graph.active_edges, key)?
     }
     let best = {
-        let mut cursor = store.range_prefix(tx, tables.graph.active_edges, pair,
-            (std.codec.key_of() : std.codec.Key[(String, String)]))?
+        let mut cursor = store.range_prefix(
+            tx,
+            tables.graph.active_edges,
+            pair,
+            (std.codec.key_of() : std.codec.Key[(String, String)]),
+        )?
         store.next_in(tx, mut cursor)?
     }
     if let Some((_, take winner)) = take best {
@@ -132,8 +174,12 @@ fn put_edges(mut tx: store.Tx, batch: Chunk) -> Result[(), store.Error] {
     let tables = view batch.tables
     let r = rank(batch.link.version)?
     for edge in batch.edges {
-        store.put(mut tx, tables.edges, (clone(batch.link.root), clone(edge.binding.alias)), clone(
-            edge))?
+        store.put(
+            mut tx,
+            tables.edges,
+            (clone(batch.link.root), clone(edge.binding.alias)),
+            clone(edge),
+        )?
         if edge.binding.tag != "toolchain" {
             member(mut tx, tables, edge.binding.identity, batch.link, r, batch.active)?
         }
@@ -147,26 +193,41 @@ fn put_edges(mut tx: store.Tx, batch: Chunk) -> Result[(), store.Error] {
     Ok(())
 }
 
-pub fn reconcile(mut db: store.Db, tables: directory.Tables, reader: store.Reader,
-    control: directory.ReplayControl) -> Result[(), directory.Error] waits {
+pub fn reconcile(
+    mut db: store.Db,
+    tables: directory.Tables,
+    reader: store.Reader,
+    control: directory.ReplayControl,
+) -> Result[(), directory.Error] waits {
     loop {
         let snapshot = store.snapshot(db)
-        let mut cursor = store.scan(reader, snapshot, tables.graph.dirty_roots, Unbounded,
-            Unbounded) ?=> |e| Database(take e)
+        let mut cursor = store.scan(
+            reader,
+            snapshot,
+            tables.graph.dirty_roots,
+            Unbounded,
+            Unbounded,
+        )
+            ?=> |e| Database(take e)
         let Some((root, start)) = store.next(reader, mut cursor) ?=> |e| Database(take e) else {
             return Ok(())
         }
-        let Some(doc) = store.get(reader, snapshot, tables.docs, root) ?=> |e| Database(
-            take e) else {
+        let Some(
+            doc,
+        ) = store.get(reader, snapshot, tables.docs, root) ?=> |e| Database(take e) else {
             return Error(Incomplete)
         }
-        let Some(facts) = store.get(reader, snapshot, tables.facts, root) ?=> |e| Database(
-            take e) else {
+        let Some(
+            facts,
+        ) = store.get(reader, snapshot, tables.facts, root) ?=> |e| Database(take e) else {
             return Error(Incomplete)
         }
         let bindings = directory_graph.bindings(facts.bindings) ?=> |s| Input(take s)
-        let link = directory_graph.Link(identity: clone(doc.identity), version: clone(doc.version),
-            root: clone(root))
+        let link = directory_graph.Link(
+            identity: clone(doc.identity),
+            version: clone(doc.version),
+            root: clone(root),
+        )
         let mut pos = start
         loop {
             let mut edges: List[directory_graph.Recorded] = list.new()
@@ -182,13 +243,20 @@ pub fn reconcile(mut db: store.Db, tables: directory.Tables, reader: store.Reade
                     }
                     clone(kinds)
                 }
-                list.push(mut edges, directory_graph.Recorded(binding: clone(edge),
-                    declared: take declared))
+                list.push(
+                    mut edges,
+                    directory_graph.Recorded(binding: clone(edge), declared: take declared),
+                )
                 pos += 1
             }
-            let batch = Chunk(tables: store.copy_env(tables), link: clone(link),
-                active: doc.lifecycle == Active, total: list.len(bindings), first: first,
-                edges: take edges)
+            let batch = Chunk(
+                tables: store.copy_env(tables),
+                link: clone(link),
+                active: doc.lifecycle == Active,
+                total: list.len(bindings),
+                first: first,
+                edges: take edges,
+            )
             match store.run(mut db, Some(50000000), take batch, put_edges) {
                 Ok(Committed(_)) => {},
                 Ok(Refused(c)) => return Error(Database(Full(take c))),

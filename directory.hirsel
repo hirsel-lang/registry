@@ -45,8 +45,10 @@ fn dependencies(_root: String, doc: directory_facts.Document) -> Result[List[Str
     Ok(clone(doc.dependencies))
 }
 
-fn browse_keys(_root: String, doc: directory_facts.Document) -> Result[List[(String, String,
-    String)], Capacity] {
+fn browse_keys(
+    _root: String,
+    doc: directory_facts.Document,
+) -> Result[List[(String, String, String)], Capacity] {
     let mut keys: List[(String, String, String)] = list.new()
     let mut states: List[String] = list.new()
     list.push(mut states, pending.lifecycle_tag(doc.lifecycle))
@@ -74,21 +76,31 @@ fn count_group(id: String) -> Result[List[(String, u64)], Capacity] {
     Ok(take groups)
 }
 
-fn edge_group(key: (String, String), _edge: directory_graph.Recorded) -> Result[List[(String, u64)],
-    Capacity] {
+fn edge_group(
+    key: (String, String),
+    _edge: directory_graph.Recorded,
+) -> Result[List[(String, u64)], Capacity] {
     count_group(key.0)
 }
 
-fn dependent_group(key: (String, String), _link: directory_graph.Link) -> Result[List[(String,
-    u64)], Capacity] {
+fn dependent_group(
+    key: (String, String),
+    _link: directory_graph.Link,
+) -> Result[List[(String, u64)], Capacity] {
     count_group(key.0)
 }
 
-fn counted[V: codec + send](mut decl: store.Declare, name: String, group: StaticFn[fn((String,
-    String), V) -> Result[List[(String, u64)], Capacity]]) -> Result[(store.Table[(String, String),
-    V], store.Aggregate[String]), store.Error] {
-    let mut rows = store.declare_table(mut decl, name, (std.codec.key_of() : std.codec.Key[(String,
-        String)]), (std.codec.of() : std.codec.Codec[V]))?
+fn counted[V: codec + send](
+    mut decl: store.Declare,
+    name: String,
+    group: StaticFn[fn((String, String), V) -> Result[List[(String, u64)], Capacity]],
+) -> Result[(store.Table[(String, String), V], store.Aggregate[String]), store.Error] {
+    let mut rows = store.declare_table(
+        mut decl,
+        name,
+        (std.codec.key_of() : std.codec.Key[(String, String)]),
+        (std.codec.of() : std.codec.Codec[V]),
+    )?
     let count = store.aggregate(mut decl, mut rows, "count", group, std.codec.key_string())?
     Ok((store.finish(mut decl, take rows)?, take count))
 }
@@ -117,42 +129,102 @@ pub fn schema(mut decl: store.Declare) -> Result[Tables, store.Error] {
     let codec: std.codec.Codec[directory_facts.Document] = std.codec.of()
     let mut docs = store.declare_table(mut decl, "releases", std.codec.key_string(), codec)?
     let text_index = search.declare(mut decl, mut docs, "text", list.new(), code.describe(terms))?
-    let identities = store.index(mut decl, mut docs, "identity", Many, code.describe(identity),
-        std.codec.key_string())?
-    let dependents = store.index(mut decl, mut docs, "depends", Many, code.describe(dependencies),
-        std.codec.key_string())?
-    let recent = store.index(mut decl, mut docs, "recent", Many, code.describe(recency),
-        std.codec.key_u64())?
-    let browse = store.index(mut decl, mut docs, "browse", Many, code.describe(browse_keys),
-        (std.codec.key_of() : std.codec.Key[(String, String, String)]))?
-    let facts = store.declare_table(mut decl, "facts", std.codec.key_string(),
-        (std.codec.of() : std.codec.Codec[directory_facts.Facts]))?
-    let heads = store.declare_table(mut decl, "heads", std.codec.key_make(code.describe(put_kind),
-        code.describe(read_kind), code.describe(kind_schema)), (std.codec.of() : std.codec.Codec[
-        directory_graph.Head]))?
-    let scopes = store.declare_table(mut decl, "scopes", std.codec.key_string(),
-        (std.codec.of() : std.codec.Codec[directory_scope.Scope]))?
-    let mut scope_counts = store.declare_table(mut decl, "scope_counts", std.codec.key_string(),
-        (std.codec.of() : std.codec.Codec[directory_scope.Dependents]))?
-    let skeletons = store.index(mut decl, mut scope_counts, "skeleton", Many,
-        code.describe(directory_scope.skeleton_key), (std.codec.key_of() : std.codec.Key[(String,
-        u64)]))?
+    let identities = store.index(
+        mut decl,
+        mut docs,
+        "identity",
+        Many,
+        code.describe(identity),
+        std.codec.key_string(),
+    )?
+    let dependents = store.index(
+        mut decl,
+        mut docs,
+        "depends",
+        Many,
+        code.describe(dependencies),
+        std.codec.key_string(),
+    )?
+    let recent = store.index(
+        mut decl,
+        mut docs,
+        "recent",
+        Many,
+        code.describe(recency),
+        std.codec.key_u64(),
+    )?
+    let browse = store.index(
+        mut decl,
+        mut docs,
+        "browse",
+        Many,
+        code.describe(browse_keys),
+        (std.codec.key_of() : std.codec.Key[(String, String, String)]),
+    )?
+    let facts = store.declare_table(
+        mut decl,
+        "facts",
+        std.codec.key_string(),
+        (std.codec.of() : std.codec.Codec[directory_facts.Facts]),
+    )?
+    let heads = store.declare_table(
+        mut decl,
+        "heads",
+        std.codec.key_make(
+            code.describe(put_kind),
+            code.describe(read_kind),
+            code.describe(kind_schema),
+        ),
+        (std.codec.of() : std.codec.Codec[directory_graph.Head]),
+    )?
+    let scopes = store.declare_table(
+        mut decl,
+        "scopes",
+        std.codec.key_string(),
+        (std.codec.of() : std.codec.Codec[directory_scope.Scope]),
+    )?
+    let mut scope_counts = store.declare_table(
+        mut decl,
+        "scope_counts",
+        std.codec.key_string(),
+        (std.codec.of() : std.codec.Codec[directory_scope.Dependents]),
+    )?
+    let skeletons = store.index(
+        mut decl,
+        mut scope_counts,
+        "skeleton",
+        Many,
+        code.describe(directory_scope.skeleton_key),
+        (std.codec.key_of() : std.codec.Key[(String, u64)]),
+    )?
     let ready = store.declare_cell(mut decl, "complete", (std.codec.of() : std.codec.Codec[bool]))?
     let (edges, edge_count) = counted(mut decl, "edges", code.describe(edge_group))?
     let (used_by, used_count) = counted(mut decl, "used_by", code.describe(dependent_group))?
-    Ok(Tables(graph: directory_graph_index.declare(mut decl)?,
-        index: directory_index.declare(mut decl)?, edges: take edges, edge_count: take edge_count,
-        used_by: take used_by, used_count: take used_count, docs: store.finish(mut decl,
-        take docs)?, facts: store.finish(mut decl, take facts)?, text_index: take text_index,
-        identities: take identities, dependents: take dependents, recent: take recent,
+    Ok(Tables(
+        graph: directory_graph_index.declare(mut decl)?,
+        index: directory_index.declare(mut decl)?,
+        edges: take edges,
+        edge_count: take edge_count,
+        used_by: take used_by,
+        used_count: take used_count,
+        docs: store.finish(mut decl, take docs)?,
+        facts: store.finish(mut decl, take facts)?,
+        text_index: take text_index,
+        identities: take identities,
+        dependents: take dependents,
+        recent: take recent,
         scope_releases: directory_index.table(mut decl, "scope_releases")?,
         versions: directory_index.table(mut decl, "version_precedence")?,
         labels: directory_index.table(mut decl, "exact_release_labels")?,
         scope_members: directory_index.table(mut decl, "scope_members")?,
-        scope_counts: store.finish(mut decl, take scope_counts)?, browse: take browse,
+        scope_counts: store.finish(mut decl, take scope_counts)?,
+        browse: take browse,
         scopes: store.finish(mut decl, take scopes)?,
         subject_scopes: directory_index.table(mut decl, "subject_scopes")?,
-        skeletons: take skeletons, ready: take ready, heads: store.finish(mut decl, take heads)?))
+        skeletons: take skeletons,
+        ready: take ready,
+        heads: store.finish(mut decl, take heads)?,
+    ))
 }
 
 // Replay can yield at durable boundaries when a response discovers a newer status head.
@@ -193,8 +265,10 @@ pub fn store_error(take error: store.Error, reason: String) -> String {
     }
 }
 
-pub fn commit_value[R](take result: Result[store.Outcome[R, store.Error], store.Error],
-    reason: String) -> Result[R, String] {
+pub fn commit_value[R](
+    take result: Result[store.Outcome[R, store.Error], store.Error],
+    reason: String,
+) -> Result[R, String] {
     match take result {
         Ok(Committed(store.Done(value: take value, ..))) => Ok(take value),
         Ok(Refused(cause)) => Error(store_error(Full(take cause), reason)),
@@ -210,8 +284,14 @@ type Change: codec + send =
     | Bound(directory_scope.Scope)
     | Rebound(String, u64, u64, List[directory_scope.Holder])
 
-fn update_subject_scopes(mut tx: store.Tx, tables: Tables, scope: String, leaf: u64, previous: List[
-    directory_scope.Holder], grants: List[directory_scope.Holder]) -> Result[(), store.Error] {
+fn update_subject_scopes(
+    mut tx: store.Tx,
+    tables: Tables,
+    scope: String,
+    leaf: u64,
+    previous: List[directory_scope.Holder],
+    grants: List[directory_scope.Holder],
+) -> Result[(), store.Error] {
     let mut roles: Map[String, String] = map.new()
     for grant in grants {
         if map.get(roles, grant.fingerprint) != Some("owner") {
@@ -220,34 +300,62 @@ fn update_subject_scopes(mut tx: store.Tx, tables: Tables, scope: String, leaf: 
     }
     for grant in previous {
         if !map.contains(roles, grant.fingerprint) {
-            let _ = store.delete(mut tx, tables.subject_scopes,
-                (clone(grant.fingerprint), clone(scope)))?
+            let _ = store.delete(
+                mut tx,
+                tables.subject_scopes,
+                (clone(grant.fingerprint), clone(scope)),
+            )?
         }
     }
     for grant in grants {
         if let Some(role) = map.remove(mut roles, grant.fingerprint) {
-            store.put(mut tx, tables.subject_scopes, (clone(grant.fingerprint), clone(scope)), (
-                take role, leaf))?
+            store.put(
+                mut tx,
+                tables.subject_scopes,
+                (clone(grant.fingerprint), clone(scope)),
+                (take role, leaf),
+            )?
         }
     }
     Ok(())
 }
 
-fn record_scope_release(mut tx: store.Tx, tables: Tables, root: String,
-    doc: directory_facts.Document) -> Result[(), store.Error] {
-    store.put(mut tx, tables.scope_releases, (clone(doc.scope), doc.leaf_index),
-        directory_scope.ReleaseRow(root: clone(root), identity: clone(doc.identity),
-        version: clone(doc.version), published: doc.published, reached: clone(doc.reached),
-        status: pending.lifecycle_tag(doc.lifecycle)))
+fn record_scope_release(
+    mut tx: store.Tx,
+    tables: Tables,
+    root: String,
+    doc: directory_facts.Document,
+) -> Result[(), store.Error] {
+    store.put(
+        mut tx,
+        tables.scope_releases,
+        (clone(doc.scope), doc.leaf_index),
+        directory_scope.ReleaseRow(
+            root: clone(root),
+            identity: clone(doc.identity),
+            version: clone(doc.version),
+            published: doc.published,
+            reached: clone(doc.reached),
+            status: pending.lifecycle_tag(doc.lifecycle),
+        ),
+    )
 }
 
-pub fn record_release(mut tx: store.Tx, tables: Tables, root: String,
-    doc: directory_facts.Document) -> Result[(), store.Error] {
+pub fn record_release(
+    mut tx: store.Tx,
+    tables: Tables,
+    root: String,
+    doc: directory_facts.Document,
+) -> Result[(), store.Error] {
     record_scope_release(mut tx, tables, root, doc)?
     let parsed = registry_auth.semver.parse(doc.version) ?=> |_| MigrationFault
     let key = registry_auth.semver.precedence_key(parsed)
-    store.put(mut tx, tables.versions, (clone(doc.identity), take key),
-        directory_scope.Version(version: clone(doc.version), reached: clone(doc.reached)))?
+    store.put(
+        mut tx,
+        tables.versions,
+        (clone(doc.identity), take key),
+        directory_scope.Version(version: clone(doc.version), reached: clone(doc.reached)),
+    )?
     if store.fetch(tx, tables.scope_members, doc.identity)? == None {
         let total = store.totals(tx, tables.used_count, doc.identity)?
         store.put(mut tx, tables.scope_members, clone(doc.identity), total.count)?
@@ -258,8 +366,11 @@ pub fn record_release(mut tx: store.Tx, tables: Tables, root: String,
     Ok(())
 }
 
-pub fn refresh_scope_members(mut tx: store.Tx, tables: Tables, target: String) -> Result[(),
-    store.Error] {
+pub fn refresh_scope_members(
+    mut tx: store.Tx,
+    tables: Tables,
+    target: String,
+) -> Result[(), store.Error] {
     if let Some(previous) = store.fetch(tx, tables.scope_members, target)? {
         let total = store.totals(tx, tables.used_count, target)?
         if previous != total.count {
@@ -273,23 +384,34 @@ pub fn refresh_scope_members(mut tx: store.Tx, tables: Tables, target: String) -
     Ok(())
 }
 
-fn scope_count(tx: store.Tx, tables: Tables, scope: String) -> Result[directory_scope.Dependents,
-    store.Error] {
+fn scope_count(
+    tx: store.Tx,
+    tables: Tables,
+    scope: String,
+) -> Result[directory_scope.Dependents, store.Error] {
     match store.fetch(tx, tables.scope_counts, scope)? {
         Some(take count) => Ok(take count),
         None => Ok(directory_scope.Dependents(enrolled: false, total: 0)),
     }
 }
 
-fn update_scope_count(mut tx: store.Tx, tables: Tables, scope: String, previous: u64, next: u64) ->
-    Result[(), store.Error] {
+fn update_scope_count(
+    mut tx: store.Tx,
+    tables: Tables,
+    scope: String,
+    previous: u64,
+    next: u64,
+) -> Result[(), store.Error] {
     let mut count = scope_count(tx, tables, scope)?
     count.total = count.total - previous + next
     store.put(mut tx, tables.scope_counts, clone(scope), take count)
 }
 
-pub fn record_scope(mut tx: store.Tx, tables: Tables, row: directory_scope.Scope) -> Result[(),
-    store.Error] {
+pub fn record_scope(
+    mut tx: store.Tx,
+    tables: Tables,
+    row: directory_scope.Scope,
+) -> Result[(), store.Error] {
     let mut count = scope_count(tx, tables, row.name)?
     count.enrolled = true
     store.put(mut tx, tables.scope_counts, clone(row.name), take count)?
@@ -297,15 +419,21 @@ pub fn record_scope(mut tx: store.Tx, tables: Tables, row: directory_scope.Scope
     store.put(mut tx, tables.scopes, clone(row.name), clone(row))
 }
 
-fn apply(mut tx: store.Tx, batch: (Tables, List[Change], checkpoint.LogKind,
-    directory_graph.Head)) -> Result[(), store.Error] {
+fn apply(
+    mut tx: store.Tx,
+    batch: (Tables, List[Change], checkpoint.LogKind, directory_graph.Head),
+) -> Result[(), store.Error] {
     let tables = view batch.0
     for change in batch.1 {
         match change {
             Published(label, row, facts) => {
                 let root = view label.root
-                store.put(mut tx, tables.labels, (clone(row.identity), clone(row.version)),
-                    clone(label))?
+                store.put(
+                    mut tx,
+                    tables.labels,
+                    (clone(row.identity), clone(row.version)),
+                    clone(label),
+                )?
                 record_release(mut tx, tables, root, row)?
                 store.put(mut tx, tables.index.inventory_pending, clone(root), 0u64)?
                 directory_graph_index.changed(mut tx, tables, root, row)?
@@ -339,8 +467,11 @@ fn apply(mut tx: store.Tx, batch: (Tables, List[Change], checkpoint.LogKind,
     store.put(mut tx, tables.heads, batch.2, clone(batch.3))
 }
 
-fn status_change(folded: pending.Fold, raw: Bytes, evidence: scoped fn(String, u64) -> Result[Bytes,
-    String] waits) -> Result[Change, Error] waits {
+fn status_change(
+    folded: pending.Fold,
+    raw: Bytes,
+    evidence: scoped fn(String, u64) -> Result[Bytes, String] waits,
+) -> Result[Change, Error] waits {
     let Ok(root) = directory_log.status_root(raw) else {
         return Error(Incomplete)
     }
@@ -369,11 +500,26 @@ fn status_change(folded: pending.Fold, raw: Bytes, evidence: scoped fn(String, u
     Ok(Disposition(take root, clone(fold.state), take active))
 }
 
-fn commit_metadata(mut db: store.Db, tables: Tables, log: tlog.Log, kind: checkpoint.LogKind,
-    at: u64, take changes: List[Change]) -> Result[(), Error] waits {
+fn commit_metadata(
+    mut db: store.Db,
+    tables: Tables,
+    log: tlog.Log,
+    kind: checkpoint.LogKind,
+    at: u64,
+    take changes: List[Change],
+) -> Result[(), Error] waits {
     let hash = pending.hash_to_hex(option.unwrap(tlog.root_at(log, at)))
-    match store.run(mut db, Some(50000000), (store.copy_env(tables), take changes, kind,
-        directory_graph.Head(size: at, hash: take hash)), apply) {
+    match store.run(
+        mut db,
+        Some(50000000),
+        (
+            store.copy_env(tables),
+            take changes,
+            kind,
+            directory_graph.Head(size: at, hash: take hash),
+        ),
+        apply,
+    ) {
         Ok(Committed(_)) => Ok(()),
         Ok(Aborted(abort)) => Error(Database(clone(abort.value))),
         Ok(Refused(c)) => Error(Database(Full(take c))),
@@ -384,9 +530,15 @@ fn commit_metadata(mut db: store.Db, tables: Tables, log: tlog.Log, kind: checkp
 }
 
 // Stage both verified logs before reconciling derived rows and folding.
-fn ingest(mut db: store.Db, tables: Tables, reader: store.Reader, history: directory_log.History,
-    origin: String, evidence: scoped fn(String, u64) -> Result[Bytes, String] waits,
-    control: ReplayControl) -> Result[(), Error] waits {
+fn ingest(
+    mut db: store.Db,
+    tables: Tables,
+    reader: store.Reader,
+    history: directory_log.History,
+    origin: String,
+    evidence: scoped fn(String, u64) -> Result[Bytes, String] waits,
+    control: ReplayControl,
+) -> Result[(), Error] waits {
     let kinds: Inline[checkpoint.LogKind, 2] = [Release, Status]
     for kind in kinds {
         let log = commit.selected(history.logs, kind)
@@ -420,28 +572,49 @@ fn ingest(mut db: store.Db, tables: Tables, reader: store.Reader, history: direc
                 match take event {
                     Release(row) => {
                         let data = evidence(row.facts_digest, 67108864) ?=> |e| Input(take e)
-                        let intent = evidence(row.auth.intent_digest, 67108864) ?=> |e| Input(
-                            take e)
-                        let (doc, facts) = directory_facts.decode(row, at, data, intent,
-                            origin) ?=> |e| Input(take e)
+                        let intent = evidence(row.auth.intent_digest, 67108864)
+                            ?=> |e| Input(take e)
+                        let (
+                            doc,
+                            facts,
+                        ) = directory_facts.decode(row, at, data, intent, origin)
+                            ?=> |e| Input(take e)
                         let prefix = tlog.root_at(log, at + 1) ?=> |_| Incomplete
-                        Published(directory_metadata.Label(root: clone(row.root),
-                            covering: directory_graph.Head(size: at + 1,
-                            hash: pending.hash_to_hex(prefix))), take doc, take facts)
+                        Published(
+                            directory_metadata.Label(
+                                root: clone(row.root),
+                                covering: directory_graph.Head(
+                                    size: at + 1,
+                                    hash: pending.hash_to_hex(prefix),
+                                ),
+                            ),
+                            take doc,
+                            take facts,
+                        )
                     },
                     ScopeBind(scope, grants, enroll_digest, time, _) => {
                         let enrollment = evidence(enroll_digest, 67108864) ?=> |e| Input(take e)
                         let proof = directory_scope.proof(enrollment, scope) ?=> |e| Input(take e)
-                        Bound(directory_scope.Scope(name: take scope, generation: 1, enrolled: time,
-                            enrolled_leaf: at, proof: take proof,
-                            grants: directory_scope.holders(grants)))
+                        Bound(directory_scope.Scope(
+                            name: take scope,
+                            generation: 1,
+                            enrolled: time,
+                            enrolled_leaf: at,
+                            proof: take proof,
+                            grants: directory_scope.holders(grants),
+                        ))
                     },
-                    ScopeRebind(scope, old_gen, grants, _, _) => Rebound(take scope, old_gen + 1,
-                        at, directory_scope.holders(grants)),
+                    ScopeRebind(
+                        scope,
+                        old_gen,
+                        grants,
+                        _,
+                        _,
+                    ) => Rebound(take scope, old_gen + 1, at, directory_scope.holders(grants)),
                 }
             }
-            let cost = std.codec.encoded_len((std.codec.of() : std.codec.Codec[Change]),
-                item) ?=> |_| Incomplete
+            let cost = std.codec.encoded_len((std.codec.of() : std.codec.Codec[Change]), item)
+                ?=> |_| Incomplete
             if cost > 1048576 {
                 return Error(Input("release metadata exceeds transaction input budget"))
             }
@@ -509,24 +682,50 @@ pub fn phase_name(phase: ReplayPhase) -> String {
     }
 }
 
-pub fn replay(tasks: Tasks, clock: Clock, mut db: store.Db, tables: Tables,
-    mut history: directory_log.History, origin: String, evidence: scoped fn(String, u64) -> Result[
-    Bytes, String] waits, loader: directory_project.Loader, advance: scoped fn(
-    mut directory_log.History) -> Result[(), String] waits, control: ReplayControl) -> Result[(),
-    Failure] waits {
+pub fn replay(
+    tasks: Tasks,
+    clock: Clock,
+    mut db: store.Db,
+    tables: Tables,
+    mut history: directory_log.History,
+    origin: String,
+    evidence: scoped fn(String, u64) -> Result[Bytes, String] waits,
+    loader: directory_project.Loader,
+    advance: scoped fn(mut directory_log.History) -> Result[(), String] waits,
+    control: ReplayControl,
+) -> Result[(), Failure] waits {
     let mut stage: ReplayPhase = Metadata
-    match replay_stages(tasks, clock, mut db, tables, mut history, origin, evidence, loader,
-        advance, control, mut stage) {
+    match replay_stages(
+        tasks,
+        clock,
+        mut db,
+        tables,
+        mut history,
+        origin,
+        evidence,
+        loader,
+        advance,
+        control,
+        mut stage,
+    ) {
         Ok(()) => Ok(()),
         Error(e) => Error(Failure(phase: stage, error: take e)),
     }
 }
 
-fn replay_stages(tasks: Tasks, clock: Clock, mut db: store.Db, tables: Tables,
-    mut history: directory_log.History, origin: String, evidence: scoped fn(String, u64) -> Result[
-    Bytes, String] waits, loader: directory_project.Loader, advance: scoped fn(
-    mut directory_log.History) -> Result[(), String] waits, control: ReplayControl,
-    mut stage: ReplayPhase) -> Result[(), Error] waits {
+fn replay_stages(
+    tasks: Tasks,
+    clock: Clock,
+    mut db: store.Db,
+    tables: Tables,
+    mut history: directory_log.History,
+    origin: String,
+    evidence: scoped fn(String, u64) -> Result[Bytes, String] waits,
+    loader: directory_project.Loader,
+    advance: scoped fn(mut directory_log.History) -> Result[(), String] waits,
+    control: ReplayControl,
+    mut stage: ReplayPhase,
+) -> Result[(), Error] waits {
     let reader = store.reader(db, 0) ?=> Database
     let boundary = scoped fn(phase: ReplayPhase) -> Result[(), String] waits {
         yield_projection(clock)
@@ -543,16 +742,16 @@ fn replay_stages(tasks: Tasks, clock: Clock, mut db: store.Db, tables: Tables,
     stage = Edges
     directory_graph_index.reconcile(mut db, tables, reader, boundary)?
     stage = Rows
-    directory_project.reconcile(tasks, clock, mut db, tables, reader, loader,
-        boundary) ?=> |e| Input(take e)
+    directory_project.reconcile(tasks, clock, mut db, tables, reader, loader, boundary)
+        ?=> |e| Input(take e)
     stage = Inventory
-    directory_project.reconcile_inventory(mut db, tables, reader, loader, boundary) ?=> |e| Input(
-        take e)
+    directory_project.reconcile_inventory(mut db, tables, reader, loader, boundary)
+        ?=> |e| Input(take e)
     stage = Fold
     for projection in store.projector_names(db) {
         loop {
-            let step = store.project_fold_step(mut db, projection,
-                projection_limits(projection)) ?=> project_error
+            let step = store.project_fold_step(mut db, projection, projection_limits(projection))
+                ?=> project_error
             if let Idle = step {
                 break
             }
@@ -562,10 +761,14 @@ fn replay_stages(tasks: Tasks, clock: Clock, mut db: store.Db, tables: Tables,
     stage = Ready
     if (store.cell_get(reader, store.snapshot(db), tables.ready) ?=> Database) != Some(true) {
         boundary(Ready) ?=> |e| Input(take e)
-        match store.run(mut db, Some(50000000), store.copy_env(tables), fn(mut tx, t) -> Result[(),
-            store.Error] {
-            store.cell_set(mut tx, t.ready, true)
-        }) {
+        match store.run(
+            mut db,
+            Some(50000000),
+            store.copy_env(tables),
+            fn(mut tx, t) -> Result[(), store.Error] {
+                store.cell_set(mut tx, t.ready, true)
+            },
+        ) {
             Ok(Committed(_)) => {},
             Ok(Refused(c)) => return Error(Database(Full(take c))),
             Ok(Aborted(store.Undone(value: take e, ..))) => return Error(Database(take e)),
@@ -595,8 +798,11 @@ pub fn serving(db: store.Db) -> Option[store.Snapshot] {
     store.pinned(db, SERVING)
 }
 
-pub fn open_serving(dir: Dir, clock: Clock, store_bytes: u64) -> Result[store.ReadOnly,
-    store.Error] waits {
+pub fn open_serving(
+    dir: Dir,
+    clock: Clock,
+    store_bytes: u64,
+) -> Result[store.ReadOnly, store.Error] waits {
     store.open_read_only_pin(dir, clock, opening(store_bytes), SERVING)
 }
 
@@ -613,12 +819,15 @@ pub fn recover_serving(mut db: store.Db, tables: Tables) -> Result[(), store.Err
 
 // One bounded maintenance step per projector. The caller schedules these
 // steps between signed checkpoint polls, after publishing the serving pin.
-pub fn maintain(clock: Clock, mut db: store.Db, control: ReplayControl) -> Result[bool,
-    Error] waits {
+pub fn maintain(
+    clock: Clock,
+    mut db: store.Db,
+    control: ReplayControl,
+) -> Result[bool, Error] waits {
     let mut worked = false
     for projection in store.projector_names(db) {
-        let step = store.project_step(mut db, projection,
-            projection_limits(projection)) ?=> project_error
+        let step = store.project_step(mut db, projection, projection_limits(projection))
+            ?=> project_error
         if let Idle = step {
             continue
         }

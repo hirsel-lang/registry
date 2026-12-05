@@ -7,14 +7,19 @@ pub opaque type Target: send {
     token: Secret,
 }
 
-pub fn bind(take http: std.http_client.Client, endpoint: String, take token: Bytes) -> Result[
-    Target, String] {
+pub fn bind(
+    take http: std.http_client.Client,
+    endpoint: String,
+    take token: Bytes,
+) -> Result[Target, String] {
     let uri = std.uri.parse(endpoint) ?=> |_| INVALID
     let Some(Name(span)) = uri.host else {
         return Error(INVALID)
     }
-    if !std.string.starts_with(endpoint, "https://") || uri.userinfo != None || uri.fragment !=
-        None || span.start == span.end {
+    if !std.string.starts_with(endpoint, "https://")
+        || uri.userinfo != None
+        || uri.fragment != None
+        || span.start == span.end {
         return Error(INVALID)
     }
     let mut host = string.new()
@@ -45,27 +50,44 @@ pub fn bind(take http: std.http_client.Client, endpoint: String, take token: Byt
 
 fn confirmation(s: String, mut c: std.json.Cursor) -> Result[Option[bool], std.json.Error] {
     let initial: Option[bool] = None
-    std.json.record_of(s, mut c, initial, fn(key: String, text: String, mut value: std.json.Cursor,
-        mut success: Option[bool]) -> Result[(), std.json.Error] {
-        if key == "success" {
-            if success != None {
-                return Error(Syntax(0))
+    std.json.record_of(
+        s,
+        mut c,
+        initial,
+        fn(
+            key: String,
+            text: String,
+            mut value: std.json.Cursor,
+            mut success: Option[bool],
+        ) -> Result[(), std.json.Error] {
+            if key == "success" {
+                if success != None {
+                    return Error(Syntax(0))
+                }
+                success = Some(std.json.read_bool(text, mut value)?)
+            } else {
+                std.json.skip_value(text, mut value)?
             }
-            success = Some(std.json.read_bool(text, mut value)?)
-        } else {
-            std.json.skip_value(text, mut value)?
-        }
-        Ok(())
-    })
+            Ok(())
+        },
+    )
 }
 
-pub fn evict(target: Target, origin: String, root: String, deadline: u64) -> Result[(),
-    commit.Error] waits {
+pub fn evict(
+    target: Target,
+    origin: String,
+    root: String,
+    deadline: u64,
+) -> Result[(), commit.Error] waits {
     evict_path(target, origin, "/c/\(root).zst", deadline)
 }
 
-pub fn evict_path(target: Target, origin: String, path: String, deadline: u64) -> Result[(),
-    commit.Error] waits {
+pub fn evict_path(
+    target: Target,
+    origin: String,
+    path: String,
+    deadline: u64,
+) -> Result[(), commit.Error] waits {
     let url = "\(origin)\(path)"
     let mut payload = string.from("{\"files\":[")
     string.push(mut payload, pending.quoted(url))
@@ -73,15 +95,26 @@ pub fn evict_path(target: Target, origin: String, path: String, deadline: u64) -
     let mut body: List[std.http_client.Segment] = list.new()
     list.push(mut body, Plain(string.into_bytes(take payload)))
     let mut headers: List[std.http_client.Header] = list.new()
-    list.push(mut headers, std.http_client.Header(name: "Content-Type", value: Public(
-        b"application/json")))
-    list.push(mut headers, std.http_client.Header(name: "Authorization", value: Protected(
-        b"Bearer ", secret.share(target.token))))
-    let request = std.http_client.Fetch(method: "POST", url: clone(target.endpoint),
-        headers: take headers, body: take body)
+    list.push(
+        mut headers,
+        std.http_client.Header(name: "Content-Type", value: Public(b"application/json")),
+    )
+    list.push(
+        mut headers,
+        std.http_client.Header(
+            name: "Authorization",
+            value: Protected(b"Bearer ", secret.share(target.token)),
+        ),
+    )
+    let request = std.http_client.Fetch(
+        method: "POST",
+        url: clone(target.endpoint),
+        headers: take headers,
+        body: take body,
+    )
     let mut data: Bytes = list.new()
-    let head = std.http_client.fetch_all(target.http, mut data, request,
-        deadline) ?=> |_| PurgeUnconfirmed
+    let head = std.http_client.fetch_all(target.http, mut data, request, deadline)
+        ?=> |_| PurgeUnconfirmed
     let text = string.from_utf8(take data) ?=> |_| PurgeUnconfirmed
     if std.http_client.status(head) == 200 {
         if let Ok(Some(true)) = std.json.decode(text, confirmation) {

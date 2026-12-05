@@ -28,8 +28,14 @@ fn fixture_key(legal: bool) -> Bytes {
     raw
 }
 
-fn signed_status(root: String, prev: Option[String], change: registry_auth.Status,
-    cp: checkpoint.CurrentCheckpoint, time: u64, random: Random) -> commit.StatusRequest {
+fn signed_status(
+    root: String,
+    prev: Option[String],
+    change: registry_auth.Status,
+    cp: checkpoint.CurrentCheckpoint,
+    time: u64,
+    random: Random,
+) -> commit.StatusRequest {
     let (tag, first, second): (String, String, Option[String]) = match change {
         Takedown(r, m) => ("takedown", clone(r), Some(clone(m))),
         Retire(r, m) => ("retire", clone(r), Some(clone(m))),
@@ -38,40 +44,64 @@ fn signed_status(root: String, prev: Option[String], change: registry_auth.Statu
     }
     let legal = tag == "takedown"
     let key = fixture_key(legal)
-    let secret_key = ed25519_secret(if legal {
-        WITNESS_A_PKCS8
-    } else {
-        RELEASE_PKCS8
-    })
-    let i = registry_auth.Intent(origin: "https://pkg.example", scope: "acme.dev",
+    let secret_key = ed25519_secret(
+        if legal {
+            WITNESS_A_PKCS8
+        } else {
+            RELEASE_PKCS8
+        },
+    )
+    let i = registry_auth.Intent(
+        origin: "https://pkg.example",
+        scope: "acme.dev",
         generation: if legal {
-        0u64
-    } else {
-        1u64
-    }, action: ChangeStatus(clone(root), clone(prev), clone(change)))
+            0u64
+        } else {
+            1u64
+        },
+        action: ChangeStatus(clone(root), clone(prev), clone(change)),
+    )
     let wire = result.unwrap(registry_auth.intent_wire(i))
     let mut sig: Bytes = list.with_capacity(64)
     result.unwrap(secret.sign(secret_key, Ed25519, random, string.as_bytes(wire), mut sig))
-    let head = registry_auth.StatusHead(scope: clone(i.scope), identity: "acme.dev/item@1",
-        root: clone(root), previous_event: clone(prev))
+    let head = registry_auth.StatusHead(
+        scope: clone(i.scope),
+        identity: "acme.dev/item@1",
+        root: clone(root),
+        previous_event: clone(prev),
+    )
     let admission = if legal {
         result.unwrap(registry_auth.authorize_legal(i.origin, i, key, sig, head))
     } else {
         let proof = result.unwrap(registry_auth.verify_key(i, Ed25519Key(clone(key)), sig))
         let mut grants: List[registry_auth.Grant] = list.new()
         list.push(mut grants, Owner(Ed25519Key(clone(key))))
-        let scope = registry_auth.Authority(scope: clone(i.scope), generation: i.generation,
-            grants: take grants)
-        result.unwrap(registry_auth.authorize(i.origin, i, Committed(take scope), proof, None,
-            Some(clone(head)), time))
+        let scope = registry_auth.Authority(
+            scope: clone(i.scope),
+            generation: i.generation,
+            grants: take grants,
+        )
+        result
+            .unwrap(registry_auth.authorize(
+            i.origin,
+            i,
+            Committed(take scope),
+            proof,
+            None,
+            Some(clone(head)),
+            time,
+        ))
     }
     let mut fields: List[String] = list.new()
     list.push(mut fields, pending.quoted(tag))
     list.push(mut fields, pending.quoted(root))
-    list.push(mut fields, match prev {
-        Some(p) => pending.quoted(p),
-        None => string.from("null")
-    })
+    list.push(
+        mut fields,
+        match prev {
+            Some(p) => pending.quoted(p),
+            None => string.from("null")
+        },
+    )
     list.push(mut fields, pending.quoted(first))
     if let Some(text) = second {
         list.push(mut fields, pending.quoted(text))
@@ -80,24 +110,37 @@ fn signed_status(root: String, prev: Option[String], change: registry_auth.Statu
     list.push(mut fields, clone(admission.auth))
     let mut ev: List[commit.EvidenceInput] = list.new()
     let digest = registry_auth.digest(wire)
-    list.push(mut ev,
-        commit.EvidenceInput(digest: clone(digest), data: clone(string.as_bytes(wire))))
+    list.push(
+        mut ev,
+        commit.EvidenceInput(digest: clone(digest), data: clone(string.as_bytes(wire))),
+    )
     let mut status = string.from("[")
     std.string.join(mut status, fields, ",")
     string.push(mut status, "]")
-    commit.StatusRequest(scope: clone(i.scope), root: clone(root), previous_event: clone(prev),
-        authority: option.unwrap(clone(admission.status_authority)), intent_digest: take digest,
+    commit.StatusRequest(
+        scope: clone(i.scope),
+        root: clone(root),
+        previous_event: clone(prev),
+        authority: option.unwrap(clone(admission.status_authority)),
+        intent_digest: take digest,
         captured_status_parent: tlog.note.tree_size(cp.head),
         captured_status_root: tlog.note.tree_root(cp.head),
-        status_entry: string.into_bytes(take status), evidence: take ev)
+        status_entry: string.into_bytes(take status),
+        evidence: take ev,
+    )
 }
 
 @test
 fn heartbeat_uses_committed_tree(tasks: Tasks, random: Random) -> Result[(), String] waits {
     let mut cfg = make_log_config(Release)
     cfg.witnesses = Preview
-    let mut seq = commit.new(policy.defaults(), take cfg, make_log_config(Status),
-        "https://pkg.example", fixture_key(true))
+    let mut seq = commit.new(
+        policy.defaults(),
+        take cfg,
+        make_log_config(Status),
+        "https://pkg.example",
+        fixture_key(true),
+    )
     let mut row: Bytes = list.with_capacity(4096)
     for i in 0u64 .. 4096 {
         list.push(mut row, int.truncate(i))
@@ -106,8 +149,15 @@ fn heartbeat_uses_committed_tree(tasks: Tasks, random: Random) -> Result[(), Str
         let _ = result.unwrap(tlog.append(mut seq.logs.release.log, clone(row)))
     }
     let root = option.unwrap(tlog.root_at(seq.logs.release.log, 512))
-    let cp = result.unwrap(tlog.note.sign(RELEASE_ORIGIN, 512, root, seq.logs.release.cfg.log_key,
-        seq.logs.release.cfg.signing_key, random))
+    let cp = result
+        .unwrap(tlog.note.sign(
+        RELEASE_ORIGIN,
+        512,
+        root,
+        seq.logs.release.cfg.log_key,
+        seq.logs.release.cfg.signing_key,
+        random,
+    ))
     let bucket = start_bucket(tasks, 971, list.new())
     let mut client = connect_client(bucket.endpoint, tasks, bucket.clock, 972)
     let wire = string.into_bytes(string.from(tlog.note.envelope(cp)))
@@ -115,19 +165,34 @@ fn heartbeat_uses_committed_tree(tasks: Tasks, random: Random) -> Result[(), Str
     let _ = result.unwrap(take stored)
     // The unchanged entries alone occupy 2 MiB. Refreshing the envelope fits in 1 MiB.
     let limited = bound bytes 1048576 {
-        commit.heartbeat(mut seq, mut client, Release, random, DEADLINE, scoped fn() -> u64 {
-            1730000000
-        }, scoped fn(_i: u64, _p: String, _b: String, by: u64) -> Result[tlog.witness.HttpResponse,
-            tlog.witness.Error] {
-            Error(Transport)
-        })
+        commit.heartbeat(
+            mut seq,
+            mut client,
+            Release,
+            random,
+            DEADLINE,
+            scoped fn() -> u64 {
+                1730000000
+            },
+            scoped fn(
+                _i: u64,
+                _p: String,
+                _b: String,
+                by: u64,
+            ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] {
+                Error(Transport)
+            },
+        )
     }
     let _ = take client
     let _ = finish_bucket(take bucket)
     match take limited {
-        Ok(Ok(head)) => require(
+        Ok(
+            Ok(head),
+        ) => require(
             tlog.note.tree_root(head.head) == root && tlog.note.tree_size(head.head) == 512,
-            "unchanged heartbeat checkpoint"),
+            "unchanged heartbeat checkpoint",
+        ),
         _ => Error("heartbeat exceeded its envelope budget or failed"),
     }
 }
@@ -139,32 +204,67 @@ fn rejected_proposal_is_atomic(tasks: Tasks, random: Random) -> Result[(), Strin
     let mut seq = new_sequencer()
     let mut pair = new_witness_pair(1730000000)
     do_init_pair(mut seq, mut client, mut pair, random)
-    let req = build_publish_req("acme.dev", "acme.dev/sample@1", "1.0.0", "data", 0,
-        Some(subjects_one(SUB_A)), SUB_A, false)
+    let req = build_publish_req(
+        "acme.dev",
+        "acme.dev/sample@1",
+        "1.0.0",
+        "data",
+        0,
+        Some(subjects_one(SUB_A)),
+        SUB_A,
+        false,
+    )
     let mut entries: List[Bytes] = list.new()
     let bind: Bytes = option.unwrap(clone(req.scope_bind_entry))
     list.push(mut entries, clone(bind))
     list.push(mut entries, take bind)
-    let proposal = result.unwrap(
-        pending.encode_proposal(RELEASE_ORIGIN, 0, pending.hash_to_hex(tlog.empty_root()), entries))
+    let proposal = result
+        .unwrap(pending.encode_proposal(
+        RELEASE_ORIGIN,
+        0,
+        pending.hash_to_hex(tlog.empty_root()),
+        entries,
+    ))
     let (stored, _) = s3.store_no_clobber(mut client, "log/pending/0", take proposal, DEADLINE)
     let _ = result.unwrap(take stored)
-    let recovered = commit.recover_pending(mut seq, mut client, Release, random, DEADLINE,
+    let recovered = commit.recover_pending(
+        mut seq,
+        mut client,
+        Release,
+        random,
+        DEADLINE,
         scoped fn() -> u64 {
-        1730000000
-    }, scoped fn(i: u64, p: String, b: String, by: u64) -> Result[tlog.witness.HttpResponse,
-        tlog.witness.Error] {
-        post_pair(mut pair, Release, i, p, b, random)
-    })
+            1730000000
+        },
+        scoped fn(
+            i: u64,
+            p: String,
+            b: String,
+            by: u64,
+        ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] {
+            post_pair(mut pair, Release, i, p, b, random)
+        },
+    )
     let _ = take client
     let report = finish_bucket(take bucket)
     if let Error(IntegrityFailure) = recovered {
-        require(tlog.size(seq.logs.release.log) == 0 && map.len(seq.folded.scopes) == 0,
-            "partial fold became visible")?
-        require(pair.a.release_state.size == 0 && pair.b.release_state.size == 0 && !map.contains(
-            report.objects, "log/heads/2"), "invalid batch reached witnesses or historical head")?
-        verify_oracle_log(report.objects, make_log_config(Release), pair.a.release_state,
-            pair.b.release_state, list.new())
+        require(
+            tlog.size(seq.logs.release.log) == 0 && map.len(seq.folded.scopes) == 0,
+            "partial fold became visible",
+        )?
+        require(
+            pair.a.release_state.size == 0
+                && pair.b.release_state.size == 0
+                && !map.contains(report.objects, "log/heads/2"),
+            "invalid batch reached witnesses or historical head",
+        )?
+        verify_oracle_log(
+            report.objects,
+            make_log_config(Release),
+            pair.a.release_state,
+            pair.b.release_state,
+            list.new(),
+        )
     } else {
         Error("duplicate enrollment in winning batch")
     }
@@ -180,81 +280,168 @@ fn stale_rebind_writes_nothing(tasks: Tasks, random: Random) -> Result[(), Strin
     let digest = pending.sha256_hex(b"absent scope")
     let mut items: List[commit.EvidenceInput] = list.new()
     list.push(mut items, commit.EvidenceInput(digest: clone(digest), data: clone(b"absent scope")))
-    let req = commit.RebindRequest(scope: "acme.dev", old_generation: 1, signer: SUB_A,
-        intent_digest: clone(digest), rebind_entry: make_rebind_entry("acme.dev", 1,
-        subjects_one(SUB_A), 1730000000, SUB_A, digest), evidence: take items)
-    let outcome = commit.commit_rebind(mut seq, mut client, req, random, DEADLINE, scoped fn() ->
-        u64 {
-        1730000000
-    }, scoped fn(_i: u64, _p: String, _b: String, by: u64) -> Result[tlog.witness.HttpResponse,
-        tlog.witness.Error] {
-        Error(Transport)
-    })
+    let req = commit.RebindRequest(
+        scope: "acme.dev",
+        old_generation: 1,
+        signer: SUB_A,
+        intent_digest: clone(digest),
+        rebind_entry: make_rebind_entry(
+            "acme.dev",
+            1,
+            subjects_one(SUB_A),
+            1730000000,
+            SUB_A,
+            digest,
+        ),
+        evidence: take items,
+    )
+    let outcome = commit.commit_rebind(
+        mut seq,
+        mut client,
+        req,
+        random,
+        DEADLINE,
+        scoped fn() -> u64 {
+            1730000000
+        },
+        scoped fn(
+            _i: u64,
+            _p: String,
+            _b: String,
+            by: u64,
+        ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] {
+            Error(Transport)
+        },
+    )
     let _ = take client
     let report = finish_bucket(take bucket)
-    require(err_tag(outcome) == 4 && !map.contains(report.objects, cat2("e/", digest)),
-        "stale rebind left public evidence")
+    require(
+        err_tag(outcome) == 4 && !map.contains(report.objects, cat2("e/", digest)),
+        "stale rebind left public evidence",
+    )
 }
 
 @test
-fn status_admission_binds_evidence_and_key(tasks: Tasks, random: Random) -> Result[(),
-    String] waits {
+fn status_admission_binds_evidence_and_key(
+    tasks: Tasks,
+    random: Random,
+) -> Result[(), String] waits {
     let bucket = start_bucket(tasks, 993, list.new())
     let mut client = connect_client(bucket.endpoint, tasks, bucket.clock, 994)
     let mut seq = new_sequencer()
     let mut pair = new_witness_pair(1730000000)
     do_init_pair(mut seq, mut client, mut pair, random)
-    let publish = build_publish_req("acme.dev", "acme.dev/sample@1", "1.0.0", "data", 0,
-        Some(subjects_one(SUB_A)), SUB_A, false)
+    let publish = build_publish_req(
+        "acme.dev",
+        "acme.dev/sample@1",
+        "1.0.0",
+        "data",
+        0,
+        Some(subjects_one(SUB_A)),
+        SUB_A,
+        false,
+    )
     let _ = result.unwrap(do_pub(mut seq, mut client, mut pair, publish, None, random))
     let parent = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut client, DEADLINE)))
-    let removal = signed_status(publish.root, None, Takedown("dmca", "order"), parent, 1730000000,
-        random)
+    let removal = signed_status(
+        publish.root,
+        None,
+        Takedown("dmca", "order"),
+        parent,
+        1730000000,
+        random,
+    )
     seq.legal_key = fixture_key(false)
-    require(err_tag(do_status(mut seq, mut client, mut pair, removal, None, random)) == 5,
-        "a different legal pin refused before storage")?
+    require(
+        err_tag(do_status(mut seq, mut client, mut pair, removal, None, random)) == 5,
+        "a different legal pin refused before storage",
+    )?
     seq.legal_key = fixture_key(true)
     let document =
         "{\"affected\":[{\"package\":{\"ecosystem\":\"Hirsel\",\"name\":\"acme.dev/sample\"},\"versions\":[\"2.0.0\"]}],\"id\":\"OSV-1\",\"modified\":\"2024-02-29T00:00:00Z\"}"
     let digest = registry_auth.digest(document)
-    let mut advise = signed_status(publish.root, None, Advise("OSV-1", clone(digest)), parent,
-        1730000000, random)
-    list.push(mut advise.evidence,
-        commit.EvidenceInput(digest: clone(digest), data: clone(string.as_bytes(document))))
-    require(err_tag(do_status(mut seq, mut client, mut pair, advise, None, random)) == 9,
-        "OSV does not cover this release")?
+    let mut advise = signed_status(
+        publish.root,
+        None,
+        Advise("OSV-1", clone(digest)),
+        parent,
+        1730000000,
+        random,
+    )
+    list.push(
+        mut advise.evidence,
+        commit.EvidenceInput(digest: clone(digest), data: clone(string.as_bytes(document))),
+    )
+    require(
+        err_tag(do_status(mut seq, mut client, mut pair, advise, None, random)) == 9,
+        "OSV does not cover this release",
+    )?
     let _ = take client
     let report = finish_bucket(take bucket)
-    require(!map.contains(report.objects, cat2("e/", digest)) && !map.contains(report.objects,
-        "status/pending/0") && pair.a.status_state.size == 0,
-        "invalid status requests wrote evidence or advanced a witness")
+    require(
+        !map.contains(report.objects, cat2("e/", digest))
+            && !map.contains(report.objects, "status/pending/0")
+            && pair.a.status_state.size == 0,
+        "invalid status requests wrote evidence or advanced a witness",
+    )
 }
 
 @test
-fn original_release_receipt_after_restart(tasks: Tasks, random: Random) -> Result[(),
-    String] waits {
+fn original_release_receipt_after_restart(
+    tasks: Tasks,
+    random: Random,
+) -> Result[(), String] waits {
     let bucket = start_bucket(tasks, 995, list.new())
     let mut client = connect_client(bucket.endpoint, tasks, bucket.clock, 996)
     let mut seq = new_sequencer()
     let mut pair = new_witness_pair(1730000000)
     do_init_pair(mut seq, mut client, mut pair, random)
-    let first = build_publish_req("acme.dev", "acme.dev/sample@1", "1.0.0", "first", 0,
-        Some(subjects_one(SUB_A)), SUB_A, false)
+    let first = build_publish_req(
+        "acme.dev",
+        "acme.dev/sample@1",
+        "1.0.0",
+        "first",
+        0,
+        Some(subjects_one(SUB_A)),
+        SUB_A,
+        false,
+    )
     let original = result.unwrap(do_pub(mut seq, mut client, mut pair, first, None, random))
-    let later = build_publish_req("acme.dev", "acme.dev/sample@1", "1.1.0", "second", 1, None,
-        SUB_A, false)
+    let later = build_publish_req(
+        "acme.dev",
+        "acme.dev/sample@1",
+        "1.1.0",
+        "second",
+        1,
+        None,
+        SUB_A,
+        false,
+    )
     let _ = result.unwrap(do_pub(mut seq, mut client, mut pair, later, None, random))
     s3.erase(mut client, "log/pending/0", DEADLINE) ?=> |_| "remove the first historical proposal"
     s3.erase(mut client, "log/pending/2", DEADLINE) ?=> |_| "remove the second historical proposal"
     let mut restarted = new_sequencer()
-    main.restart(mut restarted, mut client, random, DEADLINE, scoped fn() -> u64 {
-        1730000000
-    }, scoped fn(k: checkpoint.LogKind, i: u64, p: String, b: String, _by: u64) -> Result[
-        tlog.witness.HttpResponse, tlog.witness.Error] {
-        post_pair(mut pair, k, i, p, b, random)
-    }) ?=> |_| "cold replay depends on historical pending objects"
-    let retry = do_pub(mut restarted, mut client, mut pair, first, None,
-        random) ?=> |_| "cold replay lost the original release"
+    main.restart(
+        mut restarted,
+        mut client,
+        random,
+        DEADLINE,
+        scoped fn() -> u64 {
+            1730000000
+        },
+        scoped fn(
+            k: checkpoint.LogKind,
+            i: u64,
+            p: String,
+            b: String,
+            _by: u64,
+        ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] {
+            post_pair(mut pair, k, i, p, b, random)
+        },
+    )
+        ?=> |_| "cold replay depends on historical pending objects"
+    let retry = do_pub(mut restarted, mut client, mut pair, first, None, random)
+        ?=> |_| "cold replay lost the original release"
     let _ = take client
     let report = finish_bucket(take bucket)
     let mut restarted_reads = false
@@ -262,13 +449,23 @@ fn original_release_receipt_after_restart(tasks: Tasks, random: Random) -> Resul
         if row.method == "DELETE" && row.key == "log/pending/2" {
             restarted_reads = true
         }
-        require(!restarted_reads || row.method != "GET" || !std.string.starts_with(row.key,
-            "log/pending/") || row.key == "log/pending/3",
-            "cold replay read a historical proposal")?
+        require(
+            !restarted_reads
+                || row.method != "GET"
+                || !std.string.starts_with(row.key, "log/pending/")
+                || row.key == "log/pending/3",
+            "cold replay read a historical proposal",
+        )?
     }
-    require(original.leaf_index == 1 && original.head_size == 2 && retry.origin ==
-        original.origin && retry.leaf_index == original.leaf_index && retry.head_size ==
-        original.head_size && retry.root == original.root, "restart changed the release locator")
+    require(
+        original.leaf_index == 1
+            && original.head_size == 2
+            && retry.origin == original.origin
+            && retry.leaf_index == original.leaf_index
+            && retry.head_size == original.head_size
+            && retry.root == original.root,
+        "restart changed the release locator",
+    )
 }
 
 @test
@@ -278,24 +475,43 @@ fn witnesses_stop_at_commit_deadline(tasks: Tasks, random: Random) -> Result[(),
     let mut seq = new_sequencer()
     let mut pair = new_witness_pair(1730000000)
     do_init_pair(mut seq, mut client, mut pair, random)
-    let req = build_publish_req("acme.dev", "acme.dev/sample@1", "1.0.0", "deadline", 0,
-        Some(subjects_one(SUB_A)), SUB_A, false)
+    let req = build_publish_req(
+        "acme.dev",
+        "acme.dev/sample@1",
+        "1.0.0",
+        "deadline",
+        0,
+        Some(subjects_one(SUB_A)),
+        SUB_A,
+        false,
+    )
     let clock = bucket.clock
     let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 1000)
     let mut contacted = 0u64
-    let result = commit.commit_publish(mut seq, mut client, req, random, deadline, scoped fn() ->
-        u64 {
-        1730000000
-    }, scoped fn(i: u64, p: String, b: String, by: u64) -> Result[tlog.witness.HttpResponse,
-        tlog.witness.Error] waits {
-        assert(by == deadline)
-        contacted += 1
-        let now = host.mono_ns(clock)
-        if now < deadline {
-            std.clock.sleep_ns(clock, deadline - now)
-        }
-        post_pair(mut pair, Release, i, p, b, random)
-    })
+    let result = commit.commit_publish(
+        mut seq,
+        mut client,
+        req,
+        random,
+        deadline,
+        scoped fn() -> u64 {
+            1730000000
+        },
+        scoped fn(
+            i: u64,
+            p: String,
+            b: String,
+            by: u64,
+        ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits {
+            assert(by == deadline)
+            contacted += 1
+            let now = host.mono_ns(clock)
+            if now < deadline {
+                std.clock.sleep_ns(clock, deadline - now)
+            }
+            post_pair(mut pair, Release, i, p, b, random)
+        },
+    )
     require(contacted == 1, "an expired commit contacted another witness")?
     if let Ok(_) = result {
         return Error("an expired commit reported success")
@@ -336,12 +552,25 @@ fn frame_reservation() -> Result[(), String] {
         return Error("accepted zero host.registry.zstd_window_bytes")
     }
     input = policy.empty()
-    input.check = Some(registry_policy.Check(cpu_seconds: None, memory_bytes: None, wall_ms: None,
-        history_bytes: None, output_bytes: None, diagnostics_bytes: None, raw_bytes: Some(9),
-        total_bytes: Some(8), packages: None, images: None, image_bytes: None))
+    input
+        .check = Some(registry_policy.Check(
+        cpu_seconds: None,
+        memory_bytes: None,
+        wall_ms: None,
+        history_bytes: None,
+        output_bytes: None,
+        diagnostics_bytes: None,
+        raw_bytes: Some(9),
+        total_bytes: Some(8),
+        packages: None,
+        images: None,
+        image_bytes: None,
+    ))
     if let Error(reason) = policy.resolve(input) {
-        require(std.string.find(reason, 0, "host.registry.check.raw_bytes") != None,
-            "per-item refusal must identify the setting")?
+        require(
+            std.string.find(reason, 0, "host.registry.check.raw_bytes") != None,
+            "per-item refusal must identify the setting",
+        )?
     } else {
         return Error("accepted raw_bytes above total_bytes")
     }
@@ -360,31 +589,47 @@ fn frame_reservation() -> Result[(), String] {
     input = policy.empty()
     input.http_slots = Some(0)
     if let Error(reason) = policy.resolve(input) {
-        require(std.string.find(reason, 0, "host.registry.http_slots") != None,
-            "missing http_slots refusal")?
+        require(
+            std.string.find(reason, 0, "host.registry.http_slots") != None,
+            "missing http_slots refusal",
+        )?
     } else {
         return Error("accepted zero http_slots")
     }
     input = policy.empty()
     input.max_body = Some(0)
     if let Error(reason) = policy.resolve(input) {
-        require(std.string.find(reason, 0, "host.registry.max_body") != None,
-            "missing max_body refusal")?
+        require(
+            std.string.find(reason, 0, "host.registry.max_body") != None,
+            "missing max_body refusal",
+        )?
     } else {
         return Error("accepted zero max_body")
     }
     input = policy.empty()
     input.mcp_source_bytes = Some(0)
     if let Error(reason) = policy.resolve(input) {
-        require(std.string.find(reason, 0, "host.registry.mcp_source_bytes") != None,
-            "missing mcp_source_bytes refusal")?
+        require(
+            std.string.find(reason, 0, "host.registry.mcp_source_bytes") != None,
+            "missing mcp_source_bytes refusal",
+        )?
     } else {
         return Error("accepted zero mcp_source_bytes")
     }
     input = policy.empty()
-    let mut check = registry_policy.Check(cpu_seconds: None, memory_bytes: None, wall_ms: None,
-        history_bytes: None, output_bytes: None, diagnostics_bytes: None, raw_bytes: None,
-        total_bytes: None, packages: None, images: None, image_bytes: None)
+    let mut check = registry_policy.Check(
+        cpu_seconds: None,
+        memory_bytes: None,
+        wall_ms: None,
+        history_bytes: None,
+        output_bytes: None,
+        diagnostics_bytes: None,
+        raw_bytes: None,
+        total_bytes: None,
+        packages: None,
+        images: None,
+        image_bytes: None,
+    )
     check.raw_bytes = Some(0)
     input.check = Some(clone(check))
     if let Ok(_) = policy.resolve(input) {
@@ -415,8 +660,8 @@ fn frame_reservation() -> Result[(), String] {
         return Error("accepted total_bytes=0")
     }
     check.total_bytes = None
-    if pending.initial_frame_capacity(policy.check_raw_bytes(policy.defaults())) > 65536 ||
-        pending.initial_frame_capacity(32) != 32 {
+    if pending.initial_frame_capacity(policy.check_raw_bytes(policy.defaults())) > 65536
+        || pending.initial_frame_capacity(32) != 32 {
         return Error("reserve only the first output chunk")
     }
     Ok(())
@@ -460,8 +705,9 @@ fn grouped_index_limit() -> Result[(), String] {
 /// `--set`, then the effective values.
 fn upload_profile(file: String, set: Option[String]) -> Result[policy.Bound, String] {
     let s = policy.decode(string.as_bytes(file))?
-    let registry_policy.Settings(host: registry_policy.Host(registry: take found, compiler: _)) =
-        take s
+    let registry_policy.Settings(
+        host: registry_policy.Host(registry: take found, compiler: _),
+    ) = take s
     let mut r = match take found {
         Some(take registry) => take registry,
         None => policy.empty(),
@@ -474,7 +720,8 @@ fn upload_profile(file: String, set: Option[String]) -> Result[policy.Bound, Str
 
 fn upload_file(fields: String) -> String {
     let mut text = string.from(
-        "registry.Settings(host: Host(registry: Some(Registry(upload: Some(Upload(")
+        "registry.Settings(host: Host(registry: Some(Registry(upload: Some(Upload(",
+    )
     string.push(mut text, fields)
     string.push(mut text, "))))))")
     take text
@@ -483,8 +730,12 @@ fn upload_file(fields: String) -> String {
 fn refuses(result: Result[policy.Bound, String], expected: String) -> Result[(), String] {
     match result {
         Ok(_) => Error(diagnostic_for("accepted; expected ", expected)),
-        Error(reason) => require(std.string.find(reason, 0, expected) != None,
-            diagnostic_for(reason, expected)),
+        Error(
+            reason,
+        ) => require(
+            std.string.find(reason, 0, expected) != None,
+            diagnostic_for(reason, expected),
+        ),
     }
 }
 
@@ -510,13 +761,21 @@ fn upload_pair_binds_file_values_then_effective_values() -> Result[(), String] {
     let total_zero = "host.registry.upload.total_bytes must be positive"
     // The file pair alone.
     refuses(upload_profile(upload_file("frame_bytes: Some(9), total_bytes: Some(8)"), None), order)?
-    refuses(upload_profile(upload_file("frame_bytes: Some(0), total_bytes: Some(2)"), None),
-        frame_zero)?
-    refuses(upload_profile(upload_file("frame_bytes: Some(1), total_bytes: Some(0)"), None),
-        total_zero)?
-    refuses(upload_profile(
-        upload_file("frame_bytes: Some(4294967296), total_bytes: Some(4294967296)"), None),
-        "host.registry.upload.frame_bytes exceeds its u32 length prefix")?
+    refuses(
+        upload_profile(upload_file("frame_bytes: Some(0), total_bytes: Some(2)"), None),
+        frame_zero,
+    )?
+    refuses(
+        upload_profile(upload_file("frame_bytes: Some(1), total_bytes: Some(0)"), None),
+        total_zero,
+    )?
+    refuses(
+        upload_profile(
+            upload_file("frame_bytes: Some(4294967296), total_bytes: Some(4294967296)"),
+            None,
+        ),
+        "host.registry.upload.frame_bytes exceeds its u32 length prefix",
+    )?
     // An explicit zero is refused; the omitted field takes its positive default.
     refuses(upload_profile(upload_file("frame_bytes: Some(0)"), None), frame_zero)?
     let defaulted = upload_profile(upload_file("frame_bytes: Some(9)"), None)?
@@ -525,16 +784,35 @@ fn upload_pair_binds_file_values_then_effective_values() -> Result[(), String] {
     // effective pair decides, and a `--set` total can admit it.
     let frame = "frame_bytes: Some(100000000)"
     refuses(upload_profile(upload_file(frame), None), order)?
-    let raised = upload_profile(upload_file(frame),
-        Some("host.registry.upload.total_bytes=100000000"))?
+    let raised = upload_profile(
+        upload_file(frame),
+        Some("host.registry.upload.total_bytes=100000000"),
+    )?
     require(policy.upload_frame_bytes(raised) == 100000000, "the file frame binds")?
-    refuses(upload_profile(upload_file(frame), Some("host.registry.upload.total_bytes=99999999")),
-        order)?
+    refuses(
+        upload_profile(upload_file(frame), Some("host.registry.upload.total_bytes=99999999")),
+        order,
+    )?
     // `--set` values meet the same effective checks.
-    refuses(upload_profile("registry.Settings(host: Host())",
-        Some("host.registry.upload.frame_bytes=0")), frame_zero)?
-    refuses(upload_profile("registry.Settings(host: Host())",
-        Some("host.registry.upload.total_bytes=8")), order)?
-    refuses(upload_profile(upload_file("frame_bytes: Some(9)"),
-        Some("host.registry.upload.frame_bytes=9")), "assigned twice")
+    refuses(
+        upload_profile(
+            "registry.Settings(host: Host())",
+            Some("host.registry.upload.frame_bytes=0"),
+        ),
+        frame_zero,
+    )?
+    refuses(
+        upload_profile(
+            "registry.Settings(host: Host())",
+            Some("host.registry.upload.total_bytes=8"),
+        ),
+        order,
+    )?
+    refuses(
+        upload_profile(
+            upload_file("frame_bytes: Some(9)"),
+            Some("host.registry.upload.frame_bytes=9"),
+        ),
+        "assigned twice",
+    )
 }

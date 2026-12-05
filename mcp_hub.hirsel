@@ -25,21 +25,34 @@ pub fn message(take e: Error) -> String noalloc {
     }
 }
 
-pub fn source(profile: policy.Bound, root: String, path: String, frame: scoped fn(String) -> Result[
-    Bytes, String] waits, extract: SourceExtractor) -> Result[String, Error] waits {
+pub fn source(
+    profile: policy.Bound,
+    root: String,
+    path: String,
+    frame: scoped fn(String) -> Result[Bytes, String] waits,
+    extract: SourceExtractor,
+) -> Result[String, Error] waits {
     policy.fund_source(profile) ?=> |e| Request(take e)
     if !pending.lower_hex(root, 64) || !directory_source.path_ok(path) {
         return Error(Request("invalid source root or path"))
     }
     let data = result.map_err(frame(root), request_error)?
-    let decoded = isolate(scoped fn() -> Result[Bytes, pending.PendingError] {
-        pending.verified_content(profile, data, root, policy.upload_frame_bytes(profile),
-            policy.check_raw_bytes(profile))
-    })
+    let decoded = isolate(
+        scoped fn() -> Result[Bytes, pending.PendingError] {
+            pending.verified_content(
+                profile,
+                data,
+                root,
+                policy.upload_frame_bytes(profile),
+                policy.check_raw_bytes(profile),
+            )
+        },
+    )
     let content = match take decoded {
         Ok(Ok(Ok(take raw))) => take raw,
-        Ok(Ok(Error(FrameTooLarge))) => return Error(
-            Request("package frame exceeds the byte limit")),
+        Ok(
+            Ok(Error(FrameTooLarge)),
+        ) => return Error(Request("package frame exceeds the byte limit")),
         Ok(Ok(Error(_))) => return Error(Request("invalid package frame")),
         _ => return Error(Temporary("package frame exceeds the reader budget")),
     }
@@ -59,8 +72,10 @@ type DirectoryCaller: send {
     clock: Clock
 }
 
-fn invoke(take query: directory_query.Query, caller: mcp.server.Caller[DirectoryCaller]) ->
-    mcp.server.ToolReply waits {
+fn invoke(
+    take query: directory_query.Query,
+    caller: mcp.server.Caller[DirectoryCaller],
+) -> mcp.server.ToolReply waits {
     let ctx = mcp.server.context(caller)
     match directory_service.tool(ctx.directory, take query, ctx.clock) {
         Ok(data) => Value(take data),
@@ -69,162 +84,301 @@ fn invoke(take query: directory_query.Query, caller: mcp.server.Caller[Directory
     }
 }
 
-fn tool[A: codec + send](name: String, description: String, take format: std.json.Format[A],
-    handle: fn(A, mcp.server.Caller[DirectoryCaller]) -> mcp.server.ToolReply waits) ->
-    mcp.server.Tool[DirectoryCaller] {
+fn tool[A: codec + send](
+    name: String,
+    description: String,
+    take format: std.json.Format[A],
+    handle: fn(A, mcp.server.Caller[DirectoryCaller]) -> mcp.server.ToolReply waits,
+) -> mcp.server.Tool[DirectoryCaller] {
     result.unwrap(mcp.server.tool(name, description, take format, list.new(), Immediate(handle)))
 }
 
-fn search_tool(arguments: directory_query.SearchArgs, caller: mcp.server.Caller[DirectoryCaller]) ->
-    mcp.server.ToolReply waits {
+fn search_tool(
+    arguments: directory_query.SearchArgs,
+    caller: mcp.server.Caller[DirectoryCaller],
+) -> mcp.server.ToolReply waits {
     invoke(Search(clone(arguments)), caller)
 }
 
-fn releases_tool(arguments: directory_query.ReleasesArgs, caller: mcp.server.Caller[
-    DirectoryCaller]) -> mcp.server.ToolReply waits {
+fn releases_tool(
+    arguments: directory_query.ReleasesArgs,
+    caller: mcp.server.Caller[DirectoryCaller],
+) -> mcp.server.ToolReply waits {
     invoke(Releases(clone(arguments)), caller)
 }
 
-fn interface_tool(arguments: directory_query.InterfaceArgs, caller: mcp.server.Caller[
-    DirectoryCaller]) -> mcp.server.ToolReply waits {
+fn interface_tool(
+    arguments: directory_query.InterfaceArgs,
+    caller: mcp.server.Caller[DirectoryCaller],
+) -> mcp.server.ToolReply waits {
     invoke(Interface(clone(arguments)), caller)
 }
 
-fn authority_tool(arguments: directory_query.RootArgs, caller: mcp.server.Caller[
-    DirectoryCaller]) -> mcp.server.ToolReply waits {
+fn authority_tool(
+    arguments: directory_query.RootArgs,
+    caller: mcp.server.Caller[DirectoryCaller],
+) -> mcp.server.ToolReply waits {
     invoke(Authority(clone(arguments)), caller)
 }
 
-fn diff_tool(arguments: directory_query.DiffArgs, caller: mcp.server.Caller[DirectoryCaller]) ->
-    mcp.server.ToolReply waits {
+fn diff_tool(
+    arguments: directory_query.DiffArgs,
+    caller: mcp.server.Caller[DirectoryCaller],
+) -> mcp.server.ToolReply waits {
     invoke(Diff(clone(arguments)), caller)
 }
 
-fn advisories_tool(arguments: directory_query.AdvisoryArgs, caller: mcp.server.Caller[
-    DirectoryCaller]) -> mcp.server.ToolReply waits {
+fn advisories_tool(
+    arguments: directory_query.AdvisoryArgs,
+    caller: mcp.server.Caller[DirectoryCaller],
+) -> mcp.server.ToolReply waits {
     invoke(Advisories(clone(arguments)), caller)
 }
 
-fn source_tool(arguments: directory_query.SourceArgs, caller: mcp.server.Caller[DirectoryCaller]) ->
-    mcp.server.ToolReply waits {
+fn source_tool(
+    arguments: directory_query.SourceArgs,
+    caller: mcp.server.Caller[DirectoryCaller],
+) -> mcp.server.ToolReply waits {
     invoke(Source(clone(arguments)), caller)
 }
 
-fn code_search_tool(arguments: directory_query.CodeArgs, caller: mcp.server.Caller[
-    DirectoryCaller]) -> mcp.server.ToolReply waits {
+fn code_search_tool(
+    arguments: directory_query.CodeArgs,
+    caller: mcp.server.Caller[DirectoryCaller],
+) -> mcp.server.ToolReply waits {
     invoke(Code(clone(arguments)), caller)
 }
 
-fn symbol_search_tool(arguments: directory_query.SymbolArgs, caller: mcp.server.Caller[
-    DirectoryCaller]) -> mcp.server.ToolReply waits {
+fn symbol_search_tool(
+    arguments: directory_query.SymbolArgs,
+    caller: mcp.server.Caller[DirectoryCaller],
+) -> mcp.server.ToolReply waits {
     invoke(Symbols(clone(arguments)), caller)
 }
 
-fn dependencies_tool(arguments: directory_query.DependenciesArgs, caller: mcp.server.Caller[
-    DirectoryCaller]) -> mcp.server.ToolReply waits {
+fn dependencies_tool(
+    arguments: directory_query.DependenciesArgs,
+    caller: mcp.server.Caller[DirectoryCaller],
+) -> mcp.server.ToolReply waits {
     invoke(Dependencies(clone(arguments)), caller)
 }
 
-fn dependents_tool(arguments: directory_query.DependentsArgs, caller: mcp.server.Caller[
-    DirectoryCaller]) -> mcp.server.ToolReply waits {
+fn dependents_tool(
+    arguments: directory_query.DependentsArgs,
+    caller: mcp.server.Caller[DirectoryCaller],
+) -> mcp.server.ToolReply waits {
     invoke(Dependents(clone(arguments)), caller)
 }
 
-fn scope_tool(arguments: directory_scope.ScopeArgs, caller: mcp.server.Caller[DirectoryCaller]) ->
-    mcp.server.ToolReply waits {
+fn scope_tool(
+    arguments: directory_scope.ScopeArgs,
+    caller: mcp.server.Caller[DirectoryCaller],
+) -> mcp.server.ToolReply waits {
     invoke(ScopeInfo(clone(arguments)), caller)
 }
 
-fn flags_tool(arguments: directory_scope.FlagArgs, caller: mcp.server.Caller[DirectoryCaller]) ->
-    mcp.server.ToolReply waits {
+fn flags_tool(
+    arguments: directory_scope.FlagArgs,
+    caller: mcp.server.Caller[DirectoryCaller],
+) -> mcp.server.ToolReply waits {
     invoke(Flags(clone(arguments)), caller)
 }
 
-fn subject_scopes_tool(arguments: directory_scope.SubjectScopesArgs, caller: mcp.server.Caller[
-    DirectoryCaller]) -> mcp.server.ToolReply waits {
+fn subject_scopes_tool(
+    arguments: directory_scope.SubjectScopesArgs,
+    caller: mcp.server.Caller[DirectoryCaller],
+) -> mcp.server.ToolReply waits {
     invoke(SubjectScopes(clone(arguments)), caller)
 }
 
-fn guide_tool(arguments: directory_scope_web.GuideArgs, caller: mcp.server.Caller[
-    DirectoryCaller]) -> mcp.server.ToolReply waits {
+fn guide_tool(
+    arguments: directory_scope_web.GuideArgs,
+    caller: mcp.server.Caller[DirectoryCaller],
+) -> mcp.server.ToolReply waits {
     invoke(GuideInfo(clone(arguments)), caller)
 }
 
 fn catalog() -> List[mcp.server.Tool[DirectoryCaller]] {
     let mut tools: List[mcp.server.Tool[DirectoryCaller]] = list.new()
-    list.push(mut tools, tool("search",
-        "Search package releases by text, signature, scope, status or dependency root or identity. Filter reached authority with authority.",
-        (result.unwrap(std.json.interop()) : std.json.Format[directory_query.SearchArgs]),
-        search_tool))
-    list.push(mut tools, tool("releases", "List every release of a package identity.",
-        (result.unwrap(std.json.interop()) : std.json.Format[directory_query.ReleasesArgs]),
-        releases_tool))
-    list.push(mut tools, tool("interface",
-        "Read exports. Pass the next cursor to continue. Concatenate fragments of a large export.",
-        (result.unwrap(std.json.interop()) : std.json.Format[directory_query.InterfaceArgs]),
-        interface_tool))
-    list.push(mut tools, tool("authority", "Read the checked authority card.",
-        (result.unwrap(std.json.interop()) : std.json.Format[directory_query.RootArgs]),
-        authority_tool))
-    list.push(mut tools, tool("diff", "Compare the checked exports and authority of two releases.",
-        (result.unwrap(std.json.interop()) : std.json.Format[directory_query.DiffArgs]), diff_tool))
-    list.push(mut tools, tool("advisories",
-        "Read current OSV records keyed by release root and advisory ID.",
-        (result.unwrap(std.json.interop()) : std.json.Format[directory_query.AdvisoryArgs]),
-        advisories_tool))
-    list.push(mut tools, tool("source",
-        "List source files by release root, or read one file when path is supplied. Pass next as first to continue the inventory.",
-        (result.unwrap(std.json.interop()) : std.json.Format[directory_query.SourceArgs]),
-        source_tool))
-    list.push(mut tools, tool("scope",
-        "Read a scope: its proof channel, grants with fingerprints, write denials, and newest releases with their anomaly flags, in log order.",
-        (result.unwrap(std.json.interop()) : std.json.Format[directory_scope.ScopeArgs]),
-        scope_tool))
-    list.push(mut tools, tool("subject_scopes", "List candidate scopes for a subject fingerprint.",
-        (result.unwrap(std.json.interop()) : std.json.Format[directory_scope.SubjectScopesArgs]),
-        subject_scopes_tool))
-    list.push(mut tools, tool("flags",
-        "Read a release's display-only anomaly flags: new-kind, young-scope and confusable.",
-        (result.unwrap(std.json.interop()) : std.json.Format[directory_scope.FlagArgs]),
-        flags_tool))
-    list.push(mut tools, tool("guide",
-        "Read the registry's enroll guide (topic enroll) or its abuse, takedown and appeal policy (topic policy).",
-        (result.unwrap(std.json.interop()) : std.json.Format[directory_scope_web.GuideArgs]),
-        guide_tool))
-    list.push(mut tools, tool("code_search",
-        "Search one physical line for case-folded identifiers, components, comments, strings and punctuation. Dotted terms must be adjacent. Space-separated words must all occur.",
-        (result.unwrap(std.json.interop()) : std.json.Format[directory_query.CodeArgs]),
-        code_search_tool))
-    list.push(mut tools, tool("symbol_search",
-        "Search current checked exports by name, signature, type shape and package authority.",
-        (result.unwrap(std.json.interop()) : std.json.Format[directory_query.SymbolArgs]),
-        symbol_search_tool))
-    list.push(mut tools, tool("dependencies",
-        "List the checked dependency bindings and declared ceilings of a release.",
-        (result.unwrap(std.json.interop()) : std.json.Format[directory_query.DependenciesArgs]),
-        dependencies_tool))
-    list.push(mut tools, tool("dependents",
-        "List active dependent identities and the highest matching release of each.",
-        (result.unwrap(std.json.interop()) : std.json.Format[directory_query.DependentsArgs]),
-        dependents_tool))
+    list.push(
+        mut tools,
+        tool(
+            "search",
+            "Search package releases by text, signature, scope, status or dependency root or identity. Filter reached authority with authority.",
+            (result.unwrap(std.json.interop()) : std.json.Format[directory_query.SearchArgs]),
+            search_tool,
+        ),
+    )
+    list.push(
+        mut tools,
+        tool(
+            "releases",
+            "List every release of a package identity.",
+            (result.unwrap(std.json.interop()) : std.json.Format[directory_query.ReleasesArgs]),
+            releases_tool,
+        ),
+    )
+    list.push(
+        mut tools,
+        tool(
+            "interface",
+            "Read exports. Pass the next cursor to continue. Concatenate fragments of a large export.",
+            (result.unwrap(std.json.interop()) : std.json.Format[directory_query.InterfaceArgs]),
+            interface_tool,
+        ),
+    )
+    list.push(
+        mut tools,
+        tool(
+            "authority",
+            "Read the checked authority card.",
+            (result.unwrap(std.json.interop()) : std.json.Format[directory_query.RootArgs]),
+            authority_tool,
+        ),
+    )
+    list.push(
+        mut tools,
+        tool(
+            "diff",
+            "Compare the checked exports and authority of two releases.",
+            (result.unwrap(std.json.interop()) : std.json.Format[directory_query.DiffArgs]),
+            diff_tool,
+        ),
+    )
+    list.push(
+        mut tools,
+        tool(
+            "advisories",
+            "Read current OSV records keyed by release root and advisory ID.",
+            (result.unwrap(std.json.interop()) : std.json.Format[directory_query.AdvisoryArgs]),
+            advisories_tool,
+        ),
+    )
+    list.push(
+        mut tools,
+        tool(
+            "source",
+            "List source files by release root, or read one file when path is supplied. Pass next as first to continue the inventory.",
+            (result.unwrap(std.json.interop()) : std.json.Format[directory_query.SourceArgs]),
+            source_tool,
+        ),
+    )
+    list.push(
+        mut tools,
+        tool(
+            "scope",
+            "Read a scope: its proof channel, grants with fingerprints, write denials, and newest releases with their anomaly flags, in log order.",
+            (result.unwrap(std.json.interop()) : std.json.Format[directory_scope.ScopeArgs]),
+            scope_tool,
+        ),
+    )
+    list.push(
+        mut tools,
+        tool(
+            "subject_scopes",
+            "List candidate scopes for a subject fingerprint.",
+            (
+                result.unwrap(
+                    std.json.interop(),
+                ) : std.json.Format[directory_scope.SubjectScopesArgs]
+            ),
+            subject_scopes_tool,
+        ),
+    )
+    list.push(
+        mut tools,
+        tool(
+            "flags",
+            "Read a release's display-only anomaly flags: new-kind, young-scope and confusable.",
+            (result.unwrap(std.json.interop()) : std.json.Format[directory_scope.FlagArgs]),
+            flags_tool,
+        ),
+    )
+    list.push(
+        mut tools,
+        tool(
+            "guide",
+            "Read the registry's enroll guide (topic enroll) or its abuse, takedown and appeal policy (topic policy).",
+            (result.unwrap(std.json.interop()) : std.json.Format[directory_scope_web.GuideArgs]),
+            guide_tool,
+        ),
+    )
+    list.push(
+        mut tools,
+        tool(
+            "code_search",
+            "Search one physical line for case-folded identifiers, components, comments, strings and punctuation. Dotted terms must be adjacent. Space-separated words must all occur.",
+            (result.unwrap(std.json.interop()) : std.json.Format[directory_query.CodeArgs]),
+            code_search_tool,
+        ),
+    )
+    list.push(
+        mut tools,
+        tool(
+            "symbol_search",
+            "Search current checked exports by name, signature, type shape and package authority.",
+            (result.unwrap(std.json.interop()) : std.json.Format[directory_query.SymbolArgs]),
+            symbol_search_tool,
+        ),
+    )
+    list.push(
+        mut tools,
+        tool(
+            "dependencies",
+            "List the checked dependency bindings and declared ceilings of a release.",
+            (result.unwrap(std.json.interop()) : std.json.Format[directory_query.DependenciesArgs]),
+            dependencies_tool,
+        ),
+    )
+    list.push(
+        mut tools,
+        tool(
+            "dependents",
+            "List active dependent identities and the highest matching release of each.",
+            (result.unwrap(std.json.interop()) : std.json.Format[directory_query.DependentsArgs]),
+            dependents_tool,
+        ),
+    )
     take tools
 }
 
-pub fn serve(profile: policy.Bound, take listener: Listener, requests: Sender[
-    directory_service.Call], clock: Clock, errors: Stderr, tasks: Tasks, random: Random,
-    origins: List[String], take stop: Option[Receiver[u64]]) -> Result[(),
-    std.http.ServeError] waits {
+pub fn serve(
+    profile: policy.Bound,
+    take listener: Listener,
+    requests: Sender[directory_service.Call],
+    clock: Clock,
+    errors: Stderr,
+    tasks: Tasks,
+    random: Random,
+    origins: List[String],
+    take stop: Option[Receiver[u64]],
+) -> Result[(), std.http.ServeError] waits {
     let mut listeners: List[Listener] = list.new()
     list.push(mut listeners, take listener)
-    let (take registry, _sessions) = result.unwrap(
-        mcp.sessions.start(tasks, clock, random, 128, 3600000))
-    let state = mcp.server.Server(identity: mcp.rpc.Identity(name: "hirsel-registry", version: "1"),
-        origins: clone(origins), resources: list.new(), event_max: policy.MCP_EVENT_BYTES,
-        producer_bytes: 33554432, producer_steps: 100000000, challenge: string.from("Bearer"))
-    let mut routes: std.router.Builder[mcp.server.Endpoint[DirectoryCaller, DirectoryCaller]] =
-        std.router.builder()
-    result.unwrap(
-        mcp.server.mount(mut routes, "/mcp", policy.MCP_REQUEST_BYTES, 67108864, mcp.server.handle))
+    let (
+        take registry,
+        _sessions,
+    ) = result.unwrap(mcp.sessions.start(tasks, clock, random, 128, 3600000))
+    let state = mcp.server.Server(
+        identity: mcp.rpc.Identity(name: "hirsel-registry", version: "1"),
+        origins: clone(origins),
+        resources: list.new(),
+        event_max: policy.MCP_EVENT_BYTES,
+        producer_bytes: 33554432,
+        producer_steps: 100000000,
+        challenge: string.from("Bearer"),
+    )
+    let mut routes: std.router.Builder[
+        mcp.server.Endpoint[DirectoryCaller, DirectoryCaller],
+    ] = std.router.builder()
+    result
+        .unwrap(mcp.server.mount(
+        mut routes,
+        "/mcp",
+        policy.MCP_REQUEST_BYTES,
+        67108864,
+        mcp.server.handle,
+    ))
     let mut config = policy.discovery_http(profile)
     // Registry tools finish before the response headers, using the event allowance in the handler.
     config.handler_bytes += policy.MCP_EVENT_BYTES
@@ -235,17 +389,38 @@ pub fn serve(profile: policy.Bound, take listener: Listener, requests: Sender[
         Ok(take mounted) => take mounted,
         Error(e) => return Error(Capacity(e)),
     }
-    mcp.server.serve(take listeners, clock, tasks, errors, take config,
-        result.unwrap(std.router.build(take routes)), take state, take tools, take registry, 4096,
+    mcp.server.serve(
+        take listeners,
+        clock,
+        tasks,
+        errors,
+        take config,
+        result.unwrap(std.router.build(take routes)),
+        take state,
+        take tools,
+        take registry,
+        4096,
         fn() -> DirectoryCaller {
-        DirectoryCaller(directory: directory_service.Ctx(requests: channel.sender(requests)), clock)
-    }, public_directory, take stop)
+            DirectoryCaller(
+                directory: directory_service.Ctx(requests: channel.sender(requests)),
+                clock,
+            )
+        },
+        public_directory,
+        take stop,
+    )
 }
 
 // A public directory: every caller is the same anonymous principal.
-fn public_directory(_token: Option[String], ctx: DirectoryCaller) -> Option[mcp.server.Admitted[
-    DirectoryCaller]] {
-    Some(mcp.server.Admitted(principal: list.new(), value: DirectoryCaller(
-        directory: directory_service.Ctx(requests: channel.sender(ctx.directory.requests)),
-        clock: ctx.clock)))
+fn public_directory(
+    _token: Option[String],
+    ctx: DirectoryCaller,
+) -> Option[mcp.server.Admitted[DirectoryCaller]] {
+    Some(mcp.server.Admitted(
+        principal: list.new(),
+        value: DirectoryCaller(
+            directory: directory_service.Ctx(requests: channel.sender(ctx.directory.requests)),
+            clock: ctx.clock,
+        ),
+    ))
 }

@@ -12,25 +12,34 @@ pub type Trust: send {
 }
 
 pub fn empty() -> History {
-    History(logs: commit.Logs(release: tlog.empty(), status: tlog.empty()),
-        folded: pending.empty_fold())
+    History(
+        logs: commit.Logs(release: tlog.empty(), status: tlog.empty()),
+        folded: pending.empty_fold(),
+    )
 }
 
 pub fn status_root(raw: Bytes) -> Result[String, String] {
     let Ok(event) = pending.decode_status_entry(raw) else {
         return Error("invalid status event")
     }
-    Ok(match take event {
-        Retire(r, _, _, _, _, _) => take r,
-        Reinstate(r, _, _, _, _) => take r,
-        Takedown(r, _, _, _, _, _) => take r,
-        Advise(r, _, _, _, _, _) => take r,
-    })
+    Ok(
+        match take event {
+            Retire(r, _, _, _, _, _) => take r,
+            Reinstate(r, _, _, _, _) => take r,
+            Takedown(r, _, _, _, _, _) => take r,
+            Advise(r, _, _, _, _, _) => take r,
+        },
+    )
 }
 
-fn append_suffix(clock: Clock, mut log: tlog.Log, folded: pending.Fold, kind: checkpoint.LogKind,
-    head: tlog.note.SignedHead, get: scoped fn(String, u64) -> Result[Bytes, String] waits) ->
-    Result[pending.Fold, String] waits {
+fn append_suffix(
+    clock: Clock,
+    mut log: tlog.Log,
+    folded: pending.Fold,
+    kind: checkpoint.LogKind,
+    head: tlog.note.SignedHead,
+    get: scoped fn(String, u64) -> Result[Bytes, String] waits,
+) -> Result[pending.Fold, String] waits {
     let target = tlog.note.tree_size(head)
     let mut delta = pending.empty_fold()
     if target < tlog.size(log) {
@@ -50,12 +59,12 @@ fn append_suffix(clock: Clock, mut log: tlog.Log, folded: pending.Fold, kind: ch
             let raw = view entries[i]
             match kind {
                 Release => {
-                    pending.fold_release(mut delta, folded, n, n + 1,
-                        raw) ?=> |_| "invalid committed event"
+                    pending.fold_release(mut delta, folded, n, n + 1, raw)
+                        ?=> |_| "invalid committed event"
                 },
                 Status => {
-                    let _ = pending.fold_status(mut delta, folded.statuses, n, n + 1,
-                        raw) ?=> |_| "invalid committed event"
+                    let _ = pending.fold_status(mut delta, folded.statuses, n, n + 1, raw)
+                        ?=> |_| "invalid committed event"
                 },
             }
             if let Error(_) = tlog.append(mut log, clone(raw)) {
@@ -69,8 +78,13 @@ fn append_suffix(clock: Clock, mut log: tlog.Log, folded: pending.Fold, kind: ch
     Ok(take delta)
 }
 
-fn verify_note(trust: Trust, kind: checkpoint.LogKind, now: u64, take raw: Bytes,
-    historical: bool) -> Result[(tlog.note.SignedHead, Option[u64]), String] {
+fn verify_note(
+    trust: Trust,
+    kind: checkpoint.LogKind,
+    now: u64,
+    take raw: Bytes,
+    historical: bool,
+) -> Result[(tlog.note.SignedHead, Option[u64]), String] {
     let Ok(wire) = string.from_utf8(take raw) else {
         return Error("invalid checkpoint")
     }
@@ -96,8 +110,8 @@ fn verify_note(trust: Trust, kind: checkpoint.LogKind, now: u64, take raw: Bytes
             } else {
                 view pair.1
             }
-            if tlog.note.same_public_key(witness, trust.release_key) || tlog.note.same_public_key(
-                witness, trust.status_key) {
+            if tlog.note.same_public_key(witness, trust.release_key)
+                || tlog.note.same_public_key(witness, trust.status_key) {
                 return Error("witness key is also a log key")
             }
             let checked = if historical {
@@ -115,19 +129,30 @@ fn verify_note(trust: Trust, kind: checkpoint.LogKind, now: u64, take raw: Bytes
     Ok((take head, witnessed))
 }
 
-pub fn verified_head(trust: Trust, kind: checkpoint.LogKind, now: u64, take raw: Bytes) -> Result[
-    tlog.note.SignedHead, String] {
+pub fn verified_head(
+    trust: Trust,
+    kind: checkpoint.LogKind,
+    now: u64,
+    take raw: Bytes,
+) -> Result[tlog.note.SignedHead, String] {
     let (take head, _) = verify_note(trust, kind, now, take raw, false)?
     Ok(take head)
 }
 
 pub fn head_identity(head: tlog.note.SignedHead) -> directory_graph.Head {
-    directory_graph.Head(size: tlog.note.tree_size(head),
-        hash: pending.hash_to_hex(tlog.note.tree_root(head)))
+    directory_graph.Head(
+        size: tlog.note.tree_size(head),
+        hash: pending.hash_to_hex(tlog.note.tree_root(head)),
+    )
 }
 
-pub fn covering_witness(trust: Trust, now: u64, take raw: Bytes, expected: directory_graph.Head,
-    historical: bool) -> Result[Option[u64], String] {
+pub fn covering_witness(
+    trust: Trust,
+    now: u64,
+    take raw: Bytes,
+    expected: directory_graph.Head,
+    historical: bool,
+) -> Result[Option[u64], String] {
     let (head, witnessed) = verify_note(trust, Release, now, take raw, historical)?
     if head_identity(head) != expected {
         return Error("covering checkpoint disagrees with the verified release log")
@@ -140,21 +165,37 @@ pub fn covering_witness(trust: Trust, now: u64, take raw: Bytes, expected: direc
     Ok(witnessed)
 }
 
-pub fn advance(clock: Clock, mut history: History, trust: Trust, kind: checkpoint.LogKind,
-    now: scoped fn() -> u64, get: scoped fn(String, u64) -> Result[Bytes, String] waits) -> Result[
-    (), String] waits {
+pub fn advance(
+    clock: Clock,
+    mut history: History,
+    trust: Trust,
+    kind: checkpoint.LogKind,
+    now: scoped fn() -> u64,
+    get: scoped fn(String, u64) -> Result[Bytes, String] waits,
+) -> Result[(), String] waits {
     let raw = get(checkpoint.checkpoint_key(kind), tlog.note.MAX_NOTE_BYTES)?
     let head = verified_head(trust, kind, now(), take raw)?
     match kind {
-        Release => advance_log(clock, mut history.logs.release, mut history.folded, kind, head,
-            get),
+        Release => advance_log(
+            clock,
+            mut history.logs.release,
+            mut history.folded,
+            kind,
+            head,
+            get,
+        ),
         Status => advance_log(clock, mut history.logs.status, mut history.folded, kind, head, get),
     }
 }
 
-fn advance_log(clock: Clock, mut log: tlog.Log, mut folded: pending.Fold, kind: checkpoint.LogKind,
-    head: tlog.note.SignedHead, get: scoped fn(String, u64) -> Result[Bytes, String] waits) ->
-    Result[(), String] waits {
+fn advance_log(
+    clock: Clock,
+    mut log: tlog.Log,
+    mut folded: pending.Fold,
+    kind: checkpoint.LogKind,
+    head: tlog.note.SignedHead,
+    get: scoped fn(String, u64) -> Result[Bytes, String] waits,
+) -> Result[(), String] waits {
     let start = tlog.size(log)
     match append_suffix(clock, mut log, folded, kind, head, get) {
         Ok(delta) => {

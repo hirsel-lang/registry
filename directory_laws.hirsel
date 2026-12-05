@@ -8,11 +8,17 @@ fn discovery_public_preview(parent: Dir) -> Result[(), String] waits {
     let mut name = string.from("registry-deploy-config-")
     string.reserve(mut name, host.TEMP_NAME_SPARE_BYTES)
     let config = result.unwrap(host.mkdtemp(parent, mut name))
-    result.unwrap(std.file.write(config, "registry.json",
-        string.as_bytes(cat3(prefix, "\"Preview\"", suffix))))
+    result
+        .unwrap(std.file.write(
+        config,
+        "registry.json",
+        string.as_bytes(cat3(prefix, "\"Preview\"", suffix)),
+    ))
     let checked = scoped fn() -> Result[(), String] waits {
-        require(discovery.public_origin(policy.defaults(), config)? == origin,
-            "formatted RegistryDeploy must keep its public origin")?
+        require(
+            discovery.public_origin(policy.defaults(), config)? == origin,
+            "formatted RegistryDeploy must keep its public origin",
+        )?
         let first =
             "{\"key\":\"first.example/witness+e20565f3+BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"url\":\"https://first.example/witness\"}"
         let second =
@@ -26,24 +32,46 @@ fn discovery_public_preview(parent: Dir) -> Result[(), String] waits {
         let pair = scoped fn(a: String, b: String) -> String {
             "{\"Witnessed\":{\"first\":\(a),\"second\":\(b)}}"
         }
-        result.unwrap(std.file.replace(config, "registry.json",
-            string.as_bytes(cat3(prefix, pair(first, second), suffix))))
-        require(discovery.public_origin(policy.defaults(), config)? == origin,
-            "two distinct witnesses must keep the public origin")?
+        result
+            .unwrap(std.file.replace(
+            config,
+            "registry.json",
+            string.as_bytes(cat3(prefix, pair(first, second), suffix)),
+        ))
+        require(
+            discovery.public_origin(policy.defaults(), config)? == origin,
+            "two distinct witnesses must keep the public origin",
+        )?
         let one = "{\"Witnessed\":{\"first\":\(first)}}"
-        let three =
-            "{\"Witnessed\":{\"first\":\(first),\"second\":\(second),\"third\":\(same_key)}}"
-        let invalid: Inline[String, 7] = ["\"Other\"", "{\"Preview\":[\(first)]}", one, three, pair(
-            first, same_operator), pair(first, same_key), pair(first, same_url)]
+        let three = "{\"Witnessed\":{\"first\":\(first),\"second\":\(second),\"third\":\(same_key)}}"
+        let invalid: Inline[
+            String,
+            7,
+        ] = [
+            "\"Other\"", "{\"Preview\":[\(first)]}",
+            one,
+            three,
+            pair(first, same_operator),
+            pair(first, same_key),
+            pair(first, same_url),
+        ]
         for witness in invalid {
-            result.unwrap(std.file.replace(config, "registry.json",
-                string.as_bytes(cat3(prefix, witness, suffix))))
+            result
+                .unwrap(std.file.replace(
+                config,
+                "registry.json",
+                string.as_bytes(cat3(prefix, witness, suffix)),
+            ))
             if let Ok(_) = discovery.public_origin(policy.defaults(), config) {
                 return Error("accepted an invalid witness policy")
             }
         }
-        result.unwrap(std.file.replace(config, "registry.json",
-            b"[\"https://pkg.hirsel.ai\",\"legal\",\"release\",\"status\",\"preview\",[],[],[],\"8111\",[],[],[]]"))
+        result
+            .unwrap(std.file.replace(
+            config,
+            "registry.json",
+            b"[\"https://pkg.hirsel.ai\",\"legal\",\"release\",\"status\",\"preview\",[],[],[],\"8111\",[],[],[]]",
+        ))
         if let Ok(_) = discovery.public_origin(policy.defaults(), config) {
             return Error("accepted the positional deployment config")
         }
@@ -99,24 +127,34 @@ fn long_export_round_trip() -> Result[(), String] {
     Ok(())
 }
 
-fn checked_coverage(db: store.Db, tables: directory.Tables, tab: directory_index.Tab) -> Result[
-    directory_index.Coverage, String] waits {
+fn checked_coverage(
+    db: store.Db,
+    tables: directory.Tables,
+    tab: directory_index.Tab,
+) -> Result[directory_index.Coverage, String] waits {
     let name = match tab {
         Code => "code_search",
         Symbols => "symbol_search"
     }
     let fields = directory_facts.object(read_query(db, tables, name, "{\"query\":\"monitor\"}")?)?
     let format: std.json.Format[directory_index.Coverage] = result.unwrap(std.json.interop())
-    let rendered = std.json.from_string(format, directory_facts.member(fields, "coverage")?,
-        65536) ?=> |_| "invalid coverage reply"
+    let rendered = std.json.from_string(format, directory_facts.member(fields, "coverage")?, 65536)
+        ?=> |_| "invalid coverage reply"
     let reader = store.reader(db, 0) ?=> |_| "cannot read coverage rows"
-    let mut rows = store.scan(reader, store.snapshot(db), tables.graph.root_coverage, Unbounded,
-        Unbounded) ?=> |_| "cannot scan coverage rows"
+    let mut rows = store.scan(
+        reader,
+        store.snapshot(db),
+        tables.graph.root_coverage,
+        Unbounded,
+        Unbounded,
+    )
+        ?=> |_| "cannot scan coverage rows"
     let mut eligible = 0u64
     let mut indexed = 0u64
     let mut reasons: Map[String, u64] = map.new()
-    while let Some((_, outcomes)) = store.next(reader,
-        mut rows) ?=> |_| "cannot read coverage row" {
+    while let Some(
+        (_, outcomes),
+    ) = store.next(reader, mut rows) ?=> |_| "cannot read coverage row" {
         let Some(outcome) = map.get(outcomes, tab) else {
             return Error("root lacks tab coverage")
         }
@@ -126,48 +164,84 @@ fn checked_coverage(db: store.Db, tables: directory.Tables, tab: directory_index
                 indexed += 1
             },
             Omitted(reason) => {
-                map.update_or_insert(mut reasons, clone(reason.label), 0u64, scoped fn(mut n: u64) {
-                    n += 1
-                })
+                map.update_or_insert(
+                    mut reasons,
+                    clone(reason.label),
+                    0u64,
+                    scoped fn(mut n: u64) {
+                        n += 1
+                    },
+                )
             },
         }
     }
-    require(rendered.eligible_roots == eligible && rendered.indexed_roots == indexed &&
-        rendered.excluded_roots == eligible - indexed && rendered.complete == (eligible ==
-        indexed) && mcp.rpc.typed_json(rendered.reasons) == mcp.rpc.typed_json(reasons),
-        "rendered coverage disagrees with per-root rows")?
+    require(
+        rendered.eligible_roots == eligible
+            && rendered.indexed_roots == indexed
+            && rendered.excluded_roots == eligible - indexed
+            && rendered.complete == (eligible == indexed)
+            && mcp.rpc.typed_json(rendered.reasons) == mcp.rpc.typed_json(reasons),
+        "rendered coverage disagrees with per-root rows",
+    )?
     Ok(take rendered)
 }
 
 @test
-fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock, tasks: Tasks,
-    random: Random, n: Net, out: Stdout) -> Result[(), String] waits {
+fn directory_bucket_rebuild(
+    source_compiler: Compiler,
+    parent: Dir,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+    n: Net,
+    out: Stdout,
+) -> Result[(), String] waits {
     let bucket = start_bucket(tasks, 3396, list.new())
     let mut c = connect_client(bucket.endpoint, tasks, bucket.clock, 3397)
     let mut witnesses = new_witness_pair(1730000000)
     let mut seq = new_sequencer()
     do_init_pair(mut seq, mut c, mut witnesses, random)
-    if let Error(MalformedArchive) = compiler.read_source(source_compiler, b"invalid C",
-        "leaf.hirsel", 1024) {} else {
+    if let Error(
+        MalformedArchive,
+    ) = compiler.read_source(source_compiler, b"invalid C", "leaf.hirsel", 1024) {} else {
         return Error("malformed C was not refused")
     }
     let first = discovery_publish(source_compiler, fixture_content(), None, true, false)?
     let second = discovery_publish(source_compiler, newer_content(), None, false, false)?
-    let independent = discovery_publish(source_compiler,
-        latency_archive("acme.dev/reader@1", 1, "monitor", 1, false), None, false, false)?
+    let independent = discovery_publish(
+        source_compiler,
+        latency_archive("acme.dev/reader@1", 1, "monitor", 1, false),
+        None,
+        false,
+        false,
+    )?
     let candidate = discovery_publish(source_compiler, reader_prerelease(), None, false, false)?
     let candidate_root: String = clone(candidate.root)
     let independent_root: String = clone(independent.root)
-    let third = discovery_publish(source_compiler, reader_content(first.root),
-        Some(clone(first.root)), false, true)?
-    let roots = SampleRoots(old: clone(first.root), latest: clone(second.root),
-        reader: clone(third.root))
+    let third = discovery_publish(
+        source_compiler,
+        reader_content(first.root),
+        Some(clone(first.root)),
+        false,
+        true,
+    )?
+    let roots = SampleRoots(
+        old: clone(first.root),
+        latest: clone(second.root),
+        reader: clone(third.root),
+    )
     let options = directory.opening(536870912)
     let mut live_name = string.from("registry-projection-")
     string.reserve(mut live_name, host.TEMP_NAME_SPARE_BYTES)
     let live = result.unwrap(host.mkdtemp(parent, mut live_name))
-    let mut db = result.unwrap(
-        store.open(tasks, result.unwrap(directory.generation(live, true)), clock, random, options))
+    let mut db = result
+        .unwrap(store.open(
+        tasks,
+        result.unwrap(directory.generation(live, true)),
+        clock,
+        random,
+        options,
+    ))
     let tables = result.unwrap(store.bind_declaration(mut db, Migrate, directory.schema))
     let mut history = directory_log.empty()
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take first, None, random))
@@ -175,173 +249,453 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take independent, None, random))
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take third, None, random))
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take candidate, None, random))
-    let loaded = (refresh_bucket(tasks, clock, source_compiler, mut db, tables, mut history, mut c,
-        witnesses.a.clock_s, None) ?=> |e| cat2("initial replay: ", e))
-    let initial_roots: Inline[String, 5] = [clone(roots.latest), clone(roots.reader), clone(
-        roots.old), clone(independent_root), clone(candidate_root)]
-    require(list.len(loaded) == 5 && loaded[0] == "c/\(roots.latest).zst" && loaded[1] ==
-        "c/\(independent_root).zst", "current indexes should share their inventory load")?
+    let loaded = (
+        refresh_bucket(
+            tasks,
+            clock,
+            source_compiler,
+            mut db,
+            tables,
+            mut history,
+            mut c,
+            witnesses.a.clock_s,
+            None,
+        )
+            ?=> |e| cat2("initial replay: ", e)
+    )
+    let initial_roots: Inline[
+        String,
+        5,
+    ] = [
+        clone(roots.latest),
+        clone(roots.reader),
+        clone(roots.old),
+        clone(independent_root),
+        clone(candidate_root),
+    ]
+    require(
+        list.len(loaded) == 5
+            && loaded[0] == "c/\(roots.latest).zst"
+            && loaded[1] == "c/\(independent_root).zst",
+        "current indexes should share their inventory load",
+    )?
     for root in initial_roots {
         require(list.contains(loaded, "c/\(root).zst"), "missing initial source inventory")?
     }
     let initial_reader = store.reader(db, 0) ?=> |_| "cannot inspect rebuilt coverage"
     let initial = checked_coverage(db, tables, Code)?
-    require(initial.eligible_roots == 2 && initial.indexed_roots == 2 && initial.complete,
-        "incomplete initial index")?
+    require(
+        initial.eligible_roots == 2 && initial.indexed_roots == 2 && initial.complete,
+        "incomplete initial index",
+    )?
     typed_fixture(mut db, tables, roots, source_compiler)?
     let hits = hit_roots(read_query(db, tables, "search", "{\"query\":\"quartz\"}")?)
-    require(list.len(hits) == 2 && hits[0] == roots.old && hits[1] == roots.reader,
-        "wrong BM25 ranking")?
+    require(
+        list.len(hits) == 2 && hits[0] == roots.old && hits[1] == roots.reader,
+        "wrong BM25 ranking",
+    )?
     let pure = hit_roots(
-        read_query(db, tables, "search", "{\"query\":\"quartz\",\"authority_within\":[]}")?)
+        read_query(db, tables, "search", "{\"query\":\"quartz\",\"authority_within\":[]}")?,
+    )
     require(list.len(pure) == 1 && pure[0] == roots.old, "authority ceiling admitted Net")?
-    require(read_query(db, tables, "search", "{\"query\":\"quartz\",\"scope\":\"outside.dev\"}")? ==
-        "[]", "scope filter leaked")?
+    require(
+        read_query(db, tables, "search", "{\"query\":\"quartz\",\"scope\":\"outside.dev\"}")?
+            == "[]",
+        "scope filter leaked",
+    )?
     let mut long_doc = string.new()
     for _ in 0u64 .. 16381 {
         string.push(mut long_doc, "x")
     }
-    let over = discovery_publish(source_compiler,
-        latency_archive("acme.dev/reader@1", 2, long_doc, 1, true), None, false, false)?
+    let over = discovery_publish(
+        source_compiler,
+        latency_archive("acme.dev/reader@1", 2, long_doc, 1, true),
+        None,
+        false,
+        false,
+    )?
     let over_root: String = clone(over.root)
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take over, None, random))
-    require(list.len((refresh_bucket(tasks, clock, source_compiler, mut db, tables, mut history,
-        mut c, witnesses.a.clock_s, None) ?=> |e| cat2("oversize winner: ", e))) == 1,
-        "oversize winner read count")?
+    require(
+        list
+            .len((
+            refresh_bucket(
+                tasks,
+                clock,
+                source_compiler,
+                mut db,
+                tables,
+                mut history,
+                mut c,
+                witnesses.a.clock_s,
+                None,
+            )
+                ?=> |e| cat2("oversize winner: ", e)
+        ))
+            == 1,
+        "oversize winner read count",
+    )?
     let tabs: Inline[directory_index.Tab, 2] = [Code, Symbols]
     for tab in tabs {
         let partial = checked_coverage(db, tables, tab)?
         let Some(count) = map.get(partial.reasons, "line bytes") else {
             return Error("missing line-byte exclusion")
         }
-        require(partial.eligible_roots == 2 && partial.excluded_roots == 1 &&
-            partial.indexed_roots == 1 && !partial.complete && count == 1u64,
-            "wrong deterministic exclusion")?
+        require(
+            partial.eligible_roots == 2
+                && partial.excluded_roots == 1
+                && partial.indexed_roots == 1
+                && !partial.complete
+                && count == 1u64,
+            "wrong deterministic exclusion",
+        )?
     }
     let metadata = hit_roots(
-        read_query(db, tables, "releases", "{\"identity\":\"acme.dev/reader@1\"}")?)
+        read_query(db, tables, "releases", "{\"identity\":\"acme.dev/reader@1\"}")?,
+    )
     require(list.contains(metadata, over_root), "exclusion hid release metadata")?
     match read_query(db, tables, "search", cat3("{\"query\":", pending.quoted(long_doc), "}")) {
         Error(e) if e == "query exceeds 200 bytes" => {},
         _ => return Error("oversized query did not return an argument refusal"),
     }
     let skipped = read_query(db, tables, "code_search", "{\"query\":\"monitor\"}")?
-    require(std.string.find(skipped, 0, "\"hits\":[]") != None,
-        "excluded winner exposed older source")?
-    let edge_pure = discovery_publish(source_compiler,
-        latency_archive("acme.dev/edge@1", 0, "staleness probe", 1, true), None, false, false)?
-    let edge_net = discovery_publish(source_compiler,
-        latency_archive("acme.dev/edge@1", 1, "staleness probe", 1, false), None, false, false)?
+    require(
+        std.string.find(skipped, 0, "\"hits\":[]") != None,
+        "excluded winner exposed older source",
+    )?
+    let edge_pure = discovery_publish(
+        source_compiler,
+        latency_archive("acme.dev/edge@1", 0, "staleness probe", 1, true),
+        None,
+        false,
+        false,
+    )?
+    let edge_net = discovery_publish(
+        source_compiler,
+        latency_archive("acme.dev/edge@1", 1, "staleness probe", 1, false),
+        None,
+        false,
+        false,
+    )?
     let edge_net_root: String = clone(edge_net.root)
     let edge_pure_root: String = clone(edge_pure.root)
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take edge_pure, None, random))
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take edge_net, None, random))
-    let edge_frames = refresh_bucket(tasks, clock, source_compiler, mut db, tables, mut history,
-        mut c, witnesses.a.clock_s, None) ?=> |e| cat2("effect-edge replay: ", e)
-    require(list.len(edge_frames) == 2 && edge_frames[0] == "c/\(edge_net_root).zst" &&
-        edge_frames[1] == "c/\(edge_pure_root).zst",
-        "the effect-edge winner and historical inventory did not load exactly once")?
+    let edge_frames = refresh_bucket(
+        tasks,
+        clock,
+        source_compiler,
+        mut db,
+        tables,
+        mut history,
+        mut c,
+        witnesses.a.clock_s,
+        None,
+    )
+        ?=> |e| cat2("effect-edge replay: ", e)
+    require(
+        list.len(edge_frames) == 2
+            && edge_frames[0] == "c/\(edge_net_root).zst"
+            && edge_frames[1] == "c/\(edge_pure_root).zst",
+        "the effect-edge winner and historical inventory did not load exactly once",
+    )?
     stale_pure_fixture(db, tables)?
-    let legacy = discovery_publish(source_compiler, legacy_content(roots.old),
-        Some(clone(roots.old)), false, false)?
+    let legacy = discovery_publish(
+        source_compiler,
+        legacy_content(roots.old),
+        Some(clone(roots.old)),
+        false,
+        false,
+    )?
     let legacy_root: String = clone(legacy.root)
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take legacy, None, random))
-    let _ = refresh_bucket(tasks, clock, source_compiler, mut db, tables, mut history, mut c,
-        witnesses.a.clock_s, None)?
+    let _ = refresh_bucket(
+        tasks,
+        clock,
+        source_compiler,
+        mut db,
+        tables,
+        mut history,
+        mut c,
+        witnesses.a.clock_s,
+        None,
+    )?
     let forward = read_query(db, tables, "dependencies", fixture_args(legacy_root))?
-    require(std.string.find(forward, 0, "\"state\":\"declared\"") != None && std.string.find(
-        forward, 0, "\"tag\":\"exact\"") != None, "exact binding lost its declared ceiling")?
-    let first_page = read_query(db, tables, "dependents",
-        "{\"identity\":\"acme.dev/codec@1\",\"limit\":1}")?
+    require(
+        std.string.find(forward, 0, "\"state\":\"declared\"") != None
+            && std.string.find(forward, 0, "\"tag\":\"exact\"") != None,
+        "exact binding lost its declared ceiling",
+    )?
+    let first_page = read_query(
+        db,
+        tables,
+        "dependents",
+        "{\"identity\":\"acme.dev/codec@1\",\"limit\":1}",
+    )?
     let fields = directory_facts.object(first_page)?
     let after = directory_facts.text(fields, "next")?
-    require(directory_facts.member(fields, "total")? == "2" && std.string.find(first_page, 0,
-        "/p/acme.dev/legacy@1/1.0.0") != None, "first reverse page or count")?
-    let cursor_args = cat3("{\"identity\":\"acme.dev/codec@1\",\"limit\":1,\"after\":",
-        pending.quoted(after), "}")
+    require(
+        directory_facts.member(fields, "total")? == "2"
+            && std.string.find(first_page, 0, "/p/acme.dev/legacy@1/1.0.0") != None,
+        "first reverse page or count",
+    )?
+    let cursor_args = cat3(
+        "{\"identity\":\"acme.dev/codec@1\",\"limit\":1,\"after\":",
+        pending.quoted(after),
+        "}",
+    )
     let second_page = read_query(db, tables, "dependents", cursor_args)?
-    require(std.string.find(second_page, 0, "/p/acme.dev/reader@1/1.0.0") != None &&
-        directory_facts.member(directory_facts.object(second_page)?, "next")? == "null",
-        "second reverse page")?
+    require(
+        std.string.find(second_page, 0, "/p/acme.dev/reader@1/1.0.0") != None
+            && directory_facts.member(directory_facts.object(second_page)?, "next")? == "null",
+        "second reverse page",
+    )?
     let legacy_head = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut c, DEADLINE)))
-    let retire_legacy = signed_status(legacy_root, None, Retire("deprecated", "end legacy"),
-        legacy_head, 1730000001, random)
-    let _ = result.unwrap(
-        do_status(mut seq, mut c, mut witnesses, take retire_legacy, None, random))
+    let retire_legacy = signed_status(
+        legacy_root,
+        None,
+        Retire("deprecated", "end legacy"),
+        legacy_head,
+        1730000001,
+        random,
+    )
+    let _ = result
+        .unwrap(do_status(mut seq, mut c, mut witnesses, take retire_legacy, None, random))
     let bound_head = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut c, DEADLINE)))
-    let retire_over = signed_status(over_root, None, Retire("deprecated", "limit fixture"),
-        bound_head, 1730000001, random)
+    let retire_over = signed_status(
+        over_root,
+        None,
+        Retire("deprecated", "limit fixture"),
+        bound_head,
+        1730000001,
+        random,
+    )
     let _ = result.unwrap(do_status(mut seq, mut c, mut witnesses, take retire_over, None, random))
-    require(list.len((refresh_bucket(tasks, clock, source_compiler, mut db, tables, mut history,
-        mut c, witnesses.a.clock_s, None) ?=> |e| cat2("restore reader: ", e))) == 1,
-        "retirement failed to restore the eligible winner")?
+    require(
+        list
+            .len((
+            refresh_bucket(
+                tasks,
+                clock,
+                source_compiler,
+                mut db,
+                tables,
+                mut history,
+                mut c,
+                witnesses.a.clock_s,
+                None,
+            )
+                ?=> |e| cat2("restore reader: ", e)
+        ))
+            == 1,
+        "retirement failed to restore the eligible winner",
+    )?
     match read_query(db, tables, "dependents", cursor_args) {
         Error(reason) if reason == "directory heads changed; restart pagination" => {},
         _ => return Error("reused a continuation after a status change"),
     }
     let parent_head = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut c, DEADLINE)))
-    let promoted = signed_status(roots.latest, None, Retire("deprecated", "testing promotion"),
-        parent_head, 1730000001, random)
+    let promoted = signed_status(
+        roots.latest,
+        None,
+        Retire("deprecated", "testing promotion"),
+        parent_head,
+        1730000001,
+        random,
+    )
     let _ = result.unwrap(do_status(mut seq, mut c, mut witnesses, take promoted, None, random))
     let old_frame = cat3("c/", roots.old, ".zst")
-    if let Ok(_) = refresh_bucket(tasks, clock, source_compiler, mut db, tables, mut history, mut c,
-        witnesses.a.clock_s, Some(clone(old_frame))) {
+    if let Ok(
+        _,
+    ) = refresh_bucket(
+        tasks,
+        clock,
+        source_compiler,
+        mut db,
+        tables,
+        mut history,
+        mut c,
+        witnesses.a.clock_s,
+        Some(clone(old_frame)),
+    ) {
         return Error("missing promoted frame published a complete projection")
     }
-    require((store.cell_get(initial_reader, store.snapshot(db),
-        tables.ready) ?=> |_| "read readiness") == Some(false),
-        "interrupted rebuild remained ready")?
-    let retry = (refresh_bucket(tasks, clock, source_compiler, mut db, tables, mut history, mut c,
-        witnesses.a.clock_s, None) ?=> |e| cat2("resume codec: ", e))
+    require(
+        (store.cell_get(initial_reader, store.snapshot(db), tables.ready) ?=> |_| "read readiness")
+            == Some(false),
+        "interrupted rebuild remained ready",
+    )?
+    let retry = (
+        refresh_bucket(
+            tasks,
+            clock,
+            source_compiler,
+            mut db,
+            tables,
+            mut history,
+            mut c,
+            witnesses.a.clock_s,
+            None,
+        )
+            ?=> |e| cat2("resume codec: ", e)
+    )
     require(list.len(retry) == 1 && retry[0] == old_frame, "failed promotion did not resume")?
     let parent_head2 = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut c, DEADLINE)))
     let prior = option.unwrap(commit.root_status(seq, roots.latest))
-    let restored = signed_status(roots.latest, Some(clone(prior.last_leaf_hash)), Reinstate(
-        "fixed"), parent_head2, 1730000002, random)
+    let restored = signed_status(
+        roots.latest,
+        Some(clone(prior.last_leaf_hash)),
+        Reinstate("fixed"),
+        parent_head2,
+        1730000002,
+        random,
+    )
     let _ = result.unwrap(do_status(mut seq, mut c, mut witnesses, take restored, None, random))
-    interrupted(tasks, clock, source_compiler, mut db, tables, mut history, mut c,
-        witnesses.a.clock_s, Removal) ?=> |e| cat2("removal: ", e)
-    let restored_frames = (refresh_bucket(tasks, clock, source_compiler, mut db, tables,
-        mut history, mut c, witnesses.a.clock_s, None) ?=> |e| cat2("reinstate codec: ", e))
-    require(list.len(restored_frames) == 1 && restored_frames[0] == cat3("c/", roots.latest,
-        ".zst"), "reinstatement did not rebuild the stable winner")?
+    interrupted(
+        tasks,
+        clock,
+        source_compiler,
+        mut db,
+        tables,
+        mut history,
+        mut c,
+        witnesses.a.clock_s,
+        Removal,
+    )
+        ?=> |e| cat2("removal: ", e)
+    let restored_frames = (
+        refresh_bucket(
+            tasks,
+            clock,
+            source_compiler,
+            mut db,
+            tables,
+            mut history,
+            mut c,
+            witnesses.a.clock_s,
+            None,
+        )
+            ?=> |e| cat2("reinstate codec: ", e)
+    )
+    require(
+        list.len(restored_frames) == 1 && restored_frames[0] == cat3("c/", roots.latest, ".zst"),
+        "reinstatement did not rebuild the stable winner",
+    )?
     let parent0 = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut c, DEADLINE)))
     let document =
         "{\"affected\":[{\"package\":{\"ecosystem\":\"Hirsel\",\"name\":\"acme.dev/codec\"},\"versions\":[\"1.0.0\"]}],\"id\":\"OSV-1\",\"modified\":\"2024-02-29T00:00:00Z\"}"
     let digest = registry_auth.digest(document)
-    let mut advice = signed_status(roots.old, None, Advise("OSV-1", clone(digest)), parent0,
-        1730000010, random)
-    list.push(mut advice.evidence,
-        commit.EvidenceInput(digest: take digest, data: clone(string.as_bytes(document))))
+    let mut advice = signed_status(
+        roots.old,
+        None,
+        Advise("OSV-1", clone(digest)),
+        parent0,
+        1730000010,
+        random,
+    )
+    list.push(
+        mut advice.evidence,
+        commit.EvidenceInput(digest: take digest, data: clone(string.as_bytes(document))),
+    )
     let _ = result.unwrap(do_status(mut seq, mut c, mut witnesses, take advice, None, random))
-    require(list.len((refresh_bucket(tasks, clock, source_compiler, mut db, tables, mut history,
-        mut c, witnesses.a.clock_s, None) ?=> |e| cat2("advisory: ", e))) == 0,
-        "advisory caused a frame read")?
+    require(
+        list
+            .len((
+            refresh_bucket(
+                tasks,
+                clock,
+                source_compiler,
+                mut db,
+                tables,
+                mut history,
+                mut c,
+                witnesses.a.clock_s,
+                None,
+            )
+                ?=> |e| cat2("advisory: ", e)
+        ))
+            == 0,
+        "advisory caused a frame read",
+    )?
     let previous = option.unwrap(commit.root_status(seq, roots.old))
     let parent1 = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut c, DEADLINE)))
-    let retire = signed_status(roots.old, Some(clone(previous.last_leaf_hash)),
-        Retire("deprecated", "use 1.1.0"), parent1, 1730000020, random)
+    let retire = signed_status(
+        roots.old,
+        Some(clone(previous.last_leaf_hash)),
+        Retire("deprecated", "use 1.1.0"),
+        parent1,
+        1730000020,
+        random,
+    )
     let _ = result.unwrap(do_status(mut seq, mut c, mut witnesses, take retire, None, random))
     let retiring = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut c, DEADLINE)))
-    let drop_independent = signed_status(independent_root, None, Retire("deprecated",
-        "end fixture"), retiring, 1730000021, random)
-    let _ = result.unwrap(
-        do_status(mut seq, mut c, mut witnesses, take drop_independent, None, random))
+    let drop_independent = signed_status(
+        independent_root,
+        None,
+        Retire("deprecated", "end fixture"),
+        retiring,
+        1730000021,
+        random,
+    )
+    let _ = result
+        .unwrap(do_status(mut seq, mut c, mut witnesses, take drop_independent, None, random))
     let parent2 = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut c, DEADLINE)))
-    let removal = signed_status(roots.reader, None, Takedown("dmca", "order"), parent2, 1730000030,
-        random)
+    let removal = signed_status(
+        roots.reader,
+        None,
+        Takedown("dmca", "order"),
+        parent2,
+        1730000030,
+        random,
+    )
     let _ = result.unwrap(do_status(mut seq, mut c, mut witnesses, take removal, None, random))
-    let fallback = (refresh_bucket(tasks, clock, source_compiler, mut db, tables, mut history,
-        mut c, witnesses.a.clock_s, None) ?=> |e| cat2("promote prerelease: ", e))
-    require(list.len(fallback) == 1 && fallback[0] == cat3("c/", candidate_root, ".zst"),
-        "last active prerelease was not promoted")?
+    let fallback = (
+        refresh_bucket(
+            tasks,
+            clock,
+            source_compiler,
+            mut db,
+            tables,
+            mut history,
+            mut c,
+            witnesses.a.clock_s,
+            None,
+        )
+            ?=> |e| cat2("promote prerelease: ", e)
+    )
+    require(
+        list.len(fallback) == 1 && fallback[0] == cat3("c/", candidate_root, ".zst"),
+        "last active prerelease was not promoted",
+    )?
     let candidate_head = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut c, DEADLINE)))
-    let withdraw = signed_status(candidate_root, None, Takedown("legal", "end prerelease"),
-        candidate_head, 1730000031, random)
+    let withdraw = signed_status(
+        candidate_root,
+        None,
+        Takedown("legal", "end prerelease"),
+        candidate_head,
+        1730000031,
+        random,
+    )
     let _ = result.unwrap(do_status(mut seq, mut c, mut witnesses, take withdraw, None, random))
-    require(list.len((refresh_bucket(tasks, clock, source_compiler, mut db, tables, mut history,
-        mut c, witnesses.a.clock_s, None) ?=> |e| cat2("withdraw prerelease: ", e))) == 0,
-        "removed root caused a frame read")?
+    require(
+        list
+            .len((
+            refresh_bucket(
+                tasks,
+                clock,
+                source_compiler,
+                mut db,
+                tables,
+                mut history,
+                mut c,
+                witnesses.a.clock_s,
+                None,
+            )
+                ?=> |e| cat2("withdraw prerelease: ", e)
+        ))
+            == 0,
+        "removed root caused a frame read",
+    )?
     let before = sample_answers(db, tables, roots)?
     result.unwrap(store.close(take db))
     result.unwrap(std.dir.remove_all(parent, live_name))
@@ -349,90 +703,220 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
     let mut resumed_name = string.from("registry-resumed-")
     string.reserve(mut resumed_name, host.TEMP_NAME_SPARE_BYTES)
     let resumed_dir = result.unwrap(host.mkdtemp(parent, mut resumed_name))
-    let mut resumed = result.unwrap(store.open(tasks,
-        result.unwrap(directory.generation(resumed_dir, true)), clock, random, options))
-    let resumed_tables = result.unwrap(
-        store.bind_declaration(mut resumed, Migrate, directory.schema))
+    let mut resumed = result
+        .unwrap(store.open(
+        tasks,
+        result.unwrap(directory.generation(resumed_dir, true)),
+        clock,
+        random,
+        options,
+    ))
+    let resumed_tables = result
+        .unwrap(store.bind_declaration(mut resumed, Migrate, directory.schema))
     let mut resumed_history = directory_log.empty()
-    let phases: Inline[directory.ReplayPhase, 7] = [Metadata, Edges, Winner, Inventory, Rows, Fold,
-        Ready]
+    let phases: Inline[
+        directory.ReplayPhase,
+        7,
+    ] = [Metadata, Edges, Winner, Inventory, Rows, Fold, Ready]
     for i in 0u64 .. 7 {
-        interrupted(tasks, clock, source_compiler, mut resumed, resumed_tables, mut resumed_history,
-            mut c, witnesses.a.clock_s, phases[i]) ?=> |e| cat2("cold phase: ", e)
+        interrupted(
+            tasks,
+            clock,
+            source_compiler,
+            mut resumed,
+            resumed_tables,
+            mut resumed_history,
+            mut c,
+            witnesses.a.clock_s,
+            phases[i],
+        )
+            ?=> |e| cat2("cold phase: ", e)
     }
-    let _ = (refresh_bucket(tasks, clock, source_compiler, mut resumed, resumed_tables,
-        mut resumed_history, mut c, witnesses.a.clock_s, None) ?=> |e| cat2("resumed rebuild: ", e))
-    require(before == sample_answers(resumed, resumed_tables, roots)?,
-        "interrupted replay changed query bytes")?
+    let _ = (
+        refresh_bucket(
+            tasks,
+            clock,
+            source_compiler,
+            mut resumed,
+            resumed_tables,
+            mut resumed_history,
+            mut c,
+            witnesses.a.clock_s,
+            None,
+        )
+            ?=> |e| cat2("resumed rebuild: ", e)
+    )
+    require(
+        before == sample_answers(resumed, resumed_tables, roots)?,
+        "interrupted replay changed query bytes",
+    )?
     result.unwrap(store.close(take resumed))
     result.unwrap(std.dir.remove_all(parent, resumed_name))
     let mut cold_name = string.from("registry-rebuild-")
     string.reserve(mut cold_name, host.TEMP_NAME_SPARE_BYTES)
     let cold = result.unwrap(host.mkdtemp(parent, mut cold_name))
-    let mut rebuilt = result.unwrap(
-        store.open(tasks, result.unwrap(directory.generation(cold, true)), clock, random, options))
+    let mut rebuilt = result
+        .unwrap(store.open(
+        tasks,
+        result.unwrap(directory.generation(cold, true)),
+        clock,
+        random,
+        options,
+    ))
     let rebound = result.unwrap(store.bind_declaration(mut rebuilt, Migrate, directory.schema))
     let mut empty = directory_log.empty()
-    let cold_frames = (refresh_bucket(tasks, clock, source_compiler, mut rebuilt, rebound,
-        mut empty, mut c, witnesses.a.clock_s, Some(cat3("c/", roots.reader, ".zst"))) ?=> |e| cat2(
-        "cold rebuild: ", e))
-    let cold_roots: Inline[String, 7] = [clone(roots.latest), clone(edge_net_root), clone(
-        roots.old), clone(independent_root), clone(over_root), clone(edge_pure_root), clone(
-        legacy_root)]
-    require(list.len(cold_frames) == 7 && cold_frames[0] == "c/\(roots.latest).zst" &&
-        cold_frames[1] == "c/\(edge_net_root).zst",
-        "cold replay repeated an inventory load or attempted a taken-down frame")?
+    let cold_frames = (
+        refresh_bucket(
+            tasks,
+            clock,
+            source_compiler,
+            mut rebuilt,
+            rebound,
+            mut empty,
+            mut c,
+            witnesses.a.clock_s,
+            Some(cat3("c/", roots.reader, ".zst")),
+        )
+            ?=> |e| cat2("cold rebuild: ", e)
+    )
+    let cold_roots: Inline[
+        String,
+        7,
+    ] = [
+        clone(roots.latest),
+        clone(edge_net_root),
+        clone(roots.old),
+        clone(independent_root),
+        clone(over_root),
+        clone(edge_pure_root),
+        clone(legacy_root),
+    ]
+    require(
+        list.len(cold_frames) == 7
+            && cold_frames[0] == "c/\(roots.latest).zst"
+            && cold_frames[1] == "c/\(edge_net_root).zst",
+        "cold replay repeated an inventory load or attempted a taken-down frame",
+    )?
     for root in cold_roots {
         require(list.contains(cold_frames, "c/\(root).zst"), "cold replay lost an inventory")?
     }
-    require(before == sample_answers(rebuilt, rebound, roots)?,
-        "cold bucket replay changed query bytes")?
-    let (_, frame) = result.unwrap(checkpoint.fetch_object(mut c, cat3("c/", roots.old, ".zst"),
-        65536, policy.upload_frame_bytes(policy.defaults()), DEADLINE))
+    require(
+        before == sample_answers(rebuilt, rebound, roots)?,
+        "cold bucket replay changed query bytes",
+    )?
+    let (
+        _,
+        frame,
+    ) = result
+        .unwrap(checkpoint.fetch_object(
+        mut c,
+        cat3("c/", roots.old, ".zst"),
+        65536,
+        policy.upload_frame_bytes(policy.defaults()),
+        DEADLINE,
+    ))
     let (listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
     let mut cfg_name = string.from("discovery-writer-")
     string.reserve(mut cfg_name, host.TEMP_NAME_SPARE_BYTES)
     let cfg_dir = result.unwrap(host.mkdtemp(parent, mut cfg_name))
     fixture_config(cfg_dir, addr.port)?
     let status_page = static.serve_get(mut seq, mut c, "/status/checkpoint", DEADLINE)
-    require(status_page.status == 200 && status_page.cache_control == "no-store",
-        "writer must refuse status caching")?
+    require(
+        status_page.status == 200 && status_page.cache_control == "no-store",
+        "writer must refuse status caching",
+    )?
     result.unwrap(std.file.write(cfg_dir, "checkpoint", status_page.body))
     let parent3 = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut c, DEADLINE)))
     let last = option.unwrap(commit.root_status(seq, roots.latest))
-    let final_removal = signed_status(roots.latest, Some(clone(last.last_leaf_hash)),
-        Takedown("legal", "fixture"), parent3, 1730000040, random)
-    let _ = result.unwrap(
-        do_status(mut seq, mut c, mut witnesses, take final_removal, None, random))
+    let final_removal = signed_status(
+        roots.latest,
+        Some(clone(last.last_leaf_hash)),
+        Takedown("legal", "fixture"),
+        parent3,
+        1730000040,
+        random,
+    )
+    let _ = result
+        .unwrap(do_status(mut seq, mut c, mut witnesses, take final_removal, None, random))
     let newer = static.serve_get(mut seq, mut c, "/status/checkpoint", DEADLINE)
-    require(newer.status == 200 && newer.body != status_page.body,
-        "takedown did not advance signed checkpoint")?
-    let mut obsolete = discovery_publish(source_compiler,
-        latency_archive("acme.dev/obsolete@1", 0, "obsolete", 1, true), None, false, false)?
+    require(
+        newer.status == 200 && newer.body != status_page.body,
+        "takedown did not advance signed checkpoint",
+    )?
+    let mut obsolete = discovery_publish(
+        source_compiler,
+        latency_archive("acme.dev/obsolete@1", 0, "obsolete", 1, true),
+        None,
+        false,
+        false,
+    )?
     let old_intent = cat3(
         "[\"hirsel-intent-v1\",\"https://pkg.example\",\"publish\",\"acme.dev\",\"1\",",
         pending.quoted(obsolete.root),
-        ",[\"acme.dev/obsolete@1\",\"1.0.0\",\"fixture\",null,null]]")
+        ",[\"acme.dev/obsolete@1\",\"1.0.0\",\"fixture\",null,null]]",
+    )
     obsolete.intent_digest = registry_auth.digest(old_intent)
-    obsolete.evidence[1] = commit.EvidenceInput(digest: clone(obsolete.intent_digest),
-        data: string.into_bytes(take old_intent))
-    obsolete.release_entry = make_release_entry(obsolete.identity, obsolete.version, obsolete.root,
-        1, obsolete.evidence[0].digest, commit.compressed_bytes(obsolete.frames), 1730000041, SUB_A,
-        obsolete.intent_digest)
+    obsolete.evidence[
+        1
+    ] = commit.EvidenceInput(
+        digest: clone(obsolete.intent_digest),
+        data: string.into_bytes(take old_intent),
+    )
+    obsolete
+        .release_entry = make_release_entry(
+        obsolete.identity,
+        obsolete.version,
+        obsolete.root,
+        1,
+        obsolete.evidence[0].digest,
+        commit.compressed_bytes(obsolete.frames),
+        1730000041,
+        SUB_A,
+        obsolete.intent_digest,
+    )
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take obsolete, None, random))
-    match refresh_bucket(tasks, clock, source_compiler, mut rebuilt, rebound, mut empty, mut c,
-        witnesses.a.clock_s, None) {
+    match refresh_bucket(
+        tasks,
+        clock,
+        source_compiler,
+        mut rebuilt,
+        rebound,
+        mut empty,
+        mut c,
+        witnesses.a.clock_s,
+        None,
+    ) {
         Error(e) if e == "invalid publish intent" => {},
         _ => return Error(
-            "directory replay accepted a five-field publish body or failed elsewhere"),
+            "directory replay accepted a five-field publish body or failed elsewhere",
+        ),
     }
     let _ = take c
     let _ = finish_bucket(take bucket)
     let (stop, stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
-    let origin = task.spawn(tasks, bytes 134217728, CheckpointServer(listener: take listener,
-        config: cfg_dir, clock, tasks, stop: take stopping), serve_checkpoint)
-    let outcome = probe_fenced_cli(roots, before, cold, cfg_dir, newer.body, source_compiler, n,
-        clock, tasks)
+    let origin = task.spawn(
+        tasks,
+        bytes 134217728,
+        CheckpointServer(
+            listener: take listener,
+            config: cfg_dir,
+            clock,
+            tasks,
+            stop: take stopping,
+        ),
+        serve_checkpoint,
+    )
+    let outcome = probe_fenced_cli(
+        roots,
+        before,
+        cold,
+        cfg_dir,
+        newer.body,
+        source_compiler,
+        n,
+        clock,
+        tasks,
+    )
     (take outcome)?
     result.unwrap(std.file.replace(cfg_dir, "checkpoint", status_page.body))
     let gone = cat3("{\"path\":\"leaf.hirsel\",\"root\":", pending.quoted(roots.reader), "}")
@@ -440,8 +924,20 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
         Error(msg) if msg == "release taken down" => {},
         _ => return Error("source must refuse takedown before reading the frame"),
     }
-    let dispatch_result = dispatch_law(source_compiler, n, clock, random, tasks, rebuilt, rebound,
-        roots, frame, out, cfg_dir, newer.body)
+    let dispatch_result = dispatch_law(
+        source_compiler,
+        n,
+        clock,
+        random,
+        tasks,
+        rebuilt,
+        rebound,
+        roots,
+        frame,
+        out,
+        cfg_dir,
+        newer.body,
+    )
     let _ = channel.try_send(stop, 0u64)
     let _ = task.join(take origin)
     result.unwrap(std.dir.remove_all(parent, cfg_name))
@@ -453,8 +949,14 @@ fn directory_bucket_rebuild(source_compiler: Compiler, parent: Dir, clock: Clock
 // Time the public search request decoder, snapshot look, BM25 filter and JSON
 // encoding together. Setup and log replay occur before the first clock read.
 @test
-fn directory_search_latency(worker: Compiler, parent: Dir, clock: Clock, random: Random,
-    tasks: Tasks, out: Stdout) -> Result[(), String] waits {
+fn directory_search_latency(
+    worker: Compiler,
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    out: Stdout,
+) -> Result[(), String] waits {
     let mut name = string.from("registry-search-")
     string.reserve(mut name, host.TEMP_NAME_SPARE_BYTES)
     let destination = result.unwrap(host.mkdtemp(parent, mut name))
@@ -464,9 +966,19 @@ fn directory_search_latency(worker: Compiler, parent: Dir, clock: Clock, random:
     let mut history = directory_log.empty()
     let mut sidecars: Map[String, Bytes] = map.new()
     let mut archives: Map[String, Bytes] = map.new()
-    let topics: Inline[String, 8] = ["decimal currency accounting", "bounded ring queue",
-        "codec image pixel", "geo coordinates tile", "matrix tensor linear",
-        "search ranking postings", "time calendar dates", "geometry mesh normals"]
+    let topics: Inline[
+        String,
+        8,
+    ] = [
+        "decimal currency accounting",
+        "bounded ring queue",
+        "codec image pixel",
+        "geo coordinates tile",
+        "matrix tensor linear",
+        "search ranking postings",
+        "time calendar dates",
+        "geometry mesh normals",
+    ]
     for i in 0u64 .. 512 {
         let id = cat3("acme.dev/lib", pending.decimal(i / 2), "@1")
         let version = if i % 2 == 0 {
@@ -476,9 +988,16 @@ fn directory_search_latency(worker: Compiler, parent: Dir, clock: Clock, random:
         }
         let content = latency_archive(id, i % 2, topics[(i / 2) % 8], 2 + i % 5, i % 6 != 0)
         let root = pending.library_root(content)
-        let checked = compiler.check_library(worker, compiler.CheckLibrary(root: clone(root),
-            content: clone(content), closure: list.new(),
-            history: list.new())) ?=> |_| "latency fixture archive failed compiler check"
+        let checked = compiler.check_library(
+            worker,
+            compiler.CheckLibrary(
+                root: clone(root),
+                content: clone(content),
+                closure: list.new(),
+                history: list.new(),
+            ),
+        )
+            ?=> |_| "latency fixture archive failed compiler check"
         let digest: String = clone(checked.facts_digest)
         map.insert(mut sidecars, clone(digest), clone(checked.facts_bytes))
         let mut archive: Bytes = list.new()
@@ -488,73 +1007,140 @@ fn directory_search_latency(worker: Compiler, parent: Dir, clock: Clock, random:
         let wire = fixture_intent(id, version, checked.header.min_hirsel, root, false, "[]")
         let intent_digest = pending.sha256_hex(wire)
         map.insert(mut sidecars, clone(intent_digest), take wire)
-        let _ = result.unwrap(tlog.append(mut history.logs.release, make_release_entry(id, version,
-            root, 1, digest, compressed_bytes, 1730000000 + i, SUB_A, intent_digest)))
+        let _ = result
+            .unwrap(tlog.append(
+            mut history.logs.release,
+            make_release_entry(
+                id,
+                version,
+                root,
+                1,
+                digest,
+                compressed_bytes,
+                1730000000 + i,
+                SUB_A,
+                intent_digest,
+            ),
+        ))
     }
-    let result_replay = directory.replay(tasks, clock, mut db, tables, mut history,
-        "https://pkg.example", scoped fn(hash: String, cap: u64) -> Result[Bytes, String] {
-        let Some(data) = map.get(sidecars, hash) else {
-            return Error("missing fixture evidence")
-        }
-        Ok(clone(data))
-    }, scoped fn(root: String) -> Result[directory_project.Load, String] waits {
-        let Some(frame) = map.get(archives, root) else {
-            return Error("unknown latency fixture frame")
-        }
-        directory_project.load(worker, policy.defaults(), root, clone(frame))
-    }, scoped fn(mut _latest: directory_log.History) -> Result[(), String] {
-        Ok(())
-    }, directory.uninterrupted)
+    let result_replay = directory.replay(
+        tasks,
+        clock,
+        mut db,
+        tables,
+        mut history,
+        "https://pkg.example",
+        scoped fn(hash: String, cap: u64) -> Result[Bytes, String] {
+            let Some(data) = map.get(sidecars, hash) else {
+                return Error("missing fixture evidence")
+            }
+            Ok(clone(data))
+        },
+        scoped fn(root: String) -> Result[directory_project.Load, String] waits {
+            let Some(frame) = map.get(archives, root) else {
+                return Error("unknown latency fixture frame")
+            }
+            directory_project.load(worker, policy.defaults(), root, clone(frame))
+        },
+        scoped fn(mut _latest: directory_log.History) -> Result[(), String] {
+            Ok(())
+        },
+        directory.uninterrupted,
+    )
     if let Error(_) = result_replay {
         return Error("latency fixture replay failed")
     }
     let reader = result.unwrap(store.reader(db, 0))
     let snapshot = store.snapshot(db)
-    let code = result.map_err(directory_service.tool_answer(policy.defaults(), reader, snapshot,
-        tables, "code_search", "{\"query\":\"needle(\"}", scoped fn(_r: String) -> Result[Bytes,
-        String] {
-        Error("unexpected frame read")
-    }, fixture_extract, no_deny_rows), mcp_hub.message)?
-    let format: std.json.Format[directory_index.Hits[directory_index.CodeHit]] = result.unwrap(
-        std.json.interop())
+    let code = result.map_err(
+        directory_service.tool_answer(
+            policy.defaults(),
+            reader,
+            snapshot,
+            tables,
+            "code_search",
+            "{\"query\":\"needle(\"}",
+            scoped fn(_r: String) -> Result[Bytes, String] {
+                Error("unexpected frame read")
+            },
+            fixture_extract,
+            no_deny_rows,
+        ),
+        mcp_hub.message,
+    )?
+    let format: std.json.Format[
+        directory_index.Hits[directory_index.CodeHit],
+    ] = result.unwrap(std.json.interop())
     let reply = result.unwrap(std.json.from_string(format, code, 1048576))
     let mut lines: List[u64] = list.new()
     for hit in reply.hits {
-        require(hit.identity == "acme.dev/lib0@1" && hit.path == "leaf.hirsel" && hit.version ==
-            "1.1.0", "exact code query returned the wrong file")?
+        require(
+            hit.identity == "acme.dev/lib0@1"
+                && hit.path == "leaf.hirsel"
+                && hit.version == "1.1.0",
+            "exact code query returned the wrong file",
+        )?
         list.push(mut lines, hit.line)
     }
     std.list.sort_ordered(mut lines)
-    require(list.len(lines) == 2 && lines[0] == 5 && lines[1] == 7 && !reply.has_more,
-        "exact code query missed or added a source line")?
-    let broad = directory_service.tool_answer(policy.defaults(), reader, snapshot, tables,
-        "code_search", "{\"query\":\"connector)\"}", scoped fn(_r: String) -> Result[Bytes,
-        String] {
-        Error("unexpected frame read")
-    }, fixture_extract, no_deny_rows)
+    require(
+        list.len(lines) == 2 && lines[0] == 5 && lines[1] == 7 && !reply.has_more,
+        "exact code query missed or added a source line",
+    )?
+    let broad = directory_service.tool_answer(
+        policy.defaults(),
+        reader,
+        snapshot,
+        tables,
+        "code_search",
+        "{\"query\":\"connector)\"}",
+        scoped fn(_r: String) -> Result[Bytes, String] {
+            Error("unexpected frame read")
+        },
+        fixture_extract,
+        no_deny_rows,
+    )
     if let Error(QueryTooBroad) = broad {} else {
         return Error("the code query that exhausts its budget must be refused as too broad")
     }
     let mut samples: List[u64] = list.new()
     for i in 0u64 .. 100 {
-        let arguments = cat3("{\"query\":", pending.quoted(topics[i % 8]), if i % 2 == 0 {
-            ",\"pure_only\":true,\"limit\":8}"
-        } else {
-            ",\"scope\":\"acme.dev\",\"limit\":8}"
-        })
+        let arguments = cat3(
+            "{\"query\":",
+            pending.quoted(topics[i % 8]),
+            if i % 2 == 0 {
+                ",\"pure_only\":true,\"limit\":8}"
+            } else {
+                ",\"scope\":\"acme.dev\",\"limit\":8}"
+            },
+        )
         let start = host.mono_ns(clock)
-        let data = result.map_err(directory_service.tool_answer(policy.defaults(), reader, snapshot,
-            tables, "search", arguments, scoped fn(_r: String) -> Result[Bytes, String] {
-            Error("unexpected frame read")
-        }, fixture_extract, no_deny_rows), mcp_hub.message)?
+        let data = result.map_err(
+            directory_service.tool_answer(
+                policy.defaults(),
+                reader,
+                snapshot,
+                tables,
+                "search",
+                arguments,
+                scoped fn(_r: String) -> Result[Bytes, String] {
+                    Error("unexpected frame read")
+                },
+                fixture_extract,
+                no_deny_rows,
+            ),
+            mcp_hub.message,
+        )?
         let elapsed = host.mono_ns(clock) - start
         require(list.len(hit_roots(data)) == 8, "latency probe did not return eight matches")?
         list.push(mut samples, elapsed)
     }
     std.list.sort_ordered(mut samples)
     let p95 = samples[94]
-    let _ = stdout.write(out,
-        cat3("512 releases, 256 packages, 100 queries, p95 ns ", pending.decimal(p95), "\n"))
+    let _ = stdout.write(
+        out,
+        cat3("512 releases, 256 packages, 100 queries, p95 ns ", pending.decimal(p95), "\n"),
+    )
     result.unwrap(store.close(take db))
     result.unwrap(std.dir.remove_all(parent, name))
     require(p95 <= 50000000, "G15 search p95 exceeded 50 ms")
@@ -563,19 +1149,36 @@ fn directory_search_latency(worker: Compiler, parent: Dir, clock: Clock, random:
 @test
 fn checked_signature_wildcard() -> Result[(), String] {
     let signature = "pub fn parse(take input: Bytes) -> Result[Json, Map[String, Error]]"
-    require(directory_signature.symbol_matches(signature, "Bytes -> Result"),
-        "the generic result constructor must match")?
-    require(!directory_signature.symbol_matches("pub fn parse(input: Bytes) -> ResultSet",
-        "Bytes -> Result"), "result constructor must end at a type boundary")?
-    require(!directory_signature.symbol_matches(
-        "pub fn parse(input: List[Bytes]) -> Result[u64, Error]", "Bytes -> Result"),
-        "the parameter must match its whole type")?
-    require(!directory_signature.matches(signature, "Bytes -> Result"),
-        "release search requires a complete result shape")?
-    require(directory_signature.matches(signature, "Bytes -> Result[Json, _]"),
-        "nested error type must match one wildcard")?
-    require(!directory_signature.matches(signature, "Bytes -> Result[String, _]"),
-        "wrong success type")?
+    require(
+        directory_signature.symbol_matches(signature, "Bytes -> Result"),
+        "the generic result constructor must match",
+    )?
+    require(
+        !directory_signature.symbol_matches(
+            "pub fn parse(input: Bytes) -> ResultSet",
+            "Bytes -> Result",
+        ),
+        "result constructor must end at a type boundary",
+    )?
+    require(
+        !directory_signature.symbol_matches(
+            "pub fn parse(input: List[Bytes]) -> Result[u64, Error]",
+            "Bytes -> Result",
+        ),
+        "the parameter must match its whole type",
+    )?
+    require(
+        !directory_signature.matches(signature, "Bytes -> Result"),
+        "release search requires a complete result shape",
+    )?
+    require(
+        directory_signature.matches(signature, "Bytes -> Result[Json, _]"),
+        "nested error type must match one wildcard",
+    )?
+    require(
+        !directory_signature.matches(signature, "Bytes -> Result[String, _]"),
+        "wrong success type",
+    )?
     require(!directory_signature.matches(signature, "(Bytes, _) -> Result[Json, _]"), "wrong arity")
 }
 
@@ -589,8 +1192,10 @@ fn source_checks_frame_before_extraction() -> Result[(), String] waits {
     let Some(matched) = directory_code.verify(word, query) else {
         return Error("long identifier did not match")
     }
-    require(list.len(query) == 1 && matched[0].start == 0 && matched[0].end == 200,
-        "long identifier at 200 bytes")?
+    require(
+        list.len(query) == 1 && matched[0].start == 0 && matched[0].end == 200,
+        "long identifier at 200 bytes",
+    )?
     string.push(mut word, "x")
     if let Ok(_) = directory_code.query(word) {
         return Error("accepted 201 query bytes")
@@ -620,19 +1225,35 @@ fn source_checks_frame_before_extraction() -> Result[(), String] waits {
     let mut clip_spans: List[directory_source.Span] = list.new()
     list.push(mut clip_spans, directory_source.Span(start: 240, end: 250))
     let shown = directory_source.context(17, line, clip_spans)
-    require(shown.clipped_before && shown.clipped_after && string.byte_len(shown.text) <= 384 &&
-        list.len(shown.matches) == 1 && shown.matches[0].start == 240 && shown.matches[0].end ==
-        250 && string.slice(line, shown.start_byte, shown.start_byte + string.byte_len(
-        shown.text)) == shown.text, "UTF-8 clipping changed offsets or source bytes")?
+    require(
+        shown.clipped_before
+            && shown.clipped_after
+            && string.byte_len(shown.text) <= 384
+            && list.len(shown.matches) == 1
+            && shown.matches[0].start == 240
+            && shown.matches[0].end == 250
+            && string.slice(line, shown.start_byte, shown.start_byte + string.byte_len(shown.text))
+                == shown.text,
+        "UTF-8 clipping changed offsets or source bytes",
+    )?
     let positions = directory_source.lines("猫\r\nlast", 2)?
-    require(list.len(positions) == 2 && positions[0].span.end == 3 && positions[1].span.start == 5,
-        "CRLF byte spans")?
+    require(
+        list.len(positions) == 2 && positions[0].span.end == 3 && positions[1].span.start == 5,
+        "CRLF byte spans",
+    )?
     let root = pending.library_root(fixture_content())
     for path in ["../leaf.hirsel", "/leaf.hirsel", "lib//leaf.hirsel", "lib\\leaf.hirsel"] {
-        if let Error(Request(msg)) = mcp_hub.source(policy.defaults(), root, path, scoped fn(
-            _root: String) -> Result[Bytes, String] {
-            fail("invalid path fetched a frame")
-        }, fixture_extract) {
+        if let Error(
+            Request(msg),
+        ) = mcp_hub.source(
+            policy.defaults(),
+            root,
+            path,
+            scoped fn(_root: String) -> Result[Bytes, String] {
+                fail("invalid path fetched a frame")
+            },
+            fixture_extract,
+        ) {
             require(msg == "invalid source root or path", "wrong path refusal")?
         } else {
             return Error("invalid archive path accepted")
@@ -644,41 +1265,68 @@ fn source_checks_frame_before_extraction() -> Result[(), String] waits {
     input.mcp_source_bytes = Some(8388608)
     let unfunded = policy.resolve(input)?
     let mut fetched = false
-    if let Error(Request(reason)) = mcp_hub.source(unfunded, root, "leaf.hirsel", scoped fn(
-        _root: String) -> Result[Bytes, String] {
-        fetched = true
-        Ok(list.new())
-    }, scoped fn(_content: Bytes, _path: String, _limit: u64) -> Result[String, mcp_hub.Error] {
-        Error(Internal)
-    }) {
-        require(!fetched && std.string.find(reason, 0, "host.registry.mcp_source_bytes") != None,
-            "source funding must refuse before reading the frame")?
+    if let Error(
+        Request(reason),
+    ) = mcp_hub.source(
+        unfunded,
+        root,
+        "leaf.hirsel",
+        scoped fn(_root: String) -> Result[Bytes, String] {
+            fetched = true
+            Ok(list.new())
+        },
+        scoped fn(_content: Bytes, _path: String, _limit: u64) -> Result[String, mcp_hub.Error] {
+            Error(Internal)
+        },
+    ) {
+        require(
+            !fetched && std.string.find(reason, 0, "host.registry.mcp_source_bytes") != None,
+            "source funding must refuse before reading the frame",
+        )?
     } else {
         return Error("accepted an unfunded source response")
     }
-    let answer = mcp_hub.source(policy.defaults(), root, "leaf.hirsel", scoped fn(_root: String) ->
-        Result[Bytes, String] {
-        Ok(clone(wrong))
-    }, fn(_data: Bytes, _path: String, _cap: u64) -> Result[String, mcp_hub.Error] {
-        fail("unverified C reached extractor")
-    })
+    let answer = mcp_hub.source(
+        policy.defaults(),
+        root,
+        "leaf.hirsel",
+        scoped fn(_root: String) -> Result[Bytes, String] {
+            Ok(clone(wrong))
+        },
+        fn(_data: Bytes, _path: String, _cap: u64) -> Result[String, mcp_hub.Error] {
+            fail("unverified C reached extractor")
+        },
+    )
     let Error(Request(msg)) = answer else {
         return Error("wrong package returned source")
     }
     require(msg == "invalid package frame", "wrong corrupt-frame refusal")?
     let room = Capacity(requested: 31, available: 17)
-    let cases: Inline[(store.StoreCapacity, String), 8] = [(Journal(room), "Journal"), (Resident(
-        room), "Resident"), (Allocation(room), "Allocation"), (Cache(room), "Cache"), (Slots(room),
-        "Slots"), (Pins(room), "Pins"), (Register(room), "Register"), (OpeningShare(room),
-        "OpeningShare")]
+    let cases: Inline[
+        (store.StoreCapacity, String),
+        8,
+    ] = [
+        (Journal(room), "Journal"),
+        (Resident(room), "Resident"),
+        (Allocation(room), "Allocation"),
+        (Cache(room), "Cache"),
+        (Slots(room), "Slots"),
+        (Pins(room), "Pins"),
+        (Register(room), "Register"),
+        (OpeningShare(room), "OpeningShare"),
+    ]
     for (cause, name) in cases {
         let expected = cat3("directory Store Full(", name, "(requested: 31, available: 17))")
         require(discovery.replay_error(Database(Full(clone(cause)))) == expected, expected)?
     }
     // Four replay stages commit, so a refusal must name the stage that raised it.
     let staged = "directory Store Full(Resident(requested: 31, available: 17)) during ready"
-    require(discovery.replay_failure(
-        directory.Failure(phase: Ready, error: Database(Full(Resident(room))))) == staged, staged)?
+    require(
+        discovery
+            .replay_failure(directory.Failure(phase: Ready, error: Database(Full(Resident(room)))))
+            == staged,
+        staged,
+    )?
     match discovery.source_error(Busy) {
         Temporary(busy) if busy == "compiler busy" => {},
         _ => return Error("busy worker did not return the temporary compiler-busy refusal"),
@@ -697,13 +1345,15 @@ type CatchupFixture {
     trust: directory_log.Trust
 }
 
-fn add_catchup_release(mut fixture: CatchupFixture, release: commit.PublishRequest) -> Result[(),
-    String] {
+fn add_catchup_release(
+    mut fixture: CatchupFixture,
+    release: commit.PublishRequest,
+) -> Result[(), String] {
     if let Some(entry) = release.scope_bind_entry {
         let _ = tlog.append(mut fixture.log, clone(entry)) ?=> |_| "cannot append scope"
     }
-    let _ = tlog.append(mut fixture.log, clone(
-        release.release_entry)) ?=> |_| "cannot append release"
+    let _ = tlog.append(mut fixture.log, clone(release.release_entry))
+        ?=> |_| "cannot append release"
     list.push(mut fixture.roots, clone(release.root))
     for item in release.evidence {
         map.insert(mut fixture.objects, cat2("e/", item.digest), clone(item.data))
@@ -727,61 +1377,121 @@ fn catchup_fixture(worker: Compiler, releases: u64) -> Result[CatchupFixture, St
     let mut fixture = empty_catchup_fixture()
     for i in 0u64 .. releases {
         let id = cat3("acme.dev/catchup", pending.decimal(i), "@1")
-        let release = discovery_publish(worker, latency_archive(id, 0, "catchup fixture", 5, true),
-            None, i == 0, false)?
+        let release = discovery_publish(
+            worker,
+            latency_archive(id, 0, "catchup fixture", 5, true),
+            None,
+            i == 0,
+            false,
+        )?
         add_catchup_release(mut fixture, release)?
     }
     Ok(take fixture)
 }
 
-fn replay_catchup(tasks: Tasks, clock: Clock, worker: Compiler, mut db: store.Db,
-    tables: directory.Tables, mut history: directory_log.History, fixture: CatchupFixture,
-    limit: u64, mut observed_size: u64, random: Random, control: directory.ReplayControl) -> Result[
-    (), String] waits {
+fn replay_catchup(
+    tasks: Tasks,
+    clock: Clock,
+    worker: Compiler,
+    mut db: store.Db,
+    tables: directory.Tables,
+    mut history: directory_log.History,
+    fixture: CatchupFixture,
+    limit: u64,
+    mut observed_size: u64,
+    random: Random,
+    control: directory.ReplayControl,
+) -> Result[(), String] waits {
     let release = make_log_config(Release)
     let state = make_log_config(Status)
-    let empty = tlog.note.sign(state.origin, 0, tlog.empty_root(), state.log_key, state.signing_key,
-        random) ?=> |_| "cannot sign status genesis"
-    discovery.refresh(tasks, clock, policy.defaults(), worker, mut db, tables, mut history,
-        fixture.trust, 1730000000, scoped fn(key: String, _cap: u64) -> Result[Bytes, String] {
-        if key == checkpoint.checkpoint_key(Status) {
-            return Ok(clone(string.as_bytes(tlog.note.envelope(empty))))
-        }
-        if key == checkpoint.checkpoint_key(Release) {
-            observed_size = order.min(observed_size + 1, limit)
-            let root = option.unwrap(tlog.root_at(fixture.log, observed_size))
-            let head = tlog.note.sign(release.origin, observed_size, root, release.log_key,
-                release.signing_key, random) ?=> |_| "cannot sign observed_size release head"
-            return Ok(clone(string.as_bytes(tlog.note.envelope(head))))
-        }
-        if let Some(tile) = tlog.tiles.entry_bundle(fixture.log, observed_size, 0) {
-            if key == checkpoint.tile_key(Release, tile.path) {
-                return Ok(clone(tile.body))
+    let empty = tlog.note.sign(
+        state.origin,
+        0,
+        tlog.empty_root(),
+        state.log_key,
+        state.signing_key,
+        random,
+    )
+        ?=> |_| "cannot sign status genesis"
+    discovery.refresh(
+        tasks,
+        clock,
+        policy.defaults(),
+        worker,
+        mut db,
+        tables,
+        mut history,
+        fixture.trust,
+        1730000000,
+        scoped fn(key: String, _cap: u64) -> Result[Bytes, String] {
+            if key == checkpoint.checkpoint_key(Status) {
+                return Ok(clone(string.as_bytes(tlog.note.envelope(empty))))
             }
-        }
-        let Some(data) = map.get(fixture.objects, key) else {
-            return Error(cat2("missing catch-up object ", key))
-        }
-        Ok(clone(data))
-    }, control)
+            if key == checkpoint.checkpoint_key(Release) {
+                observed_size = order.min(observed_size + 1, limit)
+                let root = option.unwrap(tlog.root_at(fixture.log, observed_size))
+                let head = tlog.note.sign(
+                    release.origin,
+                    observed_size,
+                    root,
+                    release.log_key,
+                    release.signing_key,
+                    random,
+                )
+                    ?=> |_| "cannot sign observed_size release head"
+                return Ok(clone(string.as_bytes(tlog.note.envelope(head))))
+            }
+            if let Some(tile) = tlog.tiles.entry_bundle(fixture.log, observed_size, 0) {
+                if key == checkpoint.tile_key(Release, tile.path) {
+                    return Ok(clone(tile.body))
+                }
+            }
+            let Some(data) = map.get(fixture.objects, key) else {
+                return Error(cat2("missing catch-up object ", key))
+            }
+            Ok(clone(data))
+        },
+        control,
+    )
 }
 
-fn complete_catalog(reader: store.Reader, snapshot: store.Snapshot, tables: directory.Tables,
-    fixture: CatchupFixture, expected: u64) -> Result[(), String] waits {
-    let head = directory_service.release_head(reader, snapshot,
-        tables) ?=> |_| "cannot read serving head"
-    require(head.size == expected + 1 && head.hash == pending.hash_to_hex(
-        option.unwrap(tlog.root_at(fixture.log, expected + 1))),
-        "served the wrong signed release head")?
-    let received = directory_service.answer(policy.defaults(), reader, snapshot, tables,
-        JsonTool("search", "{\"query\":\"fixture\",\"limit\":100}"), scoped fn(_root: String) ->
-        Result[Bytes, String] {
-        Error("unexpected frame")
-    }, fixture_extract, no_deny_rows)
-    let guarded = directory_service.fenced(reader, snapshot, tables, take received, scoped fn() ->
-        Result[directory_graph.Head, String] {
-        Ok(directory_graph.empty_head())
-    }, scoped fn() {})
+fn complete_catalog(
+    reader: store.Reader,
+    snapshot: store.Snapshot,
+    tables: directory.Tables,
+    fixture: CatchupFixture,
+    expected: u64,
+) -> Result[(), String] waits {
+    let head = directory_service.release_head(reader, snapshot, tables)
+        ?=> |_| "cannot read serving head"
+    require(
+        head.size == expected + 1
+            && head.hash
+                == pending.hash_to_hex(option.unwrap(tlog.root_at(fixture.log, expected + 1))),
+        "served the wrong signed release head",
+    )?
+    let received = directory_service.answer(
+        policy.defaults(),
+        reader,
+        snapshot,
+        tables,
+        JsonTool("search", "{\"query\":\"fixture\",\"limit\":100}"),
+        scoped fn(_root: String) -> Result[Bytes, String] {
+            Error("unexpected frame")
+        },
+        fixture_extract,
+        no_deny_rows,
+    )
+    let guarded = directory_service.fenced(
+        reader,
+        snapshot,
+        tables,
+        take received,
+        scoped fn() -> Result[directory_graph.Head, String] {
+            Ok(directory_graph.empty_head())
+        },
+        scoped fn() {},
+    )
     let Data(Ok(data)) = take guarded else {
         return Error("a completed catalog became unavailable")
     }
@@ -793,15 +1503,21 @@ fn complete_catalog(reader: store.Reader, snapshot: store.Snapshot, tables: dire
     Ok(())
 }
 
-fn assert_serving(db: store.Db, tables: directory.Tables, destination: Dir, clock: Clock,
-    fixture: CatchupFixture, expected: u64) -> Result[(), String] waits {
+fn assert_serving(
+    db: store.Db,
+    tables: directory.Tables,
+    destination: Dir,
+    clock: Clock,
+    fixture: CatchupFixture,
+    expected: u64,
+) -> Result[(), String] waits {
     let Some(serving) = directory.serving(db) else {
         return Error("restart lost the last complete generation")
     }
     let reader = store.reader(db, 0) ?=> |_| "cannot open serving reader"
     complete_catalog(reader, serving, tables, fixture, expected)?
-    let captured = directory.open_serving(destination, clock,
-        536870912) ?=> |_| "cannot open serving pin"
+    let captured = directory.open_serving(destination, clock, 536870912)
+        ?=> |_| "cannot open serving pin"
     let read_tables = store.bind_read_only(captured, directory.schema) ?=> |_| "bind serving schema"
     let read_only = store.read_only_reader(captured, 0) ?=> |_| "cannot open read-only reader"
     complete_catalog(read_only, store.read_only_snapshot(captured), read_tables, fixture, expected)
@@ -816,71 +1532,118 @@ fn catchup_boundary(take attempt: Result[(), String]) -> Result[(), String] {
 }
 
 @test
-fn directory_projection_catchup(worker: Compiler, parent: Dir, clock: Clock, random: Random,
-    tasks: Tasks) -> Result[(), String] waits {
+fn directory_projection_catchup(
+    worker: Compiler,
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
     let fixture = catchup_fixture(worker, 29)?
     let mut name = string.from("registry-catchup-")
     string.reserve(mut name, host.TEMP_NAME_SPARE_BYTES)
     let destination = host.mkdtemp(parent, mut name) ?=> |_| "create catch-up Store"
-    let mut db = store.open(tasks, destination, clock, random, directory.opening(
-        536870912)) ?=> |_| "open catch-up Store"
-    let mut tables = store.bind_declaration(mut db, Migrate,
-        directory.schema) ?=> |_| "bind catch-up schema"
+    let mut db = store.open(tasks, destination, clock, random, directory.opening(536870912))
+        ?=> |_| "open catch-up Store"
+    let mut tables = store.bind_declaration(mut db, Migrate, directory.schema)
+        ?=> |_| "bind catch-up schema"
     let mut history = directory_log.empty()
     let mut observed_size = 0u64
-    replay_catchup(tasks, clock, worker, mut db, tables, mut history, fixture, 2, mut observed_size,
-        random, directory.uninterrupted)?
+    replay_catchup(
+        tasks,
+        clock,
+        worker,
+        mut db,
+        tables,
+        mut history,
+        fixture,
+        2,
+        mut observed_size,
+        random,
+        directory.uninterrupted,
+    )?
     assert_serving(db, tables, destination, clock, fixture, 1)?
     // Leave retired rows behind before the next fold opens.
     let _ = store.rebuild(mut db, "text") ?=> |_| "schedule first text rebuild"
-    replay_catchup(tasks, clock, worker, mut db, tables, mut history, fixture, 2, mut observed_size,
-        random, directory.uninterrupted)?
+    replay_catchup(
+        tasks,
+        clock,
+        worker,
+        mut db,
+        tables,
+        mut history,
+        fixture,
+        2,
+        mut observed_size,
+        random,
+        directory.uninterrupted,
+    )?
     let _ = store.rebuild(mut db, "text") ?=> |_| "schedule next text rebuild"
     let mut folds = 0u64
     let stops: Inline[directory.ReplayPhase, 4] = [Fold, Fold, Ready, Swap]
     for stop in stops {
-        catchup_boundary(replay_catchup(tasks, clock, worker, mut db, tables, mut history, fixture,
-            30, mut observed_size, random, scoped fn(phase: directory.ReplayPhase) -> Result[(),
-            String] {
-            if phase == Fold {
-                folds += 1
-            }
-            if phase == stop {
-                return Error("restart at projection boundary")
-            }
-            Ok(())
-        }))?
+        catchup_boundary(replay_catchup(
+            tasks,
+            clock,
+            worker,
+            mut db,
+            tables,
+            mut history,
+            fixture,
+            30,
+            mut observed_size,
+            random,
+            scoped fn(phase: directory.ReplayPhase) -> Result[(), String] {
+                if phase == Fold {
+                    folds += 1
+                }
+                if phase == stop {
+                    return Error("restart at projection boundary")
+                }
+                Ok(())
+            },
+        ))?
         let _ = store.close(take db)
-        db = store.open(tasks, destination, clock, random, directory.opening(
-            536870912)) ?=> |_| "reopen at projection boundary"
-        tables = store.bind_declaration(mut db, Migrate,
-            directory.schema) ?=> |_| "bind recovered schema"
+        db = store.open(tasks, destination, clock, random, directory.opening(536870912))
+            ?=> |_| "reopen at projection boundary"
+        tables = store.bind_declaration(mut db, Migrate, directory.schema)
+            ?=> |_| "bind recovered schema"
         directory.recover_serving(mut db, tables) ?=> |_| "recover serving generation"
-        assert_serving(db, tables, destination, clock, fixture, if stop == Swap {
-            29u64
-        } else {
-            1u64
-        })?
+        assert_serving(
+            db,
+            tables,
+            destination,
+            clock,
+            fixture,
+            if stop == Swap {
+                29u64
+            } else {
+                1u64
+            },
+        )?
     }
     require(observed_size == 30 && folds <= 16, "cold catch-up folded intermediate release heads")?
     let maintenance: Inline[directory.ReplayPhase, 2] = [Drop, Merge]
     for stop in maintenance {
-        let cleaned = directory.maintain(clock, mut db, scoped fn(phase: directory.ReplayPhase) ->
-            Result[(), String] {
-            if phase == stop {
-                return Error("restart at projection boundary")
-            }
-            Ok(())
-        })
+        let cleaned = directory.maintain(
+            clock,
+            mut db,
+            scoped fn(phase: directory.ReplayPhase) -> Result[(), String] {
+                if phase == stop {
+                    return Error("restart at projection boundary")
+                }
+                Ok(())
+            },
+        )
         match take cleaned {
             Error(Input(reason)) if reason == "restart at projection boundary" => {},
             _ => return Error("maintenance skipped a requested boundary"),
         }
         let _ = store.close(take db)
-        db = store.open(tasks, destination, clock, random, directory.opening(
-            536870912)) ?=> |_| "reopen after maintenance"
-        tables = store.bind_declaration(mut db, Migrate,
-            directory.schema) ?=> |_| "bind schema after maintenance"
+        db = store.open(tasks, destination, clock, random, directory.opening(536870912))
+            ?=> |_| "reopen after maintenance"
+        tables = store.bind_declaration(mut db, Migrate, directory.schema)
+            ?=> |_| "bind schema after maintenance"
         assert_serving(db, tables, destination, clock, fixture, 29)?
     }
     let _ = store.close(take db)
@@ -890,7 +1653,8 @@ fn directory_projection_catchup(worker: Compiler, parent: Dir, clock: Clock, ran
 
 fn dense_projection_content() -> Bytes {
     let mut archive: Bytes = clone(
-        b"\x05\x00\x04\x04\x0eacme.dev/dense\x01\x00\x00\x00\x09charge-v1\x00\x03")
+        b"\x05\x00\x04\x04\x0eacme.dev/dense\x01\x00\x00\x00\x09charge-v1\x00\x03",
+    )
     let mut terms = string.new()
     for i in 0u64 .. 96 {
         string.push(mut terms, " denseentry")
@@ -917,8 +1681,13 @@ fn dense_projection_content() -> Bytes {
 }
 
 @test
-fn dense_source_projection(worker: Compiler, parent: Dir, clock: Clock, random: Random,
-    tasks: Tasks) -> Result[(), String] waits {
+fn dense_source_projection(
+    worker: Compiler,
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
     let content = dense_projection_content()
     require(list.len(content) > 2097152, "fixture must exceed two MiB")?
     let release = discovery_publish(worker, content, None, true, false)?
@@ -928,38 +1697,60 @@ fn dense_source_projection(worker: Compiler, parent: Dir, clock: Clock, random: 
     let mut name = string.from("registry-dense-source-")
     string.reserve(mut name, host.TEMP_NAME_SPARE_BYTES)
     let destination = host.mkdtemp(parent, mut name) ?=> |_| "create dense projection Store"
-    let mut db = store.open(tasks, destination, clock, random, directory.opening(
-        536870912)) ?=> |e| discovery.replay_error(Database(take e))
+    let mut db = store.open(tasks, destination, clock, random, directory.opening(536870912))
+        ?=> |e| discovery.replay_error(Database(take e))
     let tables = result.unwrap(store.bind_declaration(mut db, Migrate, directory.schema))
     let mut history = directory_log.empty()
     let mut head = 2u64
     let mut batches = 0u64
-    let replayed = replay_catchup(tasks, clock, worker, mut db, tables, mut history, fixture, 2,
-        mut head, random, scoped fn(phase: directory.ReplayPhase) -> Result[(), String] {
-        if phase == Rows {
-            // Store admits a growing head directory by reserving its peak without allocating it.
-            // Every committed page, including intermediate pages, must have the writer's budget.
-            // The release-machine refusal at head 36 requested 206,718,800 bytes.
-            let _ = (bound bytes 206718800 {}) ?=> |c| directory.store_error(
-                Full(Allocation(take c)), "source commit inherited preparation limit")
-            batches += 1
-        }
-        Ok(())
-    })
+    let replayed = replay_catchup(
+        tasks,
+        clock,
+        worker,
+        mut db,
+        tables,
+        mut history,
+        fixture,
+        2,
+        mut head,
+        random,
+        scoped fn(phase: directory.ReplayPhase) -> Result[(), String] {
+            if phase == Rows {
+                // Store admits a growing head directory by reserving its peak without allocating it.
+                // Every committed page, including intermediate pages, must have the writer's budget.
+                // The release-machine refusal at head 36 requested 206,718,800 bytes.
+                let _ = (bound bytes 206718800 {})
+                    ?=> |c| directory.store_error(
+                        Full(Allocation(take c)),
+                        "source commit inherited preparation limit",
+                    )
+                batches += 1
+            }
+            Ok(())
+        },
+    )
     let checked = scoped fn() -> Result[(), String] waits {
         require(batches > 1, "dense source must commit intermediate pages")?
         assert_serving(db, tables, destination, clock, fixture, 1)?
         for file in 0u64 .. 3 {
             let code = read_query(db, tables, "code_search", "{\"query\":\"tailmarker\(file)\"}")?
-            require(std.string.contains(code, "part\(file).hirsel") && std.string.contains(code,
-                "tailmarker\(file)"), "code vanished after a flush")?
+            require(
+                std.string.contains(code, "part\(file).hirsel")
+                    && std.string.contains(code, "tailmarker\(file)"),
+                "code vanished after a flush",
+            )?
             let symbol = read_query(db, tables, "symbol_search", "{\"query\":\"row\(file)\"}")?
-            require(std.string.contains(symbol, "part\(file).hirsel") && std.string.contains(symbol,
-                "row\(file)"), "symbol lost its source location")?
+            require(
+                std.string.contains(symbol, "part\(file).hirsel")
+                    && std.string.contains(symbol, "row\(file)"),
+                "symbol lost its source location",
+            )?
         }
         let graph = read_query(db, tables, "dependencies", fixture_args(root))?
-        require(std.string.contains(graph, "acme.dev/dense") && std.string.contains(graph, root),
-            "dependency graph lost its current root")
+        require(
+            std.string.contains(graph, "acme.dev/dense") && std.string.contains(graph, root),
+            "dependency graph lost its current root",
+        )
     }
     let verdict = match take replayed {
         Error(take reason) => Error(take reason),
@@ -969,6 +1760,7 @@ fn dense_source_projection(worker: Compiler, parent: Dir, clock: Clock, random: 
     result.unwrap(std.dir.remove_all(parent, name))
     verdict
 }
+
 // O8, gram half (VERDICT-STORE-BM25-CODE-SEARCH §2.3(4), §4.3). The gram slice
 // is three releases of one module whose signatures share substrings: `List[String]`
 // in every release, repeated grams within a signature, identical signatures across
@@ -983,7 +1775,10 @@ fn gram_slice_content(name: String, effectful: bool) -> Bytes {
     list.append(mut content, b"\x01\x00\x00\x00\x09charge-v1\x00\x01")
     let mut source = string.from("/// gram slice\n")
     string.push(mut source, "pub fn tabulate(rows: List[String]) -> u64 { 1 }\n")
-    string.push(mut source, "pub fn merge_strings(left: List[String], right: List[String]) -> u64 { 1 }\n")
+    string.push(
+        mut source,
+        "pub fn merge_strings(left: List[String], right: List[String]) -> u64 { 1 }\n",
+    )
     string.push(mut source, "pub fn ringing(stringy: String, strung: String) -> u64 { 1 }\n")
     string.push(mut source, "pub fn trinity(t: u64, r: u64, i: u64) -> u64 { t + r + i }\n")
     string.push(mut source, "pub fn plain(n: u64) -> u64 { n }\n")
@@ -991,8 +1786,10 @@ fn gram_slice_content(name: String, effectful: bool) -> Bytes {
         string.push(mut source, "pub fn nested(lists: List[List[String]]) -> u64 { 1 }\n")
     }
     if effectful {
-        string.push(mut source,
-            "pub fn probe(n: Net, addr: Addr) -> u64 waits { let _ = host.listen(n, addr, 1); 1 }\n")
+        string.push(
+            mut source,
+            "pub fn probe(n: Net, addr: Addr) -> u64 waits { let _ = host.listen(n, addr, 1); 1 }\n",
+        )
     }
     fixture_member(mut content, "gram.hirsel", "gram", source)
     list.push(mut content, 0)
@@ -1017,8 +1814,10 @@ fn model_query_grams(folded: String) -> List[String] {
     }
     for i in 0u64 .. size - width + 1 {
         let mut gram = string.from("g")
-        std.hex.encode(mut gram, string.as_bytes(string.slice(folded, offsets[i], offsets[i +
-            width])))
+        std.hex.encode(
+            mut gram,
+            string.as_bytes(string.slice(folded, offsets[i], offsets[i + width])),
+        )
         if !list.contains(out, gram) {
             list.push(mut out, take gram)
         }
@@ -1049,14 +1848,18 @@ fn key_before(a: directory_index.SymbolKey, b: directory_index.SymbolKey) -> boo
 // BM25 with k1 = 1.2 and b = 0.75, written out: idf = ln(1 + (N - df + 0.5) / (df + 0.5)),
 // each term adds idf * tf / (tf / (k1 + 1) + k1 / (k1 + 1) * (1 - b + b * len / mean)),
 // summed in the query's first-appearance order. Ties rank by increasing key.
-fn gram_model(tx: store.Tx, tables: directory.Tables, folded: String, pure_only: bool) -> Result[
-    List[ModelHit], String] {
+fn gram_model(
+    tx: store.Tx,
+    tables: directory.Tables,
+    folded: String,
+    pure_only: bool,
+) -> Result[List[ModelHit], String] {
     let query = model_query_grams(folded)
     let mut rows: List[ModelRow] = list.new()
     let mut total = 0u64
     let mut df: Map[String, u64] = map.new()
-    let mut cursor = store.range(tx, tables.index.symbols, Unbounded,
-        Unbounded) ?=> |_| "model cannot range symbols"
+    let mut cursor = store.range(tx, tables.index.symbols, Unbounded, Unbounded)
+        ?=> |_| "model cannot range symbols"
     while let Some((key, row)) = store.next_in(tx, mut cursor) ?=> |_| "model cannot read symbol" {
         let mut counts: Map[String, u64] = map.new()
         let mut length = 0u64
@@ -1064,19 +1867,31 @@ fn gram_model(tx: store.Tx, tables: directory.Tables, folded: String, pure_only:
         loop {
             let (piece, next) = match std.string.next_split(row.grams, at, " ") {
                 Some((piece, next)) => (string.from(piece), next),
-                None => (string.from(string.slice(row.grams, at, string.byte_len(row.grams))),
-                    string.byte_len(row.grams) + 1),
+                None => (
+                    string.from(string.slice(row.grams, at, string.byte_len(row.grams))),
+                    string.byte_len(row.grams) + 1,
+                ),
             }
             if piece != "" {
                 length += 1
                 if !map.contains(counts, piece) {
-                    map.update_or_insert(mut df, clone(piece), 0u64, scoped fn(mut n: u64) {
-                        n += 1
-                    })
+                    map.update_or_insert(
+                        mut df,
+                        clone(piece),
+                        0u64,
+                        scoped fn(mut n: u64) {
+                            n += 1
+                        },
+                    )
                 }
-                map.update_or_insert(mut counts, take piece, 0u64, scoped fn(mut n: u64) {
-                    n += 1
-                })
+                map.update_or_insert(
+                    mut counts,
+                    take piece,
+                    0u64,
+                    scoped fn(mut n: u64) {
+                        n += 1
+                    },
+                )
             }
             if next > string.byte_len(row.grams) {
                 break
@@ -1087,8 +1902,10 @@ fn gram_model(tx: store.Tx, tables: directory.Tables, folded: String, pure_only:
         let mut signature = string.new()
         std.string.push_case_fold(mut signature, row.hit.signature)
         let hit = std.string.contains(signature, folded) && (!pure_only || row.pure)
-        list.push(mut rows, ModelRow(key: clone(key), counts: take counts, length: length,
-            hit: hit))
+        list.push(
+            mut rows,
+            ModelRow(key: clone(key), counts: take counts, length: length, hit: hit),
+        )
     }
     let n = list.len(rows)
     let mut hits: List[ModelHit] = list.new()
@@ -1118,10 +1935,12 @@ fn gram_model(tx: store.Tx, tables: directory.Tables, folded: String, pure_only:
             let frequency: f64 = float.from_int(tf)
             let scale = k1 + 1.0
             let add = idf * (frequency / (frequency / scale + (k1 / scale) * norm))
-            score = Some(match score {
-                Some(sum) => sum + add,
-                None => add,
-            })
+            score = Some(
+                match score {
+                    Some(sum) => sum + add,
+                    None => add,
+                },
+            )
         }
         if let Some(s) = score {
             list.push(mut hits, ModelHit(key: clone(row.key), score: s))
@@ -1133,8 +1952,8 @@ fn gram_model(tx: store.Tx, tables: directory.Tables, folded: String, pure_only:
         let mut slot = list.len(sorted)
         for i in 0u64 .. list.len(sorted) {
             let other = view sorted[i]
-            if float.gt(hit.score, other.score) || (float.eq(hit.score, other.score) && key_before(
-                hit.key, other.key)) {
+            if float.gt(hit.score, other.score)
+                || (float.eq(hit.score, other.score) && key_before(hit.key, other.key)) {
                 slot = i
                 break
             }
@@ -1149,88 +1968,163 @@ fn gram_band_parity(tx: store.Tx, env: (directory.Tables, String, bool)) -> Resu
     let mut folded = string.new()
     std.string.push_case_fold(mut folded, std.string.trim_ascii(text))
     let model = gram_model(tx, tables, folded, pure_only)?
-    let q = directory_query.SymbolArgs(query: clone(text), pure_only: if pure_only {
-        Some(true)
-    } else {
-        None
-    }, authority: None, page: None, limit: None)
+    let q = directory_query.SymbolArgs(
+        query: clone(text),
+        pure_only: if pure_only {
+            Some(true)
+        } else {
+            None
+        },
+        authority: None,
+        page: None,
+        limit: None,
+    )
     let words = directory_code.query(text)?
     let mut held: Map[directory_index.SymbolKey, directory_index.SymbolHit] = map.new()
     let band = directory_hits.gram_band(tx, tables, q, None, folded, words, 100, mut held)?
-    require(list.len(band) == list.len(model), "gram band found \(list.len(band)) symbols for \(text), the model \(list.len(model))")?
+    require(
+        list.len(band)
+            == list.len(
+                model,
+            ), "gram band found \(list.len(band)) symbols for \(text), the model \(list.len(model))",
+    )?
     for i in 0u64 .. list.len(model) {
-        require(band[i].key.0 == model[i].key.0 && band[i].key.1 == model[i].key.1,
-            "gram band ranked another symbol at \(i) for \(text)")?
-        require(float.to_bits64(band[i].score) == float.to_bits64(model[i].score),
-            "gram band score bits differ from the model at \(i) for \(text)")?
+        require(
+            band[i].key.0 == model[i].key.0
+                && band[i].key.1
+                    == model[i].key.1, "gram band ranked another symbol at \(i) for \(text)",
+        )?
+        require(
+            float.to_bits64(band[i].score)
+                == float.to_bits64(
+                    model[i].score,
+                ), "gram band score bits differ from the model at \(i) for \(text)",
+        )?
     }
     Ok(list.len(model))
 }
 
-fn symbol_page(db: store.Db, tables: directory.Tables, text: String, pure_only: bool, page: u64,
-    limit: u64) -> Result[directory_index.Hits[directory_index.SymbolHit], String] waits {
+fn symbol_page(
+    db: store.Db,
+    tables: directory.Tables,
+    text: String,
+    pure_only: bool,
+    page: u64,
+    limit: u64,
+) -> Result[directory_index.Hits[directory_index.SymbolHit], String] waits {
     let mut args = cat2("{\"query\":", pending.quoted(text))
     if pure_only {
         string.push(mut args, ",\"pure_only\":true")
     }
     string.push(mut args, ",\"page\":\(page),\"limit\":\(limit)}")
-    let format: std.json.Format[directory_index.Hits[directory_index.SymbolHit]] = result.unwrap(
-        std.json.interop())
+    let format: std.json.Format[
+        directory_index.Hits[directory_index.SymbolHit],
+    ] = result.unwrap(std.json.interop())
     let data = read_query(db, tables, "symbol_search", args)?
     let hits = std.json.from_string(format, data, 1048576) ?=> |_| "invalid symbol_search reply"
     Ok(take hits)
 }
 
-fn gram_model_keys(db: store.Db, tables: directory.Tables, text: String, pure_only: bool) ->
-    Result[List[ModelHit], String] waits {
+fn gram_model_keys(
+    db: store.Db,
+    tables: directory.Tables,
+    text: String,
+    pure_only: bool,
+) -> Result[List[ModelHit], String] waits {
     let r = store.reader(db, 0) ?=> |_| "gram model reader"
     let mut folded = string.new()
     std.string.push_case_fold(mut folded, std.string.trim_ascii(text))
-    let Ok(Seen(seen)) = store.look(r, store.snapshot(db), None, (store.copy_env(tables), take folded,
-        pure_only), scoped_gram_model) else {
+    let Ok(
+        Seen(seen),
+    ) = store.look(
+        r,
+        store.snapshot(db),
+        None,
+        (store.copy_env(tables), take folded, pure_only),
+        scoped_gram_model,
+    ) else {
         return Error("gram model read failed")
     }
     let store.Seen(value: take value, ..) = take seen
     take value
 }
 
-fn scoped_gram_model(tx: store.Tx, env: (directory.Tables, String, bool)) -> Result[List[ModelHit],
-    String] {
+fn scoped_gram_model(
+    tx: store.Tx,
+    env: (directory.Tables, String, bool),
+) -> Result[List[ModelHit], String] {
     let (tables, folded, pure_only) = view env
     gram_model(tx, tables, folded, pure_only)
 }
 
 @test
-fn symbol_gram_band_model(worker: Compiler, parent: Dir, clock: Clock, random: Random,
-    tasks: Tasks) -> Result[(), String] waits {
+fn symbol_gram_band_model(
+    worker: Compiler,
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
     let mut fixture = empty_catchup_fixture()
     let names: Inline[String, 3] = ["acme.dev/grama", "acme.dev/gramb", "acme.dev/gramc"]
     for i in 0u64 .. 3 {
-        let release = discovery_publish(worker, gram_slice_content(names[i], i == 2), None, i == 0,
-            false)?
+        let release = discovery_publish(
+            worker,
+            gram_slice_content(names[i], i == 2),
+            None,
+            i == 0,
+            false,
+        )?
         add_catchup_release(mut fixture, release)?
     }
     let mut name = string.from("registry-gram-model-")
     string.reserve(mut name, host.TEMP_NAME_SPARE_BYTES)
     let destination = host.mkdtemp(parent, mut name) ?=> |_| "create gram model Store"
-    let mut db = store.open(tasks, destination, clock, random, directory.opening(
-        536870912)) ?=> |_| "open gram model Store"
-    let tables = store.bind_declaration(mut db, Migrate,
-        directory.schema) ?=> |_| "bind gram model schema"
+    let mut db = store.open(tasks, destination, clock, random, directory.opening(536870912))
+        ?=> |_| "open gram model Store"
+    let tables = store.bind_declaration(mut db, Migrate, directory.schema)
+        ?=> |_| "bind gram model schema"
     let mut history = directory_log.empty()
     let mut head = 0u64
-    replay_catchup(tasks, clock, worker, mut db, tables, mut history, fixture, 4, mut head, random,
-        directory.uninterrupted)?
+    replay_catchup(
+        tasks,
+        clock,
+        worker,
+        mut db,
+        tables,
+        mut history,
+        fixture,
+        4,
+        mut head,
+        random,
+        directory.uninterrupted,
+    )?
     let checked = scoped fn() -> Result[(), String] waits {
         // Mid-word substrings: no symbol is named by them and no signature holds
         // their atoms, so every hit comes from the gram band.
-        let queries: Inline[(String, bool), 6] = [("tring", false), ("ist[s", false),
-            ("ing, s", false), ("u6", false), ("e", false), ("tring", true)]
+        let queries: Inline[
+            (String, bool),
+            6,
+        ] = [
+            ("tring", false),
+            ("ist[s", false),
+            ("ing, s", false),
+            ("u6", false),
+            ("e", false),
+            ("tring", true),
+        ]
         let r = store.reader(db, 0) ?=> |_| "gram band reader"
         let mut reached = 0u64
         for (text, pure_only) in queries {
-            let Ok(Seen(seen)) = store.look(r, store.snapshot(db), None, (store.copy_env(tables),
-                clone(text), pure_only), gram_band_parity) else {
+            let Ok(
+                Seen(seen),
+            ) = store.look(
+                r,
+                store.snapshot(db),
+                None,
+                (store.copy_env(tables), clone(text), pure_only),
+                gram_band_parity,
+            ) else {
                 return Error("gram band read failed")
             }
             let store.Seen(value: take value, ..) = take seen
@@ -1240,11 +2134,19 @@ fn symbol_gram_band_model(worker: Compiler, parent: Dir, clock: Clock, random: R
             let model = gram_model_keys(db, tables, text, pure_only)?
             // The full window, then pages that cut the ranking.
             let full = symbol_page(db, tables, text, pure_only, 1, 100)?
-            require(list.len(full.hits) == list.len(model) && !full.has_more,
-                "symbol_search returned \(list.len(full.hits)) symbols for \(text), the model \(list.len(model))")?
+            require(
+                list.len(full.hits) == list.len(model)
+                    && !full
+                        .has_more, "symbol_search returned \(list.len(full.hits)) symbols for \(text), the model \(list.len(model))",
+            )?
             for i in 0u64 .. list.len(model) {
-                require(full.hits[i].root == model[i].key.0 && full.hits[i].definition ==
-                    model[i].key.1, "symbol_search ranked another symbol at \(i) for \(text)")?
+                require(
+                    full.hits[i].root == model[i].key.0
+                        && full.hits[i].definition
+                            == model[i]
+                                .key
+                                .1, "symbol_search ranked another symbol at \(i) for \(text)",
+                )?
             }
             let limit = 2u64
             let mut page = 1u64
@@ -1252,12 +2154,21 @@ fn symbol_gram_band_model(worker: Compiler, parent: Dir, clock: Clock, random: R
                 let cut = symbol_page(db, tables, text, pure_only, page, limit)?
                 let start = (page - 1) * limit
                 let stop = order.min(start + limit, list.len(model))
-                require(list.len(cut.hits) == stop - start && cut.has_more == (stop < list.len(
-                    model)), "page \(page) of \(text) cut the ranking wrongly")?
+                require(
+                    list.len(cut.hits) == stop - start
+                        && cut.has_more
+                            == (
+                                stop < list.len(model)
+                            ), "page \(page) of \(text) cut the ranking wrongly",
+                )?
                 for i in start .. stop {
-                    require(cut.hits[i - start].root == model[i].key.0 && cut.hits[i -
-                        start].definition == model[i].key.1,
-                        "page \(page) of \(text) ranked another symbol at \(i)")?
+                    require(
+                        cut.hits[i - start].root == model[i].key.0
+                            && cut.hits[i - start].definition
+                                == model[i]
+                                    .key
+                                    .1, "page \(page) of \(text) ranked another symbol at \(i)",
+                    )?
                 }
                 page += 1
             }
@@ -1291,17 +2202,35 @@ fn step_bound_rows(mut tx: store.Tx, env: (directory.Tables, u64)) -> Result[(),
         string.push(mut definition, name)
         let mut signature = string.from("pub fn ")
         string.push(mut signature, name)
-        string.push(mut signature,
-            "(take input: List[Record], limit: u64, codec: Map[String, Bytes]) -> Result[Option[Summary], DecodeError]")
-        let (grams, _) = result.unwrap(directory_hits.grams(signature, true,
-            directory_source.MAX_SYMBOL_TERMS))
-        let hit = directory_index.SymbolHit(identity: "acme.dev/scale@1", version: "1.0.0",
-            root: clone(root), module: "scale", name: clone(name), definition: clone(definition),
-            signature: take signature, package_authority: "pure", api_url: string.new(),
-            location: None)
-        let row = directory_index.Symbol(hit: take hit, lexical: take name, grams: take grams,
-            doc: "Decode records into a summary.", kind: "function", pure: true,
-            reached: list.new())
+        string.push(
+            mut signature,
+            "(take input: List[Record], limit: u64, codec: Map[String, Bytes]) -> Result[Option[Summary], DecodeError]",
+        )
+        let (
+            grams,
+            _,
+        ) = result.unwrap(directory_hits.grams(signature, true, directory_source.MAX_SYMBOL_TERMS))
+        let hit = directory_index.SymbolHit(
+            identity: "acme.dev/scale@1",
+            version: "1.0.0",
+            root: clone(root),
+            module: "scale",
+            name: clone(name),
+            definition: clone(definition),
+            signature: take signature,
+            package_authority: "pure",
+            api_url: string.new(),
+            location: None,
+        )
+        let row = directory_index.Symbol(
+            hit: take hit,
+            lexical: take name,
+            grams: take grams,
+            doc: "Decode records into a summary.",
+            kind: "function",
+            pure: true,
+            reached: list.new(),
+        )
         store.put(mut tx, tables.index.symbols, (take root, take definition), row)?
     }
     Ok(())
@@ -1309,8 +2238,13 @@ fn step_bound_rows(mut tx: store.Tx, env: (directory.Tables, u64)) -> Result[(),
 
 fn step_bound_query(tx: store.Tx, env: (directory.Tables, String)) -> Result[u64, String] {
     let (tables, text) = view env
-    let q = directory_query.SymbolArgs(query: clone(text), pure_only: None, authority: None,
-        page: None, limit: None)
+    let q = directory_query.SymbolArgs(
+        query: clone(text),
+        pure_only: None,
+        authority: None,
+        page: None,
+        limit: None,
+    )
     let words = directory_code.query(text)?
     let mut held: Map[directory_index.SymbolKey, directory_index.SymbolHit] = map.new()
     let band = directory_hits.gram_band(tx, tables, q, None, text, words, 100, mut held)?
@@ -1318,20 +2252,28 @@ fn step_bound_query(tx: store.Tx, env: (directory.Tables, String)) -> Result[u64
 }
 
 @test
-fn symbol_gram_band_step_bound(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[
-    (), String] waits {
+fn symbol_gram_band_step_bound(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
     let mut name = string.from("registry-gram-steps-")
     string.reserve(mut name, host.TEMP_NAME_SPARE_BYTES)
     let destination = host.mkdtemp(parent, mut name) ?=> |_| "create step bound Store"
-    let mut db = store.open(tasks, destination, clock, random, directory.opening(
-        1610612736)) ?=> |_| "open step bound Store"
-    let tables = store.bind_declaration(mut db, Migrate,
-        directory.schema) ?=> |_| "bind step bound schema"
+    let mut db = store.open(tasks, destination, clock, random, directory.opening(1610612736))
+        ?=> |_| "open step bound Store"
+    let tables = store.bind_declaration(mut db, Migrate, directory.schema)
+        ?=> |_| "bind step bound schema"
     let mut first = 0u64
     let mut verdict: Result[(), String] = Ok(())
     while first < STEP_BOUND_SYMBOLS {
-        if let Error(e) = directory.commit_value(store.run(mut db, None, (store.copy_env(tables),
-            first), step_bound_rows), "step bound rows") {
+        if let Error(
+            e,
+        ) = directory.commit_value(
+            store.run(mut db, None, (store.copy_env(tables), first), step_bound_rows),
+            "step bound rows",
+        ) {
             verdict = Error(take e)
             break
         }
@@ -1339,8 +2281,11 @@ fn symbol_gram_band_step_bound(parent: Dir, clock: Clock, random: Random, tasks:
     }
     // The gram band reads only symbol_grams, so only that projection is folded.
     while verdict == Ok(()) {
-        match store.project_step(mut db, "symbol_grams", directory.projection_limits(
-            "symbol_grams")) {
+        match store.project_step(
+            mut db,
+            "symbol_grams",
+            directory.projection_limits("symbol_grams"),
+        ) {
             Ok(Idle) => break,
             Ok(_) => {},
             Error(_) => {
@@ -1350,13 +2295,25 @@ fn symbol_gram_band_step_bound(parent: Dir, clock: Clock, random: Random, tasks:
     }
     if verdict == Ok(()) {
         let r = result.unwrap(store.reader(db, 0))
-        verdict = match store.look(r, store.snapshot(db), Some(directory_service.LOOK_STEPS), (
-            store.copy_env(tables), string.from("e")), step_bound_query) {
-            Ok(Seen(store.Seen(value: Ok(found), ..))) => require(found == 100,
-                "the worst gram query matched \(found) of \(STEP_BOUND_SYMBOLS) symbols"),
+        verdict = match store.look(
+            r,
+            store.snapshot(db),
+            Some(directory_service.LOOK_STEPS),
+            (store.copy_env(tables), string.from("e")),
+            step_bound_query,
+        ) {
+            Ok(
+                Seen(store.Seen(value: Ok(found), ..)),
+            ) => require(
+                found
+                    == 100, "the worst gram query matched \(found) of \(STEP_BOUND_SYMBOLS) symbols",
+            ),
             Ok(Seen(store.Seen(value: Error(e), ..))) => Error(take e),
-            Ok(Stopped(_, _)) => Error(
-                "the gram band over \(STEP_BOUND_SYMBOLS) symbols passed the serving step bound"),
+            Ok(
+                Stopped(_, _),
+            ) => Error(
+                "the gram band over \(STEP_BOUND_SYMBOLS) symbols passed the serving step bound",
+            ),
             _ => Error("the step bound read failed"),
         }
     }
@@ -1404,12 +2361,15 @@ fn model_term(atom: String) -> String {
     string.from(string.slice(word, 1, string.byte_len(word)))
 }
 
-fn code_model_lines(tx: store.Tx, tables: directory.Tables, sources: List[CodeSource]) -> Result[
-    List[ModelLine], String] {
+fn code_model_lines(
+    tx: store.Tx,
+    tables: directory.Tables,
+    sources: List[CodeSource],
+) -> Result[List[ModelLine], String] {
     let mut out: List[ModelLine] = list.new()
     let mut files = 0u64
-    let mut cursor = store.range(tx, tables.index.files, Unbounded,
-        Unbounded) ?=> |_| "model cannot range files"
+    let mut cursor = store.range(tx, tables.index.files, Unbounded, Unbounded)
+        ?=> |_| "model cannot range files"
     while let Some((key, file)) = store.next_in(tx, mut cursor) ?=> |_| "model cannot read file" {
         files += 1
         let mut found: Option[String] = None
@@ -1429,13 +2389,28 @@ fn code_model_lines(tx: store.Tx, tables: directory.Tables, sources: List[CodeSo
             }
             let mut counts: Map[String, u64] = map.new()
             for atom in atoms {
-                map.update_or_insert(mut counts, model_term(atom.word), 0u64, scoped fn(mut n: u64) {
-                    n += 1
-                })
+                map.update_or_insert(
+                    mut counts,
+                    model_term(atom.word),
+                    0u64,
+                    scoped fn(mut n: u64) {
+                        n += 1
+                    },
+                )
             }
-            list.push(mut out, ModelLine(root: clone(key.0), ordinal: key.1, path: clone(file.path),
-                line: line.number, window: line.window, text: string.from(text),
-                length: list.len(atoms), counts: take counts))
+            list.push(
+                mut out,
+                ModelLine(
+                    root: clone(key.0),
+                    ordinal: key.1,
+                    path: clone(file.path),
+                    line: line.number,
+                    window: line.window,
+                    text: string.from(text),
+                    length: list.len(atoms),
+                    counts: take counts,
+                ),
+            )
         }
     }
     require(files == list.len(sources), "the slice indexed \(files) of \(list.len(sources)) files")?
@@ -1503,16 +2478,25 @@ fn code_model(lines: List[ModelLine], text: String) -> Result[List[CodeModelHit]
         let frequency: f64 = float.from_int(tf)
         let scale = k1 + 1.0
         let score = idf * (frequency / (frequency / scale + (k1 / scale) * norm))
-        list.push(mut hits, CodeModelHit(root: clone(l.root), ordinal: l.ordinal,
-            path: clone(l.path), line: l.line, window: l.window, score: score))
+        list.push(
+            mut hits,
+            CodeModelHit(
+                root: clone(l.root),
+                ordinal: l.ordinal,
+                path: clone(l.path),
+                line: l.line,
+                window: l.window,
+                score: score,
+            ),
+        )
     }
     let mut sorted: List[CodeModelHit] = list.new()
     for take hit in take hits {
         let mut slot = list.len(sorted)
         for i in 0u64 .. list.len(sorted) {
             let other = view sorted[i]
-            if float.gt(hit.score, other.score) || (float.eq(hit.score, other.score) && code_before(
-                hit, other)) {
+            if float.gt(hit.score, other.score)
+                || (float.eq(hit.score, other.score) && code_before(hit, other)) {
                 slot = i
                 break
             }
@@ -1522,48 +2506,80 @@ fn code_model(lines: List[ModelLine], text: String) -> Result[List[CodeModelHit]
     Ok(take sorted)
 }
 
-fn code_band_parity(tx: store.Tx, env: (directory.Tables, List[CodeSource], String)) -> Result[List[
-    CodeModelHit], String] {
+fn code_band_parity(
+    tx: store.Tx,
+    env: (directory.Tables, List[CodeSource], String),
+) -> Result[List[CodeModelHit], String] {
     let (tables, sources, text) = view env
     let lines = code_model_lines(tx, tables, sources)?
     let model = code_model(lines, text)?
     let wanted = directory_code.query(text)?
-    let band = directory_hits.code_band(tx, tables, wanted, None,
-        100) ?=> |_| "code band unavailable"
+    let band = directory_hits.code_band(tx, tables, wanted, None, 100)
+        ?=> |_| "code band unavailable"
     let shown = order.min(list.len(model), 100u64)
-    require(list.len(band) == shown, "code band found \(list.len(band)) lines for \(text), the model \(shown)")?
+    require(
+        list.len(band)
+            == shown, "code band found \(list.len(band)) lines for \(text), the model \(shown)",
+    )?
     for i in 0u64 .. shown {
-        let Some(block) = store.fetch(tx, tables.index.blocks,
-            band[i].key) ?=> |_| "code band block unreadable" else {
+        let Some(
+            block,
+        ) = store.fetch(tx, tables.index.blocks, band[i].key)
+            ?=> |_| "code band block unreadable" else {
             return Error("code band named a missing block")
         }
         let line = block.first_line + band[i].passage
-        require(band[i].key.0 == model[i].root && band[i].key.1 == model[i].ordinal && line ==
-            model[i].line, "code band ranked another line at \(i) for \(text)")?
-        require(float.to_bits64(band[i].score) == float.to_bits64(model[i].score),
-            "code band score bits differ from the model at \(i) for \(text)")?
-        require(directory_index.window(block, line) == model[i].window,
-            "block \(band[i].key.2) gives line \(line) another window")?
+        require(
+            band[i].key.0 == model[i].root
+                && band[i].key.1 == model[i].ordinal
+                && line == model[i].line, "code band ranked another line at \(i) for \(text)",
+        )?
+        require(
+            float.to_bits64(band[i].score)
+                == float.to_bits64(
+                    model[i].score,
+                ), "code band score bits differ from the model at \(i) for \(text)",
+        )?
+        require(
+            directory_index.window(block, line)
+                == model[i].window, "block \(band[i].key.2) gives line \(line) another window",
+        )?
     }
     Ok(take model)
 }
 
-fn code_page(db: store.Db, tables: directory.Tables, text: String, page: u64, limit: u64) ->
-    Result[directory_index.Hits[directory_index.CodeHit], String] waits {
-    let args = cat2(cat2("{\"query\":", pending.quoted(text)),
-        ",\"page\":\(page),\"limit\":\(limit)}")
-    let format: std.json.Format[directory_index.Hits[directory_index.CodeHit]] = result.unwrap(
-        std.json.interop())
+fn code_page(
+    db: store.Db,
+    tables: directory.Tables,
+    text: String,
+    page: u64,
+    limit: u64,
+) -> Result[directory_index.Hits[directory_index.CodeHit], String] waits {
+    let args = cat2(
+        cat2("{\"query\":", pending.quoted(text)), ",\"page\":\(page),\"limit\":\(limit)}",
+    )
+    let format: std.json.Format[
+        directory_index.Hits[directory_index.CodeHit],
+    ] = result.unwrap(std.json.interop())
     let data = read_query(db, tables, "code_search", args)?
     let hits = std.json.from_string(format, data, 4194304) ?=> |_| "invalid code_search reply"
     Ok(take hits)
 }
 
 fn code_hit_matches(hit: directory_index.CodeHit, model: CodeModelHit) -> Result[bool, String] {
-    let url = directory_source.source_url(hit.identity, hit.version, model.path, model.line,
-        model.window)?
-    Ok(hit.root == model.root && hit.path == model.path && hit.line == model.line &&
-        hit.source_url == url)
+    let url = directory_source.source_url(
+        hit.identity,
+        hit.version,
+        model.path,
+        model.line,
+        model.window,
+    )?
+    Ok(
+        hit.root == model.root
+            && hit.path == model.path
+            && hit.line == model.line
+            && hit.source_url == url,
+    )
 }
 
 // A line of the wide file: 400 bytes, so its 150 lines take two source blocks
@@ -1606,8 +2622,13 @@ fn code_slice_content(name: String, files: List[(String, String)]) -> Bytes {
 }
 
 @test
-fn code_band_model(worker: Compiler, parent: Dir, clock: Clock, random: Random, tasks: Tasks) ->
-    Result[(), String] waits {
+fn code_band_model(
+    worker: Compiler,
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
     let mut wide = string.new()
     for i in 1u64 .. 151 {
         string.push(mut wide, wide_line(i))
@@ -1623,39 +2644,81 @@ fn code_band_model(worker: Compiler, parent: Dir, clock: Clock, random: Random, 
     list.push(mut b_files, (string.from("other.hirsel"), string.from(other)))
     let mut fixture = empty_catchup_fixture()
     let mut sources: List[CodeSource] = list.new()
-    let first = discovery_publish(worker, code_slice_content("acme.dev/codea", a_files), None,
-        true, false)?
+    let first = discovery_publish(
+        worker,
+        code_slice_content("acme.dev/codea", a_files),
+        None,
+        true,
+        false,
+    )?
     for (path, source) in a_files {
-        list.push(mut sources, CodeSource(root: clone(first.root), path: clone(path),
-            source: clone(source)))
+        list.push(
+            mut sources,
+            CodeSource(root: clone(first.root), path: clone(path), source: clone(source)),
+        )
     }
     add_catchup_release(mut fixture, first)?
-    let second = discovery_publish(worker, code_slice_content("acme.dev/codeb", b_files), None,
-        false, false)?
+    let second = discovery_publish(
+        worker,
+        code_slice_content("acme.dev/codeb", b_files),
+        None,
+        false,
+        false,
+    )?
     for (path, source) in b_files {
-        list.push(mut sources, CodeSource(root: clone(second.root), path: clone(path),
-            source: clone(source)))
+        list.push(
+            mut sources,
+            CodeSource(root: clone(second.root), path: clone(path), source: clone(source)),
+        )
     }
     add_catchup_release(mut fixture, second)?
     let mut name = string.from("registry-code-model-")
     string.reserve(mut name, host.TEMP_NAME_SPARE_BYTES)
     let destination = host.mkdtemp(parent, mut name) ?=> |_| "create code model Store"
-    let mut db = store.open(tasks, destination, clock, random, directory.opening(
-        536870912)) ?=> |_| "open code model Store"
-    let tables = store.bind_declaration(mut db, Migrate,
-        directory.schema) ?=> |_| "bind code model schema"
+    let mut db = store.open(tasks, destination, clock, random, directory.opening(536870912))
+        ?=> |_| "open code model Store"
+    let tables = store.bind_declaration(mut db, Migrate, directory.schema)
+        ?=> |_| "bind code model schema"
     let mut history = directory_log.empty()
     let mut head = 0u64
-    replay_catchup(tasks, clock, worker, mut db, tables, mut history, fixture, 3, mut head, random,
-        directory.uninterrupted)?
+    replay_catchup(
+        tasks,
+        clock,
+        worker,
+        mut db,
+        tables,
+        mut history,
+        fixture,
+        3,
+        mut head,
+        random,
+        directory.uninterrupted,
+    )?
     let checked = scoped fn() -> Result[(), String] waits {
-        let queries: Inline[String, 7] = ["beacon", "alpha", "beta_gamma(delta)", "gamma delta",
-            "line123", "line100 alpha", "nosuchatom"]
+        let queries: Inline[
+            String,
+            7,
+        ] = [
+            "beacon",
+            "alpha",
+            "beta_gamma(delta)",
+            "gamma delta",
+            "line123",
+            "line100 alpha",
+            "nosuchatom",
+        ]
         let r = store.reader(db, 0) ?=> |_| "code band reader"
         let mut windows = 0u64
         for text in queries {
-            let Ok(Seen(seen)) = store.look(r, store.snapshot(db), None, (store.copy_env(tables),
-                clone(sources), clone(text)), code_band_parity) else {
+            let Ok(
+                Seen(seen),
+            ) = store.look(
+                r,
+                store.snapshot(db),
+                None,
+                (store.copy_env(tables), clone(sources), clone(text)),
+                code_band_parity,
+            ) else {
                 return Error("code band read failed")
             }
             let store.Seen(value: take value, ..) = take seen
@@ -1667,11 +2730,18 @@ fn code_band_model(worker: Compiler, parent: Dir, clock: Clock, random: Random, 
                 }
             }
             let full = code_page(db, tables, text, 1, 100)?
-            require(list.len(full.hits) == shown && !full.has_more,
-                "code_search returned \(list.len(full.hits)) lines for \(text), the model \(shown)")?
+            require(
+                list.len(full.hits) == shown
+                    && !full
+                        .has_more, "code_search returned \(list.len(full.hits)) lines for \(text), the model \(shown)",
+            )?
             for i in 0u64 .. shown {
-                require(code_hit_matches(full.hits[i], model[i])?,
-                    "code_search showed another line or link at \(i) for \(text)")?
+                require(
+                    code_hit_matches(
+                        full.hits[i],
+                        model[i],
+                    )?, "code_search showed another line or link at \(i) for \(text)",
+                )?
             }
             let limit = 2u64
             let mut page = 1u64
@@ -1679,11 +2749,20 @@ fn code_band_model(worker: Compiler, parent: Dir, clock: Clock, random: Random, 
                 let cut = code_page(db, tables, text, page, limit)?
                 let start = (page - 1) * limit
                 let stop = order.min(start + limit, shown)
-                require(list.len(cut.hits) == stop - start && cut.has_more == (stop < list.len(
-                    model)), "page \(page) of \(text) cut the ranking wrongly")?
+                require(
+                    list.len(cut.hits) == stop - start
+                        && cut.has_more
+                            == (
+                                stop < list.len(model)
+                            ), "page \(page) of \(text) cut the ranking wrongly",
+                )?
                 for i in start .. stop {
-                    require(code_hit_matches(cut.hits[i - start], model[i])?,
-                        "page \(page) of \(text) showed another line at \(i)")?
+                    require(
+                        code_hit_matches(
+                            cut.hits[i - start],
+                            model[i],
+                        )?, "page \(page) of \(text) showed another line at \(i)",
+                    )?
                 }
                 page += 1
             }
@@ -1755,8 +2834,12 @@ fn o6_block(u: u64) -> directory_index.Block {
     }
     let mut windows: List[u64] = list.new()
     list.push(mut windows, 1u64)
-    directory_index.Block(first_line: 1, text: take text, offsets: take offsets,
-        windows: take windows)
+    directory_index.Block(
+        first_line: 1,
+        text: take text,
+        offsets: take offsets,
+        windows: take windows,
+    )
 }
 
 // A key's bytes inside a key component: each zero byte escaped, then a
@@ -2050,10 +3133,14 @@ fn o6_rows(mut tx: store.Tx, env: (directory.Tables, u64)) -> Result[(), store.E
 }
 
 // Opens the O6 Store in `space`, bound to the Directory schema.
-fn o6_open(space: Dir, tasks: Tasks, clock: Clock, random: Random) -> Result[(store.Db,
-    directory.Tables), String] waits {
-    let mut db = store.open(tasks, space, clock, random, directory.opening(
-        536870912)) ?=> |_| "open O6 Store"
+fn o6_open(
+    space: Dir,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+) -> Result[(store.Db, directory.Tables), String] waits {
+    let mut db = store.open(tasks, space, clock, random, directory.opening(536870912))
+        ?=> |_| "open O6 Store"
     let tables = store.bind_declaration(mut db, Migrate, directory.schema) ?=> |_| "bind O6 schema"
     Ok((take db, take tables))
 }
@@ -2061,7 +3148,13 @@ fn o6_open(space: Dir, tasks: Tasks, clock: Clock, random: Random) -> Result[(st
 // The O6 Store's logical bytes once reopened: a fold leaves an older head
 // retained until the Store reopens, and Store's account is exact only
 // without one.
-fn o6_settled(take db: store.Db, space: Dir, tasks: Tasks, clock: Clock, random: Random) -> Result[(store.Db, directory.Tables, u64), String] waits {
+fn o6_settled(
+    take db: store.Db,
+    space: Dir,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+) -> Result[(store.Db, directory.Tables, u64), String] waits {
     let _ = store.close(take db)
     let (reopened, tables) = o6_open(space, tasks, clock, random)?
     if !store.accounts(reopened).exact {
@@ -2077,11 +3170,18 @@ fn o6_settled(take db: store.Db, space: Dir, tasks: Tasks, clock: Clock, random:
 // rows the put itself writes (the block, its statistics) cancel. The
 // in-flight peak also counts retained versions; the merge allowance bounds it.
 @test
-fn code_text_bytes(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(), String]
-    waits {
+fn code_text_bytes(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
     let (bound, line_pairs) = o6_bound(O6_UNITS)
-    require(bound < 126 * line_pairs,
-        "the O6 slice cannot tell per-posting rows (\(126 * line_pairs) B) from the bound (\(bound) B)")?
+    require(
+        bound
+            < 126
+                * line_pairs, "the O6 slice cannot tell per-posting rows (\(126 * line_pairs) B) from the bound (\(bound) B)",
+    )?
     let mut folded_name = string.from("registry-code-bytes-")
     string.reserve(mut folded_name, host.TEMP_NAME_SPARE_BYTES)
     let folded_space = host.mkdtemp(parent, mut folded_name) ?=> |_| "create O6 Store"
@@ -2101,19 +3201,23 @@ fn code_text_bytes(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> R
     let mut derived = 0u64
     let mut first = 0u64
     while first < O6_UNITS {
-        directory.commit_value(store.run(mut plain, None, (store.copy_env(plain_tables), first),
-            o6_rows), "O6 twin rows")?
+        directory.commit_value(
+            store.run(mut plain, None, (store.copy_env(plain_tables), first), o6_rows),
+            "O6 twin rows",
+        )?
         let (p, pt, plain_bytes) = o6_settled(take plain, plain_space, tasks, clock, random)?
         plain = take p
         plain_tables = take pt
         let base = folded_start + int.saturating_sub(plain_bytes, plain_start)
-        directory.commit_value(store.run(mut folded, None, (store.copy_env(folded_tables), first),
-            o6_rows), "O6 rows")?
+        directory.commit_value(
+            store.run(mut folded, None, (store.copy_env(folded_tables), first), o6_rows),
+            "O6 rows",
+        )?
         loop {
             let mut worked = false
             loop {
-                let step = store.project_step(mut folded, "code_text",
-                    limits) ?=> |_| "O6 projection step"
+                let step = store.project_step(mut folded, "code_text", limits)
+                    ?=> |_| "O6 projection step"
                 peak = order.max(peak, int.saturating_sub(store.accounts(folded).logical, base))
                 if let Idle = step {
                     break
@@ -2129,8 +3233,10 @@ fn code_text_bytes(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> R
             }
         }
         let (held, _) = o6_bound(first + O6_BATCH)
-        require(derived <= held,
-            "code_text holds \(derived) B at idle after \(first + O6_BATCH) units over a bound of \(held) B")?
+        require(
+            derived
+                <= held, "code_text holds \(derived) B at idle after \(first + O6_BATCH) units over a bound of \(held) B",
+        )?
         first += O6_BATCH
     }
     let _ = store.close(take folded)
@@ -2138,6 +3244,9 @@ fn code_text_bytes(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> R
     std.dir.remove_all(parent, folded_name) ?=> |_| "remove O6 Store"
     std.dir.remove_all(parent, plain_name) ?=> |_| "remove O6 twin Store"
     require(derived > 0, "O6 folded no code_text rows")?
-    require(2 * peak <= 5 * bound,
-        "code_text reached \(peak) B during a merge over 2.5 times its \(bound) B bound")
+    require(
+        2 * peak
+            <= 5
+                * bound, "code_text reached \(peak) B during a merge over 2.5 times its \(bound) B bound",
+    )
 }

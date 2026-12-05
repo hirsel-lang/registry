@@ -66,11 +66,11 @@ const CONFIG_BYTES: u64 = 1048576
 
 pub fn read(config: Dir) -> Result[RegistryDeploy, String] waits {
     let mut raw = string.new()
-    std.file.read_string_bounded(config, mut raw, "registry.json",
-        CONFIG_BYTES) ?=> |_| "cannot read registry.json"
+    std.file.read_string_bounded(config, mut raw, "registry.json", CONFIG_BYTES)
+        ?=> |_| "cannot read registry.json"
     let format: std.json.Format[RegistryDeploy] = result.unwrap(std.json.typed())
-    let deploy = std.json.from_string(format, raw,
-        CONFIG_BYTES) ?=> |_| "invalid RegistryDeploy in registry.json"
+    let deploy = std.json.from_string(format, raw, CONFIG_BYTES)
+        ?=> |_| "invalid RegistryDeploy in registry.json"
     Ok(take deploy)
 }
 
@@ -81,8 +81,11 @@ pub fn host_name(origin: String) -> Result[String, String] {
     let Some(authority) = std.string.strip_prefix(origin, "https://") else {
         return Error("expected HTTPS registry origin")
     }
-    if uri.host == None || uri.userinfo != None || uri.query != None || uri.fragment != None ||
-        uri.path.start != uri.path.end {
+    if uri.host == None
+        || uri.userinfo != None
+        || uri.query != None
+        || uri.fragment != None
+        || uri.path.start != uri.path.end {
         return Error("expected a registry origin")
     }
     Ok(string.from(authority))
@@ -96,14 +99,19 @@ pub fn preview(witness: WitnessPolicy) -> bool noalloc {
 }
 
 pub fn same_pins(a: TrustSpec, b: TrustSpec) -> bool {
-    if a.origin != b.origin || a.release_key != b.release_key || a.status_key != b.status_key ||
-        a.legal_key != b.legal_key {
+    if a.origin != b.origin
+        || a.release_key != b.release_key
+        || a.status_key != b.status_key
+        || a.legal_key != b.legal_key {
         return false
     }
     match (view a.witness, view b.witness) {
         (Preview, Preview) => true,
-        (Witnessed(x), Witnessed(y)) => (x.first.key == y.first.key && x.second.key ==
-            y.second.key) || (x.first.key == y.second.key && x.second.key == y.first.key),
+        (
+            Witnessed(x),
+            Witnessed(y),
+        ) => (x.first.key == y.first.key && x.second.key == y.second.key)
+            || (x.first.key == y.second.key && x.second.key == y.first.key),
         _ => false,
     }
 }
@@ -130,12 +138,20 @@ fn witness_pin(endpoint: WitnessEndpoint) -> Result[WitnessPin, String] {
     let Ok(uri) = std.uri.parse(endpoint.url) else {
         return Error("invalid witness URL")
     }
-    if operator == "" || !std.string.starts_with(endpoint.url, "https://") || uri.host == None ||
-        uri.userinfo != None || uri.query != None || uri.fragment != None {
+    if operator == ""
+        || !std.string.starts_with(endpoint.url, "https://")
+        || uri.host == None
+        || uri.userinfo != None
+        || uri.query != None
+        || uri.fragment != None {
         return Error("invalid witness endpoint")
     }
-    Ok(WitnessPin(name: string.from(name), operator: take operator, key: take key,
-        url: clone(endpoint.url)))
+    Ok(WitnessPin(
+        name: string.from(name),
+        operator: take operator,
+        key: take key,
+        url: clone(endpoint.url),
+    ))
 }
 
 pub fn witness_pins(witness: WitnessPolicy) -> Result[checkpoint.WitnessSet[WitnessPin], String] {
@@ -144,8 +160,9 @@ pub fn witness_pins(witness: WitnessPolicy) -> Result[checkpoint.WitnessSet[Witn
     }
     let first = witness_pin(pair.first)?
     let second = witness_pin(pair.second)?
-    if first.operator == second.operator || first.url == second.url || tlog.note.same_public_key(
-        first.key, second.key) {
+    if first.operator == second.operator
+        || first.url == second.url
+        || tlog.note.same_public_key(first.key, second.key) {
         return Error("duplicate witness")
     }
     Ok(Witnessed((take first, take second)))
@@ -168,12 +185,20 @@ pub fn bucket(storage: StorageGeneration, snapshot: bool) -> s3.Bucket {
     let mut prefix: String = clone(storage.prefix)
     // Qualification shares one bucket while keeping the two keyspaces separate.
     if storage.snapshot_bucket == storage.registry_bucket {
-        string.push(mut prefix, if snapshot {
-            "snapshots/"
-        } else {
-            "registry/"
-        })
+        string.push(
+            mut prefix,
+            if snapshot {
+                "snapshots/"
+            } else {
+                "registry/"
+            },
+        )
     }
-    s3.Bucket(endpoint: clone(storage.endpoint), aws_region: clone(storage.aws_region),
-        bucket: take name, prefix: take prefix, style: Virtual)
+    s3.Bucket(
+        endpoint: clone(storage.endpoint),
+        aws_region: clone(storage.aws_region),
+        bucket: take name,
+        prefix: take prefix,
+        style: Virtual,
+    )
 }

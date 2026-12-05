@@ -41,8 +41,13 @@ pub fn path(raw: Bytes) -> Option[Result[Exact, directory_machine.Error]] {
     let Some(tail) = std.string.strip_prefix(text, "/p/") else {
         return None
     }
-    let (versioned, format): (View[String], Representation) = if let Some(
-        base) = std.string.strip_suffix(tail, "/metadata.json") {
+    let (
+        versioned,
+        format,
+    ): (
+        View[String],
+        Representation,
+    ) = if let Some(base) = std.string.strip_suffix(tail, "/metadata.json") {
         (base, Json)
     } else if let Some(base) = std.string.strip_suffix(tail, "/overview.md") {
         (base, Markdown)
@@ -59,18 +64,23 @@ pub fn path(raw: Bytes) -> Option[Result[Exact, directory_machine.Error]] {
         return None
     }
     let identity = "\(name)@\(major)"
-    if !registry_auth.registry_identity(identity) || !registry_auth.label_version(identity,
-        version) {
+    if !registry_auth.registry_identity(identity)
+        || !registry_auth.label_version(identity, version) {
         return Some(Error(InvalidQuery))
     }
     Some(Ok(Exact(identity: take identity, version: string.from(version), format)))
 }
 
-pub fn lookup(tx: store.Tx, env: (directory.Tables, Exact)) -> Result[Metadata,
-    directory_machine.Error] {
+pub fn lookup(
+    tx: store.Tx,
+    env: (directory.Tables, Exact),
+) -> Result[Metadata, directory_machine.Error] {
     let (tables, wanted) = view env
-    let label = (store.fetch(tx, tables.labels, (clone(wanted.identity), clone(
-        wanted.version))) ?=> |_| Unavailable) ?=> |_| MissingRelease
+    let label = (
+        store.fetch(tx, tables.labels, (clone(wanted.identity), clone(wanted.version)))
+            ?=> |_| Unavailable
+    )
+        ?=> |_| MissingRelease
     let doc = (store.fetch(tx, tables.docs, label.root) ?=> |_| Unavailable) ?=> |_| Unavailable
     if pending.taken_down(doc.lifecycle) {
         return Error(TakenDown)
@@ -78,12 +88,20 @@ pub fn lookup(tx: store.Tx, env: (directory.Tables, Exact)) -> Result[Metadata,
     let facts = (store.fetch(tx, tables.facts, label.root) ?=> |_| Unavailable) ?=> |_| Unavailable
     let release = directory_graph.head(tx, tables, Release) ?=> |_| Unavailable
     let status = directory_graph.head(tx, tables, Status) ?=> |_| Unavailable
-    Ok(Metadata(label: take label, release: take release, status: take status, doc: take doc,
-        facts: take facts))
+    Ok(Metadata(
+        label: take label,
+        release: take release,
+        status: take status,
+        doc: take doc,
+        facts: take facts,
+    ))
 }
 
-fn eligibility(doc: directory_facts.Document, witness: Option[u64], now: u64) -> Result[Eligibility,
-    directory_machine.Error] {
+fn eligibility(
+    doc: directory_facts.Document,
+    witness: Option[u64],
+    now: u64,
+) -> Result[Eligibility, directory_machine.Error] {
     let anchor = match witness {
         Some(time) => order.max(doc.published, time),
         None => doc.published,
@@ -107,18 +125,25 @@ fn eligibility(doc: directory_facts.Document, witness: Option[u64], now: u64) ->
     } else {
         "witnessed"
     }
-    Ok(Eligibility(trust_mode: string.from(trust), as_of: now, age_anchor: anchor,
-        default_eligible_after: eligible_after, automatic_selection_eligible: reason == "eligible",
-        exact_version_eligible: active, reason: string.from(reason)))
+    Ok(Eligibility(
+        trust_mode: string.from(trust),
+        as_of: now,
+        age_anchor: anchor,
+        default_eligible_after: eligible_after,
+        automatic_selection_eligible: reason == "eligible",
+        exact_version_eligible: active,
+        reason: string.from(reason),
+    ))
 }
 
-fn put_exports(mut wire: String, exports: List[directory_facts.Export]) -> Result[(),
-    directory_machine.Error] {
+fn put_exports(
+    mut wire: String,
+    exports: List[directory_facts.Export],
+) -> Result[(), directory_machine.Error] {
     string.push(mut wire, "[")
     let mut first = true
     for item in exports {
-        let row =
-            "{\"module_path\":\(pending.quoted(item.module_path)),\"name\":\(pending.quoted(item.name)),\"definition\":\(pending.quoted(item.definition)),\"signature\":\(pending.quoted(item.signature)),\"item\":\(item.item)}"
+        let row = "{\"module_path\":\(pending.quoted(item.module_path)),\"name\":\(pending.quoted(item.name)),\"definition\":\(pending.quoted(item.definition)),\"signature\":\(pending.quoted(item.signature)),\"item\":\(item.item)}"
         if string.byte_len(wire) + string.byte_len(row) + 2 > METADATA_BYTES {
             return Error(TooLarge)
         }
@@ -136,15 +161,18 @@ fn json(data: Metadata, age: Eligibility) -> Result[String, directory_machine.Er
     let info = view data.doc
     let url = directory_graph.package_url(info.identity, Some(clone(info.version)))
     let mut wire = string.from(
-        "{\"schema\":1,\"identity\":\(pending.quoted(info.identity)),\"version\":\(pending.quoted(info.version)),\"root\":\(pending.quoted(data.label.root))")
+        "{\"schema\":1,\"identity\":\(pending.quoted(info.identity)),\"version\":\(pending.quoted(info.version)),\"root\":\(pending.quoted(data.label.root))",
+    )
     let authority = view data.facts.authority
     if string.byte_len(authority) > METADATA_BYTES {
         return Error(TooLarge)
     }
-    string.push(mut wire,
-        ",\"release_head\":\(directory_machine.head_json(data.release)),\"status_head\":\(directory_machine.head_json(data.status)),\"selection\":\(mcp.rpc.typed_json(age))")
-    string.push(mut wire,
-        ",\"overview\":{\"url\":\(pending.quoted(url)),\"publisher_description\":\(pending.quoted(info.description)),\"authority_verdict\":\(pending.quoted(info.verdict))},\"authority\":")
+    string.push(
+        mut wire, ",\"release_head\":\(directory_machine.head_json(data.release)),\"status_head\":\(directory_machine.head_json(data.status)),\"selection\":\(mcp.rpc.typed_json(age))",
+    )
+    string.push(
+        mut wire, ",\"overview\":{\"url\":\(pending.quoted(url)),\"publisher_description\":\(pending.quoted(info.description)),\"authority_verdict\":\(pending.quoted(info.verdict))},\"authority\":",
+    )
     string.push(mut wire, authority)
     string.push(mut wire, ",\"checked_interface\":")
     put_exports(mut wire, data.facts.exports)?
@@ -191,8 +219,12 @@ fn markdown(data: Metadata, age: Eligibility) -> Result[String, directory_machin
     Ok(take text)
 }
 
-pub fn render(data: Metadata, format: Representation, witness: Option[u64], now: u64) -> Result[
-    String, directory_machine.Error] {
+pub fn render(
+    data: Metadata,
+    format: Representation,
+    witness: Option[u64],
+    now: u64,
+) -> Result[String, directory_machine.Error] {
     let age = eligibility(data.doc, witness, now)?
     match format {
         Json => json(data, age),

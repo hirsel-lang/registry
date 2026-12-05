@@ -1,22 +1,36 @@
 // Behavioral laws for pkg.hirsel.ai Datastar SSE live patches, Rocket components,
 // vendored same-origin JS assets, zero external CDN dependencies, and progressive fallback.
-fn fetch_with_headers(client: std.http_client.Client, method: String, url: String, headers: List[(
-    String, String)], body: Bytes, deadline: u64) -> Result[(u16, String, String, String, String,
-    Bytes), String] waits {
+fn fetch_with_headers(
+    client: std.http_client.Client,
+    method: String,
+    url: String,
+    headers: List[(String, String)],
+    body: Bytes,
+    deadline: u64,
+) -> Result[(u16, String, String, String, String, Bytes), String] waits {
     let mut segs: List[std.http_client.Segment] = list.new()
     if list.len(body) > 0 {
         list.push(mut segs, Plain(clone(body)))
     }
     let mut wire_headers: List[std.http_client.Header] = list.new()
     for (k, v) in headers {
-        list.push(mut wire_headers, std.http_client.Header(name: string.from(k),
-            value: Public(string.into_bytes(string.from(v)))))
+        list.push(
+            mut wire_headers,
+            std.http_client.Header(
+                name: string.from(k),
+                value: Public(string.into_bytes(string.from(v))),
+            ),
+        )
     }
-    let req = std.http_client.Fetch(method: string.from(method), url: string.from(url),
-        headers: take wire_headers, body: take segs)
+    let req = std.http_client.Fetch(
+        method: string.from(method),
+        url: string.from(url),
+        headers: take wire_headers,
+        body: take segs,
+    )
     let mut data: Bytes = list.new()
-    let head = std.http_client.fetch_all(client, mut data, req, deadline) ?=> |_| cat2(
-        "HTTP request failed for ", url)
+    let head = std.http_client.fetch_all(client, mut data, req, deadline)
+        ?=> |_| cat2("HTTP request failed for ", url)
     let mut ct = string.new()
     let mut cc = string.new()
     let mut vary = string.new()
@@ -44,20 +58,37 @@ fn fetch_with_headers(client: std.http_client.Client, method: String, url: Strin
     Ok((std.http_client.status(head), take ct, take cc, take vary, take rel_head, take data))
 }
 
-fn check_sse_frame(path: String, status: u16, ct: String, cc: String, vary: String, raw: Bytes,
-    must_contain: List[String], must_omit: List[String]) -> Result[String, String] {
+fn check_sse_frame(
+    path: String,
+    status: u16,
+    ct: String,
+    cc: String,
+    vary: String,
+    raw: Bytes,
+    must_contain: List[String],
+    must_omit: List[String],
+) -> Result[String, String] {
     require(status == 200, cat2("SSE route did not answer 200: ", path))?
     require(ct == "text/event-stream", cat3("SSE wrong Content-Type on ", path, ct))?
     require(cc == "no-store", cat2("SSE route must be no-store: ", path))?
-    require(std.string.contains(vary, "Datastar-Request"),
-        cat2("SSE route must declare Vary: Datastar-Request: ", path))?
+    require(
+        std.string.contains(vary, "Datastar-Request"),
+        cat2("SSE route must declare Vary: Datastar-Request: ", path),
+    )?
     let text = string.from_utf8(clone(raw)) ?=> |_| cat2("SSE payload not UTF-8: ", path)
-    require(std.string.starts_with(text,
-        "event: datastar-patch-elements\ndata: elements <main id=\"reg-main\"") &&
-        std.string.ends_with(text, "</main>\n\n"), cat2("malformed Datastar SSE frame on ", path))?
+    require(
+        std.string.starts_with(
+            text,
+            "event: datastar-patch-elements\ndata: elements <main id=\"reg-main\"",
+        )
+            && std.string.ends_with(text, "</main>\n\n"),
+        cat2("malformed Datastar SSE frame on ", path),
+    )?
     let fragment = between(text, "data: elements ", "\n\n")?
-    require(!std.string.contains(fragment, "\n") && !std.string.contains(fragment, "\r"),
-        cat2("SSE HTML fragment contains raw CR/LF on ", path))?
+    require(
+        !std.string.contains(fragment, "\n") && !std.string.contains(fragment, "\r"),
+        cat2("SSE HTML fragment contains raw CR/LF on ", path),
+    )?
     for want in must_contain {
         require(std.string.contains(fragment, want), cat3(path, " SSE fragment misses ", want))?
     }
@@ -70,16 +101,31 @@ fn check_sse_frame(path: String, status: u16, ct: String, cc: String, vary: Stri
 fn check_no_cdn(label: String, text: String, ban_datastar_docs: bool) -> Result[(), String] {
     let mut lower = string.from(text)
     string.make_ascii_lower(mut lower)
-    let forbidden: Inline[String, 9] = ["cdn.jsdelivr.net", "unpkg.com", "esm.sh",
-        "cdnjs.cloudflare.com", "fonts.googleapis.com", "fonts.gstatic.com", "skypack.dev",
-        "ga.jspm.io", "jsdelivr.net"]
+    let forbidden: Inline[
+        String,
+        9,
+    ] = [
+        "cdn.jsdelivr.net",
+        "unpkg.com",
+        "esm.sh",
+        "cdnjs.cloudflare.com",
+        "fonts.googleapis.com",
+        "fonts.gstatic.com",
+        "skypack.dev",
+        "ga.jspm.io",
+        "jsdelivr.net",
+    ]
     for host_name in forbidden {
-        require(!std.string.contains(lower, host_name),
-            cat3(label, " references external CDN ", host_name))?
+        require(
+            !std.string.contains(lower, host_name),
+            cat3(label, " references external CDN ", host_name),
+        )?
     }
     if ban_datastar_docs {
-        require(!std.string.contains(lower, "data-star.dev"),
-            cat2(label, " references data-star.dev"))?
+        require(
+            !std.string.contains(lower, "data-star.dev"),
+            cat2(label, " references data-star.dev"),
+        )?
     }
     Ok(())
 }
@@ -92,8 +138,13 @@ fn check_no_cdn(label: String, text: String, ban_datastar_docs: bool) -> Result[
 /// morphing `<main id="reg-main">`, `text/event-stream`, `Cache-Control: no-store`,
 /// `Vary: Datastar-Request`), plus hostile input escaping over loopback HTTP.
 @test
-fn web_datastar_sse_live_patches(parent: Dir, net: Net, clock: Clock, random: Random,
-    tasks: Tasks) -> Result[(), String] waits {
+fn web_datastar_sse_live_patches(
+    parent: Dir,
+    net: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
     let mut rows: List[WebRow] = list.new()
     let mut old_doc = web_doc("acme.dev/codec@1", "1.9.0", 0, Active, "Previous library")
     old_doc.verdict = "kinds"
@@ -102,8 +153,13 @@ fn web_datastar_sse_live_patches(parent: Dir, net: Net, clock: Clock, random: Ra
     let mut old_row = web_row(take old_doc, web_facts(list.new()))
     add_file(mut old_row, "lib.hirsel", numbered(200, "old_val"))
     list.push(mut rows, take old_row)
-    let mut cur_doc = web_doc("acme.dev/codec@1", "1.10.0", 1, Active,
-        cat2("Codec ", HOSTILE_DESCRIPTION))
+    let mut cur_doc = web_doc(
+        "acme.dev/codec@1",
+        "1.10.0",
+        1,
+        Active,
+        cat2("Codec ", HOSTILE_DESCRIPTION),
+    )
     let mut exports: List[directory_facts.Export] = list.new()
     list.push(mut exports, web_export("codec/a", "encode", HOSTILE_SIGNATURE, HOSTILE_DOC))
     let mut cur_row = web_row(take cur_doc, web_facts(take exports))
@@ -114,15 +170,21 @@ fn web_datastar_sse_live_patches(parent: Dir, net: Net, clock: Clock, random: Ra
     list.push(mut scopes, acme_scope("acme.dev", 1764374400))
     let w = web_db_scoped(parent, clock, random, tasks, take rows, take scopes)
     let (listener, addr) = result.unwrap(host.listen(net, std.net.localhost(0), 8))
-    let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
-        channel.new(8)
+    let (
+        to,
+        from,
+    ): (Sender[directory_service.Call], Receiver[directory_service.Call]) = channel.new(8)
     let worker = task.spawn(tasks, bytes 67108864, (take from, clock, tasks), readiness_dispatch)
     result.unwrap(channel.send(to, Projection(web_projection(w, 1))))
     let (stop, stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
-    let server = task.spawn(tasks, bytes 67108864, (take listener, channel.sender(to),
-        take stopping, clock, tasks, web_site()), serve_install)
-    let pool = result.unwrap(
-        std.http_client.pool(net, clock, tasks, System, std.http_client.limits(1048576)))
+    let server = task.spawn(
+        tasks,
+        bytes 67108864,
+        (take listener, channel.sender(to), take stopping, clock, tasks, web_site()),
+        serve_install,
+    )
+    let pool = result
+        .unwrap(std.http_client.pool(net, clock, tasks, System, std.http_client.limits(1048576)))
     let client = std.http_client.handle(pool)
     let base = cat2("http://127.0.0.1:", pending.decimal(int.widen(addr.port)))
     let run = scoped fn() -> Result[(), String] waits {
@@ -131,62 +193,268 @@ fn web_datastar_sse_live_patches(parent: Dir, net: Net, clock: Clock, random: Ra
         list.push(mut ds_headers, ("Accept", "text/event-stream, text/html, application/json"))
         list.push(mut ds_headers, ("Datastar-Request", "true"))
         // 1. Live search SSE patch with Datastar query param & hostile description escaped.
-        let (s1, ct1, cc1, v1, rh1, b1) = fetch_with_headers(client, "GET",
-            cat2(base, "/search?q=codec&datastar=%7B%7D"), ds_headers, list.new(), deadline)?
+        let (
+            s1,
+            ct1,
+            cc1,
+            v1,
+            rh1,
+            b1,
+        ) = fetch_with_headers(
+            client,
+            "GET",
+            cat2(base, "/search?q=codec&datastar=%7B%7D"),
+            ds_headers,
+            list.new(),
+            deadline,
+        )?
         require(rh1 != "", "SSE search response missing Hirsel-Release-Head")?
-        let _ = check_sse_frame("/search?q=codec", s1, ct1, cc1, v1, b1, ["<pkg-search ",
-            "acme.dev/codec@1", "&lt;/p&gt;&lt;script&gt;alert(1)&lt;/script&gt;"], [
-            "<script>alert(1)", "<!doctype"])?
+        let _ = check_sse_frame(
+            "/search?q=codec",
+            s1,
+            ct1,
+            cc1,
+            v1,
+            b1,
+            ["<pkg-search ", "acme.dev/codec@1", "&lt;/p&gt;&lt;script&gt;alert(1)&lt;/script&gt;"],
+            ["<script>alert(1)", "<!doctype"],
+        )?
         // 2. Live tab switch to Code search (blank prompt) & authority filter switch.
-        let (s2, ct2, cc2, v2, _, b2) = fetch_with_headers(client, "GET",
-            cat2(base, "/search?tab=code&q=&datastar=%7B%7D"), ds_headers, list.new(), deadline)?
-        let _ = check_sse_frame("/search?tab=code", s2, ct2, cc2, v2, b2, ["<pkg-search ",
-            "Enter source text to find", "aria-current=\"page\">Code</a>"], ["<!doctype"])?
-        let (s3, ct3, cc3, v3, _, b3) = fetch_with_headers(client, "GET",
-            cat2(base, "/search?authority=Net&datastar=%7B%7D"), ds_headers, list.new(), deadline)?
-        let _ = check_sse_frame("/search?authority=Net", s3, ct3, cc3, v3, b3, ["<pkg-search ",
-            "acme.dev/codec@1", "1.9.0"], ["<!doctype"])?
+        let (
+            s2,
+            ct2,
+            cc2,
+            v2,
+            _,
+            b2,
+        ) = fetch_with_headers(
+            client,
+            "GET",
+            cat2(base, "/search?tab=code&q=&datastar=%7B%7D"),
+            ds_headers,
+            list.new(),
+            deadline,
+        )?
+        let _ = check_sse_frame(
+            "/search?tab=code",
+            s2,
+            ct2,
+            cc2,
+            v2,
+            b2,
+            ["<pkg-search ", "Enter source text to find", "aria-current=\"page\">Code</a>"],
+            ["<!doctype"],
+        )?
+        let (
+            s3,
+            ct3,
+            cc3,
+            v3,
+            _,
+            b3,
+        ) = fetch_with_headers(
+            client,
+            "GET",
+            cat2(base, "/search?authority=Net&datastar=%7B%7D"),
+            ds_headers,
+            list.new(),
+            deadline,
+        )?
+        let _ = check_sse_frame(
+            "/search?authority=Net",
+            s3,
+            ct3,
+            cc3,
+            v3,
+            b3,
+            ["<pkg-search ", "acme.dev/codec@1", "1.9.0"],
+            ["<!doctype"],
+        )?
         // 3. Hostile query parameter over SSE renders inert.
         let mut hq = string.from("/search?q=")
         std.uri.encode(mut hq, string.as_bytes(HOSTILE_QUERY), QueryPart)
-        let (sh, cth, cch, vh, _, bh) = fetch_with_headers(client, "GET", cat2(base, hq),
-            ds_headers, list.new(), deadline)?
-        let _ = check_sse_frame("/search?q=hostile", sh, cth, cch, vh, bh, [
-            "value=\"&quot;&gt;&lt;svg onload=1&gt;\""], ["<svg onload=1>"])?
+        let (
+            sh,
+            cth,
+            cch,
+            vh,
+            _,
+            bh,
+        ) = fetch_with_headers(client, "GET", cat2(base, hq), ds_headers, list.new(), deadline)?
+        let _ = check_sse_frame(
+            "/search?q=hostile",
+            sh,
+            cth,
+            cch,
+            vh,
+            bh,
+            ["value=\"&quot;&gt;&lt;svg onload=1&gt;\""],
+            ["<svg onload=1>"],
+        )?
         // 4. Version switch SSE patches: latest 1.10.0 vs pinned 1.9.0.
-        let (s4, ct4, cc4, v4, _, b4) = fetch_with_headers(client, "GET",
-            cat2(base, "/p/acme.dev/codec@1?datastar=%7B%7D"), ds_headers, list.new(), deadline)?
-        let _ = check_sse_frame("/p/acme.dev/codec@1", s4, ct4, cc4, v4, b4, ["<pkg-switcher ",
-            "<pkg-copy ", "<span class=\"mono\">1.10.0</span>", "hirsel add acme.dev/codec@1"], [
-            "<script>alert(1)", "<!doctype"])?
-        let (s5, ct5, cc5, v5, _, b5) = fetch_with_headers(client, "GET",
-            cat2(base, "/p/acme.dev/codec@1/1.9.0?datastar=%7B%7D"), ds_headers, list.new(),
-            deadline)?
-        let _ = check_sse_frame("/p/acme.dev/codec@1/1.9.0", s5, ct5, cc5, v5, b5, [
-            "<pkg-switcher ", "<span class=\"mono\">1.9.0</span>",
-            "hirsel add acme.dev/codec@1.9.0"], ["<!doctype"])?
+        let (
+            s4,
+            ct4,
+            cc4,
+            v4,
+            _,
+            b4,
+        ) = fetch_with_headers(
+            client,
+            "GET",
+            cat2(base, "/p/acme.dev/codec@1?datastar=%7B%7D"),
+            ds_headers,
+            list.new(),
+            deadline,
+        )?
+        let _ = check_sse_frame(
+            "/p/acme.dev/codec@1",
+            s4,
+            ct4,
+            cc4,
+            v4,
+            b4,
+            [
+                "<pkg-switcher ",
+                "<pkg-copy ",
+                "<span class=\"mono\">1.10.0</span>",
+                "hirsel add acme.dev/codec@1",
+            ],
+            ["<script>alert(1)", "<!doctype"],
+        )?
+        let (
+            s5,
+            ct5,
+            cc5,
+            v5,
+            _,
+            b5,
+        ) = fetch_with_headers(
+            client,
+            "GET",
+            cat2(base, "/p/acme.dev/codec@1/1.9.0?datastar=%7B%7D"),
+            ds_headers,
+            list.new(),
+            deadline,
+        )?
+        let _ = check_sse_frame(
+            "/p/acme.dev/codec@1/1.9.0",
+            s5,
+            ct5,
+            cc5,
+            v5,
+            b5,
+            [
+                "<pkg-switcher ",
+                "<span class=\"mono\">1.9.0</span>",
+                "hirsel add acme.dev/codec@1.9.0",
+            ],
+            ["<!doctype"],
+        )?
         // 5. Source viewer & line-window switch SSE patches.
-        let (s6, ct6, cc6, v6, _, b6) = fetch_with_headers(client, "GET",
+        let (
+            s6,
+            ct6,
+            cc6,
+            v6,
+            _,
+            b6,
+        ) = fetch_with_headers(
+            client,
+            "GET",
             cat2(base, "/p/acme.dev/codec@1/1.10.0/src/lib.hirsel?from=161&datastar=%7B%7D"),
-            ds_headers, list.new(), deadline)?
-        let _ = check_sse_frame("/p/.../src/lib.hirsel?from=161", s6, ct6, cc6, v6, b6, [
-            "<pkg-switcher ", "id=\"L161\"", "id=\"L200\""], ["id=\"L160\"", "<!doctype"])?
+            ds_headers,
+            list.new(),
+            deadline,
+        )?
+        let _ = check_sse_frame(
+            "/p/.../src/lib.hirsel?from=161",
+            s6,
+            ct6,
+            cc6,
+            v6,
+            b6,
+            ["<pkg-switcher ", "id=\"L161\"", "id=\"L200\""],
+            ["id=\"L160\"", "<!doctype"],
+        )?
         // 6. Dependents graph page 1 + cursor page 2 SSE patches.
-        let (s7, ct7, cc7, v7, _, b7) = fetch_with_headers(client, "GET",
-            cat2(base, "/p/acme.dev/codec@1/dependents?datastar=%7B%7D"), ds_headers, list.new(),
-            deadline)?
-        let dep1 = check_sse_frame("/p/.../dependents", s7, ct7, cc7, v7, b7, ["<pkg-switcher ",
-            ">acme.dev/user_19@1</a>"], [">acme.dev/user_20@1</a>", "<!doctype"])?
+        let (
+            s7,
+            ct7,
+            cc7,
+            v7,
+            _,
+            b7,
+        ) = fetch_with_headers(
+            client,
+            "GET",
+            cat2(base, "/p/acme.dev/codec@1/dependents?datastar=%7B%7D"),
+            ds_headers,
+            list.new(),
+            deadline,
+        )?
+        let dep1 = check_sse_frame(
+            "/p/.../dependents",
+            s7,
+            ct7,
+            cc7,
+            v7,
+            b7,
+            ["<pkg-switcher ", ">acme.dev/user_19@1</a>"],
+            [">acme.dev/user_20@1</a>", "<!doctype"],
+        )?
         let next_dep = href_of(dep1, "next")?
-        let (s8, ct8, cc8, v8, _, b8) = fetch_with_headers(client, "GET", cat2(base, next_dep),
-            ds_headers, list.new(), deadline)?
-        let _ = check_sse_frame("/p/.../dependents?after=...", s8, ct8, cc8, v8, b8, [
-            ">acme.dev/user_20@1</a>", ">acme.dev/user_24@1</a>"], ["<!doctype"])?
+        let (
+            s8,
+            ct8,
+            cc8,
+            v8,
+            _,
+            b8,
+        ) = fetch_with_headers(
+            client,
+            "GET",
+            cat2(base, next_dep),
+            ds_headers,
+            list.new(),
+            deadline,
+        )?
+        let _ = check_sse_frame(
+            "/p/.../dependents?after=...",
+            s8,
+            ct8,
+            cc8,
+            v8,
+            b8,
+            [">acme.dev/user_20@1</a>", ">acme.dev/user_24@1</a>"],
+            ["<!doctype"],
+        )?
         // 7. Scope SSE patch.
-        let (s9, ct9, cc9, v9, _, b9) = fetch_with_headers(client, "GET", cat2(base, "/s/acme.dev"),
-            ds_headers, list.new(), deadline)?
-        let _ = check_sse_frame("/s/acme.dev", s9, ct9, cc9, v9, b9, ["<pkg-switcher ",
-            "acme.dev/codec@1 1.10.0"], ["<!doctype"])?
+        let (
+            s9,
+            ct9,
+            cc9,
+            v9,
+            _,
+            b9,
+        ) = fetch_with_headers(
+            client,
+            "GET",
+            cat2(base, "/s/acme.dev"),
+            ds_headers,
+            list.new(),
+            deadline,
+        )?
+        let _ = check_sse_frame(
+            "/s/acme.dev",
+            s9,
+            ct9,
+            cc9,
+            v9,
+            b9,
+            ["<pkg-switcher ", "acme.dev/codec@1 1.10.0"],
+            ["<!doctype"],
+        )?
         Ok(())
     }
     let checked = run()
@@ -204,60 +472,126 @@ fn web_datastar_sse_live_patches(parent: Dir, net: Net, clock: Clock, random: Ra
 /// oracle: hirsel.ai/datastar@3 vendored asset bytes, zero-CDN allowlist, Rocket custom element
 /// declarations (`pkg-copy`, `pkg-search`, `pkg-switcher`), and progressive HTML/text/JSON parity.
 @test
-fn web_rocket_assets_and_zero_cdn(parent: Dir, net: Net, clock: Clock, random: Random,
-    tasks: Tasks) -> Result[(), String] waits {
+fn web_rocket_assets_and_zero_cdn(
+    parent: Dir,
+    net: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
     let mut rows: List[WebRow] = list.new()
-    let mut row = web_row(web_doc("acme.dev/codec@1", "1.0.0", 0, Active, "Fast codec"),
-        web_facts(list.new()))
+    let mut row = web_row(
+        web_doc("acme.dev/codec@1", "1.0.0", 0, Active, "Fast codec"),
+        web_facts(list.new()),
+    )
     add_file(mut row, "lib.hirsel", "pub fn ok() -> u64 { 1 }\n")
     list.push(mut rows, take row)
     let mut scopes: List[directory_scope.Scope] = list.new()
     list.push(mut scopes, acme_scope("acme.dev", 1764374400))
     let w = web_db_scoped(parent, clock, random, tasks, take rows, take scopes)
     let (listener, addr) = result.unwrap(host.listen(net, std.net.localhost(0), 8))
-    let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
-        channel.new(8)
+    let (
+        to,
+        from,
+    ): (Sender[directory_service.Call], Receiver[directory_service.Call]) = channel.new(8)
     let worker = task.spawn(tasks, bytes 67108864, (take from, clock, tasks), readiness_dispatch)
     result.unwrap(channel.send(to, Projection(web_projection(w, 1))))
     let (stop, stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
-    let server = task.spawn(tasks, bytes 67108864, (take listener, channel.sender(to),
-        take stopping, clock, tasks, web_site()), serve_install)
-    let pool = result.unwrap(
-        std.http_client.pool(net, clock, tasks, System, std.http_client.limits(1048576)))
+    let server = task.spawn(
+        tasks,
+        bytes 67108864,
+        (take listener, channel.sender(to), take stopping, clock, tasks, web_site()),
+        serve_install,
+    )
+    let pool = result
+        .unwrap(std.http_client.pool(net, clock, tasks, System, std.http_client.limits(1048576)))
     let client = std.http_client.handle(pool)
     let base = cat2("http://127.0.0.1:", pending.decimal(int.widen(addr.port)))
     let run = scoped fn() -> Result[(), String] waits {
         let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 5000)
         // 1. Vendored datastar-rocket.js and register.js match hirsel.ai/datastar exact bytes
         //    and contain zero external CDN URLs.
-        let (rs, rct, _, _, _, rbody) = fetch_with_headers(client, "GET",
-            cat2(base, "/p/datastar-rocket.js"), list.new(), list.new(), deadline)?
-        require(rs == 200 && rct == "text/javascript; charset=utf-8" && rbody == bytebuf.as_bytes(
-            datastar.ROCKET_JS), "served /p/datastar-rocket.js disagrees with vendored asset")?
+        let (
+            rs,
+            rct,
+            _,
+            _,
+            _,
+            rbody,
+        ) = fetch_with_headers(
+            client,
+            "GET",
+            cat2(base, "/p/datastar-rocket.js"),
+            list.new(),
+            list.new(),
+            deadline,
+        )?
+        require(
+            rs == 200
+                && rct == "text/javascript; charset=utf-8"
+                && rbody == bytebuf.as_bytes(datastar.ROCKET_JS),
+            "served /p/datastar-rocket.js disagrees with vendored asset",
+        )?
         let rocket_text = string.from_utf8(clone(rbody)) ?=> |_| "rocket JS not UTF-8"
         check_no_cdn("/p/datastar-rocket.js", rocket_text, false)?
-        let (gs, gct, _, _, _, gbody) = fetch_with_headers(client, "GET",
-            cat2(base, "/p/register.js"), list.new(), list.new(), deadline)?
-        require(gs == 200 && gct == "text/javascript; charset=utf-8" && gbody == bytebuf.as_bytes(
-            datastar.REGISTER_JS), "served /p/register.js disagrees with vendored asset")?
+        let (
+            gs,
+            gct,
+            _,
+            _,
+            _,
+            gbody,
+        ) = fetch_with_headers(
+            client,
+            "GET",
+            cat2(base, "/p/register.js"),
+            list.new(),
+            list.new(),
+            deadline,
+        )?
+        require(
+            gs == 200
+                && gct == "text/javascript; charset=utf-8"
+                && gbody == bytebuf.as_bytes(datastar.REGISTER_JS),
+            "served /p/register.js disagrees with vendored asset",
+        )?
         let reg_text = string.from_utf8(clone(gbody)) ?=> |_| "register JS not UTF-8"
-        require(std.string.contains(reg_text, "./datastar-rocket.js"),
-            "/p/register.js must import same-directory ./datastar-rocket.js")?
+        require(
+            std.string.contains(reg_text, "./datastar-rocket.js"),
+            "/p/register.js must import same-directory ./datastar-rocket.js",
+        )?
         check_no_cdn("/p/register.js", reg_text, true)?
         // 2. Every full HTML route mounts /p/register.js, declares all three Rocket components,
         //    has zero external CDN references, and keeps progressive non-JS form/link markup.
         let mut browser: List[(String, String)] = list.new()
         list.push(mut browser, ("Accept", "text/html"))
-        for path in ["/", "/search?q=codec", "/p/acme.dev/codec@1",
-            "/p/acme.dev/codec@1/1.0.0/src/lib.hirsel", "/p/acme.dev/codec@1/dependents",
-            "/s/acme.dev", "/enroll", "/policy"] {
-            let (st, ct, _, _, _, body) = fetch_with_headers(client, "GET", cat2(base, path),
-                browser, list.new(), deadline)?
-            require(st == 200 && ct == "text/html; charset=utf-8",
-                cat2("non-Datastar GET must return full HTML 200: ", path))?
+        for path in [
+            "/",
+            "/search?q=codec",
+            "/p/acme.dev/codec@1",
+            "/p/acme.dev/codec@1/1.0.0/src/lib.hirsel",
+            "/p/acme.dev/codec@1/dependents",
+            "/s/acme.dev",
+            "/enroll",
+            "/policy",
+        ] {
+            let (
+                st,
+                ct,
+                _,
+                _,
+                _,
+                body,
+            ) = fetch_with_headers(client, "GET", cat2(base, path), browser, list.new(), deadline)?
+            require(
+                st == 200 && ct == "text/html; charset=utf-8",
+                cat2("non-Datastar GET must return full HTML 200: ", path),
+            )?
             let html = string.from_utf8(take body) ?=> |_| cat2("HTML not UTF-8: ", path)
-            require(std.string.starts_with(html, "<!doctype html>"),
-                cat2("missing doctype on ", path))?
+            require(
+                std.string.starts_with(html, "<!doctype html>"),
+                cat2("missing doctype on ", path),
+            )?
             // The header marks Packages current on catalogue pages only; the guides use local tabs.
             let Some((_, top)) = std.string.split_once(html, "<header") else {
                 return Error(cat2("missing header on ", path))
@@ -266,14 +600,23 @@ fn web_rocket_assets_and_zero_cdn(parent: Dir, net: Net, clock: Clock, random: R
                 return Error(cat2("unclosed header on ", path))
             }
             let guide = path == "/enroll" || path == "/policy"
-            require(std.string.contains(head, "href=\"/\" aria-current=\"page\">Packages") !=
-                guide && std.string.contains(head, "aria-current") != guide,
-                cat2("header current link wrong on ", path))?
-            require(std.string.contains(html,
-                "<script src=\"/p/register.js\" type=\"module\"></script>"),
-                cat2("missing same-origin Rocket mount on ", path))?
-            for decl in ["data-rocket:pkg-copy", "data-rocket:pkg-search",
-                "data-rocket:pkg-switcher"] {
+            require(
+                std.string.contains(head, "href=\"/\" aria-current=\"page\">Packages") != guide
+                    && std.string.contains(head, "aria-current") != guide,
+                cat2("header current link wrong on ", path),
+            )?
+            require(
+                std.string.contains(
+                    html,
+                    "<script src=\"/p/register.js\" type=\"module\"></script>",
+                ),
+                cat2("missing same-origin Rocket mount on ", path),
+            )?
+            for decl in [
+                "data-rocket:pkg-copy",
+                "data-rocket:pkg-search",
+                "data-rocket:pkg-switcher",
+            ] {
                 require(std.string.contains(html, decl), cat3(path, " misses Rocket decl ", decl))?
             }
             check_no_cdn(path, html, true)?
@@ -281,16 +624,43 @@ fn web_rocket_assets_and_zero_cdn(parent: Dir, net: Net, clock: Clock, random: R
         // 3. Progressive non-JS / API content negotiation & JSON twin parity.
         let mut plain_accept: List[(String, String)] = list.new()
         list.push(mut plain_accept, ("Accept", "text/plain"))
-        let (ts, tct, _, _, _, tbody) = fetch_with_headers(client, "GET", cat2(base, "/"),
-            plain_accept, list.new(), deadline)?
-        require(ts == 200 && tct == "text/plain" && tbody ==
-            b"single-operator signed-log wipeable preview (quorum 0), unwitnessed\n",
-            "Accept: text/plain root label broke")?
-        let (js, jct, _, _, _, jbody) = fetch_with_headers(client, "POST",
-            cat2(base, "/v1/discovery/search"), list.new(), b"{\"query\":\"codec\"}", deadline)?
+        let (
+            ts,
+            tct,
+            _,
+            _,
+            _,
+            tbody,
+        ) = fetch_with_headers(client, "GET", cat2(base, "/"), plain_accept, list.new(), deadline)?
+        require(
+            ts == 200
+                && tct == "text/plain"
+                && tbody
+                    == b"single-operator signed-log wipeable preview (quorum 0), unwitnessed\n",
+            "Accept: text/plain root label broke",
+        )?
+        let (
+            js,
+            jct,
+            _,
+            _,
+            _,
+            jbody,
+        ) = fetch_with_headers(
+            client,
+            "POST",
+            cat2(base, "/v1/discovery/search"),
+            list.new(),
+            b"{\"query\":\"codec\"}",
+            deadline,
+        )?
         let jtext = string.from_utf8(take jbody) ?=> |_| "search twin not UTF-8"
-        require(js == 200 && jct == "application/json" && std.string.contains(jtext,
-            "\"acme.dev/codec@1\""), "JSON search twin disagreed with rendered catalog")?
+        require(
+            js == 200
+                && jct == "application/json"
+                && std.string.contains(jtext, "\"acme.dev/codec@1\""),
+            "JSON search twin disagreed with rendered catalog",
+        )?
         Ok(())
     }
     let checked = run()
@@ -302,29 +672,44 @@ fn web_rocket_assets_and_zero_cdn(parent: Dir, net: Net, clock: Clock, random: R
     checked
 }
 
-fn check_social_head(label: String, reply: directory_web.Reply, canon_url: String) -> Result[(),
-    String] {
+fn check_social_head(
+    label: String,
+    reply: directory_web.Reply,
+    canon_url: String,
+) -> Result[(), String] {
     let head = between(reply.body, "<head>", "</head>")?
-    require(!std.string.contains(reply.body, "<meta name=\"canonical\""),
-        cat2(label, " must not emit invalid <meta name=\"canonical\">"))?
-    require(std.string.contains(head, cat3("<link rel=\"canonical\" href=\"", canon_url, "\">")) &&
-        field_value(reply, "link") == cat3("<", canon_url, ">; rel=\"canonical\""),
-        cat2(label, " canonical link tag and Link header must match"))?
-    require(std.string.contains(head, "<meta property=\"og:type\" content=\"website\">") &&
-        std.string.contains(head, "<meta property=\"og:title\" content=\"") && std.string.contains(
-        head, "<meta property=\"og:description\" content=\"") && std.string.contains(head,
-        cat3("<meta property=\"og:url\" content=\"", canon_url, "\">")) && std.string.contains(head,
-        "<meta name=\"twitter:card\" content=\"summary\">"),
-        cat2(label, " lacks required og:* or twitter:* metadata"))?
+    require(
+        !std.string.contains(reply.body, "<meta name=\"canonical\""),
+        cat2(label, " must not emit invalid <meta name=\"canonical\">"),
+    )?
+    require(
+        std.string.contains(head, cat3("<link rel=\"canonical\" href=\"", canon_url, "\">"))
+            && field_value(reply, "link") == cat3("<", canon_url, ">; rel=\"canonical\""),
+        cat2(label, " canonical link tag and Link header must match"),
+    )?
+    require(
+        std.string.contains(head, "<meta property=\"og:type\" content=\"website\">")
+            && std.string.contains(head, "<meta property=\"og:title\" content=\"")
+            && std.string.contains(head, "<meta property=\"og:description\" content=\"")
+            && std.string.contains(
+                head,
+                cat3("<meta property=\"og:url\" content=\"", canon_url, "\">"),
+            )
+            && std.string.contains(head, "<meta name=\"twitter:card\" content=\"summary\">"),
+        cat2(label, " lacks required og:* or twitter:* metadata"),
+    )?
     csp_matches(reply)?
     inert(reply.body, label)
 }
 
 fn check_503_recovery(label: String, reply: directory_web.Reply) -> Result[(), String] {
-    require(reply.status == 503 && field_value(reply, "retry-after") == "60" && std.string.contains(
-        reply.body, "location.reload()") && std.string.contains(reply.body,
-        "href=\"/\">Return to package index</a>"),
-        cat2(label, " 503 page must include retry-after: 60, reload action, and home link"))?
+    require(
+        reply.status == 503
+            && field_value(reply, "retry-after") == "60"
+            && std.string.contains(reply.body, "location.reload()")
+            && std.string.contains(reply.body, "href=\"/\">Return to package index</a>"),
+        cat2(label, " 503 page must include retry-after: 60, reload action, and home link"),
+    )?
     csp_matches(reply)?
     inert(reply.body, label)
 }
@@ -336,12 +721,20 @@ fn check_503_recovery(label: String, reply: directory_web.Reply) -> Result[(), S
 /// rendered pages (populated home, empty home, /enroll, /p/..., empty filter, malformed @semver
 /// 404, and 503 catching_up / unavailable) with CSP and inertness checks.
 @test
-fn web_onboarding_metadata_and_recovery(parent: Dir, clock: Clock, random: Random, tasks: Tasks) ->
-    Result[(), String] waits {
+fn web_onboarding_metadata_and_recovery(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
     let mut rows: List[WebRow] = list.new()
-    list.push(mut rows, web_row(
-        web_doc("acme.dev/codec@1", "1.0.0", 0, Active, "Fast codec & parser"),
-        web_facts(list.new())))
+    list.push(
+        mut rows,
+        web_row(
+            web_doc("acme.dev/codec@1", "1.0.0", 0, Active, "Fast codec & parser"),
+            web_facts(list.new()),
+        ),
+    )
     let w = web_db(parent, clock, random, tasks, take rows)
     let home = web_get(w, "/", "")
     let enroll = web_get(w, "/enroll", "")
@@ -354,52 +747,81 @@ fn web_onboarding_metadata_and_recovery(parent: Dir, clock: Clock, random: Rando
     let empty_home = web_get(empty_db, "/", "")
     web_close(parent, take empty_db)
     // P0-4: Home CTA, nav & footer links to /enroll and /policy, and empty-state hint to /enroll.
-    require(home.status == 200 && std.string.contains(home.body,
-        "href=\"/enroll\">Publish a package</a>") && std.string.contains(home.body,
-        "href=\"/enroll\">Enroll</a>") && std.string.contains(home.body,
-        "href=\"/policy\">Policy</a>"),
-        "home must link the Publish CTA and footer /enroll + /policy")?
-    require(empty_home.status == 200 && std.string.contains(empty_home.body,
-        "href=\"/enroll\">publish and enrollment guide</a>") && !std.string.contains(
-        empty_home.body, "Registry spec</a> describes how to publish."),
-        "empty home hint must point authors to /enroll")?
+    require(
+        home.status == 200
+            && std.string.contains(home.body, "href=\"/enroll\">Publish a package</a>")
+            && std.string.contains(home.body, "href=\"/enroll\">Enroll</a>")
+            && std.string.contains(home.body, "href=\"/policy\">Policy</a>"),
+        "home must link the Publish CTA and footer /enroll + /policy",
+    )?
+    require(
+        empty_home.status == 200
+            && std.string.contains(
+                empty_home.body,
+                "href=\"/enroll\">publish and enrollment guide</a>",
+            )
+            && !std.string.contains(empty_home.body, "Registry spec</a> describes how to publish."),
+        "empty home hint must point authors to /enroll",
+    )?
     // P1-6: /enroll install prerequisite, 3-line quickstart, docs link, and next-step links.
-    require(enroll.status == 200 && std.string.contains(enroll.body,
-        "curl -fsSL https://hirsel.ai/install.sh | sh") && std.string.contains(enroll.body,
-        "hirsel new github.com/you/json &amp;&amp; cd json") && std.string.contains(enroll.body,
-        "hirsel publish") && std.string.contains(enroll.body,
-        "href=\"https://hirsel.ai/docs/\">Hirsel docs</a>") && std.string.contains(enroll.body,
-        "href=\"/policy\">Read the registry policy</a>") && std.string.contains(enroll.body,
-        "href=\"/\">Browse published packages</a>"),
-        "/enroll must show install prereq, 3-line quickstart, docs link, and next steps")?
+    require(
+        enroll.status == 200
+            && std.string.contains(enroll.body, "curl -fsSL https://hirsel.ai/install.sh | sh")
+            && std.string.contains(enroll.body, "hirsel new github.com/you/json &amp;&amp; cd json")
+            && std.string.contains(enroll.body, "hirsel publish")
+            && std.string.contains(enroll.body, "href=\"https://hirsel.ai/docs/\">Hirsel docs</a>")
+            && std.string.contains(enroll.body, "href=\"/policy\">Read the registry policy</a>")
+            && std.string.contains(enroll.body, "href=\"/\">Browse published packages</a>"),
+        "/enroll must show install prereq, 3-line quickstart, docs link, and next steps",
+    )?
     // P1-13 & P1-14: Valid <link rel="canonical"> + og:* / twitter:* tags, zero <meta name="canonical">.
     check_social_head("home", home, "https://pkg.hirsel.ai/")?
     check_social_head("enroll", enroll, "https://pkg.hirsel.ai/enroll")?
     check_social_head("package", pkg, "https://pkg.hirsel.ai/p/acme.dev/codec@1")?
-    require(std.string.contains(pkg.body,
-        "<meta property=\"og:description\" content=\"Fast codec &amp; parser\">"),
-        "og:description must escape HTML entities")?
+    require(
+        std.string.contains(
+            pkg.body,
+            "<meta property=\"og:description\" content=\"Fast codec &amp; parser\">",
+        ),
+        "og:description must escape HTML entities",
+    )?
     // P1-15: Empty-filter and malformed-@semver 404 recovery links.
-    require(empty_filter.status == 200 && std.string.contains(empty_filter.body,
-        "No packages match these filters.") && std.string.contains(empty_filter.body,
-        "<p class=\"hint\"><a href=\"/\"") && std.string.contains(empty_filter.body,
-        ">Clear filters and see all packages</a></p>"),
-        "empty filter state must offer a clear-filters link")?
-    require(semver_404.status == 404 && std.string.contains(semver_404.body, "@MAJOR") &&
-        std.string.contains(semver_404.body,
-        "href=\"/p/acme.dev/codec@1\">View acme.dev/codec@1</a>"),
-        "malformed @semver package URL must hint @MAJOR and link to @MAJOR page")?
-    require(bogus_major_404.status == 404 && std.string.contains(bogus_major_404.body, "@MAJOR") &&
-        std.string.contains(bogus_major_404.body, "href=\"/\">Browse all packages</a>"),
-        "malformed @major package URL must hint @MAJOR and link home")?
+    require(
+        empty_filter.status == 200
+            && std.string.contains(empty_filter.body, "No packages match these filters.")
+            && std.string.contains(empty_filter.body, "<p class=\"hint\"><a href=\"/\"")
+            && std.string.contains(
+                empty_filter.body,
+                ">Clear filters and see all packages</a></p>",
+            ),
+        "empty filter state must offer a clear-filters link",
+    )?
+    require(
+        semver_404.status == 404
+            && std.string.contains(semver_404.body, "@MAJOR")
+            && std.string.contains(
+                semver_404.body,
+                "href=\"/p/acme.dev/codec@1\">View acme.dev/codec@1</a>",
+            ),
+        "malformed @semver package URL must hint @MAJOR and link to @MAJOR page",
+    )?
+    require(
+        bogus_major_404.status == 404
+            && std.string.contains(bogus_major_404.body, "@MAJOR")
+            && std.string.contains(bogus_major_404.body, "href=\"/\">Browse all packages</a>"),
+        "malformed @major package URL must hint @MAJOR and link home",
+    )?
     // P1-12: 503 Catching up / Unavailable recovery action + retry-after: 60.
     let catching = directory_web.html_reply(directory_web.catching_up(), false, Private)
     let unavail = directory_web.html_reply(directory_web.unavailable(), false, Private)
     let unavail_sse = directory_web.sse_reply(directory_web.unavailable_fragment())
     check_503_recovery("catching_up", catching)?
     check_503_recovery("unavailable", unavail)?
-    require(unavail_sse.status == 503 && field_value(unavail_sse, "retry-after") == "60" &&
-        std.string.contains(unavail_sse.body, "location.reload()") && std.string.contains(
-        unavail_sse.body, "href=\"/\">Return to package index</a>"),
-        "503 SSE fragment must include retry-after: 60, reload action, and home link")
+    require(
+        unavail_sse.status == 503
+            && field_value(unavail_sse, "retry-after") == "60"
+            && std.string.contains(unavail_sse.body, "location.reload()")
+            && std.string.contains(unavail_sse.body, "href=\"/\">Return to package index</a>"),
+        "503 SSE fragment must include retry-after: 60, reload action, and home link",
+    )
 }

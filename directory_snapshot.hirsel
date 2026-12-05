@@ -47,8 +47,11 @@ pub fn head_key(generation: String) -> String {
     take key
 }
 
-pub fn snapshot_key(generation: String, release: directory_graph.Head,
-    status: directory_graph.Head) -> String {
+pub fn snapshot_key(
+    generation: String,
+    release: directory_graph.Head,
+    status: directory_graph.Head,
+) -> String {
     let mut key = prefix(generation)
     string.push_u64(mut key, release.size)
     string.push(mut key, "-")
@@ -100,8 +103,12 @@ fn zero_block(data: Bytes, lo: u64, hi: u64) -> bool {
 }
 
 // A file is its length and the extents of its nonzero blocks, so sparse Store files stay small.
-fn pack_file(root: Dir, path: String, mut archive: Bytes, mut out: Bytes) -> Result[(),
-    String] waits {
+fn pack_file(
+    root: Dir,
+    path: String,
+    mut archive: Bytes,
+    mut out: Bytes,
+) -> Result[(), String] waits {
     let mut f = std.file.open(root, path, Read) ?=> |_| "cannot open Directory file"
     let size = match std.file.stat(mut f) {
         Ok(Stat(kind: File, size, ..)) => size,
@@ -115,8 +122,8 @@ fn pack_file(root: Dir, path: String, mut archive: Bytes, mut out: Bytes) -> Res
         list.clear(mut chunk)
         let want = order.min(CHUNK_BYTES, size - at)
         while list.len(chunk) < want {
-            let n = std.file.read_at(mut f, at + list.len(chunk),
-                mut chunk) ?=> |_| "cannot read Directory file"
+            let n = std.file.read_at(mut f, at + list.len(chunk), mut chunk)
+                ?=> |_| "cannot read Directory file"
             if n == 0 {
                 return Error("Directory file shrank while packing")
             }
@@ -252,8 +259,8 @@ fn parse(mut u: Unpacking, mut buf: Bytes) -> Result[(), String] waits {
                 return Error("snapshot file closed")
             }
             let mut file = take f
-            std.file.write_at(mut file, offset, list.slice(buf, at + 16, at + 16 +
-                n)) ?=> |_| "cannot write Directory file"
+            std.file.write_at(mut file, offset, list.slice(buf, at + 16, at + 16 + n))
+                ?=> |_| "cannot write Directory file"
             u.file = Some(take file)
             u.end = offset + n
             at += 16 + n
@@ -304,8 +311,8 @@ pub fn unpack(data: Bytes, root: Dir, limit: u64) -> Result[(), String] waits {
     let mut at = 0u64
     let n = list.len(data)
     loop {
-        let step = std.zstd.decode_step(mut decoder, mut buf, data, at,
-            n) ?=> |_| "snapshot is not a valid zstd stream"
+        let step = std.zstd.decode_step(mut decoder, mut buf, data, at, n)
+            ?=> |_| "snapshot is not a valid zstd stream"
         at += step.consumed
         parse(mut u, mut buf)?
         if at == n && (step.stop == Done || step.produced == 0) {
@@ -327,10 +334,17 @@ fn deadline(client: s3.Client) -> u64 {
 }
 
 /// Reads a generation's pointer with the entity tag a pointer advance must match.
-pub fn read_pointer(mut client: s3.Client, generation: String) -> Result[Option[(s3.ETag, Pointer)],
-    String] waits {
-    let fetched = checkpoint.fetch_object(mut client, head_key(generation), POINTER_BYTES,
-        POINTER_BYTES, deadline(client))
+pub fn read_pointer(
+    mut client: s3.Client,
+    generation: String,
+) -> Result[Option[(s3.ETag, Pointer)], String] waits {
+    let fetched = checkpoint.fetch_object(
+        mut client,
+        head_key(generation),
+        POINTER_BYTES,
+        POINTER_BYTES,
+        deadline(client),
+    )
     let (meta, raw) = match take fetched {
         Ok(take found) => take found,
         Error(NotFound) => return Ok(None),
@@ -338,8 +352,8 @@ pub fn read_pointer(mut client: s3.Client, generation: String) -> Result[Option[
     }
     let format: std.json.Format[Pointer] = result.unwrap(std.json.interop())
     let text = string.from_utf8(take raw) ?=> |_| "snapshot pointer is not UTF-8"
-    let pointer = std.json.from_string(format, text,
-        POINTER_BYTES) ?=> |_| "invalid snapshot pointer"
+    let pointer = std.json.from_string(format, text, POINTER_BYTES)
+        ?=> |_| "invalid snapshot pointer"
     Ok(Some((meta.etag, take pointer)))
 }
 
@@ -375,8 +389,9 @@ fn retire(mut client: s3.Client, generation: String, previous: Pointer) waits {
     let mut after = string.new()
     loop {
         let mut entries: List[s3.Entry] = list.with_capacity(int.widen(s3.LIST_PAGE_MAX))
-        let Ok(page) = s3.list(mut client, mut entries, base, after, s3.LIST_PAGE_MAX, deadline(
-            client)) else {
+        let Ok(
+            page,
+        ) = s3.list(mut client, mut entries, base, after, s3.LIST_PAGE_MAX, deadline(client)) else {
             return
         }
         for entry in entries {
@@ -399,8 +414,13 @@ fn retire(mut client: s3.Client, generation: String, previous: Pointer) waits {
 /// Publishes a snapshot taken at the given heads. The object is created once per head;
 /// a publisher that finds it already there points at the bytes that won. The pointer
 /// advances by entity tag, only to a larger release head. Returns whether it advanced.
-pub fn publish(mut client: s3.Client, generation: String, release: directory_graph.Head,
-    status: directory_graph.Head, take data: Bytes) -> Result[bool, String] waits {
+pub fn publish(
+    mut client: s3.Client,
+    generation: String,
+    release: directory_graph.Head,
+    status: directory_graph.Head,
+    take data: Bytes,
+) -> Result[bool, String] waits {
     if let Some((_, current)) = read_pointer(mut client, generation)? {
         if newer(current, release) {
             return Ok(false)
@@ -413,20 +433,28 @@ pub fn publish(mut client: s3.Client, generation: String, release: directory_gra
     match take created {
         Ok(Applied(_)) => {},
         Ok(Mismatch) => {
-            let (_, winner) = checkpoint.fetch_object(mut client, key, 65536, 4294967296, deadline(
-                client)) ?=> |_| "published snapshot unavailable"
+            let (
+                _,
+                winner,
+            ) = checkpoint.fetch_object(mut client, key, 65536, 4294967296, deadline(client))
+                ?=> |_| "published snapshot unavailable"
             length = list.len(winner)
             sha = digest(winner)
         },
         Error(_) => return Error("cannot store snapshot"),
     }
-    let pointer = Pointer(key: take key, length: length, sha256: take sha, release: clone(release),
-        status: clone(status))
+    let pointer = Pointer(
+        key: take key,
+        length: length,
+        sha256: take sha,
+        release: clone(release),
+        status: clone(status),
+    )
     let format: std.json.Format[Pointer] = result.unwrap(std.json.interop())
     let mut body = string.new()
     let mut scratch: Bytes = list.new()
-    std.json.push_typed(mut body, format, pointer,
-        mut scratch) ?=> |_| "cannot encode snapshot pointer"
+    std.json.push_typed(mut body, format, pointer, mut scratch)
+        ?=> |_| "cannot encode snapshot pointer"
     for _ in 0u64 .. 8 {
         let mut pre: s3.Precondition = Absent
         let mut previous: Option[Pointer] = None
@@ -437,8 +465,16 @@ pub fn publish(mut client: s3.Client, generation: String, release: directory_gra
             pre = Match(tag)
             previous = Some(clone(current))
         }
-        let (advanced, _) = s3.store_if(mut client, head_key(generation), pre, string.into_bytes(
-            clone(body)), deadline(client))
+        let (
+            advanced,
+            _,
+        ) = s3.store_if(
+            mut client,
+            head_key(generation),
+            pre,
+            string.into_bytes(clone(body)),
+            deadline(client),
+        )
         match take advanced {
             Ok(Applied(_)) => {
                 if let Some(old) = previous {
@@ -462,8 +498,13 @@ pub fn hydrate(mut client: s3.Client, parent: Dir, generation: String, limit: u6
             Ok(None) => return Cold("no snapshot"),
             Error(e) => return Cold(take e),
         }
-        let data = match checkpoint.fetch_object(mut client, pointer.key, pointer.length,
-            pointer.length, deadline(client)) {
+        let data = match checkpoint.fetch_object(
+            mut client,
+            pointer.key,
+            pointer.length,
+            pointer.length,
+            deadline(client),
+        ) {
             Ok((_, take d)) => take d,
             Error(NotFound) => continue,
             Error(TooLarge) => return Cold("snapshot is larger than its pointer"),

@@ -1,31 +1,56 @@
 fn readiness_answers(take lane: discovery.Lane) waits {
-    discovery.answers(take lane, policy.defaults(), scoped fn(_root: String) -> Result[Bytes,
-        String] {
-        Error("unexpected frame read")
-    }, fixture_extract, no_deny_rows, scoped fn(_deadline: u64) -> Result[directory_graph.Head,
-        String] {
-        Ok(directory_graph.empty_head())
-    }, scoped fn(_deadline: u64) -> Result[directory_graph.Head, String] {
-        Error("release checkpoint unused")
-    }, no_metadata_age, scoped fn() {})
+    discovery.answers(
+        take lane,
+        policy.defaults(),
+        scoped fn(_root: String) -> Result[Bytes, String] {
+            Error("unexpected frame read")
+        },
+        fixture_extract,
+        no_deny_rows,
+        scoped fn(_deadline: u64) -> Result[directory_graph.Head, String] {
+            Ok(directory_graph.empty_head())
+        },
+        scoped fn(_deadline: u64) -> Result[directory_graph.Head, String] {
+            Error("release checkpoint unused")
+        },
+        no_metadata_age,
+        scoped fn() {},
+    )
 }
 
 fn readiness_dispatch(take job: (Receiver[directory_service.Call], Clock, Tasks)) waits {
     let (take calls, clock, tasks) = take job
-    discovery.dispatch(take calls, clock, 1, None, scoped fn(take lane: discovery.Lane) -> Task[
-        ()] {
-        task.spawn(tasks, bytes 50331648, take lane, readiness_answers)
-    })
+    discovery.dispatch(
+        take calls,
+        clock,
+        1,
+        None,
+        scoped fn(take lane: discovery.Lane) -> Task[()] {
+            task.spawn(tasks, bytes 50331648, take lane, readiness_answers)
+        },
+    )
 }
 
-fn probe_page(client: std.http_client.Client, base: String, path: String, clock: Clock) -> Result[(
-    u16, String), String] waits {
-    let req = std.http_client.Fetch(method: "GET", url: cat2(base, path), headers: list.new(),
-        body: list.new())
+fn probe_page(
+    client: std.http_client.Client,
+    base: String,
+    path: String,
+    clock: Clock,
+) -> Result[(u16, String), String] waits {
+    let req = std.http_client.Fetch(
+        method: "GET",
+        url: cat2(base, path),
+        headers: list.new(),
+        body: list.new(),
+    )
     let mut body: Bytes = list.new()
-    let head = std.http_client.fetch_all(client, mut body, req,
-        std.clock.deadline_after_ms(host.mono_ns(clock),
-        5000)) ?=> |_| "discovery listener unavailable"
+    let head = std.http_client.fetch_all(
+        client,
+        mut body,
+        req,
+        std.clock.deadline_after_ms(host.mono_ns(clock), 5000),
+    )
+        ?=> |_| "discovery listener unavailable"
     Ok((std.http_client.status(head), string.from_utf8(take body) ?=> |_| "invalid UTF-8"))
 }
 
@@ -34,23 +59,42 @@ fn probe_page(client: std.http_client.Client, base: String, path: String, clock:
 /// oracle: interrupt replay before publication and hold a pin behind the boot floor. Serve
 /// concurrent readiness and catalog requests against that pin during a two-batch refresh.
 @test
-fn directory_cold_readiness(compiler: Compiler, net: Net, parent: Dir, clock: Clock, tasks: Tasks,
-    random: Random) -> Result[(), String] waits {
+fn directory_cold_readiness(
+    compiler: Compiler,
+    net: Net,
+    parent: Dir,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+) -> Result[(), String] waits {
     let fixture = catchup_fixture(compiler, 29)?
     let mut name = string.from("registry-ready-")
     string.reserve(mut name, host.TEMP_NAME_SPARE_BYTES)
     let dir = result.unwrap(host.mkdtemp(parent, mut name))
     let mut db = result.unwrap(store.open(tasks, dir, clock, random, directory.opening(536870912)))
     let tables = result.unwrap(store.bind_declaration(mut db, Migrate, directory.schema))
-    let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
-        channel.new(8)
+    let (
+        to,
+        from,
+    ): (Sender[directory_service.Call], Receiver[directory_service.Call]) = channel.new(8)
     let worker = task.spawn(tasks, bytes 268435456, (take from, clock, tasks), readiness_dispatch)
     let (site, addr) = result.unwrap(host.listen(net, std.net.localhost(0), 8))
     let (stop, stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
-    let server = task.spawn(tasks, bytes 536870912, DiscoveryListener(site: take site,
-        requests: channel.sender(to), stop: take stopping, clock, tasks, random), serve_test_json)
-    let pool = result.unwrap(
-        std.http_client.pool(net, clock, tasks, System, std.http_client.limits(1048576)))
+    let server = task.spawn(
+        tasks,
+        bytes 536870912,
+        DiscoveryListener(
+            site: take site,
+            requests: channel.sender(to),
+            stop: take stopping,
+            clock,
+            tasks,
+            random,
+        ),
+        serve_test_json,
+    )
+    let pool = result
+        .unwrap(std.http_client.pool(net, clock, tasks, System, std.http_client.limits(1048576)))
     let client = std.http_client.handle(pool)
     let base = cat2("http://127.0.0.1:", pending.decimal(int.widen(addr.port)))
     let probe = "/v1/discovery/ready"
@@ -59,22 +103,45 @@ fn directory_cold_readiness(compiler: Compiler, net: Net, parent: Dir, clock: Cl
     let mut history = directory_log.empty()
     let mut observed = 2u64
     let run = scoped fn() -> Result[(), String] waits {
-        catchup_boundary(replay_catchup(tasks, clock, compiler, mut db, tables, mut history,
-            fixture, 2, mut observed, random, scoped fn(phase: directory.ReplayPhase) -> Result[(),
-            String] {
-            if phase == Ready {
-                return Error("restart at projection boundary")
-            }
-            Ok(())
-        }))?
+        catchup_boundary(replay_catchup(
+            tasks,
+            clock,
+            compiler,
+            mut db,
+            tables,
+            mut history,
+            fixture,
+            2,
+            mut observed,
+            random,
+            scoped fn(phase: directory.ReplayPhase) -> Result[(), String] {
+                if phase == Ready {
+                    return Error("restart at projection boundary")
+                }
+                Ok(())
+            },
+        ))?
         discovery.announce(1, to, db, tables, history.logs.release, 0, mut sent)?
         let (status, _) = probe_page(client, base, probe, clock)?
-        require(status == 503, cat2("cold readiness returned ", pending.decimal(int.widen(
-            status))))?
+        require(
+            status == 503,
+            cat2("cold readiness returned ", pending.decimal(int.widen(status))),
+        )?
         let (cold_page, _) = probe_page(client, base, page, clock)?
         require(cold_page == 503, "served an incomplete Directory")?
-        replay_catchup(tasks, clock, compiler, mut db, tables, mut history, fixture, 2,
-            mut observed, random, directory.uninterrupted)?
+        replay_catchup(
+            tasks,
+            clock,
+            compiler,
+            mut db,
+            tables,
+            mut history,
+            fixture,
+            2,
+            mut observed,
+            random,
+            directory.uninterrupted,
+        )?
         let boot = tlog.size(fixture.log)
         discovery.announce(1, to, db, tables, fixture.log, boot, mut sent)?
         let (behind, _) = probe_page(client, base, probe, clock)?
@@ -87,26 +154,46 @@ fn directory_cold_readiness(compiler: Compiler, net: Net, parent: Dir, clock: Cl
         let latest = "/p/acme.dev/catchup28@1"
         let mut batches = 0u64
         observed = boot - 1
-        replay_catchup(tasks, clock, compiler, mut db, tables, mut history, fixture, boot,
-            mut observed, random, scoped fn(phase: directory.ReplayPhase) -> Result[(),
-            String] waits {
-            if phase == Metadata {
-                batches += 1
-                let (ready_status, body, served, _, _) = probe_ready_headers(client, base, clock)?
-                require(ready_status == 200 && body == "true" && served == old_head,
-                    "readiness stopped serving the previous complete pin during replay")?
-                let (page_status, _) = probe_page(client, base, latest, clock)?
-                require(page_status == 404, "served a package before replay published it")?
-            }
-            Ok(())
-        })?
+        replay_catchup(
+            tasks,
+            clock,
+            compiler,
+            mut db,
+            tables,
+            mut history,
+            fixture,
+            boot,
+            mut observed,
+            random,
+            scoped fn(phase: directory.ReplayPhase) -> Result[(), String] waits {
+                if phase == Metadata {
+                    batches += 1
+                    let (
+                        ready_status,
+                        body,
+                        served,
+                        _,
+                        _,
+                    ) = probe_ready_headers(client, base, clock)?
+                    require(
+                        ready_status == 200 && body == "true" && served == old_head,
+                        "readiness stopped serving the previous complete pin during replay",
+                    )?
+                    let (page_status, _) = probe_page(client, base, latest, clock)?
+                    require(page_status == 404, "served a package before replay published it")?
+                }
+                Ok(())
+            },
+        )?
         require(batches == 2, "fixture did not exercise two metadata batches")?
         discovery.announce(1, to, db, tables, history.logs.release, boot, mut sent)?
         let (warm, _) = probe_page(client, base, probe, clock)?
         require(warm == 200, "completed Directory refused readiness")?
         let (code, body) = probe_page(client, base, page, clock)?
-        require(code == 200 && std.string.find(body, 0, "acme.dev/catchup0") != None,
-            "ready discovery did not serve the indexed package")?
+        require(
+            code == 200 && std.string.find(body, 0, "acme.dev/catchup0") != None,
+            "ready discovery did not serve the indexed package",
+        )?
         let (page_status, _) = probe_page(client, base, latest, clock)?
         require(page_status == 200, "published backlog omitted the final package")
     }
@@ -133,8 +220,12 @@ type CheckpointFront: send {
     requests: Sender[Sender[Bytes]]
 }
 
-fn held_checkpoint(_req: std.http.Request, _scratch: Region, mut _responder: std.http.Responder,
-    front: CheckpointFront) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+fn held_checkpoint(
+    _req: std.http.Request,
+    _scratch: Region,
+    mut _responder: std.http.Responder,
+    front: CheckpointFront,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let (to, from): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
     let deadline = std.clock.deadline_after_ms(host.mono_ns(front.clock), 4000)
     let mut reply = if let Ok(()) = channel.try_send(front.requests, take to) {
@@ -150,24 +241,43 @@ fn held_checkpoint(_req: std.http.Request, _scratch: Region, mut _responder: std
 }
 
 fn serve_held_checkpoint(take job: HeldCheckpoint) -> Result[(), std.http.ServeError] waits {
-    let HeldCheckpoint(listener: take listener, clock, tasks, requests: take requests,
-        stop: take stop) = take job
+    let HeldCheckpoint(
+        listener: take listener,
+        clock,
+        tasks,
+        requests: take requests,
+        stop: take stop,
+    ) = take job
     let (budget_log, _) = provide.stderr(bytes 0, None)
     let mut listeners: List[Listener] = list.new()
     list.push(mut listeners, take listener)
     let mut routes: std.router.Builder[CheckpointFront] = std.router.builder()
-    result.unwrap(
-        std.router.add(mut routes, "GET", "/status/checkpoint", std.router.raw(held_checkpoint)))
+    result
+        .unwrap(std.router.add(
+        mut routes,
+        "GET",
+        "/status/checkpoint",
+        std.router.raw(held_checkpoint),
+    ))
     let mut config = std.http.defaults()
     config.sockets_max = 4
     config.conns_max = 4
     config.http_max = 4
     config.ip_sockets_max = 4
     config.refuse_max = 1
-    std.http.serve_with_factory(take listeners, clock, tasks, budget_log, take config,
-        result.unwrap(std.router.build(take routes)), 256, scoped fn() -> CheckpointFront {
-        CheckpointFront(clock, requests: channel.sender(requests))
-    }, Some(take stop))
+    std.http.serve_with_factory(
+        take listeners,
+        clock,
+        tasks,
+        budget_log,
+        take config,
+        result.unwrap(std.router.build(take routes)),
+        256,
+        scoped fn() -> CheckpointFront {
+            CheckpointFront(clock, requests: channel.sender(requests))
+        },
+        Some(take stop),
+    )
 }
 
 type CheckpointCounter: send {
@@ -199,60 +309,114 @@ type CheckpointDispatch: send {
 }
 
 fn checkpoint_dispatch(take job: CheckpointDispatch) waits {
-    let CheckpointDispatch(calls: take calls, clock, client: take client, tasks, cfg: take cfg) =
-        take job
+    let CheckpointDispatch(
+        calls: take calls,
+        clock,
+        client: take client,
+        tasks,
+        cfg: take cfg,
+    ) = take job
     let pins = result.unwrap(discovery.trust(policy.defaults(), cfg.trust))
-    let (status, verifier) = discovery.start_status(3, tasks, clock, take client, take cfg,
-        take pins)
-    discovery.dispatch(take calls, clock, 3, None, scoped fn(take lane: discovery.Lane) -> Task[
-        ()] {
-        task.spawn(tasks, bytes 50331648, (take lane, discovery.status_handle(status)),
-            checkpoint_answers)
-    })
+    let (
+        status,
+        verifier,
+    ) = discovery.start_status(3, tasks, clock, take client, take cfg, take pins)
+    discovery.dispatch(
+        take calls,
+        clock,
+        3,
+        None,
+        scoped fn(take lane: discovery.Lane) -> Task[()] {
+            task.spawn(
+                tasks,
+                bytes 50331648,
+                (take lane, discovery.status_handle(status)),
+                checkpoint_answers,
+            )
+        },
+    )
     let _ = take status
     result.unwrap(task.join(take verifier))
 }
 
 fn checkpoint_answers(take job: (discovery.Lane, discovery.Status)) waits {
     let (take lane, take status) = take job
-    discovery.answers(take lane, policy.defaults(), scoped fn(_root: String) -> Result[Bytes,
-        String] {
-        Error("unexpected frame read")
-    }, fixture_extract, no_deny_rows, scoped fn(deadline: u64) -> Result[directory_graph.Head,
-        String] waits {
-        discovery.current_status(status, deadline)
-    }, scoped fn(deadline: u64) -> Result[directory_graph.Head, String] waits {
-        discovery.current_release(status, deadline)
-    }, no_metadata_age, scoped fn() {})
+    discovery.answers(
+        take lane,
+        policy.defaults(),
+        scoped fn(_root: String) -> Result[Bytes, String] {
+            Error("unexpected frame read")
+        },
+        fixture_extract,
+        no_deny_rows,
+        scoped fn(deadline: u64) -> Result[directory_graph.Head, String] waits {
+            discovery.current_status(status, deadline)
+        },
+        scoped fn(deadline: u64) -> Result[directory_graph.Head, String] waits {
+            discovery.current_release(status, deadline)
+        },
+        no_metadata_age,
+        scoped fn() {},
+    )
 }
 
-fn ready_probe(take input: (std.http_client.Client, String, Clock)) -> Result[(u16, String),
-    String] waits {
+fn ready_probe(
+    take input: (std.http_client.Client, String, Clock),
+) -> Result[(u16, String), String] waits {
     let (take client, take base, clock) = take input
     probe_page(client, base, "/v1/discovery/ready", clock)
 }
 
-fn refused_probe(client: std.http_client.Client, base: String, clock: Clock) -> Result[(),
-    String] waits {
-    let request = std.http_client.Fetch(method: "POST",
-        url: cat2(base, "/v1/discovery/unknown_tool"), headers: list.new(), body: list.new())
+fn refused_probe(
+    client: std.http_client.Client,
+    base: String,
+    clock: Clock,
+) -> Result[(), String] waits {
+    let request = std.http_client.Fetch(
+        method: "POST",
+        url: cat2(base, "/v1/discovery/unknown_tool"),
+        headers: list.new(),
+        body: list.new(),
+    )
     let mut body: Bytes = list.new()
-    let head = std.http_client.fetch_all(client, mut body, request,
-        std.clock.deadline_after_ms(host.mono_ns(clock),
-        1000)) ?=> |_| "status fetch blocked an independent discovery request"
-    require(std.http_client.status(head) == 422 && body == b"\"unknown discovery tool\"",
-        "independent discovery request was not refused")
+    let head = std.http_client.fetch_all(
+        client,
+        mut body,
+        request,
+        std.clock.deadline_after_ms(host.mono_ns(clock), 1000),
+    )
+        ?=> |_| "status fetch blocked an independent discovery request"
+    require(
+        std.http_client.status(head) == 422 && body == b"\"unknown discovery tool\"",
+        "independent discovery request was not refused",
+    )
 }
 
-fn checkpoint_concurrency(net: Net, parent: Dir, clock: Clock, tasks: Tasks, random: Random,
-    independent: bool, bad_signature: bool) -> Result[(), String] waits {
+fn checkpoint_concurrency(
+    net: Net,
+    parent: Dir,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+    independent: bool,
+    bad_signature: bool,
+) -> Result[(), String] waits {
     let w = web_db(parent, clock, random, tasks, list.new())
-    let (calls, incoming): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
-        channel.new(8)
+    let (
+        calls,
+        incoming,
+    ): (Sender[directory_service.Call], Receiver[directory_service.Call]) = channel.new(8)
     result.unwrap(channel.send(calls, Projection(web_projection(w, 3))))
     let state = make_log_config(Status)
-    let note = result.unwrap(tlog.note.sign(state.origin, 0, tlog.empty_root(), state.log_key,
-        state.signing_key, random))
+    let note = result
+        .unwrap(tlog.note.sign(
+        state.origin,
+        0,
+        tlog.empty_root(),
+        state.log_key,
+        state.signing_key,
+        random,
+    ))
     let mut wire: Bytes = clone(string.as_bytes(tlog.note.envelope(note)))
     if bad_signature {
         let i = list.len(wire) - 12
@@ -265,35 +429,90 @@ fn checkpoint_concurrency(net: Net, parent: Dir, clock: Clock, tasks: Tasks, ran
     let (seen, entered): (Sender[()], Receiver[()]) = channel.new(1)
     let (release, held): (Sender[()], Receiver[()]) = channel.new(1)
     let (requests, hits): (Sender[Sender[Bytes]], Receiver[Sender[Bytes]]) = channel.new(8)
-    let counter = task.spawn(tasks, bytes 1048576, CheckpointCounter(requests: take hits,
-        entered: take seen, release: take held, note: take wire), count_checkpoints)
+    let counter = task.spawn(
+        tasks,
+        bytes 1048576,
+        CheckpointCounter(
+            requests: take hits,
+            entered: take seen,
+            release: take held,
+            note: take wire,
+        ),
+        count_checkpoints,
+    )
     let (upstream, writer) = result.unwrap(host.listen(net, std.net.localhost(0), 8))
     let (stop_checkpoint, upstream_stop): (Sender[u64], Receiver[u64]) = channel.new(1)
-    let checkpoint = task.spawn(tasks, bytes 33554432, HeldCheckpoint(listener: take upstream,
-        clock, tasks, requests: take requests, stop: take upstream_stop), serve_held_checkpoint)
+    let checkpoint = task.spawn(
+        tasks,
+        bytes 33554432,
+        HeldCheckpoint(
+            listener: take upstream,
+            clock,
+            tasks,
+            requests: take requests,
+            stop: take upstream_stop,
+        ),
+        serve_held_checkpoint,
+    )
     let cfg = fixture_settings(writer.port)
-    let pool = result.unwrap(
-        std.http_client.pool(net, clock, tasks, System, std.http_client.limits(1048576)))
-    let dispatcher = task.spawn(tasks, bytes 536870912, CheckpointDispatch(calls: take incoming,
-        clock, client: std.http_client.handle(pool), tasks, cfg: take cfg), checkpoint_dispatch)
+    let pool = result
+        .unwrap(std.http_client.pool(net, clock, tasks, System, std.http_client.limits(1048576)))
+    let dispatcher = task.spawn(
+        tasks,
+        bytes 536870912,
+        CheckpointDispatch(
+            calls: take incoming,
+            clock,
+            client: std.http_client.handle(pool),
+            tasks,
+            cfg: take cfg,
+        ),
+        checkpoint_dispatch,
+    )
     let (site, address) = result.unwrap(host.listen(net, std.net.localhost(0), 8))
     let (stop, stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
-    let server = task.spawn(tasks, bytes 671088640, DiscoveryListener(site: take site,
-        requests: channel.sender(calls), stop: take stopping, clock, tasks, random),
-        serve_test_json)
+    let server = task.spawn(
+        tasks,
+        bytes 671088640,
+        DiscoveryListener(
+            site: take site,
+            requests: channel.sender(calls),
+            stop: take stopping,
+            clock,
+            tasks,
+            random,
+        ),
+        serve_test_json,
+    )
     let base = loopback(address)
     let mut probes: List[Task[Result[(u16, String), String]]] = list.new()
-    list.push(mut probes, task.spawn(tasks, bytes 1048576,
-        (std.http_client.handle(pool), clone(base), clock), ready_probe))
-    let arrived = channel.receive_until(entered,
-        At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 5000)))
+    list.push(
+        mut probes,
+        task.spawn(
+            tasks,
+            bytes 1048576,
+            (std.http_client.handle(pool), clone(base), clock),
+            ready_probe,
+        ),
+    )
+    let arrived = channel.receive_until(
+        entered,
+        At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 5000)),
+    )
     let checked = if let Ok(()) = arrived {
         if independent {
             refused_probe(std.http_client.handle(pool), base, clock)
         } else {
             for _i in 0u64 .. 2 {
-                list.push(mut probes, task.spawn(tasks, bytes 1048576,
-                    (std.http_client.handle(pool), clone(base), clock), ready_probe))
+                list.push(
+                    mut probes,
+                    task.spawn(
+                        tasks,
+                        bytes 1048576,
+                        (std.http_client.handle(pool), clone(base), clock),
+                        ready_probe,
+                    ),
+                )
             }
             Ok(())
         }
@@ -330,15 +549,25 @@ fn checkpoint_concurrency(net: Net, parent: Dir, clock: Clock, tasks: Tasks, ran
 
 /// The upstream holds the signed checkpoint until an independent invalid-tool request returns.
 @test
-fn discovery_checkpoint_head_of_line(net: Net, parent: Dir, clock: Clock, tasks: Tasks,
-    random: Random) -> Result[(), String] waits {
+fn discovery_checkpoint_head_of_line(
+    net: Net,
+    parent: Dir,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+) -> Result[(), String] waits {
     checkpoint_concurrency(net, parent, clock, tasks, random, true, false)
 }
 
 /// Concurrent cold requests share one verification, including a failed signature check.
 @test
-fn discovery_checkpoint_single_flight(net: Net, parent: Dir, clock: Clock, tasks: Tasks,
-    random: Random) -> Result[(), String] waits {
+fn discovery_checkpoint_single_flight(
+    net: Net,
+    parent: Dir,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+) -> Result[(), String] waits {
     checkpoint_concurrency(net, parent, clock, tasks, random, false, false)?
     checkpoint_concurrency(net, parent, clock, tasks, random, false, true)
 }
@@ -348,10 +577,14 @@ fn discovery_checkpoint_single_flight(net: Net, parent: Dir, clock: Clock, tasks
 /// oracle: every formatted error line ends with a single newline.
 @test
 fn discovery_stderr_lines_terminated() -> Result[(), String] {
-    require(discovery.format_error_line("directory replay failed") == "directory replay failed\n",
-        "error line missing trailing newline")?
-    require(discovery.format_error_line("already terminated\n") == "already terminated\n",
-        "error line duplicated trailing newline")?
+    require(
+        discovery.format_error_line("directory replay failed") == "directory replay failed\n",
+        "error line missing trailing newline",
+    )?
+    require(
+        discovery.format_error_line("already terminated\n") == "already terminated\n",
+        "error line duplicated trailing newline",
+    )?
     require(discovery.format_error_line("") == "\n", "empty error line missing newline")
 }
 
@@ -365,10 +598,17 @@ type OpenProbe: send {
 }
 
 fn probe_open(take job: OpenProbe) -> Result[bool, String] waits {
-    let opened = discovery.open_projection(job.projection, 536870912, job.clock, job.tasks,
-        job.random, job.urgent, scoped fn(reason: String) waits {
-        let _ = channel.send(job.failures, clone(reason))
-    })?
+    let opened = discovery.open_projection(
+        job.projection,
+        536870912,
+        job.clock,
+        job.tasks,
+        job.random,
+        job.urgent,
+        scoped fn(reason: String) waits {
+            let _ = channel.send(job.failures, clone(reason))
+        },
+    )?
     if let Some(take db) = take opened {
         store.close(take db) ?=> |_| "reopened Store did not close"
         return Ok(true)
@@ -379,22 +619,36 @@ fn probe_open(take job: OpenProbe) -> Result[bool, String] waits {
 /// A held writer lock refuses refresh-open. An urgent request cannot skip the retry delay.
 /// The real Store opens after releasing the lock, and cancelling a parked retry joins it.
 @test
-fn discovery_open_retry_recovers_and_cancels(parent: Dir, wall: Clock, tasks: Tasks,
-    random: Random) -> Result[(), String] waits {
+fn discovery_open_retry_recovers_and_cancels(
+    parent: Dir,
+    wall: Clock,
+    tasks: Tasks,
+    random: Random,
+) -> Result[(), String] waits {
     let mut name = string.from("registry-open-")
     string.reserve(mut name, host.TEMP_NAME_SPARE_BYTES)
     let dir = result.unwrap(host.mkdtemp(parent, mut name))
     let generation = result.unwrap(directory.generation(dir, true))
     for arm in 0u64 .. 3 {
-        let held = result.unwrap(
-            store.open(tasks, generation, wall, random, directory.opening(536870912)))
+        let held = result
+            .unwrap(store.open(tasks, generation, wall, random, directory.opening(536870912)))
         let (virtual_clock, take initial) = provide.clock(0, 0)
         let mut hand = take initial
         let (urgent, waiting): (Sender[()], Receiver[()]) = channel.new(1)
         let (notice, failures): (Sender[String], Receiver[String]) = channel.new(1)
-        let worker = task.spawn(tasks, bytes 805306368, OpenProbe(projection: dir,
-            clock: virtual_clock, tasks, random, urgent: take waiting, failures: take notice),
-            probe_open)
+        let worker = task.spawn(
+            tasks,
+            bytes 805306368,
+            OpenProbe(
+                projection: dir,
+                clock: virtual_clock,
+                tasks,
+                random,
+                urgent: take waiting,
+                failures: take notice,
+            ),
+            probe_open,
+        )
         let expected = [125000000u64, 375000000u64, 875000000u64, 1875000000u64]
         let count = if arm == 2 {
             4u64
@@ -402,8 +656,10 @@ fn discovery_open_retry_recovers_and_cancels(parent: Dir, wall: Clock, tasks: Ta
             1u64
         }
         for i in 0u64 .. count {
-            require(result.unwrap(channel.receive(failures)) == "cannot open projection database",
-                "the retry did not encounter the writer lock")?
+            require(
+                result.unwrap(channel.receive(failures)) == "cannot open projection database",
+                "the retry did not encounter the writer lock",
+            )?
             result.unwrap(channel.send(urgent, ()))
             require(clock.idle(mut hand) == Some(expected[i]), "open retry deadline changed")?
             if arm == 2 {
@@ -421,7 +677,8 @@ fn discovery_open_retry_recovers_and_cancels(parent: Dir, wall: Clock, tasks: Ta
                 }
                 let _ = std.task.cancel_join(take worker)
                 return Error(
-                    "refresh did not reopen after the writer closed; it waits for \(due): \(reason)")
+                    "refresh did not reopen after the writer closed; it waits for \(due): \(reason)",
+                )
             }
             require(result.unwrap(task.join(take worker))? == true, "refresh did not reopen")?
         } else if arm == 1 {
@@ -433,7 +690,8 @@ fn discovery_open_retry_recovers_and_cancels(parent: Dir, wall: Clock, tasks: Ta
         } else {
             require(
                 result.unwrap(task.join(take worker)) == Error("cannot open projection database"),
-                "persistent open failure did not reach the caller")?
+                "persistent open failure did not reach the caller",
+            )?
             result.unwrap(store.close(take held))
         }
     }
@@ -449,8 +707,10 @@ fn discovery_refresh_task_uses_store_funding() -> Result[(), String] {
     cfg.projection_store_bytes = 1610612736
     for volume in [2147483648u64, 2684354560u64, 4294967296u64] {
         cfg.projection_volume_bytes = volume
-        require(discovery.refresh_task_bytes(cfg) == 1879048192u64,
-            "storage volume changed the Store and replay memory allowance")?
+        require(
+            discovery.refresh_task_bytes(cfg) == 1879048192u64,
+            "storage volume changed the Store and replay memory allowance",
+        )?
     }
     Ok(())
 }
@@ -465,35 +725,70 @@ type LagUpstream: send {
 }
 
 fn serve_lag_upstream(take job: LagUpstream) -> Result[(), std.http.ServeError] waits {
-    let LagUpstream(listener: take listener, clock, tasks, status_note: take status_note,
-        release_note: take release_note, stop: take stop) = take job
+    let LagUpstream(
+        listener: take listener,
+        clock,
+        tasks,
+        status_note: take status_note,
+        release_note: take release_note,
+        stop: take stop,
+    ) = take job
     let (budget_log, _) = provide.stderr(bytes 0, None)
     let mut listeners: List[Listener] = list.new()
     list.push(mut listeners, take listener)
     let mut routes: std.router.Builder[(Bytes, Bytes)] = std.router.builder()
-    result.unwrap(std.router.add(mut routes, "GET", "/status/checkpoint", std.router.raw(fn(
-        _req: std.http.Request, _r: Region, mut _res: std.http.Responder, notes: (Bytes, Bytes)) ->
-        Result[std.http.Outcome, std.http.HandlerError] {
-        let mut reply = std.http.response(200, clone(notes.0), false)?
-        std.http.header(mut reply, b"Cache-Control", b"no-store")?
-        Ok(Reply(take reply))
-    })))
-    result.unwrap(std.router.add(mut routes, "GET", "/log/checkpoint", std.router.raw(fn(
-        _req: std.http.Request, _r: Region, mut _res: std.http.Responder, notes: (Bytes, Bytes)) ->
-        Result[std.http.Outcome, std.http.HandlerError] {
-        let mut reply = std.http.response(200, clone(notes.1), false)?
-        std.http.header(mut reply, b"Cache-Control", b"public, max-age=5, must-revalidate")?
-        Ok(Reply(take reply))
-    })))
+    result
+        .unwrap(std.router.add(
+        mut routes,
+        "GET",
+        "/status/checkpoint",
+        std.router.raw(
+            fn(
+                _req: std.http.Request,
+                _r: Region,
+                mut _res: std.http.Responder,
+                notes: (Bytes, Bytes),
+            ) -> Result[std.http.Outcome, std.http.HandlerError] {
+                let mut reply = std.http.response(200, clone(notes.0), false)?
+                std.http.header(mut reply, b"Cache-Control", b"no-store")?
+                Ok(Reply(take reply))
+            },
+        ),
+    ))
+    result
+        .unwrap(std.router.add(
+        mut routes,
+        "GET",
+        "/log/checkpoint",
+        std.router.raw(
+            fn(
+                _req: std.http.Request,
+                _r: Region,
+                mut _res: std.http.Responder,
+                notes: (Bytes, Bytes),
+            ) -> Result[std.http.Outcome, std.http.HandlerError] {
+                let mut reply = std.http.response(200, clone(notes.1), false)?
+                std.http.header(mut reply, b"Cache-Control", b"public, max-age=5, must-revalidate")?
+                Ok(Reply(take reply))
+            },
+        ),
+    ))
     let mut config = std.http.defaults()
     config.sockets_max = 4
     config.conns_max = 4
     config.http_max = 4
     config.ip_sockets_max = 4
     config.refuse_max = 1
-    std.http.serve_with_stop(Listeners(take listeners, None), clock, tasks, budget_log, take config,
-        result.unwrap(std.router.build(take routes)), (take status_note, take release_note),
-        take stop)
+    std.http.serve_with_stop(
+        Listeners(take listeners, None),
+        clock,
+        tasks,
+        budget_log,
+        take config,
+        result.unwrap(std.router.build(take routes)),
+        (take status_note, take release_note),
+        take stop,
+    )
 }
 
 type LagDispatch: send {
@@ -507,42 +802,78 @@ type LagDispatch: send {
 
 fn lag_answers(take job: (discovery.Lane, discovery.Status, Sender[()])) waits {
     let (take lane, take status, take wake) = take job
-    discovery.answers(take lane, policy.defaults(), scoped fn(_root: String) -> Result[Bytes,
-        String] {
-        Error("unexpected frame read")
-    }, fixture_extract, no_deny_rows, scoped fn(deadline: u64) -> Result[directory_graph.Head,
-        String] waits {
-        discovery.current_status(status, deadline)
-    }, scoped fn(deadline: u64) -> Result[directory_graph.Head, String] waits {
-        discovery.current_release(status, deadline)
-    }, no_metadata_age, scoped fn() {
-        let _ = channel.try_send(wake, ())
-    })
+    discovery.answers(
+        take lane,
+        policy.defaults(),
+        scoped fn(_root: String) -> Result[Bytes, String] {
+            Error("unexpected frame read")
+        },
+        fixture_extract,
+        no_deny_rows,
+        scoped fn(deadline: u64) -> Result[directory_graph.Head, String] waits {
+            discovery.current_status(status, deadline)
+        },
+        scoped fn(deadline: u64) -> Result[directory_graph.Head, String] waits {
+            discovery.current_release(status, deadline)
+        },
+        no_metadata_age,
+        scoped fn() {
+            let _ = channel.try_send(wake, ())
+        },
+    )
 }
 
 fn lag_dispatch(take job: LagDispatch) waits {
-    let LagDispatch(calls: take calls, clock, client: take client, tasks, cfg: take cfg,
-        wake: take wake) = take job
+    let LagDispatch(
+        calls: take calls,
+        clock,
+        client: take client,
+        tasks,
+        cfg: take cfg,
+        wake: take wake,
+    ) = take job
     let pins = result.unwrap(discovery.trust(policy.defaults(), cfg.trust))
-    let (status, verifier) = discovery.start_status(2, tasks, clock, take client, take cfg,
-        take pins)
-    discovery.dispatch(take calls, clock, 1, None, scoped fn(take lane: discovery.Lane) -> Task[
-        ()] {
-        task.spawn(tasks, bytes 50331648, (take lane, discovery.status_handle(status),
-            channel.sender(wake)), lag_answers)
-    })
+    let (
+        status,
+        verifier,
+    ) = discovery.start_status(2, tasks, clock, take client, take cfg, take pins)
+    discovery.dispatch(
+        take calls,
+        clock,
+        1,
+        None,
+        scoped fn(take lane: discovery.Lane) -> Task[()] {
+            task.spawn(
+                tasks,
+                bytes 50331648,
+                (take lane, discovery.status_handle(status), channel.sender(wake)),
+                lag_answers,
+            )
+        },
+    )
     let _ = take status
     result.unwrap(task.join(take verifier))
 }
 
-fn probe_ready_headers(client: std.http_client.Client, base: String, clock: Clock) -> Result[(u16,
-    String, String, String, String), String] waits {
-    let req = std.http_client.Fetch(method: "GET", url: cat2(base, "/v1/discovery/ready"),
-        headers: list.new(), body: list.new())
+fn probe_ready_headers(
+    client: std.http_client.Client,
+    base: String,
+    clock: Clock,
+) -> Result[(u16, String, String, String, String), String] waits {
+    let req = std.http_client.Fetch(
+        method: "GET",
+        url: cat2(base, "/v1/discovery/ready"),
+        headers: list.new(),
+        body: list.new(),
+    )
     let mut body: Bytes = list.new()
-    let head = std.http_client.fetch_all(client, mut body, req,
-        std.clock.deadline_after_ms(host.mono_ns(clock),
-        5000)) ?=> |_| "readiness probe unavailable"
+    let head = std.http_client.fetch_all(
+        client,
+        mut body,
+        req,
+        std.clock.deadline_after_ms(host.mono_ns(clock), 5000),
+    )
+        ?=> |_| "readiness probe unavailable"
     let mut served = string.new()
     let mut upstream = string.new()
     let mut lag = string.new()
@@ -562,8 +893,13 @@ fn probe_ready_headers(client: std.http_client.Client, base: String, clock: Cloc
             }
         }
     }
-    Ok((std.http_client.status(head), string.from_utf8(take body) ?=> |_| "invalid UTF-8",
-        take served, take upstream, take lag))
+    Ok((
+        std.http_client.status(head),
+        string.from_utf8(take body) ?=> |_| "invalid UTF-8",
+        take served,
+        take upstream,
+        take lag,
+    ))
 }
 
 /// bug: /v1/discovery/ready checks only /status/checkpoint and omits release-head lag visibility,
@@ -574,8 +910,14 @@ fn probe_ready_headers(client: std.http_client.Client, base: String, clock: Cloc
 /// catches up to size 3, Hirsel-Release-Lag returns 0 without waking refresh; diverged upstream
 /// heads report Hirsel-Release-Lag: diverged.
 @test
-fn discovery_readiness_surfaces_release_lag(compiler: Compiler, net: Net, parent: Dir, clock: Clock,
-    tasks: Tasks, random: Random) -> Result[(), String] waits {
+fn discovery_readiness_surfaces_release_lag(
+    compiler: Compiler,
+    net: Net,
+    parent: Dir,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+) -> Result[(), String] waits {
     let fixture = catchup_fixture(compiler, 2)?
     let mut name = string.from("registry-lag-")
     string.reserve(mut name, host.TEMP_NAME_SPARE_BYTES)
@@ -587,41 +929,100 @@ fn discovery_readiness_surfaces_release_lag(compiler: Compiler, net: Net, parent
     let full = tlog.size(fixture.log)
     let state_cfg = make_log_config(Status)
     let release_cfg = make_log_config(Release)
-    let status_note = result.unwrap(tlog.note.sign(state_cfg.origin, 0, tlog.empty_root(),
-        state_cfg.log_key, state_cfg.signing_key, random))
+    let status_note = result
+        .unwrap(tlog.note.sign(
+        state_cfg.origin,
+        0,
+        tlog.empty_root(),
+        state_cfg.log_key,
+        state_cfg.signing_key,
+        random,
+    ))
     let upstream_root = option.unwrap(tlog.root_at(fixture.log, full))
-    let release_note = result.unwrap(tlog.note.sign(release_cfg.origin, full, upstream_root,
-        release_cfg.log_key, release_cfg.signing_key, random))
+    let release_note = result
+        .unwrap(tlog.note.sign(
+        release_cfg.origin,
+        full,
+        upstream_root,
+        release_cfg.log_key,
+        release_cfg.signing_key,
+        random,
+    ))
     let upstream_head = cat3(pending.decimal(full), " ", pending.hash_to_hex(upstream_root))
     let (upstream_listener, writer) = result.unwrap(host.listen(net, std.net.localhost(0), 8))
     let (stop_upstream, upstream_stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
-    let upstream_server = task.spawn(tasks, bytes 33554432, LagUpstream(
-        listener: take upstream_listener, clock, tasks,
-        status_note: clone(string.as_bytes(tlog.note.envelope(status_note))),
-        release_note: clone(string.as_bytes(tlog.note.envelope(release_note))),
-        stop: take upstream_stopping), serve_lag_upstream)
-    let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
-        channel.new(8)
+    let upstream_server = task.spawn(
+        tasks,
+        bytes 33554432,
+        LagUpstream(
+            listener: take upstream_listener,
+            clock,
+            tasks,
+            status_note: clone(string.as_bytes(tlog.note.envelope(status_note))),
+            release_note: clone(string.as_bytes(tlog.note.envelope(release_note))),
+            stop: take upstream_stopping,
+        ),
+        serve_lag_upstream,
+    )
+    let (
+        to,
+        from,
+    ): (Sender[directory_service.Call], Receiver[directory_service.Call]) = channel.new(8)
     let (wake_tx, wake_rx): (Sender[()], Receiver[()]) = channel.new(4)
-    let pool = result.unwrap(
-        std.http_client.pool(net, clock, tasks, System, std.http_client.limits(1048576)))
-    let dispatcher = task.spawn(tasks, bytes 268435456, LagDispatch(calls: take from, clock,
-        client: std.http_client.handle(pool), tasks, cfg: fixture_settings(writer.port),
-        wake: take wake_tx), lag_dispatch)
+    let pool = result
+        .unwrap(std.http_client.pool(net, clock, tasks, System, std.http_client.limits(1048576)))
+    let dispatcher = task.spawn(
+        tasks,
+        bytes 268435456,
+        LagDispatch(
+            calls: take from,
+            clock,
+            client: std.http_client.handle(pool),
+            tasks,
+            cfg: fixture_settings(writer.port),
+            wake: take wake_tx,
+        ),
+        lag_dispatch,
+    )
     let (site, addr) = result.unwrap(host.listen(net, std.net.localhost(0), 8))
     let (stop, stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
-    let server = task.spawn(tasks, bytes 536870912, DiscoveryListener(site: take site,
-        requests: channel.sender(to), stop: take stopping, clock, tasks, random), serve_test_json)
+    let server = task.spawn(
+        tasks,
+        bytes 536870912,
+        DiscoveryListener(
+            site: take site,
+            requests: channel.sender(to),
+            stop: take stopping,
+            clock,
+            tasks,
+            random,
+        ),
+        serve_test_json,
+    )
     let client = std.http_client.handle(pool)
     let base = loopback(addr)
     let mut sent: Option[u64] = None
     let run = scoped fn() -> Result[(), String] waits {
         // Publish a projection at release size 2 while upstream /log/checkpoint is at size 3.
-        replay_catchup(tasks, clock, compiler, mut db, tables, mut history, fixture, 2,
-            mut observed, random, directory.uninterrupted)?
+        replay_catchup(
+            tasks,
+            clock,
+            compiler,
+            mut db,
+            tables,
+            mut history,
+            fixture,
+            2,
+            mut observed,
+            random,
+            directory.uninterrupted,
+        )?
         discovery.announce(1, to, db, tables, fixture.log, 2, mut sent)?
-        let stale_head = cat3("2 ", pending.hash_to_hex(option.unwrap(tlog.root_at(fixture.log,
-            2))), "")
+        let stale_head = cat3(
+            "2 ",
+            pending.hash_to_hex(option.unwrap(tlog.root_at(fixture.log, 2))),
+            "",
+        )
         let (code1, body1, served1, up1, lag1) = probe_ready_headers(client, base, clock)?
         require(code1 == 200 && body1 == "true", "stale readiness broke 200 true contract")?
         require(served1 == stale_head, "readiness omitted served Hirsel-Release-Head")?
@@ -632,13 +1033,26 @@ fn discovery_readiness_surfaces_release_lag(compiler: Compiler, net: Net, parent
             Error(_) => return Error("stale release head did not wake refresh loop"),
         }
         // Catch up the projection to size 3; lag drops to 0 and refresh is not woken.
-        replay_catchup(tasks, clock, compiler, mut db, tables, mut history, fixture, full,
-            mut observed, random, directory.uninterrupted)?
+        replay_catchup(
+            tasks,
+            clock,
+            compiler,
+            mut db,
+            tables,
+            mut history,
+            fixture,
+            full,
+            mut observed,
+            random,
+            directory.uninterrupted,
+        )?
         discovery.announce(1, to, db, tables, fixture.log, full, mut sent)?
         let (code2, body2, served2, up2, lag2) = probe_ready_headers(client, base, clock)?
         require(code2 == 200 && body2 == "true", "caught-up readiness failed")?
-        require(served2 == upstream_head && up2 == upstream_head,
-            "caught-up readiness heads disagreed")?
+        require(
+            served2 == upstream_head && up2 == upstream_head,
+            "caught-up readiness heads disagreed",
+        )?
         require(lag2 == "0", cat2("expected Hirsel-Release-Lag 0, got ", lag2))?
         match channel.try_receive(wake_rx) {
             Error(_) => {},
@@ -646,8 +1060,10 @@ fn discovery_readiness_surfaces_release_lag(compiler: Compiler, net: Net, parent
         }
         // Verify diverged classification directly on directory_service.release_freshness.
         let served_obj = directory_graph.Head(size: 3, hash: pending.hash_to_hex(upstream_root))
-        let older_obj = directory_graph.Head(size: 2,
-            hash: pending.hash_to_hex(option.unwrap(tlog.root_at(fixture.log, 2))))
+        let older_obj = directory_graph.Head(
+            size: 2,
+            hash: pending.hash_to_hex(option.unwrap(tlog.root_at(fixture.log, 2))),
+        )
         match directory_service.release_freshness(served_obj, take older_obj) {
             Diverged(..) => Ok(()),
             _ => Error("smaller upstream release head was not classified as diverged"),
@@ -679,14 +1095,23 @@ fn flight_head(entered: Sender[()], resume: Receiver[()]) -> discovery.HeadResul
 
 fn flight_worker(take work: FlightWorker) waits {
     let FlightWorker(lane: take lane, entered: take entered, resume: take resume) = take work
-    discovery.answers(take lane, policy.defaults(), scoped fn(_root: String) -> Result[Bytes,
-        String] {
-        Error("unexpected frame read")
-    }, fixture_extract, no_deny_rows, scoped fn(_deadline: u64) -> discovery.HeadResult waits {
-        flight_head(entered, resume)
-    }, scoped fn(_deadline: u64) -> discovery.HeadResult waits {
-        flight_head(entered, resume)
-    }, no_metadata_age, scoped fn() {})
+    discovery.answers(
+        take lane,
+        policy.defaults(),
+        scoped fn(_root: String) -> Result[Bytes, String] {
+            Error("unexpected frame read")
+        },
+        fixture_extract,
+        no_deny_rows,
+        scoped fn(_deadline: u64) -> discovery.HeadResult waits {
+            flight_head(entered, resume)
+        },
+        scoped fn(_deadline: u64) -> discovery.HeadResult waits {
+            flight_head(entered, resume)
+        },
+        no_metadata_age,
+        scoped fn() {},
+    )
 }
 
 type FlightDispatch: send {
@@ -699,25 +1124,59 @@ type FlightDispatch: send {
 }
 
 fn flight_dispatch(take job: FlightDispatch) waits {
-    let FlightDispatch(calls: take calls, tasks, clock, recorder: take recorder,
-        entered: take entered, resume: take resume) = take job
+    let FlightDispatch(
+        calls: take calls,
+        tasks,
+        clock,
+        recorder: take recorder,
+        entered: take entered,
+        resume: take resume,
+    ) = take job
     let mut receives = Some(take resume)
-    discovery.dispatch(take calls, clock, 1, take recorder, scoped fn(take lane: discovery.Lane) ->
-        Task[()] {
-        task.spawn(tasks, bytes 50331648, FlightWorker(lane: take lane,
-            entered: channel.sender(entered), resume: option.unwrap(replace(mut receives, None))),
-            flight_worker)
-    })
+    discovery.dispatch(
+        take calls,
+        clock,
+        1,
+        take recorder,
+        scoped fn(take lane: discovery.Lane) -> Task[()] {
+            task.spawn(
+                tasks,
+                bytes 50331648,
+                FlightWorker(
+                    lane: take lane,
+                    entered: channel.sender(entered),
+                    resume: option.unwrap(replace(mut receives, None)),
+                ),
+                flight_worker,
+            )
+        },
+    )
 }
 
-fn serve_flight_json(take input: (DiscoveryListener, bool)) -> Result[(),
-    std.http.ServeError] waits {
+fn serve_flight_json(
+    take input: (DiscoveryListener, bool),
+) -> Result[(), std.http.ServeError] waits {
     let (take job, enabled) = take input
     let (budget_log, _) = provide.stderr(bytes 0, None)
-    let DiscoveryListener(site: take site, requests: take requests, stop: take stop, clock, tasks,
-        ..) = take job
-    directory_http.serve(policy.defaults(), take site, requests, clock, budget_log, tasks,
-        web_site(), enabled, Some(take stop))
+    let DiscoveryListener(
+        site: take site,
+        requests: take requests,
+        stop: take stop,
+        clock,
+        tasks,
+        ..,
+    ) = take job
+    directory_http.serve(
+        policy.defaults(),
+        take site,
+        requests,
+        clock,
+        budget_log,
+        tasks,
+        web_site(),
+        enabled,
+        Some(take stop),
+    )
 }
 
 fn flight_line(mut capture: Served[StreamOp]) -> Option[String] waits {
@@ -731,8 +1190,15 @@ fn flight_line(mut capture: Served[StreamOp]) -> Option[String] waits {
     Some(result.unwrap(string.from_utf8(take data)))
 }
 
-fn readiness_flight_arm(net: Net, parent: Dir, wall: Clock, tasks: Tasks, random: Random,
-    enabled: bool, fast_requests: u64) -> Result[Option[String], String] waits {
+fn readiness_flight_arm(
+    net: Net,
+    parent: Dir,
+    wall: Clock,
+    tasks: Tasks,
+    random: Random,
+    enabled: bool,
+    fast_requests: u64,
+) -> Result[Option[String], String] waits {
     let w = web_db(parent, wall, random, tasks, list.new())
     let (virtual_time, take hand) = provide.clock(0, 0)
     let mut time = take hand
@@ -748,28 +1214,59 @@ fn readiness_flight_arm(net: Net, parent: Dir, wall: Clock, tasks: Tasks, random
     } else {
         0u64
     }
-    let (take recorder, take writer) = result.unwrap(bound bytes budget {
-        directory_flight.start(config, tasks, virtual_time, log)
-    })
-    let (calls, incoming): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
-        channel.new(8)
+    let (take recorder, take writer) = result.unwrap(
+        bound bytes budget {
+            directory_flight.start(config, tasks, virtual_time, log)
+        },
+    )
+    let (
+        calls,
+        incoming,
+    ): (Sender[directory_service.Call], Receiver[directory_service.Call]) = channel.new(8)
     let (seen, entered): (Sender[()], Receiver[()]) = channel.new(1)
     let (resume, wait): (Sender[()], Receiver[()]) = channel.new(1)
     result.unwrap(channel.send(calls, Projection(web_projection(w, 1))))
-    let dispatch = task.spawn(tasks, bytes 67108864, FlightDispatch(calls: take incoming, tasks,
-        clock: virtual_time, recorder: take recorder, entered: take seen, resume: take wait),
-        flight_dispatch)
+    let dispatch = task.spawn(
+        tasks,
+        bytes 67108864,
+        FlightDispatch(
+            calls: take incoming,
+            tasks,
+            clock: virtual_time,
+            recorder: take recorder,
+            entered: take seen,
+            resume: take wait,
+        ),
+        flight_dispatch,
+    )
     let (site, addr) = result.unwrap(host.listen(net, std.net.localhost(0), 8))
     let (stop, stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
-    let server = task.spawn(tasks, bytes 536870912, (DiscoveryListener(site: take site,
-        requests: channel.sender(calls), stop: take stopping, clock: virtual_time, tasks, random),
-        enabled), serve_flight_json)
-    let pool = result.unwrap(
-        std.http_client.pool(net, wall, tasks, System, std.http_client.limits(1048576)))
+    let server = task.spawn(
+        tasks,
+        bytes 536870912,
+        (
+            DiscoveryListener(
+                site: take site,
+                requests: channel.sender(calls),
+                stop: take stopping,
+                clock: virtual_time,
+                tasks,
+                random,
+            ),
+            enabled,
+        ),
+        serve_flight_json,
+    )
+    let pool = result
+        .unwrap(std.http_client.pool(net, wall, tasks, System, std.http_client.limits(1048576)))
     let base = loopback(addr)
     for i in 0u64 .. fast_requests + 1 {
-        let probe = task.spawn(tasks, bytes 1048576, (std.http_client.handle(pool), clone(base),
-            wall), ready_probe)
+        let probe = task.spawn(
+            tasks,
+            bytes 1048576,
+            (std.http_client.handle(pool), clone(base), wall),
+            ready_probe,
+        )
         result.unwrap(channel.receive(entered))
         if i == fast_requests {
             clock.advance_to(mut time, 800000000)
@@ -780,8 +1277,10 @@ fn readiness_flight_arm(net: Net, parent: Dir, wall: Clock, tasks: Tasks, random
             clock.advance_to(mut time, 1300000000)
         }
         result.unwrap(channel.send(resume, ()))
-        require(result.unwrap(result.unwrap(task.join(take probe))) == (200u16, "true"),
-            "flight recorder changed the readiness response")?
+        require(
+            result.unwrap(result.unwrap(task.join(take probe))) == (200u16, "true"),
+            "flight recorder changed the readiness response",
+        )?
     }
     result.unwrap(channel.send(stop, 1u64))
     result.unwrap(result.unwrap(task.join(take server)))
@@ -798,25 +1297,41 @@ fn readiness_flight_arm(net: Net, parent: Dir, wall: Clock, tasks: Tasks, random
 }
 
 @test
-fn readiness_slow_request_keeps_stages(net: Net, parent: Dir, clock: Clock, tasks: Tasks,
-    random: Random) -> Result[(), String] waits {
+fn readiness_slow_request_keeps_stages(
+    net: Net,
+    parent: Dir,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+) -> Result[(), String] waits {
     let line = readiness_flight_arm(net, parent, clock, tasks, random, true, 1)?
-    require(line == Some(
-        "registry readiness terminal=replied dispatch_ns=0 worker_ns=0 checkpoint_ns=800000000 release_head_ns=1300000000 reply_ns=1300000000 total_ns=1300000000 observed=2 suppressed=0 lost=0\n"),
-        "slow readiness summary lost a stage or retained the fast request")
+    require(
+        line
+            == Some(
+                "registry readiness terminal=replied dispatch_ns=0 worker_ns=0 checkpoint_ns=800000000 release_head_ns=1300000000 reply_ns=1300000000 total_ns=1300000000 observed=2 suppressed=0 lost=0\n",
+            ),
+        "slow readiness summary lost a stage or retained the fast request",
+    )
 }
 
 @test
-fn readiness_flight_recorder_paired_overhead(net: Net, parent: Dir, clock: Clock, tasks: Tasks,
-    random: Random) -> Result[(), String] waits {
+fn readiness_flight_recorder_paired_overhead(
+    net: Net,
+    parent: Dir,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+) -> Result[(), String] waits {
     let off = readiness_flight_arm(net, parent, clock, tasks, random, false, 32)?
     let on = readiness_flight_arm(net, parent, clock, tasks, random, true, 32)?
     require(off == None, "disabled recorder issued a diagnostic")?
     let Some(line) = on else {
         return Error("enabled recorder lost the slow request")
     }
-    require(std.string.find(line, 0, "observed=33 suppressed=0 lost=0\n") != None,
-        "enabled recorder failed to account for the paired workload")
+    require(
+        std.string.find(line, 0, "observed=33 suppressed=0 lost=0\n") != None,
+        "enabled recorder failed to account for the paired workload",
+    )
 }
 
 @test
@@ -826,12 +1341,19 @@ fn readiness_flight_recorder_bounds_loss_and_rate(tasks: Tasks) -> Result[(), St
     let (err, take port) = provide.stderr(bytes 4096, None)
     let mut capture = take port
     let config = result.unwrap(directory_flight.settings(1000, 8192, 60000))
-    let (take recorder, take writer) = result.unwrap(bound bytes 8192 {
-        directory_flight.start(Some(config), tasks, virtual_time, err)
-    })
+    let (take recorder, take writer) = result.unwrap(
+        bound bytes 8192 {
+            directory_flight.start(Some(config), tasks, virtual_time, err)
+        },
+    )
     let mut lost = 0u64
-    let slow = directory_flight.Stamps(started: 0, dispatched: 0, worker: Some(0),
-        checkpoint: Some(1000000000), release_head: Some(1000000000))
+    let slow = directory_flight.Stamps(
+        started: 0,
+        dispatched: 0,
+        worker: Some(0),
+        checkpoint: Some(1000000000),
+        release_head: Some(1000000000),
+    )
     directory_flight.complete(recorder, slow, 1000000000, Replied, mut lost)
     let Some(take held) = provide.next(mut capture) else {
         return Error("the first slow request was not reported")
@@ -843,13 +1365,22 @@ fn readiness_flight_recorder_bounds_loss_and_rate(tasks: Tasks) -> Result[(), St
     result.unwrap(provide.reply(mut capture, take held, provide.stream_reply(Done)))
     require(flight_line(mut capture) == None, "published a second summary within the interval")?
     clock.advance_to(mut time, 61000000000)
-    let expired = directory_flight.Stamps(started: 60999000000, dispatched: 61000000000,
-        worker: None, checkpoint: None, release_head: None)
+    let expired = directory_flight.Stamps(
+        started: 60999000000,
+        dispatched: 61000000000,
+        worker: None,
+        checkpoint: None,
+        release_head: None,
+    )
     directory_flight.complete(recorder, expired, 61000000000, QueueExpired, mut lost)
     let line = flight_line(mut capture)
     let _ = take recorder
     result.unwrap(task.join(option.unwrap(take writer)))
-    require(line == Some(
-        "registry readiness terminal=queue_expired dispatch_ns=1000000 worker_ns=- checkpoint_ns=- release_head_ns=- reply_ns=- total_ns=1000000 observed=2 suppressed=1 lost=7\n"),
-        "the deadline miss did not report the suppressed and lost samples")
+    require(
+        line
+            == Some(
+                "registry readiness terminal=queue_expired dispatch_ns=1000000 worker_ns=- checkpoint_ns=- release_head_ns=- reply_ns=- total_ns=1000000 observed=2 suppressed=1 lost=7\n",
+            ),
+        "the deadline miss did not report the suppressed and lost samples",
+    )
 }

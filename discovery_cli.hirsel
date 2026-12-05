@@ -1,43 +1,83 @@
 // discovery_cli/main --json TOOL ARGUMENTS. The Directory is opened read-only.
 // Successful results require a fresh signed status checkpoint.
-pub fn query(name: String, arguments: String, projection: Dir, config: Dir, c: Compiler, n: Net,
-    clock: Clock, tasks: Tasks, values: List[String]) -> Result[String, String] waits {
+pub fn query(
+    name: String,
+    arguments: String,
+    projection: Dir,
+    config: Dir,
+    c: Compiler,
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    values: List[String],
+) -> Result[String, String] waits {
     let wanted = directory_query.request(name, arguments)?
     let profile = policy.read(config, c, values)?
     policy.fund_source(profile)?
     let cfg = discovery.settings(config)?
     let space = directory.generation(projection, false) ?=> |_| "cannot open discovery generation"
-    let captured = directory.open_serving(space, clock,
-        cfg.runtime.projection_store_bytes) ?=> |e| directory.store_error(take e,
-        "cannot open discovery Directory")
-    let tables = store.bind_read_only(captured, directory.schema) ?=> |e| directory.store_error(
-        take e, "cannot open discovery schema")
-    let reader = store.read_only_reader(captured, 0) ?=> |e| directory.store_error(take e,
-        "cannot read discovery Directory")
+    let captured = directory.open_serving(space, clock, cfg.runtime.projection_store_bytes)
+        ?=> |e| directory.store_error(take e, "cannot open discovery Directory")
+    let tables = store.bind_read_only(captured, directory.schema)
+        ?=> |e| directory.store_error(take e, "cannot open discovery schema")
+    let reader = store.read_only_reader(captured, 0)
+        ?=> |e| directory.store_error(take e, "cannot read discovery Directory")
     let snapshot = store.read_only_snapshot(captured)
     let pins = discovery.trust(profile, cfg.trust)?
     let pool = discovery.connection_pool(profile, n, clock, tasks)?
-    let prepared = directory_service.read_tool(profile, reader, snapshot, tables, wanted, scoped fn(
-        root: String) -> Result[Bytes, String] waits {
-        discovery.frame(profile, std.http_client.handle(pool), discovery.writer_origin(cfg), root,
-            clock)
-    }, scoped fn(content: Bytes, path: String, limit: u64) -> Result[String, mcp_hub.Error] waits {
-        discovery.compiler_source(c, content, path, limit)
-    }, scoped fn(scope: String) -> Result[List[directory_scope.Denial], String] waits {
-        discovery.deny_rows(std.http_client.handle(pool), discovery.writer_origin(cfg), scope,
-            clock)
-    })
-    match directory_service.fenced(reader, snapshot, tables, Data(take prepared), scoped fn() ->
-        Result[directory_graph.Head, String] waits {
-        discovery.fresh_status(std.http_client.handle(pool), cfg, pins, clock)
-    }, scoped fn() {}) {
+    let prepared = directory_service.read_tool(
+        profile,
+        reader,
+        snapshot,
+        tables,
+        wanted,
+        scoped fn(root: String) -> Result[Bytes, String] waits {
+            discovery.frame(
+                profile,
+                std.http_client.handle(pool),
+                discovery.writer_origin(cfg),
+                root,
+                clock,
+            )
+        },
+        scoped fn(content: Bytes, path: String, limit: u64) -> Result[String, mcp_hub.Error] waits {
+            discovery.compiler_source(c, content, path, limit)
+        },
+        scoped fn(scope: String) -> Result[List[directory_scope.Denial], String] waits {
+            discovery.deny_rows(
+                std.http_client.handle(pool),
+                discovery.writer_origin(cfg),
+                scope,
+                clock,
+            )
+        },
+    )
+    match directory_service.fenced(
+        reader,
+        snapshot,
+        tables,
+        Data(take prepared),
+        scoped fn() -> Result[directory_graph.Head, String] waits {
+            discovery.fresh_status(std.http_client.handle(pool), cfg, pins, clock)
+        },
+        scoped fn() {},
+    ) {
         Data(data) => result.map_err(take data, mcp_hub.message),
         View(_) => Error("invalid CLI result"),
     }
 }
 
-pub fn main(argv: Args, config: Dir, projection: Dir, c: Compiler, n: Net, clock: Clock,
-    tasks: Tasks, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
+pub fn main(
+    argv: Args,
+    config: Dir,
+    projection: Dir,
+    c: Compiler,
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
     if args.len(argv) < 3 || args.get(argv, 0) != Some("--json") {
         let _ = stderr.write(err, "usage: --json TOOL ARGUMENTS\n")
         return Error(Exit(status: 2))

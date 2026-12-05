@@ -17,13 +17,15 @@ fn binding(row: List[String]) -> Result[Binding, String] {
     let mut root: Option[String] = None
     let mut floor: Option[String] = None
     if tag == "toolchain" {
-        if list.len(row) != 3 || !registry_auth.binding_alias(name) || tlog.note.parse_size(
-            major) == None {
+        if list.len(row) != 3
+            || !registry_auth.binding_alias(name)
+            || tlog.note.parse_size(major) == None {
             return Error("invalid toolchain binding")
         }
     } else {
-        if !((tag == "exact" && list.len(row) == 4) || (tag == "floor" && list.len(row) == 5)) ||
-            !registry_auth.registry_identity(row[1]) || !pending.lower_hex(row[3], 64) {
+        if !((tag == "exact" && list.len(row) == 4) || (tag == "floor" && list.len(row) == 5))
+            || !registry_auth.registry_identity(row[1])
+            || !pending.lower_hex(row[3], 64) {
             return Error("invalid checked registry binding")
         }
         root = Some(clone(row[3]))
@@ -41,8 +43,13 @@ fn binding(row: List[String]) -> Result[Binding, String] {
             floor = Some(clone(v))
         }
     }
-    Ok(Binding(alias: clone(row[0]), identity: clone(row[1]), tag: clone(tag),
-        tested_root: take root, floor_version: take floor))
+    Ok(Binding(
+        alias: clone(row[0]),
+        identity: clone(row[1]),
+        tag: clone(tag),
+        tested_root: take root,
+        floor_version: take floor,
+    ))
 }
 
 pub fn bindings(raw: String) -> Result[List[Binding], String] {
@@ -105,8 +112,13 @@ pub fn resolve(tx: store.Tx, tables: directory.Tables, edge: Binding) -> Result[
             status = Some(clone(doc.lifecycle))
         }
     }
-    Ok(Edge(binding: clone(edge), tested_version: take version, tested_status: take status,
-        package_url: take url, pinned_url: take pinned))
+    Ok(Edge(
+        binding: clone(edge),
+        tested_version: take version,
+        tested_status: take status,
+        package_url: take url,
+        pinned_url: take pinned,
+    ))
 }
 
 /// A log head a cursor was issued at. A record, not a tuple: std.json has no tuples.
@@ -132,8 +144,10 @@ pub fn cursor(raw: Option[String], tool: String, target: String) -> Result[Optio
     }
     let format: std.json.Format[Cursor] = result.unwrap(std.json.interop())
     let c = std.json.from_string(format, text, 4096) ?=> |_| "invalid graph cursor"
-    if c.tool != tool || c.target != target || !pending.lower_hex(c.release_head.hash, 64) ||
-        !pending.lower_hex(c.status_head.hash, 64) {
+    if c.tool != tool
+        || c.target != target
+        || !pending.lower_hex(c.release_head.hash, 64)
+        || !pending.lower_hex(c.status_head.hash, 64) {
         return Error("invalid graph cursor")
     }
     if tool == "dependencies" && !registry_auth.binding_alias(c.last) {
@@ -149,8 +163,11 @@ pub fn empty_head() -> Head {
     Head(size: 0, hash: pending.hash_to_hex(tlog.empty_root()))
 }
 
-pub fn head(tx: store.Tx, tables: directory.Tables, tag: checkpoint.LogKind) -> Result[Head,
-    String] {
+pub fn head(
+    tx: store.Tx,
+    tables: directory.Tables,
+    tag: checkpoint.LogKind,
+) -> Result[Head, String] {
     let value = store.fetch(tx, tables.heads, tag) ?=> |_| "checkpoint lookup failed"
     match take value {
         Some(h) => Ok(take h),
@@ -158,14 +175,25 @@ pub fn head(tx: store.Tx, tables: directory.Tables, tag: checkpoint.LogKind) -> 
     }
 }
 
-fn continuation(tx: store.Tx, tables: directory.Tables, tool: String, target: String, after: Option[
-    String]) -> Result[Cursor, String] {
-    let mut c = Cursor(tool: clone(tool), target: clone(target),
-        release_head: head(tx, tables, Release)?, status_head: head(tx, tables, Status)?, last: "")
+fn continuation(
+    tx: store.Tx,
+    tables: directory.Tables,
+    tool: String,
+    target: String,
+    after: Option[String],
+) -> Result[Cursor, String] {
+    let mut c = Cursor(
+        tool: clone(tool),
+        target: clone(target),
+        release_head: head(tx, tables, Release)?,
+        status_head: head(tx, tables, Status)?,
+        last: "",
+    )
     if let Some(previous) = cursor(after, tool, target)? {
-        if c.release_head.size != previous.release_head.size || c.release_head.hash !=
-            previous.release_head.hash || c.status_head.size != previous.status_head.size ||
-            c.status_head.hash != previous.status_head.hash {
+        if c.release_head.size != previous.release_head.size
+            || c.release_head.hash != previous.release_head.hash
+            || c.status_head.size != previous.status_head.size
+            || c.status_head.hash != previous.status_head.hash {
             return Error("directory heads changed; restart pagination")
         }
         c.last = clone(previous.last)
@@ -205,25 +233,29 @@ pub type ReversePage: codec + send {
     next: Option[String]
 }
 
-pub fn dependencies(tx: store.Tx, tables: directory.Tables, q: directory_query.DependenciesArgs) ->
-    Result[ForwardPage, String] {
+pub fn dependencies(
+    tx: store.Tx,
+    tables: directory.Tables,
+    q: directory_query.DependenciesArgs,
+) -> Result[ForwardPage, String] {
     let limit = page_limit(q.limit)?
     if !pending.lower_hex(q.root, 64) {
         return Error("invalid release root")
     }
     let mut c = continuation(tx, tables, "dependencies", q.root, q.after)?
-    let doc = (store.fetch(tx, tables.docs,
-        q.root) ?=> |_| "release lookup failed") ?=> |_| "unknown release root"
+    let doc = (store.fetch(tx, tables.docs, q.root) ?=> |_| "release lookup failed")
+        ?=> |_| "unknown release root"
     if pending.taken_down(doc.lifecycle) {
         return Error("release taken down")
     }
-    if let Some(_) = store.fetch(tx, tables.graph.dirty_roots,
-        q.root) ?=> |_| "binding count unavailable" {
+    if let Some(
+        _,
+    ) = store.fetch(tx, tables.graph.dirty_roots, q.root) ?=> |_| "binding count unavailable" {
         return Error("binding count unavailable")
     }
     let count = store.totals(tx, tables.edge_count, q.root) ?=> |_| "binding count unavailable"
-    let mut it = store.range(tx, tables.edges, Excluded((clone(q.root), clone(c.last))),
-        Unbounded) ?=> |_| "binding lookup failed"
+    let mut it = store.range(tx, tables.edges, Excluded((clone(q.root), clone(c.last))), Unbounded)
+        ?=> |_| "binding lookup failed"
     let mut bindings_page: List[(Edge, List[String])] = list.new()
     let mut more: Option[String] = None
     let mut size = 0u64
@@ -249,8 +281,14 @@ pub fn dependencies(tx: store.Tx, tables: directory.Tables, q: directory_query.D
         c.last = clone(key.1)
         list.push(mut bindings_page, (take item, clone(entry.declared)))
     }
-    Ok(ForwardPage(identity: clone(doc.identity), version: clone(doc.version), root: clone(q.root),
-        total: count.count, bindings: take bindings_page, next: take more))
+    Ok(ForwardPage(
+        identity: clone(doc.identity),
+        version: clone(doc.version),
+        root: clone(q.root),
+        total: count.count,
+        bindings: take bindings_page,
+        next: take more,
+    ))
 }
 
 fn nullable(value: Option[String]) -> String {
@@ -267,10 +305,14 @@ pub fn edge_json(edge: Edge, declared: List[String]) -> String {
     mcp.rpc.put(mut fields, "tag", pending.quoted(edge.binding.tag))
     mcp.rpc.put(mut fields, "tested_root", nullable(edge.binding.tested_root))
     mcp.rpc.put(mut fields, "tested_version", nullable(edge.tested_version))
-    mcp.rpc.put(mut fields, "tested_status", match view edge.tested_status {
-        Some(state) => pending.quoted(pending.lifecycle_tag(state)),
-        None => "null"
-    })
+    mcp.rpc.put(
+        mut fields,
+        "tested_status",
+        match view edge.tested_status {
+            Some(state) => pending.quoted(pending.lifecycle_tag(state)),
+            None => "null"
+        },
+    )
     mcp.rpc.put(mut fields, "floor_version", nullable(edge.binding.floor_version))
     mcp.rpc.put(mut fields, "package_url", nullable(edge.package_url))
     mcp.rpc.put(mut fields, "pinned_url", nullable(edge.pinned_url))
@@ -285,17 +327,25 @@ pub fn edge_json(edge: Edge, declared: List[String]) -> String {
     mcp.rpc.encode_object(fields)
 }
 
-pub fn dependents(tx: store.Tx, tables: directory.Tables, q: directory_query.DependentsArgs) ->
-    Result[ReversePage, String] {
+pub fn dependents(
+    tx: store.Tx,
+    tables: directory.Tables,
+    q: directory_query.DependentsArgs,
+) -> Result[ReversePage, String] {
     let limit = page_limit(q.limit)?
     if !registry_auth.registry_identity(q.identity) {
         return Error("invalid registry identity")
     }
     let mut c = continuation(tx, tables, "dependents", q.identity, q.after)?
-    let total = store.totals(tx, tables.used_count,
-        q.identity) ?=> |_| "dependent count unavailable"
-    let mut it = store.range(tx, tables.used_by, Excluded((clone(q.identity), clone(c.last))),
-        Unbounded) ?=> |_| "dependent lookup failed"
+    let total = store.totals(tx, tables.used_count, q.identity)
+        ?=> |_| "dependent count unavailable"
+    let mut it = store.range(
+        tx,
+        tables.used_by,
+        Excluded((clone(q.identity), clone(c.last))),
+        Unbounded,
+    )
+        ?=> |_| "dependent lookup failed"
     let mut links: List[PackageLink] = list.new()
     let mut more: Option[String] = None
     let mut size = 0u64
@@ -303,8 +353,12 @@ pub fn dependents(tx: store.Tx, tables: directory.Tables, q: directory_query.Dep
         if key.0 != q.identity {
             break
         }
-        let link = PackageLink(identity: clone(row.identity), version: clone(row.version),
-            root: clone(row.root), package_url: package_url(row.identity, Some(clone(row.version))))
+        let link = PackageLink(
+            identity: clone(row.identity),
+            version: clone(row.version),
+            root: clone(row.root),
+            package_url: package_url(row.identity, Some(clone(row.version))),
+        )
         let cost = string.byte_len(pending.quoted(mcp.rpc.typed_json(link))) + 1
         if list.len(links) == limit || cost > 188416 - size {
             if size == 0 {
@@ -317,6 +371,10 @@ pub fn dependents(tx: store.Tx, tables: directory.Tables, q: directory_query.Dep
         c.last = clone(key.1)
         list.push(mut links, take link)
     }
-    Ok(ReversePage(identity: clone(q.identity), total: total.count, dependents: take links,
-        next: take more))
+    Ok(ReversePage(
+        identity: clone(q.identity),
+        total: total.count,
+        dependents: take links,
+        next: take more,
+    ))
 }

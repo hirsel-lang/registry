@@ -44,8 +44,14 @@ type Fetcher: send {
 }
 
 fn fetch_keys(take job: Fetcher) waits {
-    let Fetcher(client: take client, forge: take forge, index, clock, requests: take requests,
-        done: take done) = take job
+    let Fetcher(
+        client: take client,
+        forge: take forge,
+        index,
+        clock,
+        requests: take requests,
+        done: take done,
+    ) = take job
     while let Ok(_) = channel.receive(requests) {
         let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), KEY_FETCH_MS)
         let fetched = registry_auth.fetch_profile(client, forge, deadline)
@@ -56,18 +62,29 @@ fn fetch_keys(take job: Fetcher) waits {
 }
 
 fn answer_key(k: KeyRequest, profile: registry_auth.Profile, clock: Clock) {
-    let checked: Result[registry_auth.Verified, submit.Error] = if host.mono_ns(clock) >=
-        k.deadline {
+    let checked: Result[
+        registry_auth.Verified,
+        submit.Error,
+    ] = if host.mono_ns(clock) >= k.deadline {
         Error(Unavailable)
     } else {
-        submit.proof_result(registry_auth.verify_workload(k.intent, k.subject, k.proof, profile,
-            host.wall_ms(clock) / 1000))
+        submit
+            .proof_result(registry_auth.verify_workload(
+            k.intent,
+            k.subject,
+            k.proof,
+            profile,
+            host.wall_ms(clock) / 1000,
+        ))
     }
     let _ = channel.try_send(k.reply, take checked)
 }
 
-fn current_profile(held: Option[registry_auth.Profile], fetched: u64, now: u64) -> Option[
-    registry_auth.Profile] {
+fn current_profile(
+    held: Option[registry_auth.Profile],
+    fetched: u64,
+    now: u64,
+) -> Option[registry_auth.Profile] {
     if now < fetched || now - fetched >= KEY_TTL_NS {
         return None
     }
@@ -78,8 +95,14 @@ fn current_profile(held: Option[registry_auth.Profile], fetched: u64, now: u64) 
 }
 
 fn run_keyring(take k: Keyring) waits {
-    let Keyring(forges: take forges, clients: take clients, clock, tasks, inbox: take inbox,
-        back: take back) = take k
+    let Keyring(
+        forges: take forges,
+        clients: take clients,
+        clock,
+        tasks,
+        inbox: take inbox,
+        back: take back,
+    ) = take k
     let mut held: List[Option[registry_auth.Profile]] = list.new()
     let mut fetched: List[u64] = list.new()
     let mut fetching: List[bool] = list.new()
@@ -89,9 +112,22 @@ fn run_keyring(take k: Keyring) waits {
     let mut index = 0u64
     for take client in take clients {
         let (ask, asked): (Sender[()], Receiver[()]) = channel.new(1)
-        list.push(mut fetchers, task.spawn(tasks, bytes KEY_FETCH_BYTES, Fetcher(
-            client: take client, forge: registry_auth.shared_forge(forges[index]), index: index,
-            clock: clock, requests: take asked, done: channel.sender(back)), fetch_keys))
+        list.push(
+            mut fetchers,
+            task.spawn(
+                tasks,
+                bytes KEY_FETCH_BYTES,
+                Fetcher(
+                    client: take client,
+                    forge: registry_auth.shared_forge(forges[index]),
+                    index: index,
+                    clock: clock,
+                    requests: take asked,
+                    done: channel.sender(back),
+                ),
+                fetch_keys,
+            ),
+        )
         list.push(mut requests, take ask)
         list.push(mut held, None)
         list.push(mut fetched, 0)

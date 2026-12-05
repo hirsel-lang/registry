@@ -32,8 +32,11 @@ const WRITER_BYTES: u64 = 4096
 // their producers, plus the 16 HTTP sockets' start stamps. These never grow.
 const ACTIVE_BYTES: u64 = 3584
 
-pub fn settings(threshold_ms: u64, memory_bytes: u64, interval_ms: u64) -> Result[Settings,
-    String] {
+pub fn settings(
+    threshold_ms: u64,
+    memory_bytes: u64,
+    interval_ms: u64,
+) -> Result[Settings, String] {
     if threshold_ms == 0 || threshold_ms > 18446744073709 {
         return Error("registry_readiness.threshold_ms must fit positive monotonic nanoseconds")
     }
@@ -42,10 +45,14 @@ pub fn settings(threshold_ms: u64, memory_bytes: u64, interval_ms: u64) -> Resul
     }
     if interval_ms < 60000 || interval_ms > 18446744073709 {
         return Error(
-            "registry_readiness.interval_ms must be at least 60000 and fit monotonic nanoseconds")
+            "registry_readiness.interval_ms must be at least 60000 and fit monotonic nanoseconds",
+        )
     }
-    Ok(Settings(threshold_ns: threshold_ms * 1000000, memory_bytes, interval_ns: interval_ms *
-        1000000))
+    Ok(Settings(
+        threshold_ns: threshold_ms * 1000000,
+        memory_bytes,
+        interval_ns: interval_ms * 1000000,
+    ))
 }
 
 pub fn arguments(argv: Args) -> Result[(Option[Settings], u64), String] {
@@ -65,8 +72,11 @@ pub fn arguments(argv: Args) -> Result[(Option[Settings], u64), String] {
     let Some((memory, interval)) = std.string.split_once(remaining, ",") else {
         return Error(invalid)
     }
-    let numbers: (Result[u64, ParseError], Result[u64, ParseError], Result[u64, ParseError]) = (
-        int.parse(threshold), int.parse(memory), int.parse(interval))
+    let numbers: (
+        Result[u64, ParseError],
+        Result[u64, ParseError],
+        Result[u64, ParseError],
+    ) = (int.parse(threshold), int.parse(memory), int.parse(interval))
     let (Ok(t), Ok(m), Ok(i)) = numbers else {
         return Error(invalid)
     }
@@ -83,8 +93,13 @@ pub fn share(recorder: Option[Recorder]) -> Option[Recorder] noalloc {
 
 /// A full mailbox cannot delay a request. Each producer carries its losses to its next
 /// accepted sample, where the writer can include them in a subsequent summary.
-pub fn complete(recorder: Option[Recorder], stamps: Stamps, finished: u64, terminal: Terminal,
-    mut lost: u64) noalloc {
+pub fn complete(
+    recorder: Option[Recorder],
+    stamps: Stamps,
+    finished: u64,
+    terminal: Terminal,
+    mut lost: u64,
+) noalloc {
     if let Some(record) = recorder {
         let sample = Sample(stamps, finished, terminal, lost)
         if let Ok(()) = channel.try_send(record.samples, take sample) {
@@ -124,11 +139,14 @@ fn line(s: Sample, observed: u64, suppressed: u64, lost: u64) -> String {
     let worker = elapsed(stamps.worker, stamps.started)
     let checkpoint = elapsed(stamps.checkpoint, stamps.started)
     let release = elapsed(stamps.release_head, stamps.started)
-    let reply = elapsed(match s.terminal {
-        Replied => Some(s.finished),
-        Unavailable => Some(s.finished),
-        _ => None,
-    }, stamps.started)
+    let reply = elapsed(
+        match s.terminal {
+            Replied => Some(s.finished),
+            Unavailable => Some(s.finished),
+            _ => None,
+        },
+        stamps.started,
+    )
     "registry readiness terminal=\(terminal) dispatch_ns=\(dispatch) worker_ns=\(worker) checkpoint_ns=\(checkpoint) release_head_ns=\(release) reply_ns=\(reply) total_ns=\(total) observed=\(observed) suppressed=\(suppressed) lost=\(lost)\n"
 }
 
@@ -167,16 +185,25 @@ fn write(take writer: Writer) waits {
 }
 
 /// The channel's allocation and the writer's allocation limit both come out of the cap.
-pub fn start(config: Option[Settings], tasks: Tasks, clock: Clock, err: Stderr) -> (Option[
-    Recorder], Option[Task[()]]) {
+pub fn start(
+    config: Option[Settings],
+    tasks: Tasks,
+    clock: Clock,
+    err: Stderr,
+) -> (Option[Recorder], Option[Task[()]]) {
     let Some(limits) = config else {
         return (None, None)
     }
-    let fixed = ACTIVE_BYTES + option.unwrap(charge.task(bytes[()], WRITER_BYTES)) + option.unwrap(
-        charge.channel(bytes[Sample], 0))
+    let fixed = ACTIVE_BYTES
+        + option.unwrap(charge.task(bytes[()], WRITER_BYTES))
+        + option.unwrap(charge.channel(bytes[Sample], 0))
     let slots = order.min(1024u64, (limits.memory_bytes - fixed) / bytes[Sample])
     let (samples, incoming): (Sender[Sample], Receiver[Sample]) = channel.new(slots)
-    let writer = task.spawn(tasks, bytes WRITER_BYTES,
-        Writer(incoming: take incoming, clock, err, config: limits), write)
+    let writer = task.spawn(
+        tasks,
+        bytes WRITER_BYTES,
+        Writer(incoming: take incoming, clock, err, config: limits),
+        write,
+    )
     (Some(Recorder(samples: take samples)), Some(take writer))
 }

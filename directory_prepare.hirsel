@@ -7,20 +7,25 @@ pub type Prepared: send {
     published: Result[bool, String]
 }
 
-fn heads(db: store.Db, tables: directory.Tables) -> Result[(directory_graph.Head,
-    directory_graph.Head), String] waits {
-    let reader = store.reader(db, 0) ?=> |e| directory.store_error(take e,
-        "cannot read Directory heads")
+fn heads(
+    db: store.Db,
+    tables: directory.Tables,
+) -> Result[(directory_graph.Head, directory_graph.Head), String] waits {
+    let reader = store.reader(db, 0)
+        ?=> |e| directory.store_error(take e, "cannot read Directory heads")
     let snapshot = store.snapshot(db)
     let mut found: List[directory_graph.Head] = list.with_capacity(2)
     let kinds: Inline[checkpoint.LogKind, 2] = [Release, Status]
     for kind in kinds {
-        let head = store.get(reader, snapshot, tables.heads, kind) ?=> |e| directory.store_error(
-            take e, "cannot read Directory heads")
-        list.push(mut found, match take head {
-            Some(take h) => take h,
-            None => directory_graph.empty_head(),
-        })
+        let head = store.get(reader, snapshot, tables.heads, kind)
+            ?=> |e| directory.store_error(take e, "cannot read Directory heads")
+        list.push(
+            mut found,
+            match take head {
+                Some(take h) => take h,
+                None => directory_graph.empty_head(),
+            },
+        )
     }
     let status = list.pop(mut found)
     let release = list.pop(mut found)
@@ -37,22 +42,36 @@ fn on_log(log: tlog.Log, head: directory_graph.Head) -> bool {
     }
 }
 
-fn open_generation(projection: Dir, store_bytes: u64, clock: Clock, tasks: Tasks, random: Random) ->
-    Result[(Dir, store.Db, directory.Tables), String] waits {
+fn open_generation(
+    projection: Dir,
+    store_bytes: u64,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+) -> Result[(Dir, store.Db, directory.Tables), String] waits {
     let space = directory.generation(projection, true) ?=> |_| "cannot create Directory generation"
-    let mut db = store.open(tasks, space, clock, random, directory.opening(
-        store_bytes)) ?=> |e| directory.store_error(take e, "cannot open Directory")
-    let tables = store.bind_declaration(mut db, Migrate,
-        directory.schema) ?=> |e| directory.store_error(take e, "cannot bind Directory schema")
+    let mut db = store.open(tasks, space, clock, random, directory.opening(store_bytes))
+        ?=> |e| directory.store_error(take e, "cannot open Directory")
+    let tables = store.bind_declaration(mut db, Migrate, directory.schema)
+        ?=> |e| directory.store_error(take e, "cannot bind Directory schema")
     Ok((space, take db, take tables))
 }
 
 /// Builds the closed generation below projection. Publishing failures are reported in
 /// the result; the Directory is complete without them.
-pub fn prepare(profile: policy.Bound, c: Compiler, projection: Dir, runtime: discovery.Runtime,
-    pins: directory_log.Trust, mut snapshots: s3.Client, clock: Clock, tasks: Tasks, random: Random,
-    now: u64, get: scoped fn(String, u64) -> Result[Bytes, String] waits) -> Result[Prepared,
-    String] waits {
+pub fn prepare(
+    profile: policy.Bound,
+    c: Compiler,
+    projection: Dir,
+    runtime: discovery.Runtime,
+    pins: directory_log.Trust,
+    mut snapshots: s3.Client,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+    now: u64,
+    get: scoped fn(String, u64) -> Result[Bytes, String] waits,
+) -> Result[Prepared, String] waits {
     let name = directory.generation_name()
     match std.dir.remove_all(projection, name) {
         Ok(()) => {},
@@ -65,10 +84,17 @@ pub fn prepare(profile: policy.Bound, c: Compiler, projection: Dir, runtime: dis
     }
     directory_log.advance(clock, mut history, pins, Status, time, get)?
     directory_log.advance(clock, mut history, pins, Release, time, get)?
-    let mut start = directory_snapshot.hydrate(mut snapshots, projection, name,
-        runtime.projection_volume_bytes)
-    let (space0, db0, tables0) = open_generation(projection, runtime.projection_store_bytes, clock,
-        tasks, random)?
+    let mut start = directory_snapshot.hydrate(
+        mut snapshots,
+        projection,
+        name,
+        runtime.projection_volume_bytes,
+    )
+    let (
+        space0,
+        db0,
+        tables0,
+    ) = open_generation(projection, runtime.projection_store_bytes, clock, tasks, random)?
     let mut space = space0
     let mut db = take db0
     let mut tables = take tables0
@@ -78,15 +104,29 @@ pub fn prepare(profile: policy.Bound, c: Compiler, projection: Dir, runtime: dis
             let _ = store.close(take db)
             std.dir.remove_all(projection, name) ?=> |_| "cannot clear Directory generation"
             start = Cold("snapshot heads are not on the signed logs")
-            let (s, d, t) = open_generation(projection, runtime.projection_store_bytes, clock,
-                tasks, random)?
+            let (
+                s,
+                d,
+                t,
+            ) = open_generation(projection, runtime.projection_store_bytes, clock, tasks, random)?
             space = s
             db = take d
             tables = take t
         }
     }
-    discovery.refresh(tasks, clock, profile, c, mut db, tables, mut history, pins, now, get,
-        directory.uninterrupted)?
+    discovery.refresh(
+        tasks,
+        clock,
+        profile,
+        c,
+        mut db,
+        tables,
+        mut history,
+        pins,
+        now,
+        get,
+        directory.uninterrupted,
+    )?
     let (release, status) = heads(db, tables)?
     store.close(take db) ?=> |e| directory.store_error(take e, "cannot close prepared Directory")
     let current = match start {
@@ -101,22 +141,42 @@ pub fn prepare(profile: policy.Bound, c: Compiler, projection: Dir, runtime: dis
             Error(e) => Error(take e),
         }
     }
-    Ok(Prepared(start: take start, release: take release, status: take status,
-        published: take published))
+    Ok(Prepared(
+        start: take start,
+        release: take release,
+        status: take status,
+        published: take published,
+    ))
 }
 
-fn snapshot_client(n: Net, storage: deploy_config.StorageGeneration, vars: Env, key: Secret,
-    clock: Clock, tasks: Tasks, random: Random) -> Result[s3.Client, String] waits {
+fn snapshot_client(
+    n: Net,
+    storage: deploy_config.StorageGeneration,
+    vars: Env,
+    key: Secret,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+) -> Result[s3.Client, String] waits {
     let bucket = deploy_config.bucket(storage, true)
     let Ok(Some(id)) = env.get(vars, "SNAPSHOT_ACCESS_KEY_ID") else {
         return Error("SNAPSHOT_ACCESS_KEY_ID is unset")
     }
     let credentials = std.cred.from_secret(string.from(id), secret.share(key), "")
     // One lane carries a whole snapshot body.
-    let client = s3.start(n, tasks, take bucket, take credentials, None, System, clock, random,
+    let client = s3.start(
+        n,
+        tasks,
+        take bucket,
+        take credentials,
+        None,
+        System,
+        clock,
+        random,
         s3.LaneConfig(requested_lanes: 1, lane_bytes: 1073741824),
-        std.clock.deadline_after_ms(host.mono_ns(clock),
-        30000)) ?=> |_| "snapshot bucket unavailable"
+        std.clock.deadline_after_ms(host.mono_ns(clock), 30000),
+    )
+        ?=> |_| "snapshot bucket unavailable"
     Ok(take client)
 }
 
@@ -128,9 +188,19 @@ fn line(err: Stderr, a: String, b: String) waits {
     let _ = stderr.write(err, text)
 }
 
-pub fn main(argv: Args, compiler: Compiler, config: Dir, projection: Dir, n: Net, clock: Clock,
-    tasks: Tasks, random: Random, err: Stderr, vars: Env, snapshot_secret: Secret) -> Result[(),
-    Exit] waits {
+pub fn main(
+    argv: Args,
+    compiler: Compiler,
+    config: Dir,
+    projection: Dir,
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+    err: Stderr,
+    vars: Env,
+    snapshot_secret: Secret,
+) -> Result[(), Exit] waits {
     let values = policy.arguments(argv, 0) ?=> |reason| policy.report(err, reason)
     let run = scoped fn() -> Result[(), String] waits {
         let profile = policy.read(config, compiler, values)?
@@ -139,20 +209,38 @@ pub fn main(argv: Args, compiler: Compiler, config: Dir, projection: Dir, n: Net
         let pins = discovery.trust(profile, cfg.trust)?
         let origin = discovery.writer_origin(cfg)
         let pool = discovery.connection_pool(profile, n, clock, tasks)?
-        let mut snapshots = snapshot_client(n, deploy.storage, vars, snapshot_secret, clock, tasks,
-            random)?
-        let prepared = prepare(profile, compiler, projection, cfg.runtime, pins, mut snapshots,
-            clock, tasks, random, host.wall_ms(clock) / 1000, scoped fn(key: String, limit: u64) ->
-            Result[Bytes, String] waits {
-            discovery.fetch(std.http_client.handle(pool), origin, key, limit, clock)
-        })?
+        let mut snapshots = snapshot_client(
+            n,
+            deploy.storage,
+            vars,
+            snapshot_secret,
+            clock,
+            tasks,
+            random,
+        )?
+        let prepared = prepare(
+            profile,
+            compiler,
+            projection,
+            cfg.runtime,
+            pins,
+            mut snapshots,
+            clock,
+            tasks,
+            random,
+            host.wall_ms(clock) / 1000,
+            scoped fn(key: String, limit: u64) -> Result[Bytes, String] waits {
+                discovery.fetch(std.http_client.handle(pool), origin, key, limit, clock)
+            },
+        )?
         match prepared.start {
             Hydrated(pointer) => line(err, "hydrated ", pointer.key),
             Cold(reason) => line(err, "replayed from empty: ", reason),
         }
         match prepared.published {
-            Ok(true) => line(err, "published at release head ",
-                pending.decimal(prepared.release.size)),
+            Ok(
+                true,
+            ) => line(err, "published at release head ", pending.decimal(prepared.release.size)),
             Ok(false) => {},
             Error(reason) => line(err, "not published: ", reason),
         }
@@ -169,16 +257,33 @@ pub fn main(argv: Args, compiler: Compiler, config: Dir, projection: Dir, n: Net
 
 /// Prints the byte length of the current generation's snapshot, or 0 when none is published.
 /// The supervisor sizes the projection filesystem from it before `main` runs.
-pub fn length(argv: Args, config: Dir, n: Net, clock: Clock, tasks: Tasks, random: Random,
-    out: Stdout, err: Stderr, vars: Env, snapshot_secret: Secret) -> Result[(), Exit] waits {
+pub fn length(
+    argv: Args,
+    config: Dir,
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+    out: Stdout,
+    err: Stderr,
+    vars: Env,
+    snapshot_secret: Secret,
+) -> Result[(), Exit] waits {
     if args.len(argv) != 0 {
         let _ = stderr.write(err, "usage: snapshot_length\n")
         return Error(Exit(status: 2))
     }
     let run = scoped fn() -> Result[u64, String] waits {
         let deploy = deploy_config.read(config)?
-        let mut snapshots = snapshot_client(n, deploy.storage, vars, snapshot_secret, clock, tasks,
-            random)?
+        let mut snapshots = snapshot_client(
+            n,
+            deploy.storage,
+            vars,
+            snapshot_secret,
+            clock,
+            tasks,
+            random,
+        )?
         match directory_snapshot.read_pointer(mut snapshots, directory.generation_name())? {
             Some((_, pointer)) => Ok(pointer.length),
             None => Ok(0),

@@ -76,14 +76,17 @@ pub fn strings(raw: String) -> Result[List[String], String] {
 pub fn release_terms(raw: String) -> String {
     let mut result = string.new()
     let mut last = 0u64
-    search.visit_words(raw, scoped fn(take word: String, start: u64, end: u64) {
-        if string.byte_len(word) > 64 {
-            string.push(mut result, string.slice(raw, last, start))
-            string.push(mut result, directory_code.term_word(word))
-            string.push(mut result, " ")
-            last = end
-        }
-    })
+    search.visit_words(
+        raw,
+        scoped fn(take word: String, start: u64, end: u64) {
+            if string.byte_len(word) > 64 {
+                string.push(mut result, string.slice(raw, last, start))
+                string.push(mut result, directory_code.term_word(word))
+                string.push(mut result, " ")
+                last = end
+            }
+        },
+    )
     if last == 0 {
         return clone(raw)
     }
@@ -96,8 +99,13 @@ fn add_word(mut out: String, value: String) {
     string.push(mut out, value)
 }
 
-pub fn decode(release: pending.ReleaseFields, index: u64, data: Bytes, intent: Bytes,
-    origin: String) -> Result[(Document, Facts), String] {
+pub fn decode(
+    release: pending.ReleaseFields,
+    index: u64,
+    data: Bytes,
+    intent: Bytes,
+    origin: String,
+) -> Result[(Document, Facts), String] {
     if pending.sha256_hex(data) != release.facts_digest {
         return Error("checked-library sidecar digest mismatch")
     }
@@ -106,8 +114,9 @@ pub fn decode(release: pending.ReleaseFields, index: u64, data: Bytes, intent: B
     }
     let fields = object(wire)?
     let header = object(member(fields, "header")?)?
-    if text(fields, "root")? != release.root || text(header, "identity")? != release.identity ||
-        text(header, "version")? != release.version {
+    if text(fields, "root")? != release.root
+        || text(header, "identity")? != release.identity
+        || text(header, "version")? != release.version {
         return Error("checked-library sidecar disagrees with release")
     }
     let Some(scope) = registry_auth.scope_of_identity(release.identity) else {
@@ -144,9 +153,16 @@ pub fn decode(release: pending.ReleaseFields, index: u64, data: Bytes, intent: B
                 add_word(mut words, doc)
             }
             list.push(mut signatures, clone(signature))
-            list.push(mut exports, Export(module_path: clone(path), name: take name,
-                definition: text(export, "definition")?, signature: take signature, item: clone(
-                item)))
+            list.push(
+                mut exports,
+                Export(
+                    module_path: clone(path),
+                    name: take name,
+                    definition: text(export, "definition")?,
+                    signature: take signature,
+                    item: clone(item),
+                ),
+            )
         }
     }
     let authority = member(fields, "authority")?
@@ -176,19 +192,41 @@ pub fn decode(release: pending.ReleaseFields, index: u64, data: Bytes, intent: B
             string.from("kinds")
         },
     }
-    Ok((Document(identity: clone(release.identity), version: clone(release.version),
-        scope: take scope, published: release.time, leaf_index: index, source_commit: clone(
-        release.source_commit), description: clone(release.description), search_text: release_terms(
-        words), signatures: take signatures, dependencies: take deps,
-        dependency_ids: take dependency_ids, reached: take reached, verdict: take verdict,
-        kinds: take kinds, lifecycle: Active, advisories: map.new()), Facts(ceilings: allowances(
-        intent, release, origin, bindings)?, authority: take authority, bindings: take bindings,
-        exports: take exports)))
+    Ok((
+        Document(
+            identity: clone(release.identity),
+            version: clone(release.version),
+            scope: take scope,
+            published: release.time,
+            leaf_index: index,
+            source_commit: clone(release.source_commit),
+            description: clone(release.description),
+            search_text: release_terms(words),
+            signatures: take signatures,
+            dependencies: take deps,
+            dependency_ids: take dependency_ids,
+            reached: take reached,
+            verdict: take verdict,
+            kinds: take kinds,
+            lifecycle: Active,
+            advisories: map.new(),
+        ),
+        Facts(
+            ceilings: allowances(intent, release, origin, bindings)?,
+            authority: take authority,
+            bindings: take bindings,
+            exports: take exports,
+        ),
+    ))
 }
 
 // The signed release leaf authenticates the digest of the original intent.
-fn allowances(data: Bytes, release: pending.ReleaseFields, origin: String, checked: String) ->
-    Result[Map[String, List[String]], String] {
+fn allowances(
+    data: Bytes,
+    release: pending.ReleaseFields,
+    origin: String,
+    checked: String,
+) -> Result[Map[String, List[String]], String] {
     if pending.sha256_hex(data) != release.auth.intent_digest {
         return Error("publish intent digest mismatch")
     }
@@ -199,11 +237,14 @@ fn allowances(data: Bytes, release: pending.ReleaseFields, origin: String, check
     let Publish(publication) = view intent.action else {
         return Error("expected a publish intent")
     }
-    if intent.origin != origin || intent.scope != option.unwrap(registry_auth.scope_of_identity(
-        release.identity)) || order.max(intent.generation, 1u64) != release.generation ||
-        publication.root != release.root || publication.identity != release.identity ||
-        publication.version != release.version || publication.description != release.description ||
-        publication.source_commit != release.source_commit {
+    if intent.origin != origin
+        || intent.scope != option.unwrap(registry_auth.scope_of_identity(release.identity))
+        || order.max(intent.generation, 1u64) != release.generation
+        || publication.root != release.root
+        || publication.identity != release.identity
+        || publication.version != release.version
+        || publication.description != release.description
+        || publication.source_commit != release.source_commit {
         return Error("publish intent disagrees with release")
     }
     let ceilings = view publication.ceilings

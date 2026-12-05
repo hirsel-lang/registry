@@ -8,51 +8,87 @@ fn index_rows(mut tx: store.Tx, tables: directory.Tables) -> Result[(), store.Er
         let doc = web_doc(identity, "1.0.0", i, Active, synopsis)
         let root = pending.sha256_hex(string.as_bytes(identity))
         store.put(mut tx, tables.docs, clone(root), take doc)?
-        store.put(mut tx, tables.graph.current, clone(identity),
-            directory_graph.Link(identity: take identity, version: "1.0.0", root: take root))?
+        store.put(
+            mut tx,
+            tables.graph.current,
+            clone(identity),
+            directory_graph.Link(identity: take identity, version: "1.0.0", root: take root),
+        )?
     }
     Ok(())
 }
 
-fn machine_set_head(mut tx: store.Tx, env: (directory.Tables, checkpoint.LogKind,
-    directory_graph.Head)) -> Result[(), store.Error] {
+fn machine_set_head(
+    mut tx: store.Tx,
+    env: (directory.Tables, checkpoint.LogKind, directory_graph.Head),
+) -> Result[(), store.Error] {
     store.put(mut tx, env.0.heads, env.1, clone(env.2))
 }
 
 fn index_answers(take lane: discovery.Lane) waits {
-    discovery.answers(take lane, policy.defaults(), scoped fn(_root: String) -> Result[Bytes,
-        String] {
-        Error("index must not fetch a package frame")
-    }, fixture_extract, no_deny_rows, scoped fn(_deadline: u64) -> Result[directory_graph.Head,
-        String] {
-        Ok(directory_graph.empty_head())
-    }, scoped fn(_deadline: u64) -> Result[directory_graph.Head, String] {
-        Ok(directory_graph.empty_head())
-    }, no_metadata_age, scoped fn() {})
+    discovery.answers(
+        take lane,
+        policy.defaults(),
+        scoped fn(_root: String) -> Result[Bytes, String] {
+            Error("index must not fetch a package frame")
+        },
+        fixture_extract,
+        no_deny_rows,
+        scoped fn(_deadline: u64) -> Result[directory_graph.Head, String] {
+            Ok(directory_graph.empty_head())
+        },
+        scoped fn(_deadline: u64) -> Result[directory_graph.Head, String] {
+            Ok(directory_graph.empty_head())
+        },
+        no_metadata_age,
+        scoped fn() {},
+    )
 }
 
 fn index_dispatch(take job: (Receiver[directory_service.Call], Clock, Tasks)) waits {
     let (take calls, clock, tasks) = take job
-    discovery.dispatch(take calls, clock, 1, None, scoped fn(take lane: discovery.Lane) -> Task[
-        ()] {
-        task.spawn(tasks, bytes 50331648, take lane, index_answers)
-    })
+    discovery.dispatch(
+        take calls,
+        clock,
+        1,
+        None,
+        scoped fn(take lane: discovery.Lane) -> Task[()] {
+            task.spawn(tasks, bytes 50331648, take lane, index_answers)
+        },
+    )
 }
 
 fn machine_projection(w: WebDb, slots: u64) -> directory_service.Ready waits {
     let mut ready = web_projection(w, slots)
     let reader = result.unwrap(store.reader(w.db, 0))
-    ready.pin.head = result.unwrap(
-        directory_service.release_head(reader, ready.pin.snapshot, w.tables))
+    ready
+        .pin
+        .head = result.unwrap(directory_service.release_head(reader, ready.pin.snapshot, w.tables))
     take ready
 }
 
-fn machine_http(client: std.http_client.Client, base: String, clock: Clock, path: String,
-    want: u16) -> Result[Bytes, String] waits {
+fn machine_http(
+    client: std.http_client.Client,
+    base: String,
+    clock: Clock,
+    path: String,
+    want: u16,
+) -> Result[Bytes, String] waits {
     let mut headers: List[(String, String)] = list.new()
     list.push(mut headers, ("If-None-Match", "*"))
-    let (status, cache, etag, _, body) = http_get_headers(client, base, path, headers,
-        std.clock.deadline_after_ms(host.mono_ns(clock), 7000))?
+    let (
+        status,
+        cache,
+        etag,
+        _,
+        body,
+    ) = http_get_headers(
+        client,
+        base,
+        path,
+        headers,
+        std.clock.deadline_after_ms(host.mono_ns(clock), 7000),
+    )?
     require(status == want, "unexpected status \(status) for \(path)")?
     require(cache == "no-store" && etag == None, "machine GET supplied a cache validator")?
     Ok(take body)
@@ -60,20 +96,42 @@ fn machine_http(client: std.http_client.Client, base: String, clock: Clock, path
 
 // The exact-version page is anonymous Directory HTML: briefly shared and servable stale, still
 // without a validator, while its metadata.json and overview.md stay no-store.
-fn page_http(client: std.http_client.Client, base: String, clock: Clock, path: String) -> Result[
-    Bytes, String] waits {
+fn page_http(
+    client: std.http_client.Client,
+    base: String,
+    clock: Clock,
+    path: String,
+) -> Result[Bytes, String] waits {
     let mut headers: List[(String, String)] = list.new()
     list.push(mut headers, ("If-None-Match", "*"))
-    let (status, cache, etag, _, body) = http_get_headers(client, base, path, headers,
-        std.clock.deadline_after_ms(host.mono_ns(clock), 7000))?
+    let (
+        status,
+        cache,
+        etag,
+        _,
+        body,
+    ) = http_get_headers(
+        client,
+        base,
+        path,
+        headers,
+        std.clock.deadline_after_ms(host.mono_ns(clock), 7000),
+    )?
     require(status == 200, "unexpected status \(status) for \(path)")?
-    require(cache == directory_web.LIVE_PAGE_CACHE && etag == None,
-        "anonymous exact-version page lost its live cache policy or gained a validator")?
+    require(
+        cache == directory_web.LIVE_PAGE_CACHE && etag == None,
+        "anonymous exact-version page lost its live cache policy or gained a validator",
+    )?
     Ok(take body)
 }
 
-fn index_json(client: std.http_client.Client, base: String, clock: Clock, path: String,
-    want: u16) -> Result[mcp.rpc.Fields, String] waits {
+fn index_json(
+    client: std.http_client.Client,
+    base: String,
+    clock: Clock,
+    path: String,
+    want: u16,
+) -> Result[mcp.rpc.Fields, String] waits {
     let body = machine_http(client, base, clock, path, want)?
     require(list.len(body) <= 65536, "index response exceeded 64 KiB")?
     directory_facts.object(string.from_utf8(take body) ?=> |_| "invalid index UTF-8")
@@ -85,8 +143,12 @@ fn index_path(limit: u64, after: String) -> String {
     take path
 }
 
-fn machine_page(client: std.http_client.Client, base: String, clock: Clock, limit: u64) -> Result[
-    (), String] waits {
+fn machine_page(
+    client: std.http_client.Client,
+    base: String,
+    clock: Clock,
+    limit: u64,
+) -> Result[(), String] waits {
     let mut next = string.from("")
     let mut found: Map[String, String] = map.new()
     for _ in 0u64 .. 103u64 {
@@ -104,8 +166,10 @@ fn machine_page(client: std.http_client.Client, base: String, clock: Clock, limi
             let identity = directory_facts.text(item, "identity")?
             let version = directory_facts.text(item, "version")?
             let root = directory_facts.text(item, "root")?
-            require(previous == "" || order.compare(previous, identity) == Less,
-                "index rows are out of order")?
+            require(
+                previous == "" || order.compare(previous, identity) == Less,
+                "index rows are out of order",
+            )?
             require(!map.contains(found, identity), "index repeated a package")?
             map.insert(mut found, clone(identity), take root)
             previous = take identity
@@ -117,8 +181,10 @@ fn machine_page(client: std.http_client.Client, base: String, clock: Clock, limi
             for i in 0u64 .. 102u64 {
                 let identity = user_identity(i)
                 let root = map.get(found, identity) ?=> |_| "index omitted a package"
-                require(root == pending.sha256_hex(string.as_bytes(identity)),
-                    "index returned the wrong package root")?
+                require(
+                    root == pending.sha256_hex(string.as_bytes(identity)),
+                    "index returned the wrong package root",
+                )?
             }
             return Ok(())
         }
@@ -127,10 +193,20 @@ fn machine_page(client: std.http_client.Client, base: String, clock: Clock, limi
     Error("index never ended")
 }
 
-fn check_machine_index(client: std.http_client.Client, base: String, clock: Clock, calls: Sender[
-    directory_service.Call], mut w: WebDb) -> Result[(), String] waits {
-    for invalid in ["/index.json?limit=0", "/index.json?limit=101", "/index.json?limit=1&limit=2",
-        "/index.json?after=", "/index.json?unknown=1"] {
+fn check_machine_index(
+    client: std.http_client.Client,
+    base: String,
+    clock: Clock,
+    calls: Sender[directory_service.Call],
+    mut w: WebDb,
+) -> Result[(), String] waits {
+    for invalid in [
+        "/index.json?limit=0",
+        "/index.json?limit=101",
+        "/index.json?limit=1&limit=2",
+        "/index.json?after=",
+        "/index.json?unknown=1",
+    ] {
         let bad = index_json(client, base, clock, invalid, 400)?
         require(directory_facts.text(bad, "error")? == "invalid_query", "accepted invalid query")?
     }
@@ -143,34 +219,63 @@ fn check_machine_index(client: std.http_client.Client, base: String, clock: Cloc
     let two = index_json(client, base, clock, index_path(1, after), 200)?
     let two_rows = directory_facts.array(directory_facts.member(two, "packages")?)?
     require(list.len(two_rows) == 1, "cursor ignored the requested page size")?
-    require(directory_facts.text(directory_facts.object(two_rows[0])?, "identity")? ==
-        "acme.dev/user_01@1", "cursor repeated or skipped a row")?
+    require(
+        directory_facts.text(directory_facts.object(two_rows[0])?, "identity")?
+            == "acme.dev/user_01@1",
+        "cursor repeated or skipped a row",
+    )?
     let wide = index_json(client, base, clock, "/index.json?limit=100", 200)?
     let wide_rows = directory_facts.array(directory_facts.member(wide, "packages")?)?
-    require(list.len(wide_rows) < 100 && list.len(wide_rows) >= 50,
-        "index did not apply byte bound")?
+    require(
+        list.len(wide_rows) < 100 && list.len(wide_rows) >= 50,
+        "index did not apply byte bound",
+    )?
     machine_page(client, base, clock, 100)?
     let initial = directory_graph.empty_head()
     let logs: Inline[checkpoint.LogKind, 2] = [Release, Status]
     for changed in logs {
         let (kind, head): (checkpoint.LogKind, directory_graph.Head) = match changed {
-            Release => (Release, directory_graph.Head(size: initial.size,
-                hash: pending.sha256_hex(b"changed release"))),
-            Status => (Status, directory_graph.Head(size: initial.size + 1,
-                hash: clone(initial.hash))),
+            Release => (
+                Release,
+                directory_graph.Head(
+                    size: initial.size,
+                    hash: pending.sha256_hex(b"changed release"),
+                ),
+            ),
+            Status => (
+                Status,
+                directory_graph.Head(size: initial.size + 1, hash: clone(initial.hash)),
+            ),
         }
-        directory.commit_value(store.run(mut w.db, None, (store.copy_env(w.tables), kind,
-            take head), machine_set_head), "index head update")?
+        directory.commit_value(
+            store.run(
+                mut w.db,
+                None,
+                (store.copy_env(w.tables), kind, take head),
+                machine_set_head,
+            ),
+            "index head update",
+        )?
         result.unwrap(channel.send(calls, Projection(machine_projection(w, 0))))
         let stale = index_json(client, base, clock, index_path(1, after), 409)?
-        require(directory_facts.text(stale, "error")? == "stale_cursor",
-            "stale cursor was accepted")?
+        require(
+            directory_facts.text(stale, "error")? == "stale_cursor",
+            "stale cursor was accepted",
+        )?
         let refused = index_json(client, base, clock, "/index.json", 503)?
-        require(directory_facts.text(refused, "error")? == "temporarily_unavailable",
-            "mismatched signed head served a page")?
-        directory.commit_value(store.run(mut w.db, None,
-            (store.copy_env(w.tables), kind, clone(initial)), machine_set_head),
-            "index head reset")?
+        require(
+            directory_facts.text(refused, "error")? == "temporarily_unavailable",
+            "mismatched signed head served a page",
+        )?
+        directory.commit_value(
+            store.run(
+                mut w.db,
+                None,
+                (store.copy_env(w.tables), kind, clone(initial)),
+                machine_set_head,
+            ),
+            "index head reset",
+        )?
     }
     Ok(())
 }
@@ -178,23 +283,41 @@ fn check_machine_index(client: std.http_client.Client, base: String, clock: Cloc
 /// A GET uses exclusive continuation and a pinned head pair, even under a smaller byte budget
 /// than its requested row count. Changing either head refuses the old cursor.
 @test
-fn machine_index_http(parent: Dir, net: Net, clock: Clock, random: Random, tasks: Tasks) -> Result[
-    (), String] waits {
+fn machine_index_http(
+    parent: Dir,
+    net: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
     let mut w = web_db(parent, clock, random, tasks, list.new())
-    directory.commit_value(store.run(mut w.db, None, store.copy_env(w.tables), index_rows),
-        "index fixture rows")?
+    directory.commit_value(
+        store.run(mut w.db, None, store.copy_env(w.tables), index_rows),
+        "index fixture rows",
+    )?
     let (listener, addr) = result.unwrap(host.listen(net, std.net.localhost(0), 8))
-    let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
-        channel.new(8)
+    let (
+        to,
+        from,
+    ): (Sender[directory_service.Call], Receiver[directory_service.Call]) = channel.new(8)
     let worker = task.spawn(tasks, bytes 67108864, (take from, clock, tasks), index_dispatch)
     let (stop, stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
-    let server = task.spawn(tasks, bytes 67108864, (take listener, channel.sender(to),
-        take stopping, clock, tasks, web_site()), serve_install)
+    let server = task.spawn(
+        tasks,
+        bytes 67108864,
+        (take listener, channel.sender(to), take stopping, clock, tasks, web_site()),
+        serve_install,
+    )
     result.unwrap(channel.send(to, Projection(machine_projection(w, 1))))
-    let pool = result.unwrap(
-        std.http_client.pool(net, clock, tasks, System, std.http_client.limits(1048576)))
-    let verdict = check_machine_index(std.http_client.handle(pool), loopback(addr), clock, to,
-        mut w)
+    let pool = result
+        .unwrap(std.http_client.pool(net, clock, tasks, System, std.http_client.limits(1048576)))
+    let verdict = check_machine_index(
+        std.http_client.handle(pool),
+        loopback(addr),
+        clock,
+        to,
+        mut w,
+    )
     let _ = channel.try_send(stop, 1u64)
     let _ = task.join(take server)
     let _ = channel.send(to, ClosedListener)
@@ -203,13 +326,19 @@ fn machine_index_http(parent: Dir, net: Net, clock: Clock, random: Random, tasks
     verdict
 }
 
-fn no_metadata_age(_covering: directory_graph.Head, _served: directory_graph.Head, _now: u64,
-    _deadline: u64) -> Result[Option[u64], String] {
+fn no_metadata_age(
+    _covering: directory_graph.Head,
+    _served: directory_graph.Head,
+    _now: u64,
+    _deadline: u64,
+) -> Result[Option[u64], String] {
     Error("metadata not used in this fixture")
 }
 
-fn exact_fixture_labels(mut tx: store.Tx, env: (directory.Tables, directory_graph.Head)) -> Result[
-    (), store.Error] {
+fn exact_fixture_labels(
+    mut tx: store.Tx,
+    env: (directory.Tables, directory_graph.Head),
+) -> Result[(), store.Error] {
     let identity = "acme.dev/checked@1"
     for version in ["1.0.0", "1.1.0", "1.2.0", "1.3.0-alpha", "1.4.0", "1.5.0"] {
         let root = pending.library_root(string.as_bytes(cat3(identity, ":", version)))
@@ -219,71 +348,125 @@ fn exact_fixture_labels(mut tx: store.Tx, env: (directory.Tables, directory_grap
     store.put(mut tx, env.0.heads, Release, clone(env.1))
 }
 
-fn exact_workers(take job: (Receiver[directory_service.Call], Clock, Tasks, directory_graph.Head,
-    Option[u64])) waits {
+fn exact_workers(
+    take job: (Receiver[directory_service.Call], Clock, Tasks, directory_graph.Head, Option[u64]),
+) waits {
     let (take calls, clock, tasks, take release, witness) = take job
-    discovery.dispatch(take calls, clock, 1, None, scoped fn(take lane: discovery.Lane) -> Task[
-        ()] {
-        task.spawn(tasks, bytes 50331648, (take lane, clone(release), witness), fn(take input: (
-            discovery.Lane, directory_graph.Head, Option[u64])) waits {
-            let (take worker, take verified, witness_time) = take input
-            discovery.answers(take worker, policy.defaults(), scoped fn(_root: String) -> Result[
-                Bytes, String] {
-                Error("checked metadata should not fetch a package frame")
-            }, fixture_extract, no_deny_rows, scoped fn(_deadline: u64) -> Result[
-                directory_graph.Head, String] {
-                Ok(directory_graph.empty_head())
-            }, scoped fn(_deadline: u64) -> Result[directory_graph.Head, String] {
-                Ok(clone(verified))
-            }, scoped fn(covering: directory_graph.Head, served: directory_graph.Head, _now: u64,
-                _deadline: u64) -> Result[Option[u64], String] {
-                if covering != verified || served != verified {
-                    return Error("wrong pinned release prefix")
-                }
-                Ok(witness_time)
-            }, scoped fn() {})
-        })
-    })
+    discovery.dispatch(
+        take calls,
+        clock,
+        1,
+        None,
+        scoped fn(take lane: discovery.Lane) -> Task[()] {
+            task.spawn(
+                tasks,
+                bytes 50331648,
+                (take lane, clone(release), witness),
+                fn(take input: (discovery.Lane, directory_graph.Head, Option[u64])) waits {
+                    let (take worker, take verified, witness_time) = take input
+                    discovery.answers(
+                        take worker,
+                        policy.defaults(),
+                        scoped fn(_root: String) -> Result[Bytes, String] {
+                            Error("checked metadata should not fetch a package frame")
+                        },
+                        fixture_extract,
+                        no_deny_rows,
+                        scoped fn(_deadline: u64) -> Result[directory_graph.Head, String] {
+                            Ok(directory_graph.empty_head())
+                        },
+                        scoped fn(_deadline: u64) -> Result[directory_graph.Head, String] {
+                            Ok(clone(verified))
+                        },
+                        scoped fn(
+                            covering: directory_graph.Head,
+                            served: directory_graph.Head,
+                            _now: u64,
+                            _deadline: u64,
+                        ) -> Result[Option[u64], String] {
+                            if covering != verified || served != verified {
+                                return Error("wrong pinned release prefix")
+                            }
+                            Ok(witness_time)
+                        },
+                        scoped fn() {},
+                    )
+                },
+            )
+        },
+    )
 }
 
-fn check_exact_json(client: std.http_client.Client, base: String, clock: Clock, path: String,
-    want_reason: String, want_age: u64, now: u64, witness: bool) -> Result[(), String] waits {
+fn check_exact_json(
+    client: std.http_client.Client,
+    base: String,
+    clock: Clock,
+    path: String,
+    want_reason: String,
+    want_age: u64,
+    now: u64,
+    witness: bool,
+) -> Result[(), String] waits {
     let raw = machine_http(client, base, clock, path, 200)?
     let body = directory_facts.object(string.from_utf8(take raw) ?=> |_| "metadata UTF-8")?
     let selection = directory_facts.object(directory_facts.member(body, "selection")?)?
-    require(directory_facts.text(selection, "reason")? == want_reason && directory_facts.member(
-        selection, "automatic_selection_eligible")? == (if want_reason == "eligible" {
-        "true"
-    } else {
-        "false"
-    }), "wrong age decision")?
-    require(directory_facts.text(selection, "trust_mode")? == if witness {
-        "witnessed"
-    } else {
-        "preview-unwitnessed"
-    }, "wrong registry trust mode")?
-    require(directory_facts.member(selection, "age_anchor")? == pending.decimal(want_age) &&
-        directory_facts.member(selection, "default_eligible_after")? == pending.decimal(want_age +
-        259200) && directory_facts.member(selection, "as_of")? == pending.decimal(now),
-        "wrong verified age times")?
-    require(directory_facts.member(selection, "exact_version_eligible")? == if want_reason ==
-        "retired" {
-        "false"
-    } else {
-        "true"
-    }, "exact version bypassed more than the age wait")?
+    require(
+        directory_facts.text(selection, "reason")? == want_reason
+            && directory_facts.member(selection, "automatic_selection_eligible")?
+                == (
+                    if want_reason == "eligible" {
+                        "true"
+                    } else {
+                        "false"
+                    }
+                ),
+        "wrong age decision",
+    )?
+    require(
+        directory_facts.text(selection, "trust_mode")?
+            == if witness {
+                "witnessed"
+            } else {
+                "preview-unwitnessed"
+            },
+        "wrong registry trust mode",
+    )?
+    require(
+        directory_facts.member(selection, "age_anchor")? == pending.decimal(want_age)
+            && directory_facts.member(selection, "default_eligible_after")?
+                == pending.decimal(want_age + 259200)
+            && directory_facts.member(selection, "as_of")? == pending.decimal(now),
+        "wrong verified age times",
+    )?
+    require(
+        directory_facts.member(selection, "exact_version_eligible")?
+            == if want_reason == "retired" {
+                "false"
+            } else {
+                "true"
+            },
+        "exact version bypassed more than the age wait",
+    )?
     let checked = directory_facts.array(directory_facts.member(body, "checked_interface")?)?
     require(list.len(checked) == 1, "checked interface omitted its export")?
     let item = directory_facts.object(checked[0])?
-    require(directory_facts.text(item, "signature")? == "pub fn example() -> u64",
-        "metadata changed a checked signature")?
+    require(
+        directory_facts.text(item, "signature")? == "pub fn example() -> u64",
+        "metadata changed a checked signature",
+    )?
     let authority = directory_facts.object(directory_facts.member(body, "authority")?)?
     require(directory_facts.text(authority, "verdict")? == "pure", "metadata omitted authority")?
     Ok(())
 }
 
-fn exact_arm(parent: Dir, net: Net, host_clock: Clock, random: Random, tasks: Tasks,
-    witness: Option[u64]) -> Result[(), String] waits {
+fn exact_arm(
+    parent: Dir,
+    net: Net,
+    host_clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    witness: Option[u64],
+) -> Result[(), String] waits {
     let id = "acme.dev/checked@1"
     let prefix = "/p/acme.dev/checked@1/"
     let mut exports: List[directory_facts.Export] = list.new()
@@ -292,11 +475,20 @@ fn exact_arm(parent: Dir, net: Net, host_clock: Clock, random: Random, tasks: Ta
     facts.authority = "{\"verdict\":\"pure\",\"carried\":{},\"reached\":{}}"
     let mut rows: List[WebRow] = list.new()
     list.push(mut rows, web_row(web_doc(id, "1.0.0", 0, Active, "Version one"), clone(facts)))
-    list.push(mut rows, web_row(
-        web_doc(id, "1.1.0", 0, Retired("old", "Use another version"), "Version two"), clone(
-        facts)))
-    list.push(mut rows, web_row(
-        web_doc(id, "1.2.0", 0, TakenDown("legal", "Unavailable"), "Version three"), clone(facts)))
+    list.push(
+        mut rows,
+        web_row(
+            web_doc(id, "1.1.0", 0, Retired("old", "Use another version"), "Version two"),
+            clone(facts),
+        ),
+    )
+    list.push(
+        mut rows,
+        web_row(
+            web_doc(id, "1.2.0", 0, TakenDown("legal", "Unavailable"), "Version three"),
+            clone(facts),
+        ),
+    )
     list.push(mut rows, web_row(web_doc(id, "1.3.0-alpha", 0, Active, "Preview"), take facts))
     // The preview header is ten bytes longer. Each version uses the same fixed-width fields.
     let at_cap = if witness == None {
@@ -309,14 +501,20 @@ fn exact_arm(parent: Dir, net: Net, host_clock: Clock, random: Random, tasks: Ta
         std.string.push_repeat(mut signature, "x", width)
         let mut wide_exports: List[directory_facts.Export] = list.new()
         list.push(mut wide_exports, web_export("lib", "example", signature, "Checked."))
-        list.push(mut rows, web_row(web_doc(id, version, 0, Active, "Large interface"),
-            web_facts(take wide_exports)))
+        list.push(
+            mut rows,
+            web_row(
+                web_doc(id, version, 0, Active, "Large interface"),
+                web_facts(take wide_exports),
+            ),
+        )
     }
     let release = directory_graph.Head(size: 6, hash: pending.sha256_hex(b"release root"))
     let mut w = web_db(parent, host_clock, random, tasks, take rows)
     directory.commit_value(
         store.run(mut w.db, None, (store.copy_env(w.tables), clone(release)), exact_fixture_labels),
-        "exact version labels")?
+        "exact version labels",
+    )?
     let anchor = match witness {
         Some(time) => order.max(1764374400u64, time),
         None => 1764374400u64,
@@ -325,16 +523,32 @@ fn exact_arm(parent: Dir, net: Net, host_clock: Clock, random: Random, tasks: Ta
     let (time, take initial_wall) = provide.clock(0, first * 1000)
     let mut wall_hand = take initial_wall
     let (listener, addr) = result.unwrap(host.listen(net, std.net.localhost(0), 8))
-    let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
-        channel.new(8)
-    let worker = task.spawn(tasks, bytes 67108864, (take from, time, tasks, take release, witness),
-        exact_workers)
+    let (
+        to,
+        from,
+    ): (Sender[directory_service.Call], Receiver[directory_service.Call]) = channel.new(8)
+    let worker = task.spawn(
+        tasks,
+        bytes 67108864,
+        (take from, time, tasks, take release, witness),
+        exact_workers,
+    )
     let (stop, stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
-    let server = task.spawn(tasks, bytes 67108864, (take listener, channel.sender(to),
-        take stopping, time, tasks, web_site()), serve_install)
+    let server = task.spawn(
+        tasks,
+        bytes 67108864,
+        (take listener, channel.sender(to), take stopping, time, tasks, web_site()),
+        serve_install,
+    )
     result.unwrap(channel.send(to, Projection(machine_projection(w, 1))))
-    let pool = result.unwrap(
-        std.http_client.pool(net, host_clock, tasks, System, std.http_client.limits(1048576)))
+    let pool = result
+        .unwrap(std.http_client.pool(
+        net,
+        host_clock,
+        tasks,
+        System,
+        std.http_client.limits(1048576),
+    ))
     let client = std.http_client.handle(pool)
     let base = loopback(addr)
     let path = "\(prefix)1.0.0/metadata.json"
@@ -342,32 +556,82 @@ fn exact_arm(parent: Dir, net: Net, host_clock: Clock, random: Random, tasks: Ta
         let html = page_http(client, base, host_clock, "\(prefix)1.0.0")?
         let html_text = string.view_utf8(html) ?=> |_| "HTML UTF-8"
         require(std.string.contains(html_text, "Version one"), "HTML selected a different version")?
-        check_exact_json(client, base, host_clock, path, "cooldown", anchor, first, witness !=
-            None)?
+        check_exact_json(
+            client,
+            base,
+            host_clock,
+            path,
+            "cooldown",
+            anchor,
+            first,
+            witness != None,
+        )?
         clock.set_wall(mut hand, (first + 1) * 1000)
-        check_exact_json(client, base, host_clock, path, "eligible", anchor, first + 1, witness !=
-            None)?
+        check_exact_json(
+            client,
+            base,
+            host_clock,
+            path,
+            "eligible",
+            anchor,
+            first + 1,
+            witness != None,
+        )?
         let mut conditional: List[(String, String)] = list.new()
         list.push(mut conditional, ("If-None-Match", "*"))
-        let (status, media, cache, _, _, md) = fetch_with_headers(client, "GET",
-            "\(base)\(prefix)1.0.0/overview.md", conditional, list.new(),
-            std.clock.deadline_after_ms(host.mono_ns(host_clock), 7000))?
-        require(status == 200 && media == "text/markdown; charset=utf-8" && cache == "no-store",
-            "Markdown GET selected another representation or cache policy")?
+        let (
+            status,
+            media,
+            cache,
+            _,
+            _,
+            md,
+        ) = fetch_with_headers(
+            client,
+            "GET", "\(base)\(prefix)1.0.0/overview.md",
+            conditional,
+            list.new(),
+            std.clock.deadline_after_ms(host.mono_ns(host_clock), 7000),
+        )?
+        require(
+            status == 200 && media == "text/markdown; charset=utf-8" && cache == "no-store",
+            "Markdown GET selected another representation or cache policy",
+        )?
         let text = string.view_utf8(md) ?=> |_| "overview UTF-8"
-        require(std.string.starts_with(text, "# Registry overview") && std.string.contains(text,
-            "    pub fn example() -> u64"), "Markdown representation lost its checked export")?
-        require(page_http(client, base, host_clock, "\(prefix)1.0.0")? == html,
-            "machine requests changed HTML representation")?
-        check_exact_json(client, base, host_clock, "\(prefix)1.1.0/metadata.json", "retired",
-            anchor, first + 1, witness != None)?
-        check_exact_json(client, base, host_clock, "\(prefix)1.3.0-alpha/metadata.json",
-            "prerelease", anchor, first + 1, witness != None)?
+        require(
+            std.string.starts_with(text, "# Registry overview")
+                && std.string.contains(text, "    pub fn example() -> u64"),
+            "Markdown representation lost its checked export",
+        )?
+        require(
+            page_http(client, base, host_clock, "\(prefix)1.0.0")? == html,
+            "machine requests changed HTML representation",
+        )?
+        check_exact_json(
+            client,
+            base,
+            host_clock, "\(prefix)1.1.0/metadata.json",
+            "retired",
+            anchor,
+            first + 1,
+            witness != None,
+        )?
+        check_exact_json(
+            client,
+            base,
+            host_clock, "\(prefix)1.3.0-alpha/metadata.json",
+            "prerelease",
+            anchor,
+            first + 1,
+            witness != None,
+        )?
         let bounded = machine_http(client, base, host_clock, "\(prefix)1.4.0/overview.md", 200)?
         require(list.len(bounded) == 262144, "Markdown should fit at the exact byte ceiling")?
         let overflow = machine_http(client, base, host_clock, "\(prefix)1.5.0/overview.md", 422)?
-        require(overflow == b"{\"error\":\"page_limit_exceeded\"}",
-            "over-limit Markdown should be refused whole")?
+        require(
+            overflow == b"{\"error\":\"page_limit_exceeded\"}",
+            "over-limit Markdown should be refused whole",
+        )?
         let gone = machine_http(client, base, host_clock, "\(prefix)1.2.0/metadata.json", 410)?
         require(gone == b"{\"error\":\"release_taken_down\"}", "takedown exposed metadata")?
         let missing = machine_http(client, base, host_clock, "\(prefix)1.9.9/metadata.json", 404)?
@@ -385,8 +649,13 @@ fn exact_arm(parent: Dir, net: Net, host_clock: Clock, random: Random, tasks: Ta
 
 /// Preview and witnessed age edges agree with the signed release's exact metadata and HTML.
 @test
-fn machine_exact_http(parent: Dir, net: Net, clock: Clock, random: Random, tasks: Tasks) -> Result[
-    (), String] waits {
+fn machine_exact_http(
+    parent: Dir,
+    net: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
     exact_arm(parent, net, clock, random, tasks, None)?
     exact_arm(parent, net, clock, random, tasks, Some(1764400000))
 }
@@ -401,36 +670,79 @@ fn machine_covering_head(random: Random) -> Result[(), String] {
         return Error("two witness keys required")
     }
     let origin = option.unwrap(std.string.strip_suffix(release.origin, "/log"))
-    let trust = directory_log.Trust(witness_fresh_s: 86400, origin: string.from(origin),
-        release_key: clone(release.log_key), status_key: clone(status.log_key),
-        witnesses: Witnessed((clone(pair.0.key), clone(pair.1.key))))
+    let trust = directory_log.Trust(
+        witness_fresh_s: 86400,
+        origin: string.from(origin),
+        release_key: clone(release.log_key),
+        status_key: clone(status.log_key),
+        witnesses: Witnessed((clone(pair.0.key), clone(pair.1.key))),
+    )
     let witnesses = new_witness_pair(1764374400)
     let earlier = 1764374400u64
     let later = 1764374470u64
     let now = later + 259200
     let hash = oracle_leaf(b"one")
-    let head = result.unwrap(
-        tlog.note.sign(release.origin, 1, hash, release.log_key, release.signing_key, random))
+    let head = result
+        .unwrap(tlog.note.sign(
+        release.origin,
+        1,
+        hash,
+        release.log_key,
+        release.signing_key,
+        random,
+    ))
     let check = result.unwrap(tlog.note.checkpoint_text(release.origin, 1, hash))
     let mut one = string.from(tlog.note.envelope(head))
     string.push(mut one, witness_sign_line(witnesses.a, check, earlier, random))
     let mut two: String = clone(one)
     string.push(mut two, witness_sign_line(witnesses.b, check, later, random))
     let expected = directory_graph.Head(size: 1, hash: pending.hash_to_hex(hash))
-    require(directory_log.covering_witness(trust, now, clone(string.as_bytes(two)), expected,
-        true) == Ok(Some(later)), "historical anchor lost the later witness time")?
-    require(machine_age_refused(
-        directory_log.covering_witness(trust, now, string.into_bytes(take one), expected, true)),
-        "one witness supplied an age anchor")?
-    require(machine_age_refused(directory_log.covering_witness(trust, later - 1,
-        clone(string.as_bytes(two)), expected, true)), "future witness supplied an age anchor")?
-    require(machine_age_refused(
-        directory_log.covering_witness(trust, now, clone(string.as_bytes(two)), expected, false)),
-        "historical note qualified as live")?
+    require(
+        directory_log.covering_witness(trust, now, clone(string.as_bytes(two)), expected, true)
+            == Ok(Some(later)),
+        "historical anchor lost the later witness time",
+    )?
+    require(
+        machine_age_refused(directory_log.covering_witness(
+            trust,
+            now,
+            string.into_bytes(take one),
+            expected,
+            true,
+        )),
+        "one witness supplied an age anchor",
+    )?
+    require(
+        machine_age_refused(directory_log.covering_witness(
+            trust,
+            later - 1,
+            clone(string.as_bytes(two)),
+            expected,
+            true,
+        )),
+        "future witness supplied an age anchor",
+    )?
+    require(
+        machine_age_refused(directory_log.covering_witness(
+            trust,
+            now,
+            clone(string.as_bytes(two)),
+            expected,
+            false,
+        )),
+        "historical note qualified as live",
+    )?
     let wrong = directory_graph.Head(size: expected.size, hash: pending.sha256_hex(b"fork"))
-    require(machine_age_refused(
-        directory_log.covering_witness(trust, now, string.into_bytes(take two), wrong, true)),
-        "off-prefix head supplied an age anchor")
+    require(
+        machine_age_refused(directory_log.covering_witness(
+            trust,
+            now,
+            string.into_bytes(take two),
+            wrong,
+            true,
+        )),
+        "off-prefix head supplied an age anchor",
+    )
 }
 
 fn machine_age_refused(result: Result[Option[u64], String]) -> bool {
@@ -442,28 +754,46 @@ fn machine_age_refused(result: Result[Option[u64], String]) -> bool {
 
 fn deadline_dispatch(take job: (Receiver[directory_service.Call], Clock, Tasks, Sender[()])) waits {
     let (take calls, fake_time, tasks, take entered) = take job
-    discovery.dispatch(take calls, fake_time, 1, None, scoped fn(take lane: discovery.Lane) -> Task[
-        ()] {
-        task.spawn(tasks, bytes 50331648, (take lane, fake_time, channel.sender(entered)), fn(
-            take input: (discovery.Lane, Clock, Sender[()])) waits {
-            let (take worker, time, take ready) = take input
-            discovery.answers(take worker, policy.defaults(), scoped fn(_root: String) -> Result[
-                Bytes, String] {
-                Error("index must not fetch a package frame")
-            }, fixture_extract, no_deny_rows, scoped fn(due: u64) -> Result[directory_graph.Head,
-                String] waits {
-                result.unwrap(channel.try_send(ready, ()))
-                host.sleep_until(time, due)
-                Ok(directory_graph.empty_head())
-            }, scoped fn(_deadline: u64) -> Result[directory_graph.Head, String] {
-                Ok(directory_graph.empty_head())
-            }, no_metadata_age, scoped fn() {})
-        })
-    })
+    discovery.dispatch(
+        take calls,
+        fake_time,
+        1,
+        None,
+        scoped fn(take lane: discovery.Lane) -> Task[()] {
+            task.spawn(
+                tasks,
+                bytes 50331648,
+                (take lane, fake_time, channel.sender(entered)),
+                fn(take input: (discovery.Lane, Clock, Sender[()])) waits {
+                    let (take worker, time, take ready) = take input
+                    discovery.answers(
+                        take worker,
+                        policy.defaults(),
+                        scoped fn(_root: String) -> Result[Bytes, String] {
+                            Error("index must not fetch a package frame")
+                        },
+                        fixture_extract,
+                        no_deny_rows,
+                        scoped fn(due: u64) -> Result[directory_graph.Head, String] waits {
+                            result.unwrap(channel.try_send(ready, ()))
+                            host.sleep_until(time, due)
+                            Ok(directory_graph.empty_head())
+                        },
+                        scoped fn(_deadline: u64) -> Result[directory_graph.Head, String] {
+                            Ok(directory_graph.empty_head())
+                        },
+                        no_metadata_age,
+                        scoped fn() {},
+                    )
+                },
+            )
+        },
+    )
 }
 
-fn deadline_index_get(take input: (std.http_client.Client, String, Clock)) -> Result[Bytes,
-    String] waits {
+fn deadline_index_get(
+    take input: (std.http_client.Client, String, Clock),
+) -> Result[Bytes, String] waits {
     let (take client, take base, real_time) = take input
     machine_http(client, base, real_time, "/index.json", 503)
 }
@@ -471,33 +801,65 @@ fn deadline_index_get(take input: (std.http_client.Client, String, Clock)) -> Re
 /// A second machine GET cannot take an occupied reader slot. The in-flight GET expires
 /// at the origin's own deadline even when its checkpoint would verify at that boundary.
 @test
-fn machine_deadline_http(parent: Dir, net: Net, real_time: Clock, random: Random, tasks: Tasks) ->
-    Result[(), String] waits {
+fn machine_deadline_http(
+    parent: Dir,
+    net: Net,
+    real_time: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
     let w = web_db(parent, real_time, random, tasks, list.new())
     let (time, take initial) = provide.clock(0, 0)
     let mut time_hand = take initial
     let (listener, addr) = result.unwrap(host.listen(net, std.net.localhost(0), 8))
-    let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
-        channel.new(8)
+    let (
+        to,
+        from,
+    ): (Sender[directory_service.Call], Receiver[directory_service.Call]) = channel.new(8)
     let (entered, observed): (Sender[()], Receiver[()]) = channel.new(1)
-    let worker = task.spawn(tasks, bytes 67108864, (take from, time, tasks, take entered),
-        deadline_dispatch)
+    let worker = task.spawn(
+        tasks,
+        bytes 67108864,
+        (take from, time, tasks, take entered),
+        deadline_dispatch,
+    )
     let (stop, stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
     // Fund two concurrent HTTP handlers so the second request reaches the Directory reader cap.
-    let server = task.spawn(tasks, bytes 134217728, (take listener, channel.sender(to),
-        take stopping, time, tasks, web_site()), serve_install)
+    let server = task.spawn(
+        tasks,
+        bytes 134217728,
+        (take listener, channel.sender(to), take stopping, time, tasks, web_site()),
+        serve_install,
+    )
     result.unwrap(channel.send(to, Projection(machine_projection(w, 1))))
-    let pool = result.unwrap(
-        std.http_client.pool(net, real_time, tasks, System, std.http_client.limits(1048576)))
+    let pool = result
+        .unwrap(std.http_client.pool(
+        net,
+        real_time,
+        tasks,
+        System,
+        std.http_client.limits(1048576),
+    ))
     let base = loopback(addr)
-    let first = task.spawn(tasks, bytes 8388608, (std.http_client.handle(pool), clone(base),
-        real_time), deadline_index_get)
+    let first = task.spawn(
+        tasks,
+        bytes 8388608,
+        (std.http_client.handle(pool), clone(base), real_time),
+        deadline_index_get,
+    )
     let checked = scoped fn() -> Result[(), String] waits {
-        channel.receive_until(observed,
-            At(real_time, std.clock.deadline_after_ms(host.mono_ns(real_time),
-            3000))) ?=> |_| "index never occupied the snapshot reader"
-        let busy = machine_http(std.http_client.handle(pool), base, real_time,
-            "/index.json?limit=1", 503)?
+        channel.receive_until(
+            observed,
+            At(real_time, std.clock.deadline_after_ms(host.mono_ns(real_time), 3000)),
+        )
+            ?=> |_| "index never occupied the snapshot reader"
+        let busy = machine_http(
+            std.http_client.handle(pool),
+            base,
+            real_time,
+            "/index.json?limit=1",
+            503,
+        )?
         require(busy == b"{\"error\":\"temporarily_unavailable\"}", "busy index served data")
     }
     let busy_result = checked()

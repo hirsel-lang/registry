@@ -31,8 +31,10 @@ pub fn web_site(active: deploy_config.TrustSpec, config: Dir) -> directory_web.S
     directory_web.Site(trust: clone(active), builtin_route: uses_builtin_route(active, config))
 }
 
-pub fn trust(profile: policy.Bound, cfg: deploy_config.TrustSpec) -> Result[directory_log.Trust,
-    String] {
+pub fn trust(
+    profile: policy.Bound,
+    cfg: deploy_config.TrustSpec,
+) -> Result[directory_log.Trust, String] {
     let host = deploy_config.host_name(cfg.origin)?
     let Ok(release) = tlog.note.verifier_key(cfg.release_key) else {
         return Error("invalid release verifier")
@@ -51,47 +53,80 @@ pub fn trust(profile: policy.Bound, cfg: deploy_config.TrustSpec) -> Result[dire
                 } else {
                     view pair.1
                 }
-                if tlog.note.same_public_key(pin.key, release) || tlog.note.same_public_key(pin.key,
-                    status) {
+                if tlog.note.same_public_key(pin.key, release)
+                    || tlog.note.same_public_key(pin.key, status) {
                     return Error("witness key is also a log key")
                 }
             }
             Witnessed((clone(pair.0.key), clone(pair.1.key)))
         },
     }
-    Ok(directory_log.Trust(witness_fresh_s: policy.witness_fresh_s(profile), origin: take host,
-        release_key: take release, status_key: take status, witnesses: take witnesses))
+    Ok(directory_log.Trust(
+        witness_fresh_s: policy.witness_fresh_s(profile),
+        origin: take host,
+        release_key: take release,
+        status_key: take status,
+        witnesses: take witnesses,
+    ))
 }
 
-pub fn connection_pool(profile: policy.Bound, n: Net, clock: Clock, tasks: Tasks) -> Result[
-    std.http_client.Pool, String] {
+pub fn connection_pool(
+    profile: policy.Bound,
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+) -> Result[std.http_client.Pool, String] {
     let mut limits = std.http_client.limits(policy.upload_frame_bytes(profile))
     limits.redirects = Return
     limits.decode = false
     Ok(std.http_client.pool(n, clock, tasks, System, limits) ?=> |_| "registry fetch unavailable")
 }
 
-pub fn fetch(cl: std.http_client.Client, origin: String, key: String, limit: u64, clock: Clock) ->
-    Result[Bytes, String] waits {
+pub fn fetch(
+    cl: std.http_client.Client,
+    origin: String,
+    key: String,
+    limit: u64,
+    clock: Clock,
+) -> Result[Bytes, String] waits {
     match fetch_optional(cl, origin, key, limit, clock)? {
         Some(take data) => Ok(take data),
         None => Error("registry object unavailable"),
     }
 }
 
-fn fetch_optional(cl: std.http_client.Client, origin: String, key: String, limit: u64,
-    clock: Clock) -> Result[Option[Bytes], String] waits {
-    fetch_optional_until(cl, origin, key, limit,
-        std.clock.deadline_after_ms(host.mono_ns(clock), 30000))
+fn fetch_optional(
+    cl: std.http_client.Client,
+    origin: String,
+    key: String,
+    limit: u64,
+    clock: Clock,
+) -> Result[Option[Bytes], String] waits {
+    fetch_optional_until(
+        cl,
+        origin,
+        key,
+        limit,
+        std.clock.deadline_after_ms(host.mono_ns(clock), 30000),
+    )
 }
 
-fn fetch_optional_until(cl: std.http_client.Client, origin: String, key: String, limit: u64,
-    deadline: u64) -> Result[Option[Bytes], String] waits {
+fn fetch_optional_until(
+    cl: std.http_client.Client,
+    origin: String,
+    key: String,
+    limit: u64,
+    deadline: u64,
+) -> Result[Option[Bytes], String] waits {
     let mut url = string.from(origin)
     string.push(mut url, "/")
     string.push(mut url, key)
-    let req = std.http_client.Fetch(method: "GET", url: take url, headers: list.new(),
-        body: list.new())
+    let req = std.http_client.Fetch(
+        method: "GET",
+        url: take url,
+        headers: list.new(),
+        body: list.new(),
+    )
     let mut r = match std.http_client.fetch(cl, req, deadline) {
         Ok(take response) => take response,
         Error(Http(TooLarge)) => return Error("registry object exceeds byte limit"),
@@ -105,8 +140,8 @@ fn fetch_optional_until(cl: std.http_client.Client, origin: String, key: String,
     let mut data: Bytes = list.new()
     loop {
         if list.len(data) == list.capacity(data) {
-            list.try_reserve(mut data, order.min(65536u64, limit - list.len(data) +
-                1)) ?=> |_| "registry object exceeds the reader budget"
+            list.try_reserve(mut data, order.min(65536u64, limit - list.len(data) + 1))
+                ?=> |_| "registry object exceeds the reader budget"
         }
         let n = match std.http_client.fetch_read(mut r, mut data) {
             Ok(count) => count,
@@ -122,13 +157,24 @@ fn fetch_optional_until(cl: std.http_client.Client, origin: String, key: String,
     }
 }
 
-pub fn deny_rows(cl: std.http_client.Client, origin: String, scope: String, clock: Clock) -> Result[
-    List[directory_scope.Denial], String] waits {
+pub fn deny_rows(
+    cl: std.http_client.Client,
+    origin: String,
+    scope: String,
+    clock: Clock,
+) -> Result[List[directory_scope.Denial], String] waits {
     if !registry_auth.valid_scope(scope) {
         return Error("invalid scope")
     }
-    let Some(take body) = fetch_optional(cl, origin, deny_snapshot.route(scope),
-        deny_snapshot.MAX_BYTES, clock)? else {
+    let Some(
+        take body,
+    ) = fetch_optional(
+        cl,
+        origin,
+        deny_snapshot.route(scope),
+        deny_snapshot.MAX_BYTES,
+        clock,
+    )? else {
         return Ok(list.new())
     }
     let raw = string.from_utf8(take body) ?=> |_| "invalid deny snapshot"
@@ -138,19 +184,32 @@ pub fn deny_rows(cl: std.http_client.Client, origin: String, scope: String, cloc
         if name != scope {
             return Error("invalid deny snapshot")
         }
-        list.push(mut out,
-            directory_scope.Denial(kind: "scope", target: clone(name), reason: clone(reason)))
+        list.push(
+            mut out,
+            directory_scope.Denial(kind: "scope", target: clone(name), reason: clone(reason)),
+        )
     }
     for (wire, reason) in snapshot.subjects {
         let subject = registry_auth.parse_subject(wire) ?=> |_| "invalid deny snapshot"
-        list.push(mut out, directory_scope.Denial(kind: "subject",
-            target: directory_scope.fingerprint(subject), reason: clone(reason)))
+        list.push(
+            mut out,
+            directory_scope.Denial(
+                kind: "subject",
+                target: directory_scope.fingerprint(subject),
+                reason: clone(reason),
+            ),
+        )
     }
     Ok(take out)
 }
 
-pub fn frame(profile: policy.Bound, cl: std.http_client.Client, origin: String, root: String,
-    clock: Clock) -> Result[Bytes, String] waits {
+pub fn frame(
+    profile: policy.Bound,
+    cl: std.http_client.Client,
+    origin: String,
+    root: String,
+    clock: Clock,
+) -> Result[Bytes, String] waits {
     let mut key = string.from("c/")
     string.push(mut key, root)
     string.push(mut key, ".zst")
@@ -162,17 +221,25 @@ pub fn settings(config: Dir) -> Result[Settings, String] waits {
     project_settings(config, deploy)
 }
 
-pub fn project_settings(config: Dir, deploy: deploy_config.RegistryDeploy) -> Result[Settings,
-    String] waits {
+pub fn project_settings(
+    config: Dir,
+    deploy: deploy_config.RegistryDeploy,
+) -> Result[Settings, String] waits {
     let mut raw = string.new()
-    std.file.read_string_bounded(config, mut raw, "discovery-runtime.json",
-        65536) ?=> |_| "cannot read discovery-runtime.json"
+    std.file.read_string_bounded(config, mut raw, "discovery-runtime.json", 65536)
+        ?=> |_| "cannot read discovery-runtime.json"
     let format: std.json.Format[Runtime] = result.unwrap(std.json.interop())
     let runtime = std.json.from_string(format, raw, 65536) ?=> |_| "invalid discovery-runtime.json"
     let mut origins: List[String] = clone(deploy.additional_origins)
     list.push(mut origins, clone(deploy.trust.origin))
-    Ok(Settings(runtime: take runtime, trust: clone(deploy.trust), allowed_origins: take origins,
-        mcp_port: deploy.mcp_port, writer_port: deploy.writer_port, json_port: deploy.json_port))
+    Ok(Settings(
+        runtime: take runtime,
+        trust: clone(deploy.trust),
+        allowed_origins: take origins,
+        mcp_port: deploy.mcp_port,
+        writer_port: deploy.writer_port,
+        json_port: deploy.json_port,
+    ))
 }
 
 pub fn public_origin(profile: policy.Bound, config: Dir) -> Result[String, String] waits {
@@ -192,9 +259,14 @@ pub fn writer_origin(cfg: Settings) -> String {
 
 const STATUS_TIMEOUT_MS: u64 = 2000
 
-fn read_checkpoint_body(mut response: std.http_client.Response, kind: checkpoint.LogKind,
-    pins: directory_log.Trust, clock: Clock, unavailable: String, oversized: String) ->
-    HeadResult waits {
+fn read_checkpoint_body(
+    mut response: std.http_client.Response,
+    kind: checkpoint.LogKind,
+    pins: directory_log.Trust,
+    clock: Clock,
+    unavailable: String,
+    oversized: String,
+) -> HeadResult waits {
     let mut raw: Bytes = list.with_capacity(tlog.note.MAX_NOTE_BYTES + 1)
     loop {
         let n = std.http_client.fetch_read(mut response, mut raw) ?=> |_| clone(unavailable)
@@ -209,35 +281,69 @@ fn read_checkpoint_body(mut response: std.http_client.Response, kind: checkpoint
     Ok(directory_log.head_identity(verified))
 }
 
-pub fn covering_age(cl: std.http_client.Client, origin: String, pins: directory_log.Trust,
-    covering: directory_graph.Head, served: directory_graph.Head, now: u64, deadline: u64) ->
-    Result[Option[u64], String] waits {
+pub fn covering_age(
+    cl: std.http_client.Client,
+    origin: String,
+    pins: directory_log.Trust,
+    covering: directory_graph.Head,
+    served: directory_graph.Head,
+    now: u64,
+    deadline: u64,
+) -> Result[Option[u64], String] waits {
     if let Preview = pins.witnesses {
         return Ok(None)
     }
     if covering.size < served.size {
-        if let Some(take raw) = fetch_optional_until(cl, origin,
-            checkpoint.head_key(Release, covering.size), tlog.note.MAX_NOTE_BYTES, deadline)? {
+        if let Some(
+            take raw,
+        ) = fetch_optional_until(
+            cl,
+            origin,
+            checkpoint.head_key(Release, covering.size),
+            tlog.note.MAX_NOTE_BYTES,
+            deadline,
+        )? {
             return directory_log.covering_witness(pins, now, take raw, covering, true)
         }
     }
-    let raw = (fetch_optional_until(cl, origin, checkpoint.checkpoint_key(Release),
-        tlog.note.MAX_NOTE_BYTES, deadline)?) ?=> |_| "release checkpoint unavailable"
+    let raw = (
+        fetch_optional_until(
+            cl,
+            origin,
+            checkpoint.checkpoint_key(Release),
+            tlog.note.MAX_NOTE_BYTES,
+            deadline,
+        )?
+    )
+        ?=> |_| "release checkpoint unavailable"
     directory_log.covering_witness(pins, now, take raw, served, false)
 }
 
-pub fn fresh_status(cl: std.http_client.Client, cfg: Settings, pins: directory_log.Trust,
-    clock: Clock) -> Result[directory_graph.Head, String] waits {
+pub fn fresh_status(
+    cl: std.http_client.Client,
+    cfg: Settings,
+    pins: directory_log.Trust,
+    clock: Clock,
+) -> Result[directory_graph.Head, String] waits {
     let mut url = writer_origin(cfg)
     string.push(mut url, "/status/checkpoint")
     let mut headers: List[std.http_client.Header] = list.new()
-    list.push(mut headers,
-        std.http_client.Header(name: "Cache-Control", value: Public(b"no-cache, no-store")))
-    let request = std.http_client.Fetch(method: "GET", url: take url, headers: take headers,
-        body: list.new())
-    let mut response = std.http_client.fetch(cl, request,
-        std.clock.deadline_after_ms(host.mono_ns(clock),
-        STATUS_TIMEOUT_MS)) ?=> |_| "status checkpoint unavailable"
+    list.push(
+        mut headers,
+        std.http_client.Header(name: "Cache-Control", value: Public(b"no-cache, no-store")),
+    )
+    let request = std.http_client.Fetch(
+        method: "GET",
+        url: take url,
+        headers: take headers,
+        body: list.new(),
+    )
+    let mut response = std.http_client.fetch(
+        cl,
+        request,
+        std.clock.deadline_after_ms(host.mono_ns(clock), STATUS_TIMEOUT_MS),
+    )
+        ?=> |_| "status checkpoint unavailable"
     {
         let head = std.http_client.fetch_head(response)
         if std.http_client.status(head) != 200 {
@@ -249,8 +355,8 @@ pub fn fresh_status(cl: std.http_client.Client, cfg: Settings, pins: directory_l
             if std.http1.equal_ascii(key, b"age") && value != b"0" {
                 return Error("cached status checkpoint")
             }
-            if std.http1.equal_ascii(key, b"cache-control") && std.http1.equal_ascii(value,
-                b"no-store") {
+            if std.http1.equal_ascii(key, b"cache-control")
+                && std.http1.equal_ascii(value, b"no-store") {
                 uncached = true
             }
         }
@@ -258,36 +364,70 @@ pub fn fresh_status(cl: std.http_client.Client, cfg: Settings, pins: directory_l
             return Error("status checkpoint freshness unavailable")
         }
     }
-    read_checkpoint_body(mut response, Status, pins, clock, "status checkpoint unavailable",
-        "oversized status checkpoint")
+    read_checkpoint_body(
+        mut response,
+        Status,
+        pins,
+        clock,
+        "status checkpoint unavailable",
+        "oversized status checkpoint",
+    )
 }
 
-pub fn fresh_release(cl: std.http_client.Client, cfg: Settings, pins: directory_log.Trust,
-    clock: Clock) -> HeadResult waits {
+pub fn fresh_release(
+    cl: std.http_client.Client,
+    cfg: Settings,
+    pins: directory_log.Trust,
+    clock: Clock,
+) -> HeadResult waits {
     let mut url = writer_origin(cfg)
     string.push(mut url, "/log/checkpoint")
     let mut headers: List[std.http_client.Header] = list.new()
-    list.push(mut headers,
-        std.http_client.Header(name: "Cache-Control", value: Public(b"no-cache, no-store")))
-    let request = std.http_client.Fetch(method: "GET", url: take url, headers: take headers,
-        body: list.new())
-    let mut response = std.http_client.fetch(cl, request,
-        std.clock.deadline_after_ms(host.mono_ns(clock),
-        STATUS_TIMEOUT_MS)) ?=> |_| "release checkpoint unavailable"
+    list.push(
+        mut headers,
+        std.http_client.Header(name: "Cache-Control", value: Public(b"no-cache, no-store")),
+    )
+    let request = std.http_client.Fetch(
+        method: "GET",
+        url: take url,
+        headers: take headers,
+        body: list.new(),
+    )
+    let mut response = std.http_client.fetch(
+        cl,
+        request,
+        std.clock.deadline_after_ms(host.mono_ns(clock), STATUS_TIMEOUT_MS),
+    )
+        ?=> |_| "release checkpoint unavailable"
     {
         let head = std.http_client.fetch_head(response)
         if std.http_client.status(head) != 200 {
             return Error("release checkpoint unavailable")
         }
     }
-    read_checkpoint_body(mut response, Release, pins, clock, "release checkpoint unavailable",
-        "oversized release checkpoint")
+    read_checkpoint_body(
+        mut response,
+        Release,
+        pins,
+        clock,
+        "release checkpoint unavailable",
+        "oversized release checkpoint",
+    )
 }
 
-pub fn refresh(tasks: Tasks, clock: Clock, profile: policy.Bound, c: Compiler, mut db: store.Db,
-    tables: directory.Tables, mut history: directory_log.History, pins: directory_log.Trust,
-    now: u64, get: scoped fn(String, u64) -> Result[Bytes, String] waits,
-    control: directory.ReplayControl) -> Result[(), String] waits {
+pub fn refresh(
+    tasks: Tasks,
+    clock: Clock,
+    profile: policy.Bound,
+    c: Compiler,
+    mut db: store.Db,
+    tables: directory.Tables,
+    mut history: directory_log.History,
+    pins: directory_log.Trust,
+    now: u64,
+    get: scoped fn(String, u64) -> Result[Bytes, String] waits,
+    control: directory.ReplayControl,
+) -> Result[(), String] waits {
     let time = scoped fn() -> u64 {
         now
     }
@@ -296,26 +436,46 @@ pub fn refresh(tasks: Tasks, clock: Clock, profile: policy.Bound, c: Compiler, m
     project(tasks, clock, profile, c, mut db, tables, mut history, pins, time, get, control)
 }
 
-fn project(tasks: Tasks, clock: Clock, profile: policy.Bound, c: Compiler, mut db: store.Db,
-    tables: directory.Tables, mut history: directory_log.History, pins: directory_log.Trust,
-    now: scoped fn() -> u64, get: scoped fn(String, u64) -> Result[Bytes, String] waits,
-    control: directory.ReplayControl) -> Result[(), String] waits {
+fn project(
+    tasks: Tasks,
+    clock: Clock,
+    profile: policy.Bound,
+    c: Compiler,
+    mut db: store.Db,
+    tables: directory.Tables,
+    mut history: directory_log.History,
+    pins: directory_log.Trust,
+    now: scoped fn() -> u64,
+    get: scoped fn(String, u64) -> Result[Bytes, String] waits,
+    control: directory.ReplayControl,
+) -> Result[(), String] waits {
     let mut origin = string.from("https://")
     string.push(mut origin, pins.origin)
-    directory.replay(tasks, clock, mut db, tables, mut history, origin, scoped fn(digest: String,
-        limit: u64) -> Result[Bytes, String] waits {
-        let mut key = string.from("e/")
-        string.push(mut key, digest)
-        get(key, limit)
-    }, scoped fn(root: String) -> Result[directory_project.Load, String] waits {
-        let mut key = string.from("c/")
-        string.push(mut key, root)
-        string.push(mut key, ".zst")
-        let data = get(key, policy.upload_frame_bytes(profile))?
-        directory_project.load(c, profile, root, take data)
-    }, scoped fn(mut latest: directory_log.History) -> Result[(), String] waits {
-        directory_log.advance(clock, mut latest, pins, Release, now, get)
-    }, control) ?=> replay_failure
+    directory.replay(
+        tasks,
+        clock,
+        mut db,
+        tables,
+        mut history,
+        origin,
+        scoped fn(digest: String, limit: u64) -> Result[Bytes, String] waits {
+            let mut key = string.from("e/")
+            string.push(mut key, digest)
+            get(key, limit)
+        },
+        scoped fn(root: String) -> Result[directory_project.Load, String] waits {
+            let mut key = string.from("c/")
+            string.push(mut key, root)
+            string.push(mut key, ".zst")
+            let data = get(key, policy.upload_frame_bytes(profile))?
+            directory_project.load(c, profile, root, take data)
+        },
+        scoped fn(mut latest: directory_log.History) -> Result[(), String] waits {
+            directory_log.advance(clock, mut latest, pins, Release, now, get)
+        },
+        control,
+    )
+        ?=> replay_failure
     Ok(())
 }
 
@@ -359,8 +519,12 @@ pub fn source_error(take error: compiler.SourceReadError) -> mcp_hub.Error {
     }
 }
 
-pub fn compiler_source(c: Compiler, content: Bytes, path: String, limit: u64) -> Result[String,
-    mcp_hub.Error] waits {
+pub fn compiler_source(
+    c: Compiler,
+    content: Bytes,
+    path: String,
+    limit: u64,
+) -> Result[String, mcp_hub.Error] waits {
     match compiler.read_source(c, content, path, limit) {
         Ok(text) => Ok(take text),
         Error(e) => Error(source_error(take e)),
@@ -381,19 +545,55 @@ type ListenerJob: send {
 }
 
 fn serve_mcp(take job: ListenerJob) -> Result[(), std.http.ServeError] waits {
-    let ListenerJob(profile, errors, site: take site, ctx: take ctx, clock, tasks, random,
-        origins: take origins, ..) = take job
-    let result = mcp_hub.serve(profile, take site, channel.sender(ctx.requests), clock, errors,
-        tasks, random, origins, None)
+    let ListenerJob(
+        profile,
+        errors,
+        site: take site,
+        ctx: take ctx,
+        clock,
+        tasks,
+        random,
+        origins: take origins,
+        ..,
+    ) = take job
+    let result = mcp_hub.serve(
+        profile,
+        take site,
+        channel.sender(ctx.requests),
+        clock,
+        errors,
+        tasks,
+        random,
+        origins,
+        None,
+    )
     let _ = channel.send(ctx.requests, ClosedListener)
     take result
 }
 
 fn serve_json(take job: ListenerJob) -> Result[(), std.http.ServeError] waits {
-    let ListenerJob(profile, errors, site: take site, ctx: take ctx, clock, tasks, web: take web,
-        record_readiness, ..) = take job
-    let result = directory_http.serve(profile, take site, channel.sender(ctx.requests), clock,
-        errors, tasks, take web, record_readiness, None)
+    let ListenerJob(
+        profile,
+        errors,
+        site: take site,
+        ctx: take ctx,
+        clock,
+        tasks,
+        web: take web,
+        record_readiness,
+        ..,
+    ) = take job
+    let result = directory_http.serve(
+        profile,
+        take site,
+        channel.sender(ctx.requests),
+        clock,
+        errors,
+        tasks,
+        take web,
+        record_readiness,
+        None,
+    )
     let _ = channel.send(ctx.requests, ClosedListener)
     take result
 }
@@ -417,9 +617,15 @@ type RefreshJob: send {
 /// Offers the serving pin once its release head is on the verified log and has reached floor,
 /// the signed release size this process first verified. A restarted Machine stays unready
 /// until it has replayed the tail it was missing.
-pub fn announce(slots: u64, events: Sender[directory_service.Call], db: store.Db,
-    tables: directory.Tables, verified: tlog.Log, floor: u64, mut sent: Option[u64]) -> Result[(),
-    String] waits {
+pub fn announce(
+    slots: u64,
+    events: Sender[directory_service.Call],
+    db: store.Db,
+    tables: directory.Tables,
+    verified: tlog.Log,
+    floor: u64,
+    mut sent: Option[u64],
+) -> Result[(), String] waits {
     let Some(snapshot) = directory.serving(db) else {
         return Ok(())
     }
@@ -427,10 +633,10 @@ pub fn announce(slots: u64, events: Sender[directory_service.Call], db: store.Db
     if sent == Some(version) {
         return Ok(())
     }
-    let reader = store.reader(db, 0) ?=> |e| directory.store_error(take e,
-        "cannot open projection reader")
-    let head = directory_service.release_head(reader, snapshot,
-        tables) ?=> |e| directory.store_error(take e, "cannot read projection release head")
+    let reader = store.reader(db, 0)
+        ?=> |e| directory.store_error(take e, "cannot open projection reader")
+    let head = directory_service.release_head(reader, snapshot, tables)
+        ?=> |e| directory.store_error(take e, "cannot read projection release head")
     if head.size < floor {
         return Ok(())
     }
@@ -445,13 +651,25 @@ pub fn announce(slots: u64, events: Sender[directory_service.Call], db: store.Db
     if sent == None {
         list.push(mut readers, take reader)
         for _ in 1u64 .. slots {
-            list.push(mut readers, store.reader(db, 0) ?=> |e| directory.store_error(take e,
-                "cannot open projection reader"))
+            list.push(
+                mut readers,
+                store.reader(db, 0)
+                    ?=> |e| directory.store_error(take e, "cannot open projection reader"),
+            )
         }
     }
-    channel.send(events, Projection(directory_service.Ready(readers: take readers,
-        pin: directory_service.Pin(snapshot: take snapshot, tables: store.copy_env(tables),
-        head: take head)))) ?=> |_| "dispatcher closed"
+    channel.send(
+        events,
+        Projection(directory_service.Ready(
+            readers: take readers,
+            pin: directory_service.Pin(
+                snapshot: take snapshot,
+                tables: store.copy_env(tables),
+                head: take head,
+            ),
+        )),
+    )
+        ?=> |_| "dispatcher closed"
     sent = Some(version)
     Ok(())
 }
@@ -510,16 +728,29 @@ pub fn next_project_retry_ms(previous: u64) -> u64 {
     order.min(PROJECT_RETRY_CAP_MS, int.saturating_mul(previous, 2u64))
 }
 
-fn open_once(projection: Dir, share: u64, clock: Clock, tasks: Tasks, random: Random) -> Result[
-    store.Db, String] waits {
+fn open_once(
+    projection: Dir,
+    share: u64,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+) -> Result[store.Db, String] waits {
     let space = directory.generation(projection, true) ?=> |_| "cannot open projection generation"
-    Ok(store.open(tasks, space, clock, random, directory.opening(
-        share)) ?=> |e| directory.store_error(take e, "cannot open projection database"))
+    Ok(
+        store.open(tasks, space, clock, random, directory.opening(share))
+            ?=> |e| directory.store_error(take e, "cannot open projection database"),
+    )
 }
 
-pub fn open_projection(projection: Dir, share: u64, clock: Clock, tasks: Tasks, random: Random,
-    urgent: Receiver[()], report: scoped fn(String) waits) -> Result[Option[store.Db],
-    String] waits {
+pub fn open_projection(
+    projection: Dir,
+    share: u64,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+    urgent: Receiver[()],
+    report: scoped fn(String) waits,
+) -> Result[Option[store.Db], String] waits {
     for delay in OPEN_RETRY_MS {
         match open_once(projection, share, clock, tasks, random) {
             Ok(take db) => return Ok(Some(take db)),
@@ -541,17 +772,26 @@ pub fn open_projection(projection: Dir, share: u64, clock: Clock, tasks: Tasks, 
 }
 
 fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
-    let Some(take opened) = open_projection(job.projection, job.projection_store_bytes, job.clock,
-        job.tasks, job.random, job.urgent, scoped fn(reason: String) waits {
-        write_error(job.err, reason)
-    })? else {
+    let Some(
+        take opened,
+    ) = open_projection(
+        job.projection,
+        job.projection_store_bytes,
+        job.clock,
+        job.tasks,
+        job.random,
+        job.urgent,
+        scoped fn(reason: String) waits {
+            write_error(job.err, reason)
+        },
+    )? else {
         return Ok(())
     }
     let mut db = take opened
-    let tables = store.bind_declaration(mut db, Migrate,
-        directory.schema) ?=> |e| directory.store_error(take e, "cannot bind projection schema")
-    directory.recover_serving(mut db, tables) ?=> |e| directory.store_error(take e,
-        "cannot recover projection generation")
+    let tables = store.bind_declaration(mut db, Migrate, directory.schema)
+        ?=> |e| directory.store_error(take e, "cannot bind projection schema")
+    directory.recover_serving(mut db, tables)
+        ?=> |e| directory.store_error(take e, "cannot recover projection generation")
     let mut sent: Option[u64] = None
     let mut floor: Option[u64] = None
     let mut history = directory_log.empty()
@@ -572,8 +812,8 @@ fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
             Ok(()) => directory_log.advance(job.clock, mut history, job.pins, Release, now, get),
             Error(e) => Error(take e),
         }
-        pending_work = pending_work || old != (tlog.size(history.logs.release), tlog.size(
-            history.logs.status))
+        pending_work = pending_work
+            || old != (tlog.size(history.logs.release), tlog.size(history.logs.status))
         if old.0 != tlog.size(history.logs.release) {
             retry_ms = 0
             retry_at = 0
@@ -583,8 +823,13 @@ fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
             Ok(()) => {
                 let release_size = tlog.size(history.logs.release)
                 if let Some(root) = tlog.root_at(history.logs.release, release_size) {
-                    let _ = channel.try_send(job.events, ObservedRelease(
-                        directory_graph.Head(size: release_size, hash: pending.hash_to_hex(root))))
+                    let _ = channel.try_send(
+                        job.events,
+                        ObservedRelease(directory_graph.Head(
+                            size: release_size,
+                            hash: pending.hash_to_hex(root),
+                        )),
+                    )
                 }
                 let boot = match floor {
                     Some(size) => size,
@@ -592,25 +837,49 @@ fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
                 }
                 floor = Some(boot)
                 if sent == None {
-                    announce(policy.discovery_readers(job.profile), job.events, db, tables,
-                        history.logs.release, boot, mut sent)?
+                    announce(
+                        policy.discovery_readers(job.profile),
+                        job.events,
+                        db,
+                        tables,
+                        history.logs.release,
+                        boot,
+                        mut sent,
+                    )?
                 }
                 if pending_work && host.mono_ns(job.clock) >= retry_at {
-                    match project(job.tasks, job.clock, job.profile, job.compiler, mut db, tables,
-                        mut history, job.pins, now, get, scoped fn(_phase: directory.ReplayPhase) ->
-                        Result[(), String] {
-                        if let Ok(()) = channel.try_receive(job.urgent) {
-                            superseded = true
-                            return Error("refresh requested a new status checkpoint")
-                        }
-                        Ok(())
-                    }) {
+                    match project(
+                        job.tasks,
+                        job.clock,
+                        job.profile,
+                        job.compiler,
+                        mut db,
+                        tables,
+                        mut history,
+                        job.pins,
+                        now,
+                        get,
+                        scoped fn(_phase: directory.ReplayPhase) -> Result[(), String] {
+                            if let Ok(()) = channel.try_receive(job.urgent) {
+                                superseded = true
+                                return Error("refresh requested a new status checkpoint")
+                            }
+                            Ok(())
+                        },
+                    ) {
                         Ok(()) => {
                             pending_work = false
                             retry_ms = 0
                             retry_at = 0
-                            announce(policy.discovery_readers(job.profile), job.events, db, tables,
-                                history.logs.release, boot, mut sent)?
+                            announce(
+                                policy.discovery_readers(job.profile),
+                                job.events,
+                                db,
+                                tables,
+                                history.logs.release,
+                                boot,
+                                mut sent,
+                            )?
                             if degraded {
                                 degraded = false
                                 channel.send(job.events, Degraded(None)) ?=> |_| "dispatcher closed"
@@ -618,20 +887,29 @@ fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
                         },
                         Error(e) => if !superseded {
                             retry_ms = next_project_retry_ms(retry_ms)
-                            retry_at = std.clock.deadline_after_ms(host.mono_ns(job.clock),
-                                retry_ms)
+                            retry_at = std.clock.deadline_after_ms(
+                                host.mono_ns(job.clock),
+                                retry_ms,
+                            )
                             // Serve the last complete pin even when it is behind the boot floor.
                             // Its release lag is reported with every readiness answer.
-                            announce(policy.discovery_readers(job.profile), job.events, db, tables,
-                                history.logs.release, 0, mut sent)?
+                            announce(
+                                policy.discovery_readers(job.profile),
+                                job.events,
+                                db,
+                                tables,
+                                history.logs.release,
+                                0,
+                                mut sent,
+                            )?
                             let mut line: String = clone(e)
                             string.push(mut line, "; retrying in ")
                             string.push(mut line, pending.decimal(retry_ms / 1000))
                             string.push(mut line, " s")
                             write_error(job.err, line)
                             degraded = true
-                            channel.send(job.events, Degraded(Some(
-                                take e))) ?=> |_| "dispatcher closed"
+                            channel.send(job.events, Degraded(Some(take e)))
+                                ?=> |_| "dispatcher closed"
                         },
                     }
                 }
@@ -668,10 +946,21 @@ pub fn refresh_task_bytes(runtime: Runtime) -> u64 {
     order.max(1073741824u64, int.saturating_add(runtime.projection_store_bytes, 268435456u64))
 }
 
-pub fn main(argv: Args, c: Compiler, n: Net, clock: Clock, tasks: Tasks, random: Random,
-    config: Dir, projection: Dir, err: Stderr) -> Result[(), Exit] waits {
-    let (flight_settings, offset) = directory_flight.arguments(argv) ?=> |reason| policy.report(err,
-        reason)
+pub fn main(
+    argv: Args,
+    c: Compiler,
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+    config: Dir,
+    projection: Dir,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let (
+        flight_settings,
+        offset,
+    ) = directory_flight.arguments(argv) ?=> |reason| policy.report(err, reason)
     let values = policy.arguments(argv, offset) ?=> |reason| policy.report(err, reason)
     let profile = policy.read(config, c, values) ?=> |reason| policy.report(err, reason)
     policy.fund_source(profile) ?=> |reason| policy.report(err, reason)
@@ -697,35 +986,101 @@ pub fn main(argv: Args, c: Compiler, n: Net, clock: Clock, tasks: Tasks, random:
     let Ok((json_site, _)) = host.listen(n, std.net.localhost(cfg.json_port), 32) else {
         return Error(down)
     }
-    let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
-        channel.new(32)
+    let (
+        to,
+        from,
+    ): (Sender[directory_service.Call], Receiver[directory_service.Call]) = channel.new(32)
     let (wake, urgent): (Sender[()], Receiver[()]) = channel.new(1)
-    let refresh_job = task.spawn(tasks, bytes refresh_task_bytes(cfg.runtime), RefreshJob(
-        projection_store_bytes: cfg.runtime.projection_store_bytes, projection, compiler: c,
-        profile, clock, tasks, random, origin: writer_origin(cfg), pins: clone(pins),
-        client: std.http_client.handle(pool), events: channel.sender(to), urgent: take urgent, err),
-        run_refresh)
-    let mcp_job = task.spawn(tasks, bytes 1073741824, ListenerJob(profile, errors: err,
-        site: take mcp_site, ctx: directory_service.Ctx(requests: channel.sender(to)), clock, tasks,
-        random, record_readiness: false, origins: clone(cfg.allowed_origins), web: clone(site)),
-        serve_mcp)
-    let json_job = task.spawn(tasks, bytes 1073741824, ListenerJob(profile, errors: err,
-        site: take json_site, ctx: directory_service.Ctx(requests: take to), clock, tasks, random,
-        record_readiness: match flight_settings {
-        Some(_) => true,
-        None => false,
-    }, origins: list.new(), web: take site), serve_json)
+    let refresh_job = task.spawn(
+        tasks,
+        bytes refresh_task_bytes(cfg.runtime),
+        RefreshJob(
+            projection_store_bytes: cfg.runtime.projection_store_bytes,
+            projection,
+            compiler: c,
+            profile,
+            clock,
+            tasks,
+            random,
+            origin: writer_origin(cfg),
+            pins: clone(pins),
+            client: std.http_client.handle(pool),
+            events: channel.sender(to),
+            urgent: take urgent,
+            err,
+        ),
+        run_refresh,
+    )
+    let mcp_job = task.spawn(
+        tasks,
+        bytes 1073741824,
+        ListenerJob(
+            profile,
+            errors: err,
+            site: take mcp_site,
+            ctx: directory_service.Ctx(requests: channel.sender(to)),
+            clock,
+            tasks,
+            random,
+            record_readiness: false,
+            origins: clone(cfg.allowed_origins),
+            web: clone(site),
+        ),
+        serve_mcp,
+    )
+    let json_job = task.spawn(
+        tasks,
+        bytes 1073741824,
+        ListenerJob(
+            profile,
+            errors: err,
+            site: take json_site,
+            ctx: directory_service.Ctx(requests: take to),
+            clock,
+            tasks,
+            random,
+            record_readiness: match flight_settings {
+                Some(_) => true,
+                None => false,
+            },
+            origins: list.new(),
+            web: take site,
+        ),
+        serve_json,
+    )
     let slots = policy.discovery_readers(profile)
-    let (heads, verifier) = start_status(slots, tasks, clock, std.http_client.handle(pool),
-        clone(cfg), clone(pins))
-    let (take recorder, take flight_writer) = directory_flight.start(flight_settings, tasks, clock,
-        err)
-    dispatch(take from, clock, slots, take recorder, scoped fn(take lane: Lane) -> Task[()] {
-        task.spawn(tasks, bytes policy.DISCOVERY_READER_BYTES, AnswerWorker(lane: take lane,
-            profile, compiler: c, origin: writer_origin(cfg), clock,
-            client: std.http_client.handle(pool), heads: status_handle(heads), pins: clone(pins),
-            wake: channel.sender(wake)), serve_answers)
-    })
+    let (
+        heads,
+        verifier,
+    ) = start_status(slots, tasks, clock, std.http_client.handle(pool), clone(cfg), clone(pins))
+    let (
+        take recorder,
+        take flight_writer,
+    ) = directory_flight.start(flight_settings, tasks, clock, err)
+    dispatch(
+        take from,
+        clock,
+        slots,
+        take recorder,
+        scoped fn(take lane: Lane) -> Task[()] {
+            task.spawn(
+                tasks,
+                bytes policy.DISCOVERY_READER_BYTES,
+                AnswerWorker(
+                    lane: take lane,
+                    profile,
+                    compiler: c,
+                    origin: writer_origin(cfg),
+                    clock,
+                    client: std.http_client.handle(pool),
+                    heads: status_handle(heads),
+                    pins: clone(pins),
+                    wake: channel.sender(wake),
+                ),
+                serve_answers,
+            )
+        },
+    )
     if let Some(take writer) = take flight_writer {
         let _ = std.task.cancel_join(take writer)
     }
@@ -751,12 +1106,27 @@ pub opaque type Status: send {
     clock: Clock
 }
 
-pub fn start_status(slots: u64, tasks: Tasks, clock: Clock, take client: std.http_client.Client,
-    take cfg: Settings, take pins: directory_log.Trust) -> (Status, Task[()]) {
+pub fn start_status(
+    slots: u64,
+    tasks: Tasks,
+    clock: Clock,
+    take client: std.http_client.Client,
+    take cfg: Settings,
+    take pins: directory_log.Trust,
+) -> (Status, Task[()]) {
     let (to, checks): (Sender[HeadCheck], Receiver[HeadCheck]) = channel.new(slots)
-    let verifier = task.spawn(tasks, bytes 16777216,
-        StatusWorker(inbox: take checks, client: take client, cfg: take cfg, pins: take pins,
-        clock), verify_status)
+    let verifier = task.spawn(
+        tasks,
+        bytes 16777216,
+        StatusWorker(
+            inbox: take checks,
+            client: take client,
+            cfg: take cfg,
+            pins: take pins,
+            clock,
+        ),
+        verify_status,
+    )
     (Status(requests: take to, clock), take verifier)
 }
 
@@ -771,10 +1141,10 @@ fn current_head(heads: Status, kind: checkpoint.LogKind, deadline: u64) -> HeadR
     }
     let due = order.min(deadline, std.clock.deadline_after_ms(now, STATUS_TIMEOUT_MS))
     let (to, from): (Sender[HeadResult], Receiver[HeadResult]) = channel.new(1)
-    channel.try_send(heads.requests, HeadCheck(kind, deadline: due,
-        reply: take to)) ?=> |_| "checkpoint busy"
-    let observed = channel.receive_until(from, At(heads.clock,
-        due)) ?=> |_| "checkpoint unavailable"
+    channel.try_send(heads.requests, HeadCheck(kind, deadline: due, reply: take to))
+        ?=> |_| "checkpoint busy"
+    let observed = channel.receive_until(from, At(heads.clock, due))
+        ?=> |_| "checkpoint unavailable"
     if host.mono_ns(heads.clock) >= due {
         return Error("checkpoint timed out")
     }
@@ -819,8 +1189,10 @@ fn verify_status(take job: StatusWorker) waits {
                         Ok(value) => take value,
                         Error(_) => Error("status checkpoint exceeded read budget"),
                     }
-                    status_expires = std.clock.deadline_after_ms(host.mono_ns(job.clock),
-                        policy.DISCOVERY_STATUS_CACHE_MS)
+                    status_expires = std.clock.deadline_after_ms(
+                        host.mono_ns(job.clock),
+                        policy.DISCOVERY_STATUS_CACHE_MS,
+                    )
                 }
                 clone(status_cached)
             },
@@ -833,8 +1205,10 @@ fn verify_status(take job: StatusWorker) waits {
                         Ok(value) => take value,
                         Error(_) => Error("release checkpoint exceeded read budget"),
                     }
-                    release_expires = std.clock.deadline_after_ms(host.mono_ns(job.clock),
-                        policy.DISCOVERY_STATUS_CACHE_MS)
+                    release_expires = std.clock.deadline_after_ms(
+                        host.mono_ns(job.clock),
+                        policy.DISCOVERY_STATUS_CACHE_MS,
+                    )
                 }
                 clone(release_cached)
             },
@@ -877,33 +1251,67 @@ type AnswerWorker: send {
 }
 
 fn serve_answers(take job: AnswerWorker) waits {
-    let AnswerWorker(lane: take lane, profile, compiler, origin: take origin, clock,
-        client: take client, heads: take heads, pins: take pins, wake: take wake) = take job
-    answers(take lane, profile, scoped fn(root: String) -> Result[Bytes, String] waits {
-        frame(profile, client, origin, root, clock)
-    }, scoped fn(content: Bytes, path: String, limit: u64) -> Result[String, mcp_hub.Error] waits {
-        compiler_source(compiler, content, path, limit)
-    }, scoped fn(scope: String) -> Result[List[directory_scope.Denial], String] waits {
-        deny_rows(client, origin, scope, clock)
-    }, scoped fn(deadline: u64) -> HeadResult waits {
-        current_status(heads, deadline)
-    }, scoped fn(deadline: u64) -> HeadResult waits {
-        current_release(heads, deadline)
-    }, scoped fn(covering: directory_graph.Head, served: directory_graph.Head, now: u64,
-        deadline: u64) -> Result[Option[u64], String] waits {
-        covering_age(client, origin, pins, covering, served, now, deadline)
-    }, scoped fn() {
-        let _ = channel.try_send(wake, ())
-    })
+    let AnswerWorker(
+        lane: take lane,
+        profile,
+        compiler,
+        origin: take origin,
+        clock,
+        client: take client,
+        heads: take heads,
+        pins: take pins,
+        wake: take wake,
+    ) = take job
+    answers(
+        take lane,
+        profile,
+        scoped fn(root: String) -> Result[Bytes, String] waits {
+            frame(profile, client, origin, root, clock)
+        },
+        scoped fn(content: Bytes, path: String, limit: u64) -> Result[String, mcp_hub.Error] waits {
+            compiler_source(compiler, content, path, limit)
+        },
+        scoped fn(scope: String) -> Result[List[directory_scope.Denial], String] waits {
+            deny_rows(client, origin, scope, clock)
+        },
+        scoped fn(deadline: u64) -> HeadResult waits {
+            current_status(heads, deadline)
+        },
+        scoped fn(deadline: u64) -> HeadResult waits {
+            current_release(heads, deadline)
+        },
+        scoped fn(
+            covering: directory_graph.Head,
+            served: directory_graph.Head,
+            now: u64,
+            deadline: u64,
+        ) -> Result[Option[u64], String] waits {
+            covering_age(client, origin, pins, covering, served, now, deadline)
+        },
+        scoped fn() {
+            let _ = channel.try_send(wake, ())
+        },
+    )
 }
 
-pub type MetadataAge = scoped fn(directory_graph.Head, directory_graph.Head, u64, u64) -> Result[
-    Option[u64], String] waits
+pub type MetadataAge = scoped fn(
+    directory_graph.Head,
+    directory_graph.Head,
+    u64,
+    u64,
+) -> Result[Option[u64], String] waits
 
-pub fn answers(take lane: Lane, profile: policy.Bound, frame_read: scoped fn(String) -> Result[
-    Bytes, String] waits, extract: mcp_hub.SourceExtractor, denials: directory_service.DenialReader,
-    fresh: scoped fn(u64) -> HeadResult waits, release_check: scoped fn(u64) -> HeadResult waits,
-    age: MetadataAge, refresh_needed: scoped fn()) waits {
+pub fn answers(
+    take lane: Lane,
+    profile: policy.Bound,
+    frame_read: scoped fn(String) -> Result[Bytes, String] waits,
+    extract: mcp_hub.SourceExtractor,
+    denials: directory_service.DenialReader,
+    fresh: scoped fn(u64) -> HeadResult waits,
+    release_check: scoped fn(u64) -> HeadResult waits,
+    age: MetadataAge,
+    refresh_needed: scoped fn(),
+) waits {
     let mut lost = 0u64
     while let Ok(job) = channel.receive(lane.inbox) {
         let started = host.mono_ns(lane.clock)
@@ -924,23 +1332,45 @@ pub fn answers(take lane: Lane, profile: policy.Bound, frame_read: scoped fn(Str
             _ => false,
         }
         let machine = match view job.request {
-            MachineIndex(_) | MachineMetadata(_) => true,
+                MachineIndex(_) | MachineMetadata(_) => true,
             _ => false,
         }
         let prepared = if let MachineMetadata(exact) = view job.request {
-            directory_service.metadata(lane.reader, pin, exact, host.wall_ms(lane.clock) / 1000,
-                scoped fn(covering: directory_graph.Head, served: directory_graph.Head, now: u64) ->
-                Result[Option[u64], String] waits {
-                age(covering, served, now, job.deadline)
-            })
+            directory_service.metadata(
+                lane.reader,
+                pin,
+                exact,
+                host.wall_ms(lane.clock) / 1000,
+                scoped fn(
+                    covering: directory_graph.Head,
+                    served: directory_graph.Head,
+                    now: u64,
+                ) -> Result[Option[u64], String] waits {
+                    age(covering, served, now, job.deadline)
+                },
+            )
         } else {
-            directory_service.answer(profile, lane.reader, pin.snapshot, pin.tables, job.request,
-                frame_read, extract, denials)
+            directory_service.answer(
+                profile,
+                lane.reader,
+                pin.snapshot,
+                pin.tables,
+                job.request,
+                frame_read,
+                extract,
+                denials,
+            )
         }
-        let guarded = directory_service.fenced(lane.reader, pin.snapshot, pin.tables, take prepared,
+        let guarded = directory_service.fenced(
+            lane.reader,
+            pin.snapshot,
+            pin.tables,
+            take prepared,
             scoped fn() -> HeadResult waits {
-            fresh(job.deadline)
-        }, refresh_needed)
+                fresh(job.deadline)
+            },
+            refresh_needed,
+        )
         let served = if machine && directory_service.requires_head(guarded) {
             match release_check(job.deadline) {
                 Ok(head) if head == pin.head => take guarded,
@@ -953,8 +1383,9 @@ pub fn answers(take lane: Lane, profile: policy.Bound, frame_read: scoped fn(Str
             take guarded
         }
         let answer = match view job.degraded {
-            Some(reason) if is_readiness => directory_service.degraded_readiness(take served,
-                reason),
+            Some(
+                reason,
+            ) if is_readiness => directory_service.degraded_readiness(take served, reason),
             _ => take served,
         }
         if let Some(mut trace) = stamps {
@@ -966,8 +1397,13 @@ pub fn answers(take lane: Lane, profile: policy.Bound, frame_read: scoped fn(Str
                     Ok(take head) => Some(take head),
                     Error(_) => clone(job.observed_release),
                 }
-                let freshness = directory_service.check_release_freshness(lane.reader, pin.snapshot,
-                    pin.tables, take observed, refresh_needed)
+                let freshness = directory_service.check_release_freshness(
+                    lane.reader,
+                    pin.snapshot,
+                    pin.tables,
+                    take observed,
+                    refresh_needed,
+                )
                 if let Some(mut trace) = stamps {
                     trace.release_head = Some(host.mono_ns(lane.clock))
                 }
@@ -978,8 +1414,11 @@ pub fn answers(take lane: Lane, profile: policy.Bound, frame_read: scoped fn(Str
         } else {
             None
         }
-        let response = directory_service.Response(answer: take answer, head: Some(clone(pin.head)),
-            release_freshness: take release_freshness)
+        let response = directory_service.Response(
+            answer: take answer,
+            head: Some(clone(pin.head)),
+            release_freshness: take release_freshness,
+        )
         let _ = channel.try_send(lane.available, lane.index)
         let finished = host.mono_ns(lane.clock)
         let terminal: directory_flight.Terminal = if finished >= job.deadline {
@@ -996,9 +1435,13 @@ pub fn answers(take lane: Lane, profile: policy.Bound, frame_read: scoped fn(Str
     }
 }
 
-pub fn dispatch(take from: Receiver[directory_service.Call], clock: Clock, slots: u64,
-    take recorder: Option[directory_flight.Recorder], spawn: scoped fn(take Lane) -> Task[
-    ()]) waits {
+pub fn dispatch(
+    take from: Receiver[directory_service.Call],
+    clock: Clock,
+    slots: u64,
+    take recorder: Option[directory_flight.Recorder],
+    spawn: scoped fn(take Lane) -> Task[()],
+) waits {
     let (available, idle): (Sender[u64], Receiver[u64]) = channel.new(slots)
     let mut workers: List[Task[()]] = list.new()
     let mut queues: List[Sender[Work]] = list.new()
@@ -1008,7 +1451,7 @@ pub fn dispatch(take from: Receiver[directory_service.Call], clock: Clock, slots
     let mut lost = 0u64
     while let Ok(msg) = channel.receive(from) {
         match take msg {
-            ClosedListener | RefreshFailed => break,
+                ClosedListener | RefreshFailed => break,
             ObservedRelease(take head) => {
                 latest_release = Some(take head)
             },
@@ -1022,9 +1465,17 @@ pub fn dispatch(take from: Receiver[directory_service.Call], clock: Clock, slots
                         break
                     }
                     let (to, inbox): (Sender[Work], Receiver[Work]) = channel.new(1)
-                    list.push(mut workers, spawn(Lane(reader: take reader, clock, inbox: take inbox,
-                        available: channel.sender(available), index,
-                        recorder: directory_flight.share(recorder))))
+                    list.push(
+                        mut workers,
+                        spawn(Lane(
+                            reader: take reader,
+                            clock,
+                            inbox: take inbox,
+                            available: channel.sender(available),
+                            index,
+                            recorder: directory_flight.share(recorder),
+                        )),
+                    )
                     list.push(mut queues, take to)
                     result.unwrap(channel.try_send(available, index))
                 }
@@ -1033,15 +1484,25 @@ pub fn dispatch(take from: Receiver[directory_service.Call], clock: Clock, slots
             Call(request: take request, deadline, started, reply: take reply) => {
                 let dispatched = host.mono_ns(clock)
                 let stamps = if let Some(at) = started {
-                    Some(directory_flight.Stamps(started: at, dispatched, worker: None,
-                        checkpoint: None, release_head: None))
+                    Some(directory_flight.Stamps(
+                        started: at,
+                        dispatched,
+                        worker: None,
+                        checkpoint: None,
+                        release_head: None,
+                    ))
                 } else {
                     None
                 }
                 if dispatched >= deadline {
                     if let Some(trace) = stamps {
-                        directory_flight.complete(recorder, trace, dispatched, QueueExpired,
-                            mut lost)
+                        directory_flight.complete(
+                            recorder,
+                            trace,
+                            dispatched,
+                            QueueExpired,
+                            mut lost,
+                        )
                     }
                     continue
                 }
@@ -1054,30 +1515,54 @@ pub fn dispatch(take from: Receiver[directory_service.Call], clock: Clock, slots
                             },
                             _ => None,
                         }
-                        let _ = channel.try_send(queues[index], Work(pin: arc.share(pin),
-                            observed_release: clone(latest_release), degraded: take reason,
-                            request: take request, deadline, stamps, reply: take reply))
+                        let _ = channel.try_send(
+                            queues[index],
+                            Work(
+                                pin: arc.share(pin),
+                                observed_release: clone(latest_release),
+                                degraded: take reason,
+                                request: take request,
+                                deadline,
+                                stamps,
+                                reply: take reply,
+                            ),
+                        )
                         continue
                     }
                 }
                 let answer: directory_service.Answer = match request {
-                    Page(..) => View(if let Some(_) = view active {
-                        directory_web.unavailable()
-                    } else {
-                        directory_web.catching_up()
-                    }),
+                    Page(..) => View(
+                        if let Some(_) = view active {
+                            directory_web.unavailable()
+                        } else {
+                            directory_web.catching_up()
+                        },
+                    ),
                     Fragment(..) => View(directory_web.unavailable_fragment()),
-                    _ => Data(Error(Temporary(if let Some(_) = view active {
-                        "directory busy"
-                    } else {
-                        "directory replay unavailable"
-                    }))),
+                    _ => Data(Error(Temporary(
+                        if let Some(_) = view active {
+                            "directory busy"
+                        } else {
+                            "directory replay unavailable"
+                        },
+                    ))),
                 }
-                let _ = channel.try_send(reply, directory_service.Response(answer: take answer,
-                    head: None, release_freshness: None))
+                let _ = channel.try_send(
+                    reply,
+                    directory_service.Response(
+                        answer: take answer,
+                        head: None,
+                        release_freshness: None,
+                    ),
+                )
                 if let Some(trace) = stamps {
-                    directory_flight.complete(recorder, trace, host.mono_ns(clock), Unavailable,
-                        mut lost)
+                    directory_flight.complete(
+                        recorder,
+                        trace,
+                        host.mono_ns(clock),
+                        Unavailable,
+                        mut lost,
+                    )
                 }
             },
         }

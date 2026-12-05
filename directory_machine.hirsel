@@ -57,13 +57,16 @@ fn cursor(text: String) -> Result[Cursor, Error] {
     }
     let release = tlog.note.parse_size(release_size) ?=> |_| InvalidQuery
     let status = tlog.note.parse_size(status_size) ?=> |_| InvalidQuery
-    if !pending.lower_hex(release_hash, 64) || !pending.lower_hex(status_hash, 64) ||
-        !registry_auth.registry_identity(last) {
+    if !pending.lower_hex(release_hash, 64)
+        || !pending.lower_hex(status_hash, 64)
+        || !registry_auth.registry_identity(last) {
         return Error(InvalidQuery)
     }
-    Ok(Cursor(release: directory_graph.Head(size: release, hash: string.from(release_hash)),
+    Ok(Cursor(
+        release: directory_graph.Head(size: release, hash: string.from(release_hash)),
         status: directory_graph.Head(size: status, hash: string.from(status_hash)),
-        last: string.from(last)))
+        last: string.from(last),
+    ))
 }
 
 pub fn parse_index(query: Bytes) -> Result[Index, Error] {
@@ -95,8 +98,11 @@ pub fn head_json(h: directory_graph.Head) -> String {
     mcp.rpc.typed_json(h)
 }
 
-fn next_cursor(release: directory_graph.Head, status: directory_graph.Head, last: String) ->
-    String {
+fn next_cursor(
+    release: directory_graph.Head,
+    status: directory_graph.Head,
+    last: String,
+) -> String {
     "\(release.size):\(release.hash):\(status.size):\(status.hash):\(last)"
 }
 
@@ -104,9 +110,17 @@ fn package_json(link: directory_graph.Link, doc: directory_facts.Document) -> St
     let url = directory_graph.package_url(link.identity, Some(clone(link.version)))
     let metadata_url = "\(url)/metadata.json"
     let overview_url = "\(url)/overview.md"
-    mcp.rpc.typed_json(Package(identity: clone(link.identity), version: clone(link.version),
-        root: clone(link.root), description: clone(doc.description), url: take url,
-        metadata_url: take metadata_url, overview_url: take overview_url))
+    mcp
+        .rpc
+        .typed_json(Package(
+        identity: clone(link.identity),
+        version: clone(link.version),
+        root: clone(link.root),
+        description: clone(doc.description),
+        url: take url,
+        metadata_url: take metadata_url,
+        overview_url: take overview_url,
+    ))
 }
 
 /// Pages the Directory's active stable-first selection for each package major.
@@ -124,7 +138,8 @@ pub fn index(tx: store.Tx, env: (directory.Tables, Index)) -> Result[String, Err
     }
     let mut rows = store.range(tx, tables.graph.current, take from, Unbounded) ?=> |_| Unavailable
     let mut wire = string.from(
-        "{\"schema\":1,\"release_head\":\(head_json(release)),\"status_head\":\(head_json(status)),\"packages\":[")
+        "{\"schema\":1,\"release_head\":\(head_json(release)),\"status_head\":\(head_json(status)),\"packages\":[",
+    )
     let mut count = 0u64
     let mut last = string.new()
     let mut more = false

@@ -286,11 +286,15 @@ fn summary(root: String, doc: directory_facts.Document) -> String {
     mcp.rpc.put(mut f, "identity", pending.quoted(doc.identity))
     mcp.rpc.put(mut f, "version", pending.quoted(doc.version))
     lifecycle_fields(mut f, doc.lifecycle)
-    mcp.rpc.put(mut f, "authority", if doc.verdict == "kinds" {
-        mcp.rpc.typed_json(doc.kinds)
-    } else {
-        pending.quoted(doc.verdict)
-    })
+    mcp.rpc.put(
+        mut f,
+        "authority",
+        if doc.verdict == "kinds" {
+            mcp.rpc.typed_json(doc.kinds)
+        } else {
+            pending.quoted(doc.verdict)
+        },
+    )
     mcp.rpc.put(mut f, "published", pending.quoted(pending.decimal(doc.published)))
     mcp.rpc.put(mut f, "release_index", pending.quoted(pending.decimal(doc.leaf_index)))
     if let Some(source) = view doc.source_commit {
@@ -300,8 +304,11 @@ fn summary(root: String, doc: directory_facts.Document) -> String {
     mcp.rpc.encode_object(f)
 }
 
-fn browse(tx: store.Tx, tables: directory.Tables, q: SearchArgs) -> Result[store.IndexRows[String,
-    directory_facts.Document], store.Error] in tx {
+fn browse(
+    tx: store.Tx,
+    tables: directory.Tables,
+    q: SearchArgs,
+) -> Result[store.IndexRows[String, directory_facts.Document], store.Error] in tx {
     let state = match q.status {
         Some(s) => clone(s),
         None => "active",
@@ -322,11 +329,19 @@ fn browse(tx: store.Tx, tables: directory.Tables, q: SearchArgs) -> Result[store
     if let Some(prefix) = q.scope {
         // Registry identities are ASCII and begin with their full scope.
         let high = "\(prefix)\u{10ffff}"
-        return store.lookup(tx, tables.browse, Included((clone(state), clone(facet), clone(
-            prefix))), Excluded((take state, take facet, take high)))
+        return store.lookup(
+            tx,
+            tables.browse,
+            Included((clone(state), clone(facet), clone(prefix))),
+            Excluded((take state, take facet, take high)),
+        )
     }
-    store.lookup_prefix(tx, tables.browse, (take state, take facet),
-        (std.codec.key_of() : std.codec.Key[(String, String)]))
+    store.lookup_prefix(
+        tx,
+        tables.browse,
+        (take state, take facet),
+        (std.codec.key_of() : std.codec.Key[(String, String)]),
+    )
 }
 
 pub type PackagePage: send {
@@ -350,8 +365,14 @@ pub type Catalogue: send {
 /// Every package with a release the filters allow, one row per identity showing its
 /// preferred allowed release. The count and both orders come from one scan, so the
 /// total equals the rows the pages walk under either order.
-pub fn catalogue(tx: store.Tx, tables: directory.Tables, q: SearchArgs, sort: Sort, page: u64,
-    limit: u64) -> Result[Catalogue, store.Error] {
+pub fn catalogue(
+    tx: store.Tx,
+    tables: directory.Tables,
+    q: SearchArgs,
+    sort: Sort,
+    page: u64,
+    limit: u64,
+) -> Result[Catalogue, store.Error] {
     if limit == 0 || page == 0 || page > CATALOGUE_SCAN / limit {
         return Error(Limit(Transaction))
     }
@@ -372,8 +393,10 @@ pub fn catalogue(tx: store.Tx, tables: directory.Tables, q: SearchArgs, sort: So
         }
         // Browse rows arrive grouped by identity; keep the preferred allowed release.
         let replaces = match view shown {
-            Some(incumbent) if incumbent.identity == doc.identity => Some(
-                directory_selection.preferred(doc, incumbent)),
+            Some(
+                incumbent,
+            ) if incumbent.identity
+                == doc.identity => Some(directory_selection.preferred(doc, incumbent)),
             _ => None,
         }
         let row: (String, u64, String) = (clone(doc.identity), doc.leaf_index, clone(root))
@@ -391,10 +414,12 @@ pub fn catalogue(tx: store.Tx, tables: directory.Tables, q: SearchArgs, sort: So
         }
     }
     match sort {
-        Newest => std.list.sort(mut rows, scoped fn(a: (String, u64, String), b: (String, u64,
-            String)) -> Order {
-            order.compare(b.1, a.1)
-        }),
+        Newest => std.list.sort(
+            mut rows,
+            scoped fn(a: (String, u64, String), b: (String, u64, String)) -> Order {
+                order.compare(b.1, a.1)
+            },
+        ),
         Alphabetical => {},
     }
     let total = list.len(rows)
@@ -407,8 +432,13 @@ pub fn catalogue(tx: store.Tx, tables: directory.Tables, q: SearchArgs, sort: So
     Ok(Catalogue(releases: take shown_docs, total, truncated, has_more: total > last))
 }
 
-pub fn packages(tx: store.Tx, tables: directory.Tables, q: SearchArgs, page: u64, limit: u64) ->
-    Result[PackagePage, store.Error] {
+pub fn packages(
+    tx: store.Tx,
+    tables: directory.Tables,
+    q: SearchArgs,
+    page: u64,
+    limit: u64,
+) -> Result[PackagePage, store.Error] {
     if limit == 0 || limit > 100 || page == 0 || page > 100 / limit {
         return Error(Limit(Transaction))
     }
@@ -416,8 +446,12 @@ pub fn packages(tx: store.Tx, tables: directory.Tables, q: SearchArgs, page: u64
     let k = order.min(100u64, last + 1)
     if q.query == "" {
         if let Some(target) = view q.depends_on_identity {
-            let mut cursor = store.range_prefix(tx, tables.graph.active_edges, target,
-                std.codec.key_string())?
+            let mut cursor = store.range_prefix(
+                tx,
+                tables.graph.active_edges,
+                target,
+                std.codec.key_string(),
+            )?
             let mut previous = string.new()
             let mut selected: List[directory_facts.Document] = list.new()
             let mut matches = 0u64
@@ -440,19 +474,27 @@ pub fn packages(tx: store.Tx, tables: directory.Tables, q: SearchArgs, page: u64
             }
             return Ok(PackagePage(releases: take selected, has_more: false))
         }
-        let Catalogue(releases: take shown_docs, has_more, ..) = catalogue(tx, tables, q,
-            Alphabetical, page, limit)?
+        let Catalogue(
+            releases: take shown_docs,
+            has_more,
+            ..,
+        ) = catalogue(tx, tables, q, Alphabetical, page, limit)?
         return Ok(PackagePage(releases: take shown_docs, has_more))
     }
-    let hits = search.query_groups(tx, tables.text_index, directory_facts.release_terms(q.query), k,
-        search.defaults(), scoped fn(root: String, _passage: u64) -> Result[search.Membership,
-        store.Error] {
-        let doc = store.fetch(tx, tables.docs, root)? ?=> |_| NotFound
-        if allows(doc, q) {
-            return Ok(Group(clone(doc.identity)))
-        }
-        Ok(Excluded)
-    })?
+    let hits = search.query_groups(
+        tx,
+        tables.text_index,
+        directory_facts.release_terms(q.query),
+        k,
+        search.defaults(),
+        scoped fn(root: String, _passage: u64) -> Result[search.Membership, store.Error] {
+            let doc = store.fetch(tx, tables.docs, root)? ?=> |_| NotFound
+            if allows(doc, q) {
+                return Ok(Group(clone(doc.identity)))
+            }
+            Ok(Excluded)
+        },
+    )?
     let mut docs: List[directory_facts.Document] = list.new()
     for i in order.min(last - limit, list.len(hits)) .. order.min(last, list.len(hits)) {
         let doc = store.fetch(tx, tables.docs, hits[i].key)? ?=> |_| NotFound
@@ -470,24 +512,34 @@ fn search_rows(tx: store.Tx, tables: directory.Tables, q: SearchArgs) -> Result[
         return Error("limit must be 1 to 100")
     }
     if let Some(status) = view q.status {
-        if status != "active" && status != "retired" && status != "takedown" && status !=
-            "advisory" {
+        if status != "active"
+            && status != "retired"
+            && status != "takedown"
+            && status != "advisory" {
             return Error("unknown release status")
         }
     }
     let mut rows: List[String] = list.new()
     if q.query != "" {
         let mut failed = false
-        let Ok(hits) = search.query(tx, tables.text_index, directory_facts.release_terms(q.query),
-            k, search.defaults(), scoped fn(root: String) -> bool {
-            match store.fetch(tx, tables.docs, root) {
-                Ok(Some(doc)) => allows(doc, q),
-                _ => {
-                    failed = true;
-                    false
-                },
-            }
-        }) else {
+        let Ok(
+            hits,
+        ) = search.query(
+            tx,
+            tables.text_index,
+            directory_facts.release_terms(q.query),
+            k,
+            search.defaults(),
+            scoped fn(root: String) -> bool {
+                match store.fetch(tx, tables.docs, root) {
+                    Ok(Some(doc)) => allows(doc, q),
+                    _ => {
+                        failed = true;
+                        false
+                    },
+                }
+            },
+        ) else {
             return Error("BM25 lookup failed")
         }
         if failed {
@@ -500,8 +552,9 @@ fn search_rows(tx: store.Tx, tables: directory.Tables, q: SearchArgs) -> Result[
             list.push(mut rows, summary(hit.key, doc))
         }
     } else if let Some(root) = view q.depends_on {
-        let Ok(cursor) = store.lookup(tx, tables.dependents, Included(clone(root)),
-            Included(clone(root))) else {
+        let Ok(
+            cursor,
+        ) = store.lookup(tx, tables.dependents, Included(clone(root)), Included(clone(root))) else {
             return Error("dependent lookup failed")
         }
         let mut iter = take cursor
@@ -533,8 +586,14 @@ fn search_rows(tx: store.Tx, tables: directory.Tables, q: SearchArgs) -> Result[
 }
 
 fn releases(tx: store.Tx, tables: directory.Tables, identity: String) -> Result[String, String] {
-    let Ok(cursor) = store.lookup(tx, tables.identities, Included(string.from(identity)),
-        Included(string.from(identity))) else {
+    let Ok(
+        cursor,
+    ) = store.lookup(
+        tx,
+        tables.identities,
+        Included(string.from(identity)),
+        Included(string.from(identity)),
+    ) else {
         return Error("identity lookup failed")
     }
     let mut iter = take cursor
@@ -548,8 +607,11 @@ fn releases(tx: store.Tx, tables: directory.Tables, identity: String) -> Result[
     }
 }
 
-fn doc_for(tx: store.Tx, tables: directory.Tables, root: String) -> Result[directory_facts.Document,
-    String] {
+fn doc_for(
+    tx: store.Tx,
+    tables: directory.Tables,
+    root: String,
+) -> Result[directory_facts.Document, String] {
     if !pending.lower_hex(root, 64) {
         return Error("invalid release root")
     }
@@ -560,8 +622,11 @@ fn doc_for(tx: store.Tx, tables: directory.Tables, root: String) -> Result[direc
     }
 }
 
-fn facts_for(tx: store.Tx, tables: directory.Tables, root: String) -> Result[directory_facts.Facts,
-    String] {
+fn facts_for(
+    tx: store.Tx,
+    tables: directory.Tables,
+    root: String,
+) -> Result[directory_facts.Facts, String] {
     if pending.taken_down(doc_for(tx, tables, root)?.lifecycle) {
         return Error("release taken down")
     }
@@ -611,10 +676,14 @@ fn diff(a: directory_facts.Facts, b: directory_facts.Facts) -> String {
 }
 
 fn with_next(mut fields: mcp.rpc.Fields, next: Option[String]) {
-    mcp.rpc.put(mut fields, "next", match next {
-        Some(token) => pending.quoted(token),
-        None => "null",
-    })
+    mcp.rpc.put(
+        mut fields,
+        "next",
+        match next {
+            Some(token) => pending.quoted(token),
+            None => "null",
+        },
+    )
 }
 
 fn symbol_json(page: directory_index.Hits[directory_index.SymbolHit]) -> Result[String, String] {
@@ -655,10 +724,15 @@ type SourceInventoryPage: codec + send {
     next: Option[u64]
 }
 
-fn source_inventory(tx: store.Tx, index: directory_index.Index, root: String, first: u64) -> Result[
-    String, String] {
-    let Some(state) = store.fetch(tx, index.inventory,
-        root) ?=> |_| "source inventory unavailable" else {
+fn source_inventory(
+    tx: store.Tx,
+    index: directory_index.Index,
+    root: String,
+    first: u64,
+) -> Result[String, String] {
+    let Some(
+        state,
+    ) = store.fetch(tx, index.inventory, root) ?=> |_| "source inventory unavailable" else {
         return Error("source inventory unavailable")
     }
     let total = match take state {
@@ -668,19 +742,26 @@ fn source_inventory(tx: store.Tx, index: directory_index.Index, root: String, fi
     let files = if first == 0 && total == 0 {
         list.new()
     } else {
-        let Some(page) = store.fetch(tx, index.inventory_pages, (clone(root),
-            first)) ?=> |_| "source inventory unavailable" else {
+        let Some(
+            page,
+        ) = store.fetch(tx, index.inventory_pages, (clone(root), first))
+            ?=> |_| "source inventory unavailable" else {
             return Error("unknown source inventory page")
         }
         take page
     }
     let end = first + list.len(files)
-    Ok(mcp.rpc.typed_json(SourceInventoryPage(files: take files, total: total, next: if end <
-        total {
-        Some(end)
-    } else {
-        None
-    })))
+    Ok(mcp
+        .rpc
+        .typed_json(SourceInventoryPage(
+        files: take files,
+        total: total,
+        next: if end < total {
+            Some(end)
+        } else {
+            None
+        },
+    )))
 }
 
 pub fn bounded(query: Query) -> bool noalloc {
@@ -695,8 +776,10 @@ pub fn bounded(query: Query) -> bool noalloc {
     }
 }
 
-pub fn answer(tx: store.Tx, inputs: (directory.Tables, Query, List[directory_scope.Denial])) ->
-    Result[String, String] {
+pub fn answer(
+    tx: store.Tx,
+    inputs: (directory.Tables, Query, List[directory_scope.Denial]),
+) -> Result[String, String] {
     let tables = view inputs.0
     match view inputs.1 {
         Code(q) => Ok(mcp.rpc.typed_json(directory_hits.code_search(tx, tables, q)?)),
@@ -745,10 +828,15 @@ pub fn answer(tx: store.Tx, inputs: (directory.Tables, Query, List[directory_sco
             if q.path != None {
                 return Ok("null")
             }
-            source_inventory(tx, tables.index, q.root, match q.first {
-                Some(first) => first,
-                None => 0u64,
-            })
+            source_inventory(
+                tx,
+                tables.index,
+                q.root,
+                match q.first {
+                    Some(first) => first,
+                    None => 0u64,
+                },
+            )
         },
         ScopeInfo(q) => directory_scope.scope_json(tx, tables, q.scope, inputs.2),
         SubjectScopes(q) => directory_scope.subject_scopes_json(tx, tables, q.fingerprint),

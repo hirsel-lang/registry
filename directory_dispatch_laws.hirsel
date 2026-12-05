@@ -9,12 +9,27 @@ type DiscoveryListener: send {
 
 fn serve_discovery(take job: DiscoveryListener) -> Result[(), std.http.ServeError] waits {
     let (budget_log, _) = provide.stderr(bytes 0, None)
-    let DiscoveryListener(site: take site, requests: take requests, stop: take stop, clock, tasks,
-        random) = take job
+    let DiscoveryListener(
+        site: take site,
+        requests: take requests,
+        stop: take stop,
+        clock,
+        tasks,
+        random,
+    ) = take job
     let mut origins: List[String] = list.new()
     list.push(mut origins, "http://registry.test")
-    mcp_hub.serve(policy.defaults(), take site, requests, clock, budget_log, tasks, random, origins,
-        Some(take stop))
+    mcp_hub.serve(
+        policy.defaults(),
+        take site,
+        requests,
+        clock,
+        budget_log,
+        tasks,
+        random,
+        origins,
+        Some(take stop),
+    )
 }
 
 type DiscoveryReader: send {
@@ -35,8 +50,12 @@ fn read_calls(take job: DiscoveryReader) waits {
     let cfg = result.unwrap(discovery.settings(job.config))
     let pins = result.unwrap(discovery.trust(policy.defaults(), cfg.trust))
     while let Ok(call) = channel.receive(job.calls) {
-        let directory_service.Call(request: take request, deadline, reply: take reply, ..) =
-            take call else {
+        let directory_service.Call(
+            request: take request,
+            deadline,
+            reply: take reply,
+            ..,
+        ) = take call else {
             return
         }
         if host.mono_ns(job.clock) >= deadline {
@@ -50,35 +69,58 @@ fn read_calls(take job: DiscoveryReader) waits {
             },
             _ => false,
         }
-        let value = directory_service.answer(policy.defaults(), job.reader, job.snapshot,
-            job.tables, request, scoped fn(root: String) -> Result[Bytes, String] {
-            if inventory {
-                return Error("inventory fetched a frame")
-            }
-            if root == job.current_root {
-                return Ok(clone(job.current_frame))
-            }
-            if root != pending.library_root(fixture_content()) {
-                return Error("wrong frame key")
-            }
-            Ok(clone(job.frame))
-        }, scoped fn(content: Bytes, path: String, limit: u64) -> Result[String,
-            mcp_hub.Error] waits {
-            if inventory {
-                return Error(Internal)
-            }
-            if path == "crashed.hirsel" {
-                return Error(Internal)
-            }
-            discovery.compiler_source(job.compiler, content, path, limit)
-        }, no_deny_rows)
-        let guarded = directory_service.fenced(job.reader, job.snapshot, job.tables, take value,
+        let value = directory_service.answer(
+            policy.defaults(),
+            job.reader,
+            job.snapshot,
+            job.tables,
+            request,
+            scoped fn(root: String) -> Result[Bytes, String] {
+                if inventory {
+                    return Error("inventory fetched a frame")
+                }
+                if root == job.current_root {
+                    return Ok(clone(job.current_frame))
+                }
+                if root != pending.library_root(fixture_content()) {
+                    return Error("wrong frame key")
+                }
+                Ok(clone(job.frame))
+            },
+            scoped fn(
+                content: Bytes,
+                path: String,
+                limit: u64,
+            ) -> Result[String, mcp_hub.Error] waits {
+                if inventory {
+                    return Error(Internal)
+                }
+                if path == "crashed.hirsel" {
+                    return Error(Internal)
+                }
+                discovery.compiler_source(job.compiler, content, path, limit)
+            },
+            no_deny_rows,
+        )
+        let guarded = directory_service.fenced(
+            job.reader,
+            job.snapshot,
+            job.tables,
+            take value,
             scoped fn() -> Result[directory_graph.Head, String] waits {
-            discovery.fresh_status(job.client, cfg, pins, job.clock)
-        }, scoped fn() {})
+                discovery.fresh_status(job.client, cfg, pins, job.clock)
+            },
+            scoped fn() {},
+        )
         let stamped = directory_service.release_head(job.reader, job.snapshot, job.tables)
-        let _ = channel.try_send(reply, directory_service.Response(answer: take guarded,
-            head: Some(result.unwrap(take stamped)), release_freshness: None))
+        let _ = channel.try_send(
+            reply,
+            directory_service.Response(
+                answer: take guarded,
+                head: Some(result.unwrap(take stamped)),
+                release_freshness: None,
+            ),
+        )
     }
 }
 
@@ -86,13 +128,30 @@ fn no_notice(_n: mcp.streamable_http.Notice) -> bool {
     true
 }
 
-fn dispatched(n: Net, c: Clock, peer: mcp.streamable_http.Endpoint,
-    session: mcp.streamable_http.Session, tool: mcp.metadata.ToolDefinition, args: String) ->
-    Result[(String, u64), String] waits {
+fn dispatched(
+    n: Net,
+    c: Clock,
+    peer: mcp.streamable_http.Endpoint,
+    session: mcp.streamable_http.Session,
+    tool: mcp.metadata.ToolDefinition,
+    args: String,
+) -> Result[(String, u64), String] waits {
     let id = option.unwrap(mcp.rpc.id_value("27"))
-    let result = mcp.streamable_http.call_tool(n, c, peer, session, None, clone(id), tool,
-        string.from(args), None, 1048576, 1048576,
-        std.clock.deadline_after_ms(host.mono_ns(c), 5000), no_notice)
+    let result = mcp.streamable_http.call_tool(
+        n,
+        c,
+        peer,
+        session,
+        None,
+        clone(id),
+        tool,
+        string.from(args),
+        None,
+        1048576,
+        1048576,
+        std.clock.deadline_after_ms(host.mono_ns(c), 5000),
+        no_notice,
+    )
     let Ok(reply) = take result else {
         return Error(cat2("MCP call failed: ", mcp.metadata.tool_name(tool)))
     }
@@ -107,19 +166,54 @@ fn dispatched(n: Net, c: Clock, peer: mcp.streamable_http.Endpoint,
     Ok((take text, string.byte_len(envelope)))
 }
 
-fn check_tools(n: Net, clock: Clock, address: Addr, roots: SampleRoots, expected_bytes: List[
-    String], out: Stdout, cfg_dir: Dir, newer: Bytes) -> Result[(), String] waits {
-    let peer = mcp.streamable_http.Endpoint(address: address,
-        authority: cat2("127.0.0.1:", pending.decimal(int.widen(address.port))), target: "/mcp",
-        origin: "http://registry.test", security: Plain)
+fn check_tools(
+    n: Net,
+    clock: Clock,
+    address: Addr,
+    roots: SampleRoots,
+    expected_bytes: List[String],
+    out: Stdout,
+    cfg_dir: Dir,
+    newer: Bytes,
+) -> Result[(), String] waits {
+    let peer = mcp.streamable_http.Endpoint(
+        address: address,
+        authority: cat2("127.0.0.1:", pending.decimal(int.widen(address.port))),
+        target: "/mcp",
+        origin: "http://registry.test",
+        security: Plain,
+    )
     let identity = mcp.rpc.Identity(name: "directory-law", version: "1")
-    let Ok(session) = mcp.streamable_http.connect(n, clock, peer, None, identity, 1048576, 1048576,
-        std.clock.deadline_after_ms(host.mono_ns(clock), 5000)) else {
+    let Ok(
+        session,
+    ) = mcp.streamable_http.connect(
+        n,
+        clock,
+        peer,
+        None,
+        identity,
+        1048576,
+        1048576,
+        std.clock.deadline_after_ms(host.mono_ns(clock), 5000),
+    ) else {
         return Error("MCP connect failed")
     }
-    let Ok(catalog) = mcp.streamable_http.call(n, clock, peer, session, None,
-        option.unwrap(mcp.rpc.id_value("26")), "tools/list", map.new(), 1048576, 1048576,
-        std.clock.deadline_after_ms(host.mono_ns(clock), 5000), no_notice) else {
+    let Ok(
+        catalog,
+    ) = mcp.streamable_http.call(
+        n,
+        clock,
+        peer,
+        session,
+        None,
+        option.unwrap(mcp.rpc.id_value("26")),
+        "tools/list",
+        map.new(),
+        1048576,
+        1048576,
+        std.clock.deadline_after_ms(host.mono_ns(clock), 5000),
+        no_notice,
+    ) else {
         return Error("MCP list failed")
     }
     let listed = result.unwrap(mcp.metadata.tools(catalog.body))
@@ -130,8 +224,11 @@ fn check_tools(n: Net, clock: Clock, address: Addr, roots: SampleRoots, expected
     map.insert(mut remaining, "diff", "root_a root_b")
     map.insert(mut remaining, "interface", "root module cursor")
     map.insert(mut remaining, "releases", "identity")
-    map.insert(mut remaining, "search",
-        "query authority_within pure_only scope status signature depends_on depends_on_identity authority limit")
+    map.insert(
+        mut remaining,
+        "search",
+        "query authority_within pure_only scope status signature depends_on depends_on_identity authority limit",
+    )
     map.insert(mut remaining, "source", "root path first")
     map.insert(mut remaining, "code_search", "query page limit")
     map.insert(mut remaining, "symbol_search", "query pure_only authority page limit")
@@ -161,12 +258,17 @@ fn check_tools(n: Net, clock: Clock, address: Addr, roots: SampleRoots, expected
             let mut cursor = string.from("null")
             let mut exports = 0u64
             loop {
-                let args = cat3("{\"root\":", pending.quoted(roots.latest),
-                    cat3(",\"module\":\"leaf\",\"cursor\":", cursor, "}"))
+                let args = cat3(
+                    "{\"root\":",
+                    pending.quoted(roots.latest),
+                    cat3(",\"module\":\"leaf\",\"cursor\":", cursor, "}"),
+                )
                 let (wire, size) = dispatched(n, clock, peer, session, tool, args)?
                 require(size <= 4096, "MCP interface envelope exceeds G16")?
-                let _ = stdout.write(out,
-                    cat3("interface envelope bytes ", pending.decimal(size), "\n"))
+                let _ = stdout.write(
+                    out,
+                    cat3("interface envelope bytes ", pending.decimal(size), "\n"),
+                )
                 let page = directory_facts.object(wire)?
                 for item in directory_facts.array(directory_facts.member(page, "exports")?)? {
                     let expected = if exports == 0 {
@@ -174,8 +276,10 @@ fn check_tools(n: Net, clock: Clock, address: Addr, roots: SampleRoots, expected
                     } else {
                         cat2("count_", pending.decimal(exports))
                     }
-                    require(directory_facts.text(directory_facts.object(item)?, "name")? ==
-                        expected, "interface lost or repeated an export")?
+                    require(
+                        directory_facts.text(directory_facts.object(item)?, "name")? == expected,
+                        "interface lost or repeated an export",
+                    )?
                     exports += 1
                 }
                 cursor = directory_facts.member(page, "next")?
@@ -187,22 +291,31 @@ fn check_tools(n: Net, clock: Clock, address: Addr, roots: SampleRoots, expected
         } else if name == "source" {
             let args = cat3("{\"path\":\"leaf.hirsel\",\"root\":", pending.quoted(roots.old), "}")
             let (wire, _) = dispatched(n, clock, peer, session, tool, args)?
-            require(directory_facts.text(directory_facts.object(wire)?, "source")? ==
-                "/// quartz quartz quartz\npub fn one() -> u64 { 1 }\n", "source file disagrees")?
+            require(
+                directory_facts.text(directory_facts.object(wire)?, "source")?
+                    == "/// quartz quartz quartz\npub fn one() -> u64 { 1 }\n",
+                "source file disagrees",
+            )?
             let inventory = cat3("{\"root\":", pending.quoted(roots.old), "}")
             let (inventory_wire, _) = dispatched(n, clock, peer, session, tool, inventory)?
             let fields = directory_facts.object(inventory_wire)?
             let files = directory_facts.array(directory_facts.member(fields, "files")?)?
-            require(list.len(files) == 1 && directory_facts.text(directory_facts.object(files[0])?,
-                "path")? == "leaf.hirsel", "historical source inventory disagrees")?
+            require(
+                list.len(files) == 1
+                    && directory_facts.text(directory_facts.object(files[0])?, "path")?
+                        == "leaf.hirsel",
+                "historical source inventory disagrees",
+            )?
         } else {
             let mut matched = false
             for index in 0u64 .. list.len(inputs) {
                 let input = view inputs[index]
                 if input.0 == name {
                     let (wire, _) = dispatched(n, clock, peer, session, tool, input.1)?
-                    require(wire == expected_bytes[index],
-                        "MCP tool disagrees with read-only snapshot")?
+                    require(
+                        wire == expected_bytes[index],
+                        "MCP tool disagrees with read-only snapshot",
+                    )?
                     if name == "flags" {
                         let _ = directory_facts.array(wire)?
                     } else if name == "search" || name == "releases" {
@@ -241,41 +354,85 @@ fn check_tools(n: Net, clock: Clock, address: Addr, roots: SampleRoots, expected
 
 fn serve_test_json(take job: DiscoveryListener) -> Result[(), std.http.ServeError] waits {
     let (budget_log, _) = provide.stderr(bytes 0, None)
-    let DiscoveryListener(site: take site, requests: take requests, stop: take stop, clock, tasks,
-        ..) = take job
-    directory_http.serve(policy.defaults(), take site, requests, clock, budget_log, tasks,
-        web_site(), false, Some(take stop))
+    let DiscoveryListener(
+        site: take site,
+        requests: take requests,
+        stop: take stop,
+        clock,
+        tasks,
+        ..,
+    ) = take job
+    directory_http.serve(
+        policy.defaults(),
+        take site,
+        requests,
+        clock,
+        budget_log,
+        tasks,
+        web_site(),
+        false,
+        Some(take stop),
+    )
 }
 
-fn check_json_queries(n: Net, clock: Clock, tasks: Tasks, address: Addr, roots: SampleRoots,
-    expected: List[String], release_head: String, revoked: bool) -> Result[(), String] waits {
-    let pool = result.unwrap(
-        std.http_client.pool(n, clock, tasks, System, std.http_client.limits(1048576)))
+fn check_json_queries(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    address: Addr,
+    roots: SampleRoots,
+    expected: List[String],
+    release_head: String,
+    revoked: bool,
+) -> Result[(), String] waits {
+    let pool = result
+        .unwrap(std.http_client.pool(n, clock, tasks, System, std.http_client.limits(1048576)))
     let mut queries = sample_queries(roots)
-    list.push(mut queries,
-        ("source", cat3("{\"path\":\"crashed.hirsel\",\"root\":", pending.quoted(roots.old), "}")))
+    list.push(
+        mut queries,
+        ("source", cat3("{\"path\":\"crashed.hirsel\",\"root\":", pending.quoted(roots.old), "}")),
+    )
     for i in 0u64 .. list.len(queries) {
         let item = view queries[i]
-        let url = cat3("http://127.0.0.1:", pending.decimal(int.widen(address.port)),
-            cat2("/v1/discovery/", item.0))
+        let url = cat3(
+            "http://127.0.0.1:",
+            pending.decimal(int.widen(address.port)),
+            cat2("/v1/discovery/", item.0),
+        )
         let mut body: List[std.http_client.Segment] = list.new()
         list.push(mut body, Plain(string.into_bytes(clone(item.1))))
-        let req = std.http_client.Fetch(method: "POST", url: take url, headers: list.new(),
-            body: take body)
+        let req = std.http_client.Fetch(
+            method: "POST",
+            url: take url,
+            headers: list.new(),
+            body: take body,
+        )
         let mut data: Bytes = list.new()
-        let Ok(head) = std.http_client.fetch_all(std.http_client.handle(pool), mut data, req,
-            std.clock.deadline_after_ms(host.mono_ns(clock), 5000)) else {
+        let Ok(
+            head,
+        ) = std.http_client.fetch_all(
+            std.http_client.handle(pool),
+            mut data,
+            req,
+            std.clock.deadline_after_ms(host.mono_ns(clock), 5000),
+        ) else {
             return Error("HTTP discovery request failed")
         }
         if revoked && i < list.len(expected) {
-            require(std.http_client.status(head) == 503,
-                "HTTP discovery served a revoked snapshot")?
+            require(
+                std.http_client.status(head) == 503,
+                "HTTP discovery served a revoked snapshot",
+            )?
         } else if i == list.len(expected) {
-            require(std.http_client.status(head) == 500 && data == b"[\"internal\"]",
-                "source worker crash must return HTTP 500")?
+            require(
+                std.http_client.status(head) == 500 && data == b"[\"internal\"]",
+                "source worker crash must return HTTP 500",
+            )?
         } else {
-            require(std.http_client.status(head) == 200 && data == string.as_bytes(expected[i]),
-                "HTTP JSON twin disagrees with Directory")?
+            require(
+                std.http_client.status(head) == 200 && data == string.as_bytes(expected[i]),
+                "HTTP JSON twin disagrees with Directory",
+            )?
             let mut stamped = false
             for field in 0u64 .. std.http_client.field_count(head) {
                 let (name, value) = option.unwrap(std.http_client.field_at(head, field))
@@ -287,19 +444,28 @@ fn check_json_queries(n: Net, clock: Clock, tasks: Tasks, address: Addr, roots: 
         }
     }
     for path in ["/p/acme.dev/codec@1/1.1.0", "/s/acme.dev", "/s/acme.dev/feed.atom"] {
-        let request = std.http_client.Fetch(method: "GET",
+        let request = std.http_client.Fetch(
+            method: "GET",
             url: cat3("http://127.0.0.1:", pending.decimal(int.widen(address.port)), path),
-            headers: list.new(), body: list.new())
+            headers: list.new(),
+            body: list.new(),
+        )
         let mut data: Bytes = list.new()
-        let head = std.http_client.fetch_all(std.http_client.handle(pool), mut data, request,
-            std.clock.deadline_after_ms(host.mono_ns(clock), 5000)) ?=> |_| "HTTP page failed"
+        let head = std.http_client.fetch_all(
+            std.http_client.handle(pool),
+            mut data,
+            request,
+            std.clock.deadline_after_ms(host.mono_ns(clock), 5000),
+        )
+            ?=> |_| "HTTP page failed"
         let status = if revoked {
             503u16
         } else {
             200u16
         }
-        require(std.http_client.status(head) == status,
-            "unexpected fresh-status result for \(path)")?
+        require(
+            std.http_client.status(head) == status, "unexpected fresh-status result for \(path)",
+        )?
     }
     Ok(())
 }
@@ -314,43 +480,78 @@ type LoadReader: send {
 }
 
 fn load_reader(take job: LoadReader) -> Result[List[u64], String] waits {
-    let pool = std.http_client.pool(job.net, job.clock, job.tasks, System,
-        std.http_client.limits(1048576)) ?=> |_| "load client"
-    let base = cat3("http://127.0.0.1:", pending.decimal(int.widen(job.address.port)),
-        "/v1/discovery/")
+    let pool = std.http_client.pool(
+        job.net,
+        job.clock,
+        job.tasks,
+        System,
+        std.http_client.limits(1048576),
+    )
+        ?=> |_| "load client"
+    let base = cat3(
+        "http://127.0.0.1:",
+        pending.decimal(int.widen(job.address.port)),
+        "/v1/discovery/",
+    )
     let mut samples: List[u64] = list.new()
     for i in 0u64 .. 25 {
         let (tool, arguments, positive) = match (i + job.index) % 4 {
             0u64 => ("code_search", string.from("{\"query\":\"pub\"}"), "#L"),
             1u64 => ("symbol_search", string.from("{\"query\":\"Bytes -> Result\"}"), "other/one"),
             2u64 => ("code_search", string.from("{\"query\":\"store.look\"}"), "helpers.hirsel"),
-            _ => ("source", cat3("{\"path\":\"helpers.hirsel\",\"root\":",
-                pending.quoted(job.current), "}"), "HTTPServer"),
+            _ => (
+                "source",
+                cat3("{\"path\":\"helpers.hirsel\",\"root\":", pending.quoted(job.current), "}"),
+                "HTTPServer",
+            ),
         }
         let mut body: List[std.http_client.Segment] = list.new()
         list.push(mut body, Plain(string.into_bytes(take arguments)))
-        let request = std.http_client.Fetch(method: "POST", url: cat2(base, tool),
-            headers: list.new(), body: take body)
+        let request = std.http_client.Fetch(
+            method: "POST",
+            url: cat2(base, tool),
+            headers: list.new(),
+            body: take body,
+        )
         let mut data: Bytes = list.new()
         let start = host.mono_ns(job.clock)
-        let head = std.http_client.fetch_all(std.http_client.handle(pool), mut data, request,
-            std.clock.deadline_after_ms(start, 5000)) ?=> |_| "warm-load request failed"
+        let head = std.http_client.fetch_all(
+            std.http_client.handle(pool),
+            mut data,
+            request,
+            std.clock.deadline_after_ms(start, 5000),
+        )
+            ?=> |_| "warm-load request failed"
         let elapsed = host.mono_ns(job.clock) - start
         let text = string.from_utf8(take data) ?=> |_| "invalid load result"
-        require(std.http_client.status(head) == 200 && std.string.find(text, 0, positive) != None,
-            cat2("wrong warm-load response for ", tool))?
+        require(
+            std.http_client.status(head) == 200 && std.string.find(text, 0, positive) != None,
+            cat2("wrong warm-load response for ", tool),
+        )?
         list.push(mut samples, elapsed)
     }
     Ok(take samples)
 }
 
-fn warm_load(n: Net, c: Clock, tasks: Tasks, address: Addr, current: String, out: Stdout) -> Result[
-    (), String] waits {
+fn warm_load(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    address: Addr,
+    current: String,
+    out: Stdout,
+) -> Result[(), String] waits {
     let mut workers: List[Task[Result[List[u64], String]]] = list.new()
     for i in 0u64 .. 4 {
-        list.push(mut workers, task.spawn(tasks, bytes 16777216,
-            LoadReader(net: n, clock: c, tasks, address, current: clone(current), index: i),
-            load_reader))
+        list.push(
+            mut workers,
+            task.spawn(
+                tasks,
+                bytes 16777216,
+                LoadReader(net: n, clock: c, tasks, address, current: clone(current), index: i),
+                load_reader,
+            ),
+        )
     }
     let mut times: List[u64] = list.new()
     for take worker in take workers {
@@ -358,46 +559,113 @@ fn warm_load(n: Net, c: Clock, tasks: Tasks, address: Addr, current: String, out
         list.append(mut times, samples)
     }
     std.list.sort_ordered(mut times)
-    let _ = stdout.write(out,
-        cat3("100 requests, 4 readers, fenced HTTP p95 ns ", pending.decimal(times[94]), "\n"))
-    require(list.len(times) == 100 && times[94] <= 500000000,
-        "fenced loopback HTTP p95 exceeds 500 ms")
+    let _ = stdout.write(
+        out,
+        cat3("100 requests, 4 readers, fenced HTTP p95 ns ", pending.decimal(times[94]), "\n"),
+    )
+    require(
+        list.len(times) == 100 && times[94] <= 500000000,
+        "fenced loopback HTTP p95 exceeds 500 ms",
+    )
 }
 
-fn dispatch_law(compiler: Compiler, n: Net, c: Clock, random: Random, tasks: Tasks, db: store.Db,
-    tables: directory.Tables, roots: SampleRoots, frame: Bytes, out: Stdout, cfg_dir: Dir,
-    newer: Bytes) -> Result[(), String] waits {
+fn dispatch_law(
+    compiler: Compiler,
+    n: Net,
+    c: Clock,
+    random: Random,
+    tasks: Tasks,
+    db: store.Db,
+    tables: directory.Tables,
+    roots: SampleRoots,
+    frame: Bytes,
+    out: Stdout,
+    cfg_dir: Dir,
+    newer: Bytes,
+) -> Result[(), String] waits {
     let (listener, address) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
-    let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
-        channel.new(8)
-    let pool = result.unwrap(
-        std.http_client.pool(n, c, tasks, System, std.http_client.limits(65536)))
+    let (
+        to,
+        from,
+    ): (Sender[directory_service.Call], Receiver[directory_service.Call]) = channel.new(8)
+    let pool = result
+        .unwrap(std.http_client.pool(n, c, tasks, System, std.http_client.limits(65536)))
     let mut current_frame: Bytes = list.new()
     std.zstd.encode(mut current_frame, newer_content(), 1)
-    let worker = task.spawn(tasks, bytes 67108864, DiscoveryReader(calls: take from, compiler,
-        reader: result.unwrap(store.reader(db, 0)), snapshot: store.snapshot(db),
-        tables: store.copy_env(tables), frame: clone(frame), config: cfg_dir,
-        client: std.http_client.handle(pool), clock: c, current_root: clone(roots.latest),
-        current_frame: take current_frame), read_calls)
+    let worker = task.spawn(
+        tasks,
+        bytes 67108864,
+        DiscoveryReader(
+            calls: take from,
+            compiler,
+            reader: result.unwrap(store.reader(db, 0)),
+            snapshot: store.snapshot(db),
+            tables: store.copy_env(tables),
+            frame: clone(frame),
+            config: cfg_dir,
+            client: std.http_client.handle(pool),
+            clock: c,
+            current_root: clone(roots.latest),
+            current_frame: take current_frame,
+        ),
+        read_calls,
+    )
     let (stop, stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
     let (json_listener, json_address) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
     let (end_json, stopping_json): (Sender[u64], Receiver[u64]) = channel.new(1)
-    let json_server = task.spawn(tasks, bytes 671088640, DiscoveryListener(site: take json_listener,
-        requests: channel.sender(to), stop: take stopping_json, clock: c, tasks, random),
-        serve_test_json)
-    let server = task.spawn(tasks, bytes 805306368, DiscoveryListener(site: take listener,
-        requests: take to, stop: take stopping, clock: c, tasks, random), serve_discovery)
+    let json_server = task.spawn(
+        tasks,
+        bytes 671088640,
+        DiscoveryListener(
+            site: take json_listener,
+            requests: channel.sender(to),
+            stop: take stopping_json,
+            clock: c,
+            tasks,
+            random,
+        ),
+        serve_test_json,
+    )
+    let server = task.spawn(
+        tasks,
+        bytes 805306368,
+        DiscoveryListener(
+            site: take listener,
+            requests: take to,
+            stop: take stopping,
+            clock: c,
+            tasks,
+            random,
+        ),
+        serve_discovery,
+    )
     let expected = sample_answers(db, tables, roots)?
     let reader = store.reader(db, 0) ?=> |_| "cannot open dispatch reader"
-    let head = directory_service.release_head(reader, store.snapshot(db),
-        tables) ?=> |_| "cannot read dispatch head"
+    let head = directory_service.release_head(reader, store.snapshot(db), tables)
+        ?=> |_| "cannot read dispatch head"
     let expected_head = cat3(pending.decimal(head.size), " ", head.hash)
-    let checked_json = check_json_queries(n, c, tasks, json_address, roots, expected, expected_head,
-        false)
+    let checked_json = check_json_queries(
+        n,
+        c,
+        tasks,
+        json_address,
+        roots,
+        expected,
+        expected_head,
+        false,
+    )
     let load = warm_load(n, c, tasks, json_address, roots.latest, out)
     let checked = check_tools(n, c, address, roots, expected, out, cfg_dir, newer)
-    let revoked = check_json_queries(n, c, tasks, json_address, roots, expected, expected_head,
-        true)
+    let revoked = check_json_queries(
+        n,
+        c,
+        tasks,
+        json_address,
+        roots,
+        expected,
+        expected_head,
+        true,
+    )
     let _ = channel.try_send(end_json, 1u64)
     let _ = task.join(take json_server)
     let _ = channel.try_send(stop, 1u64)
@@ -417,10 +685,20 @@ fn dispatch_law(compiler: Compiler, n: Net, c: Clock, random: Random, tasks: Tas
 /// oracle: the disjoint path sets of DESIGN §1.1 and registry.md §4.
 @test
 fn web_route_partition() -> Result[(), String] {
-    let web: Inline[String, 9] = ["/", "/search", "/p/hirsel.ai/archive@1",
-        "/assets/fonts/inter-latin.woff2", "/search?tab=code&q=open", "/search?tab=symbols&q=open",
-        "/p/hirsel.ai/archive@1/dependents", "/p/hirsel.ai/archive@1/src/src/lib.hirsel",
-        "/p/hirsel.ai/archive@1/1.0.0/src/src/lib.hirsel"]
+    let web: Inline[
+        String,
+        9,
+    ] = [
+        "/",
+        "/search",
+        "/p/hirsel.ai/archive@1",
+        "/assets/fonts/inter-latin.woff2",
+        "/search?tab=code&q=open",
+        "/search?tab=symbols&q=open",
+        "/p/hirsel.ai/archive@1/dependents",
+        "/p/hirsel.ai/archive@1/src/src/lib.hirsel",
+        "/p/hirsel.ai/archive@1/1.0.0/src/src/lib.hirsel",
+    ]
     for target in web {
         let (path, query) = match std.string.split_once(target, "?") {
             Some((path, query)) => (string.from(path), string.from(query)),
@@ -436,9 +714,15 @@ fn web_route_partition() -> Result[(), String] {
             }
         }
     }
-    let protocol: Inline[String, 4] = ["/log/checkpoint",
-        "/c/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.zst", "/versions/x",
-        "/v1/submit"]
+    let protocol: Inline[
+        String,
+        4,
+    ] = [
+        "/log/checkpoint",
+        "/c/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.zst",
+        "/versions/x",
+        "/v1/submit",
+    ]
     for path in protocol {
         match directory_web.parse(string.as_bytes(path), b"") {
             Error(page) if directory_html.status(page) == 404 => {},
@@ -458,32 +742,62 @@ type DenyDispatch: send {
     status: discovery.Status,
 }
 
-fn deny_answers(take job: (discovery.Lane, std.http_client.Client, Clock, String,
-    discovery.Status)) waits {
+fn deny_answers(
+    take job: (discovery.Lane, std.http_client.Client, Clock, String, discovery.Status),
+) waits {
     let (take lane, take client, clock, take origin, take status) = take job
-    discovery.answers(take lane, policy.defaults(), scoped fn(_root: String) -> Result[Bytes,
-        String] {
-        fail("scope view fetched a frame")
-    }, fixture_extract, scoped fn(scope: String) -> Result[List[directory_scope.Denial],
-        String] waits {
-        discovery.deny_rows(client, origin, scope, clock)
-    }, scoped fn(deadline: u64) -> Result[directory_graph.Head, String] waits {
-        discovery.current_status(status, deadline)
-    }, scoped fn(_deadline: u64) -> Result[directory_graph.Head, String] {
-        Error("release checkpoint unused")
-    }, no_metadata_age, scoped fn() {})
+    discovery.answers(
+        take lane,
+        policy.defaults(),
+        scoped fn(_root: String) -> Result[Bytes, String] {
+            fail("scope view fetched a frame")
+        },
+        fixture_extract,
+        scoped fn(scope: String) -> Result[List[directory_scope.Denial], String] waits {
+            discovery.deny_rows(client, origin, scope, clock)
+        },
+        scoped fn(deadline: u64) -> Result[directory_graph.Head, String] waits {
+            discovery.current_status(status, deadline)
+        },
+        scoped fn(_deadline: u64) -> Result[directory_graph.Head, String] {
+            Error("release checkpoint unused")
+        },
+        no_metadata_age,
+        scoped fn() {},
+    )
 }
 
 fn deny_dispatch(take job: DenyDispatch) waits {
-    let DenyDispatch(calls: take calls, clients: take clients, clock, writer_clock, cfg: take cfg,
-        tasks, status: take status) = take job
+    let DenyDispatch(
+        calls: take calls,
+        clients: take clients,
+        clock,
+        writer_clock,
+        cfg: take cfg,
+        tasks,
+        status: take status,
+    ) = take job
     let mut handles = take clients
-    discovery.dispatch(take calls, clock, list.len(handles), None, scoped fn(
-        take lane: discovery.Lane) -> Task[()] {
-        task.spawn(tasks, bytes 50331648, (take lane, option.unwrap(list.pop(mut handles)),
-            writer_clock, discovery.writer_origin(cfg), discovery.status_handle(status)),
-            deny_answers)
-    })
+    discovery.dispatch(
+        take calls,
+        clock,
+        list.len(handles),
+        None,
+        scoped fn(take lane: discovery.Lane) -> Task[()] {
+            task.spawn(
+                tasks,
+                bytes 50331648,
+                (
+                    take lane,
+                    option.unwrap(list.pop(mut handles)),
+                    writer_clock,
+                    discovery.writer_origin(cfg),
+                    discovery.status_handle(status),
+                ),
+                deny_answers,
+            )
+        },
+    )
 }
 
 type DenyViews {
@@ -497,39 +811,103 @@ type DenyViews {
     stop_mcp: Sender[u64],
 }
 
-fn deny_views(w: WebDb, cfg: discovery.Settings, upstream: std.http_client.Pool,
-    writer_clock: Clock, n: Net, clock: Clock, tasks: Tasks, random: Random) -> DenyViews waits {
-    let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
-        channel.new(8)
+fn deny_views(
+    w: WebDb,
+    cfg: discovery.Settings,
+    upstream: std.http_client.Pool,
+    writer_clock: Clock,
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+) -> DenyViews waits {
+    let (
+        to,
+        from,
+    ): (Sender[directory_service.Call], Receiver[directory_service.Call]) = channel.new(8)
     let slots = 2u64
-    let (status, verifier) = discovery.start_status(slots, tasks, writer_clock,
-        std.http_client.handle(upstream), clone(cfg), discovery_trust())
+    let (
+        status,
+        verifier,
+    ) = discovery.start_status(
+        slots,
+        tasks,
+        writer_clock,
+        std.http_client.handle(upstream),
+        clone(cfg),
+        discovery_trust(),
+    )
     let mut clients: List[std.http_client.Client] = list.new()
     for _ in 0u64 .. slots {
         list.push(mut clients, std.http_client.handle(upstream))
     }
-    let dispatcher = task.spawn(tasks, bytes 117440512, DenyDispatch(calls: take from,
-        clients: take clients, clock, writer_clock, cfg: clone(cfg), tasks, status: take status),
-        deny_dispatch)
+    let dispatcher = task.spawn(
+        tasks,
+        bytes 117440512,
+        DenyDispatch(
+            calls: take from,
+            clients: take clients,
+            clock,
+            writer_clock,
+            cfg: clone(cfg),
+            tasks,
+            status: take status,
+        ),
+        deny_dispatch,
+    )
     result.unwrap(channel.send(to, Projection(web_projection(w, slots))))
     start_discovery_views(take to, take dispatcher, Some(take verifier), n, clock, tasks, random)
 }
 
-fn start_discovery_views(take to: Sender[directory_service.Call], take dispatcher: Task[()],
-    take verifier: Option[Task[()]], n: Net, clock: Clock, tasks: Tasks, random: Random) ->
-    DenyViews waits {
+fn start_discovery_views(
+    take to: Sender[directory_service.Call],
+    take dispatcher: Task[()],
+    take verifier: Option[Task[()]],
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+) -> DenyViews waits {
     let (http_site, http_addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
     let (mcp_site, mcp_addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
     let (stop_http, http_stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
     let (stop_mcp, mcp_stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
-    let http = task.spawn(tasks, bytes 671088640, DiscoveryListener(site: take http_site,
-        requests: channel.sender(to), stop: take http_stopping, clock, tasks, random),
-        serve_test_json)
-    let mcp = task.spawn(tasks, bytes 805306368, DiscoveryListener(site: take mcp_site,
-        requests: take to, stop: take mcp_stopping, clock, tasks, random), serve_discovery)
-    DenyViews(http_base: loopback(http_addr), mcp_address: mcp_addr, dispatcher: take dispatcher,
-        verifier: take verifier, http: take http, mcp: take mcp, stop_http: take stop_http,
-        stop_mcp: take stop_mcp)
+    let http = task.spawn(
+        tasks,
+        bytes 671088640,
+        DiscoveryListener(
+            site: take http_site,
+            requests: channel.sender(to),
+            stop: take http_stopping,
+            clock,
+            tasks,
+            random,
+        ),
+        serve_test_json,
+    )
+    let mcp = task.spawn(
+        tasks,
+        bytes 805306368,
+        DiscoveryListener(
+            site: take mcp_site,
+            requests: take to,
+            stop: take mcp_stopping,
+            clock,
+            tasks,
+            random,
+        ),
+        serve_discovery,
+    )
+    DenyViews(
+        http_base: loopback(http_addr),
+        mcp_address: mcp_addr,
+        dispatcher: take dispatcher,
+        verifier: take verifier,
+        http: take http,
+        mcp: take mcp,
+        stop_http: take stop_http,
+        stop_mcp: take stop_mcp,
+    )
 }
 
 fn loopback(address: Addr) -> String {
@@ -537,8 +915,15 @@ fn loopback(address: Addr) -> String {
 }
 
 fn close_deny_views(take views: DenyViews) waits {
-    let DenyViews(dispatcher: take dispatcher, verifier: take verifier, http: take http,
-        mcp: take mcp, stop_http: take stop_http, stop_mcp: take stop_mcp, ..) = take views
+    let DenyViews(
+        dispatcher: take dispatcher,
+        verifier: take verifier,
+        http: take http,
+        mcp: take mcp,
+        stop_http: take stop_http,
+        stop_mcp: take stop_mcp,
+        ..,
+    ) = take views
     let _ = channel.try_send(stop_http, 1)
     let _ = channel.try_send(stop_mcp, 1)
     result.unwrap(result.unwrap(task.join(take http)))
@@ -553,41 +938,87 @@ fn deny_view_reasons(raw: String) -> Result[List[String], String] {
     json_texts(directory_facts.member(directory_facts.object(raw)?, "denials")?, "reason")
 }
 
-fn check_deny_views(views: DenyViews, scope: String, expected: List[String], absent: String, n: Net,
-    clock: Clock, tasks: Tasks) -> Result[(), String] waits {
-    let pool = result.unwrap(
-        std.http_client.pool(n, clock, tasks, System, std.http_client.limits(1048576)))
+fn check_deny_views(
+    views: DenyViews,
+    scope: String,
+    expected: List[String],
+    absent: String,
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let pool = result
+        .unwrap(std.http_client.pool(n, clock, tasks, System, std.http_client.limits(1048576)))
     let client = std.http_client.handle(pool)
     let (status, page) = probe_page(client, views.http_base, "/s/\(scope)", clock)?
     require(status == 200, "scope page is unavailable")?
-    require(!std.string.contains(page, absent) && std.string.contains(page, "id=\"denials\"") ==
-        (list.len(expected) != 0), "scope page rendered a stale denial section or reason")?
+    require(
+        !std.string.contains(page, absent)
+            && std.string.contains(page, "id=\"denials\"") == (list.len(expected) != 0),
+        "scope page rendered a stale denial section or reason",
+    )?
     for reason in expected {
-        require(std.string.contains(page, html_escaped(reason)),
-            "scope page misses an escaped deny reason")?
+        require(
+            std.string.contains(page, html_escaped(reason)),
+            "scope page misses an escaped deny reason",
+        )?
     }
     let arguments = "{\"scope\":\(pending.quoted(scope))}"
     let mut payload: List[std.http_client.Segment] = list.new()
     list.push(mut payload, Plain(string.into_bytes(clone(arguments))))
-    let req = std.http_client.Fetch(method: "POST", url: "\(views.http_base)/v1/discovery/scope",
-        headers: list.new(), body: take payload)
+    let req = std.http_client.Fetch(
+        method: "POST",
+        url: "\(views.http_base)/v1/discovery/scope",
+        headers: list.new(),
+        body: take payload,
+    )
     let mut data: Bytes = list.new()
-    let response = std.http_client.fetch_all(client, mut data, req,
-        std.clock.deadline_after_ms(host.mono_ns(clock), 5000)) ?=> |_| "scope JSON request failed"
+    let response = std.http_client.fetch_all(
+        client,
+        mut data,
+        req,
+        std.clock.deadline_after_ms(host.mono_ns(clock), 5000),
+    )
+        ?=> |_| "scope JSON request failed"
     require(std.http_client.status(response) == 200, "scope JSON view is unavailable")?
     let json = string.from_utf8(take data) ?=> |_| "scope JSON is not UTF-8"
     require(deny_view_reasons(json)? == expected, "scope JSON shows the wrong deny reasons")?
     let address = views.mcp_address
-    let peer = mcp.streamable_http.Endpoint(address: address,
-        authority: "127.0.0.1:\(address.port)", target: "/mcp", origin: "http://registry.test",
-        security: Plain)
+    let peer = mcp.streamable_http.Endpoint(
+        address: address,
+        authority: "127.0.0.1:\(address.port)",
+        target: "/mcp",
+        origin: "http://registry.test",
+        security: Plain,
+    )
     let identity = mcp.rpc.Identity(name: "directory-deny-law", version: "1")
     let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 5000)
-    let session = mcp.streamable_http.connect(n, clock, peer, None, identity, 1048576, 1048576,
-        deadline) ?=> |_| "deny MCP connect failed"
-    let catalog = mcp.streamable_http.call(n, clock, peer, session, None,
-        option.unwrap(mcp.rpc.id_value("26")), "tools/list", map.new(), 1048576, 1048576, deadline,
-        no_notice) ?=> |_| "deny MCP list failed"
+    let session = mcp.streamable_http.connect(
+        n,
+        clock,
+        peer,
+        None,
+        identity,
+        1048576,
+        1048576,
+        deadline,
+    )
+        ?=> |_| "deny MCP connect failed"
+    let catalog = mcp.streamable_http.call(
+        n,
+        clock,
+        peer,
+        session,
+        None,
+        option.unwrap(mcp.rpc.id_value("26")),
+        "tools/list",
+        map.new(),
+        1048576,
+        1048576,
+        deadline,
+        no_notice,
+    )
+        ?=> |_| "deny MCP list failed"
     let listed = mcp.metadata.tools(catalog.body) ?=> |_| "deny MCP catalog invalid"
     for tool in listed.tools {
         if mcp.metadata.tool_name(tool) == "scope" {
@@ -603,45 +1034,78 @@ fn check_deny_views(views: DenyViews, scope: String, expected: List[String], abs
 /// oracle: enqueue one expired Call (deadline 0) before one live Readiness Call, and assert the
 /// status fence runs once for the live call. The expired call produces a terminal record.
 @test
-fn dispatch_skips_expired_calls(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[
-    (), String] waits {
+fn dispatch_skips_expired_calls(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
     let w = web_db(parent, clock, random, tasks, list.new())
     let (time, take _hand) = provide.clock(10, 0)
     let (log, take port) = provide.stderr(bytes 4096, None)
     let mut capture = take port
     let config = result.unwrap(directory_flight.settings(1000, 65536, 60000))
     let (take recorder, take writer) = directory_flight.start(Some(config), tasks, time, log)
-    let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
-        channel.new(8)
+    let (
+        to,
+        from,
+    ): (Sender[directory_service.Call], Receiver[directory_service.Call]) = channel.new(8)
     result.unwrap(channel.send(to, Projection(web_projection(w, 1))))
-    let (exp_tx, exp_rx): (Sender[directory_service.Response], Receiver[
-        directory_service.Response]) = channel.new(1)
-    result.unwrap(channel.send(to,
-        Call(request: Readiness, deadline: 5, started: Some(0), reply: take exp_tx)))
+    let (
+        exp_tx,
+        exp_rx,
+    ): (Sender[directory_service.Response], Receiver[directory_service.Response]) = channel.new(1)
+    result
+        .unwrap(channel.send(
+        to,
+        Call(request: Readiness, deadline: 5, started: Some(0), reply: take exp_tx),
+    ))
     let live_deadline = std.clock.deadline_after_ms(host.mono_ns(time), 5000)
-    let (live_tx, live_rx): (Sender[directory_service.Response], Receiver[
-        directory_service.Response]) = channel.new(1)
-    result.unwrap(channel.send(to,
-        Call(request: Readiness, deadline: live_deadline, started: None, reply: take live_tx)))
+    let (
+        live_tx,
+        live_rx,
+    ): (Sender[directory_service.Response], Receiver[directory_service.Response]) = channel.new(1)
+    result
+        .unwrap(channel.send(
+        to,
+        Call(request: Readiness, deadline: live_deadline, started: None, reply: take live_tx),
+    ))
     result.unwrap(channel.send(to, ClosedListener))
     let (observed, checks): (Sender[()], Receiver[()]) = channel.new(2)
-    discovery.dispatch(take from, time, 1, take recorder, scoped fn(take lane: discovery.Lane) ->
-        Task[()] {
-        task.spawn(tasks, bytes 50331648, (take lane, channel.sender(observed)), fn(take job: (
-            discovery.Lane, Sender[()])) waits {
-            let (take worker, take calls) = take job
-            discovery.answers(take worker, policy.defaults(), scoped fn(_root: String) -> Result[
-                Bytes, String] {
-                Error("unexpected frame read")
-            }, fixture_extract, no_deny_rows, scoped fn(_deadline: u64) -> Result[
-                directory_graph.Head, String] {
-                result.unwrap(channel.try_send(calls, ()))
-                Ok(directory_graph.empty_head())
-            }, scoped fn(_deadline: u64) -> Result[directory_graph.Head, String] {
-                Error("release checkpoint unused")
-            }, no_metadata_age, scoped fn() {})
-        })
-    })
+    discovery.dispatch(
+        take from,
+        time,
+        1,
+        take recorder,
+        scoped fn(take lane: discovery.Lane) -> Task[()] {
+            task.spawn(
+                tasks,
+                bytes 50331648,
+                (take lane, channel.sender(observed)),
+                fn(take job: (discovery.Lane, Sender[()])) waits {
+                    let (take worker, take calls) = take job
+                    discovery.answers(
+                        take worker,
+                        policy.defaults(),
+                        scoped fn(_root: String) -> Result[Bytes, String] {
+                            Error("unexpected frame read")
+                        },
+                        fixture_extract,
+                        no_deny_rows,
+                        scoped fn(_deadline: u64) -> Result[directory_graph.Head, String] {
+                            result.unwrap(channel.try_send(calls, ()))
+                            Ok(directory_graph.empty_head())
+                        },
+                        scoped fn(_deadline: u64) -> Result[directory_graph.Head, String] {
+                            Error("release checkpoint unused")
+                        },
+                        no_metadata_age,
+                        scoped fn() {},
+                    )
+                },
+            )
+        },
+    )
     let trace = flight_line(mut capture)
     result.unwrap(task.join(option.unwrap(take writer)))
     let mut fence_calls = 0u64
@@ -652,9 +1116,13 @@ fn dispatch_skips_expired_calls(parent: Dir, clock: Clock, random: Random, tasks
     let live_result = channel.try_receive(live_rx)
     web_close(parent, take w)
     require(fence_calls == 1, "expired call still invoked the live status fence")?
-    require(trace == Some(
-        "registry readiness terminal=queue_expired dispatch_ns=10 worker_ns=- checkpoint_ns=- release_head_ns=- reply_ns=- total_ns=10 observed=1 suppressed=0 lost=0\n"),
-        "expired queued call did not record its terminal stage")?
+    require(
+        trace
+            == Some(
+                "registry readiness terminal=queue_expired dispatch_ns=10 worker_ns=- checkpoint_ns=- release_head_ns=- reply_ns=- total_ns=10 observed=1 suppressed=0 lost=0\n",
+            ),
+        "expired queued call did not record its terminal stage",
+    )?
     match expired_result {
         Error(_) => {},
         Ok(_) => return Error("expired call should not have been answered"),
@@ -675,23 +1143,36 @@ fn dispatch_skips_expired_calls(parent: Dir, clock: Clock, random: Random, tasks
 /// /p/datastar-rocket.js and /p/register.js use minute TTL + deterministic ETag and reject stray
 /// queries).
 @test
-fn web_conditional_guides_and_script_http(parent: Dir, net: Net, clock: Clock, random: Random,
-    tasks: Tasks) -> Result[(), String] waits {
+fn web_conditional_guides_and_script_http(
+    parent: Dir,
+    net: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
     let mut rows: List[WebRow] = list.new()
-    list.push(mut rows,
-        web_row(web_doc("acme.dev/codec@1", "1.0.0", 0, Active, "Codec"), web_facts(list.new())))
+    list.push(
+        mut rows,
+        web_row(web_doc("acme.dev/codec@1", "1.0.0", 0, Active, "Codec"), web_facts(list.new())),
+    )
     let mut scopes: List[directory_scope.Scope] = list.new()
     list.push(mut scopes, acme_scope("acme.dev", 1764374400))
     let w = web_db_scoped(parent, clock, random, tasks, take rows, take scopes)
     let (listener, addr) = result.unwrap(host.listen(net, std.net.localhost(0), 8))
-    let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
-        channel.new(8)
+    let (
+        to,
+        from,
+    ): (Sender[directory_service.Call], Receiver[directory_service.Call]) = channel.new(8)
     let worker = task.spawn(tasks, bytes 67108864, (take from, clock, tasks), readiness_dispatch)
     let (stop, stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
-    let server = task.spawn(tasks, bytes 67108864, (take listener, channel.sender(to),
-        take stopping, clock, tasks, web_site()), serve_install)
-    let pool = result.unwrap(
-        std.http_client.pool(net, clock, tasks, System, std.http_client.limits(1048576)))
+    let server = task.spawn(
+        tasks,
+        bytes 67108864,
+        (take listener, channel.sender(to), take stopping, clock, tasks, web_site()),
+        serve_install,
+    )
+    let pool = result
+        .unwrap(std.http_client.pool(net, clock, tasks, System, std.http_client.limits(1048576)))
     let client = std.http_client.handle(pool)
     let base = cat2("http://127.0.0.1:", pending.decimal(int.widen(addr.port)))
     let minute_cc = "public, max-age=60, must-revalidate"
@@ -700,73 +1181,115 @@ fn web_conditional_guides_and_script_http(parent: Dir, net: Net, clock: Clock, r
         // Before any projection is published, /enroll, /policy, /p/datastar-rocket.js and
         // /p/register.js serve directly with deterministic strong ETags, minute TTL, conditional
         // 304 and no Hirsel-Release-Head.
-        let (enroll_et, enroll_body) = check_conditional_route(client, base, "/enroll", minute_cc,
-            deadline)?
-        let (policy_et, policy_body) = check_conditional_route(client, base, "/policy", minute_cc,
-            deadline)?
-        let (rocket_et, rocket_body) = check_conditional_route(client, base,
-            "/p/datastar-rocket.js", minute_cc, deadline)?
-        let (reg_et, reg_body) = check_conditional_route(client, base, "/p/register.js", minute_cc,
-            deadline)?
-        require(enroll_et != policy_et && rocket_et != reg_et && enroll_et == pending.quoted(
-            pending.sha256_hex(clone(enroll_body))) && policy_et == pending.quoted(
-            pending.sha256_hex(clone(policy_body))) && rocket_et == pending.quoted(
-            pending.sha256_hex(clone(rocket_body))) && reg_et == pending.quoted(
-            pending.sha256_hex(clone(reg_body))),
-            "guide and script ETags must be deterministic SHA-256 validators")?
+        let (
+            enroll_et,
+            enroll_body,
+        ) = check_conditional_route(client, base, "/enroll", minute_cc, deadline)?
+        let (
+            policy_et,
+            policy_body,
+        ) = check_conditional_route(client, base, "/policy", minute_cc, deadline)?
+        let (
+            rocket_et,
+            rocket_body,
+        ) = check_conditional_route(client, base, "/p/datastar-rocket.js", minute_cc, deadline)?
+        let (
+            reg_et,
+            reg_body,
+        ) = check_conditional_route(client, base, "/p/register.js", minute_cc, deadline)?
+        require(
+            enroll_et != policy_et
+                && rocket_et != reg_et
+                && enroll_et == pending.quoted(pending.sha256_hex(clone(enroll_body)))
+                && policy_et == pending.quoted(pending.sha256_hex(clone(policy_body)))
+                && rocket_et == pending.quoted(pending.sha256_hex(clone(rocket_body)))
+                && reg_et == pending.quoted(pending.sha256_hex(clone(reg_body))),
+            "guide and script ETags must be deterministic SHA-256 validators",
+        )?
         for path in ["/enroll", "/policy", "/p/datastar-rocket.js", "/p/register.js"] {
             let (_, _, _, rel_head, _) = http_get_headers(client, base, path, list.new(), deadline)?
-            require(rel_head == None,
-                cat2("static route must not depend on Directory head: ", path))?
+            require(
+                rel_head == None,
+                cat2("static route must not depend on Directory head: ", path),
+            )?
             let mut auth_headers: List[(String, String)] = list.new()
             list.push(mut auth_headers, ("Authorization", "Bearer tok"))
             list.push(mut auth_headers, ("If-None-Match", "*"))
-            let (as_, acc, aet, _, abody) = http_get_headers(client, base, path, auth_headers,
-                deadline)?
-            require(as_ == 200 && acc == "no-store" && aet == None && list.len(abody) > 0,
-                cat2("authenticated static route must return 200 no-store without ETag: ", path))?
+            let (
+                as_,
+                acc,
+                aet,
+                _,
+                abody,
+            ) = http_get_headers(client, base, path, auth_headers, deadline)?
+            require(
+                as_ == 200 && acc == "no-store" && aet == None && list.len(abody) > 0,
+                cat2("authenticated static route must return 200 no-store without ETag: ", path),
+            )?
         }
         // Stray queries on /enroll, /policy and Rocket script assets are refused with 400 no-store.
-        for bad in ["/enroll?x=1", "/enroll?", "/policy?x=1", "/p/datastar-rocket.js?v=1",
-            "/p/register.js?v=1"] {
+        for bad in [
+            "/enroll?x=1",
+            "/enroll?",
+            "/policy?x=1",
+            "/p/datastar-rocket.js?v=1",
+            "/p/register.js?v=1",
+        ] {
             let (bs, bcc, _, _, _) = http_get_headers(client, base, bad, list.new(), deadline)?
             require(bs == 400 && bcc == "no-store", cat2("stray query accepted for ", bad))?
         }
         // Before any pin, a page that would be cacheable answers 503 and must stay no-store.
-        let (cs, ccc, _, _, _) = http_get_headers(client, base, "/search?q=codec", list.new(),
-            deadline)?
+        let (
+            cs,
+            ccc,
+            _,
+            _,
+            _,
+        ) = http_get_headers(client, base, "/search?q=codec", list.new(), deadline)?
         require(cs == 503 && ccc == "no-store", "catching-up 503 must stay no-store")?
         result.unwrap(channel.send(to, Projection(web_projection(w, 1))))
         let mut html_accept: List[(String, String)] = list.new()
         list.push(mut html_accept, ("Accept", "text/html"))
         let (rs, rcc, ret, _, _) = http_get_headers(client, base, "/", html_accept, deadline)?
-        require(rs == 200 && rcc == directory_web.LIVE_PAGE_CACHE && ret == None,
-            "anonymous HTML root must be briefly cacheable and servable stale")?
+        require(
+            rs == 200 && rcc == directory_web.LIVE_PAGE_CACHE && ret == None,
+            "anonymous HTML root must be briefly cacheable and servable stale",
+        )?
         for page in ["/search?q=codec", "/p/acme.dev/codec@1"] {
             let (ps, pcc, pet, _, _) = http_get_headers(client, base, page, list.new(), deadline)?
-            require(ps == 200 && pcc == directory_web.LIVE_PAGE_CACHE && pet == None,
-                cat2("anonymous Directory page must be briefly cacheable: ", page))?
+            require(
+                ps == 200 && pcc == directory_web.LIVE_PAGE_CACHE && pet == None,
+                cat2("anonymous Directory page must be briefly cacheable: ", page),
+            )?
             let mut auth_headers: List[(String, String)] = list.new()
             list.push(mut auth_headers, ("Authorization", "Bearer tok"))
             let (as_, acc, _, _, _) = http_get_headers(client, base, page, auth_headers, deadline)?
-            require(as_ == 200 && acc == "no-store",
-                cat2("authenticated Directory page must stay no-store: ", page))?
+            require(
+                as_ == 200 && acc == "no-store",
+                cat2("authenticated Directory page must stay no-store: ", page),
+            )?
         }
         // The plain-text root, selected by Accept: text/plain, stays strictly no-store.
         let mut text_accept: List[(String, String)] = list.new()
         list.push(mut text_accept, ("Accept", "text/plain"))
         let (ts, tcc, tet, _, _) = http_get_headers(client, base, "/", text_accept, deadline)?
-        require(ts == 200 && tcc == "no-store" && tet == None,
-            "plain-text root must stay no-store without ETag")?
+        require(
+            ts == 200 && tcc == "no-store" && tet == None,
+            "plain-text root must stay no-store without ETag",
+        )?
         // A bare GET / selects the HTML page, which is anonymous and briefly cacheable.
         let (bs, bcc, bet, _, _) = http_get_headers(client, base, "/", list.new(), deadline)?
-        require(bs == 200 && bcc == directory_web.LIVE_PAGE_CACHE && bet == None,
-            "bare GET / must answer the briefly cacheable HTML page")?
+        require(
+            bs == 200 && bcc == directory_web.LIVE_PAGE_CACHE && bet == None,
+            "bare GET / must answer the briefly cacheable HTML page",
+        )?
         // Scope pages, feeds and readiness stay strictly no-store.
         for live in ["/s/acme.dev", "/s/acme.dev/feed.atom", "/v1/discovery/ready"] {
             let (ls, lcc, let_, _, _) = http_get_headers(client, base, live, list.new(), deadline)?
-            require(ls == 200 && lcc == "no-store" && let_ == None,
-                cat2("live Directory route must stay no-store without ETag: ", live))?
+            require(
+                ls == 200 && lcc == "no-store" && let_ == None,
+                cat2("live Directory route must stay no-store without ETag: ", live),
+            )?
         }
         Ok(())
     }
@@ -785,34 +1308,64 @@ const OTHER_SCOPE_KEY: String = "SHA256:F34nin7tcaYH6WR5LSWSfj6weFBPfBpuyUUoPFP9
 
 const UNKNOWN_SCOPE_KEY: String = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 
-fn subject_scope_bind(mut history: directory_log.History, mut evidence: Map[String, Bytes],
-    name: String, grants: String, signer: String) {
+fn subject_scope_bind(
+    mut history: directory_log.History,
+    mut evidence: Map[String, Bytes],
+    name: String,
+    grants: String,
+    signer: String,
+) {
     let proof = string.into_bytes(
-        "[\"dns\",null,null,[\"hirsel-enroll-v1\",\"https://pkg.example\",\"\(name)\",\(grants)],[]]")
+        "[\"dns\",null,null,[\"hirsel-enroll-v1\",\"https://pkg.example\",\"\(name)\",\(grants)],[]]",
+    )
     let digest = pending.sha256_hex(proof)
     map.insert(mut evidence, clone(digest), take proof)
-    let _ = result.unwrap(tlog.append(mut history.logs.release,
-        make_scope_bind_entry(name, grants, digest, 1730000000, signer, digest)))
+    let _ = result
+        .unwrap(tlog.append(
+        mut history.logs.release,
+        make_scope_bind_entry(name, grants, digest, 1730000000, signer, digest),
+    ))
 }
 
-fn replay_subject_scopes(tasks: Tasks, clock: Clock, mut db: store.Db, tables: directory.Tables,
-    mut history: directory_log.History, evidence: Map[String, Bytes]) -> Result[(), String] waits {
-    directory.replay(tasks, clock, mut db, tables, mut history, "https://pkg.example", scoped fn(
-        hash: String, _cap: u64) -> Result[Bytes, String] {
-        let Some(raw) = map.get(evidence, hash) else {
-            return Error("missing enrollment evidence")
-        }
-        Ok(clone(raw))
-    }, scoped fn(_root: String) -> Result[directory_project.Load, String] {
-        Error("scope-only log requested a release frame")
-    }, scoped fn(mut _latest: directory_log.History) -> Result[(), String] {
-        Ok(())
-    }, directory.uninterrupted) ?=> |_| "scope projection replay failed"
+fn replay_subject_scopes(
+    tasks: Tasks,
+    clock: Clock,
+    mut db: store.Db,
+    tables: directory.Tables,
+    mut history: directory_log.History,
+    evidence: Map[String, Bytes],
+) -> Result[(), String] waits {
+    directory.replay(
+        tasks,
+        clock,
+        mut db,
+        tables,
+        mut history,
+        "https://pkg.example",
+        scoped fn(hash: String, _cap: u64) -> Result[Bytes, String] {
+            let Some(raw) = map.get(evidence, hash) else {
+                return Error("missing enrollment evidence")
+            }
+            Ok(clone(raw))
+        },
+        scoped fn(_root: String) -> Result[directory_project.Load, String] {
+            Error("scope-only log requested a release frame")
+        },
+        scoped fn(mut _latest: directory_log.History) -> Result[(), String] {
+            Ok(())
+        },
+        directory.uninterrupted,
+    )
+        ?=> |_| "scope projection replay failed"
     Ok(())
 }
 
-fn subject_scope_pin(calls: Sender[directory_service.Call], w: WebDb,
-    history: directory_log.History, first: bool) -> String waits {
+fn subject_scope_pin(
+    calls: Sender[directory_service.Call],
+    w: WebDb,
+    history: directory_log.History,
+    first: bool,
+) -> String waits {
     let snapshot = option.unwrap(directory.serving(w.db))
     let size = tlog.size(history.logs.release)
     let hash = pending.hash_to_hex(option.unwrap(tlog.root_at(history.logs.release, size)))
@@ -822,24 +1375,46 @@ fn subject_scope_pin(calls: Sender[directory_service.Call], w: WebDb,
     if first {
         list.push(mut readers, take reader)
     }
-    result.unwrap(channel.send(calls, Projection(directory_service.Ready(readers: take readers,
-        pin: directory_service.Pin(snapshot, tables: store.copy_env(w.tables), head: take head)))))
+    result
+        .unwrap(channel.send(
+        calls,
+        Projection(directory_service.Ready(
+            readers: take readers,
+            pin: directory_service.Pin(snapshot, tables: store.copy_env(w.tables), head: take head),
+        )),
+    ))
     "\(size) \(hash)"
 }
 
-fn subject_scope_http(client: std.http_client.Client, base: String, clock: Clock, args: String,
-    status: u16, stamp: String) -> Result[String, String] waits {
+fn subject_scope_http(
+    client: std.http_client.Client,
+    base: String,
+    clock: Clock,
+    args: String,
+    status: u16,
+    stamp: String,
+) -> Result[String, String] waits {
     let mut segments: List[std.http_client.Segment] = list.new()
     list.push(mut segments, Plain(string.into_bytes(clone(args))))
-    let request = std.http_client.Fetch(method: "POST", url: "\(base)/v1/discovery/subject_scopes",
-        headers: list.new(), body: take segments)
+    let request = std.http_client.Fetch(
+        method: "POST",
+        url: "\(base)/v1/discovery/subject_scopes",
+        headers: list.new(),
+        body: take segments,
+    )
     let mut body: Bytes = list.new()
-    let head = std.http_client.fetch_all(client, mut body, request,
-        std.clock.deadline_after_ms(host.mono_ns(clock), 5000)) ?=> |_| "subject scopes HTTP failed"
+    let head = std.http_client.fetch_all(
+        client,
+        mut body,
+        request,
+        std.clock.deadline_after_ms(host.mono_ns(clock), 5000),
+    )
+        ?=> |_| "subject scopes HTTP failed"
     let text = string.from_utf8(take body) ?=> |_| "subject scopes HTTP response is not UTF-8"
     let found = std.http_client.status(head)
-    require(found == status,
-        "subject scopes HTTP returned \(found), expected \(status). Body \(text)")?
+    require(
+        found == status, "subject scopes HTTP returned \(found), expected \(status). Body \(text)",
+    )?
     let mut uncached = false
     let mut stamped = false
     for i in 0u64 .. std.http_client.field_count(head) {
@@ -855,18 +1430,47 @@ fn subject_scope_http(client: std.http_client.Client, base: String, clock: Clock
     Ok(take text)
 }
 
-fn subject_scope_mcp(n: Net, clock: Clock, address: Addr, args: String, expected: String) -> Result[
-    (), String] waits {
-    let peer = mcp.streamable_http.Endpoint(address: address,
-        authority: "127.0.0.1:\(address.port)", target: "/mcp", origin: "http://registry.test",
-        security: Plain)
+fn subject_scope_mcp(
+    n: Net,
+    clock: Clock,
+    address: Addr,
+    args: String,
+    expected: String,
+) -> Result[(), String] waits {
+    let peer = mcp.streamable_http.Endpoint(
+        address: address,
+        authority: "127.0.0.1:\(address.port)",
+        target: "/mcp",
+        origin: "http://registry.test",
+        security: Plain,
+    )
     let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 5000)
-    let session = mcp.streamable_http.connect(n, clock, peer, None,
-        mcp.rpc.Identity(name: "directory-subject-scope-law", version: "1"), 1048576, 1048576,
-        deadline) ?=> |_| "subject scopes MCP connect failed"
-    let catalog = mcp.streamable_http.call(n, clock, peer, session, None,
-        option.unwrap(mcp.rpc.id_value("26")), "tools/list", map.new(), 1048576, 1048576, deadline,
-        no_notice) ?=> |_| "subject scopes MCP list failed"
+    let session = mcp.streamable_http.connect(
+        n,
+        clock,
+        peer,
+        None,
+        mcp.rpc.Identity(name: "directory-subject-scope-law", version: "1"),
+        1048576,
+        1048576,
+        deadline,
+    )
+        ?=> |_| "subject scopes MCP connect failed"
+    let catalog = mcp.streamable_http.call(
+        n,
+        clock,
+        peer,
+        session,
+        None,
+        option.unwrap(mcp.rpc.id_value("26")),
+        "tools/list",
+        map.new(),
+        1048576,
+        1048576,
+        deadline,
+        no_notice,
+    )
+        ?=> |_| "subject scopes MCP list failed"
     let listed = mcp.metadata.tools(catalog.body) ?=> |_| "subject scopes MCP catalog invalid"
     for tool in listed.tools {
         if mcp.metadata.tool_name(tool) == "subject_scopes" {
@@ -880,8 +1484,15 @@ fn subject_scope_mcp(n: Net, clock: Clock, address: Addr, args: String, expected
 fn subject_scope_read_bound(w: WebDb, args: String, reads: u64) -> Result[(), String] waits {
     let query = directory_query.request("subject_scopes", args)?
     let reader = result.unwrap(store.reader(w.db, 0))
-    let Ok(Seen(seen)) = store.look(reader, option.unwrap(directory.serving(w.db)), None, (
-        store.copy_env(w.tables), take query, list.new()), directory_query.answer) else {
+    let Ok(
+        Seen(seen),
+    ) = store.look(
+        reader,
+        option.unwrap(directory.serving(w.db)),
+        None,
+        (store.copy_env(w.tables), take query, list.new()),
+        directory_query.answer,
+    ) else {
         return Error("subject scopes read was not observed")
     }
     let value: Result[String, String] = clone(seen.value)
@@ -890,8 +1501,14 @@ fn subject_scope_read_bound(w: WebDb, args: String, reads: u64) -> Result[(), St
     require(actual == reads, "subject scopes recorded \(actual) reads, expected \(reads)")
 }
 
-fn check_subject_scopes(mut w: WebDb, calls: Sender[directory_service.Call], views: DenyViews,
-    n: Net, clock: Clock, tasks: Tasks) -> Result[(), String] waits {
+fn check_subject_scopes(
+    mut w: WebDb,
+    calls: Sender[directory_service.Call],
+    views: DenyViews,
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+) -> Result[(), String] waits {
     let mut history = directory_log.empty()
     let mut evidence: Map[String, Bytes] = map.new()
     let z_grants = "[[\"publisher\",\(SUB_A),null,[\"publish\"]],[\"owner\",\(SUB_B)]]"
@@ -904,54 +1521,91 @@ fn check_subject_scopes(mut w: WebDb, calls: Sender[directory_service.Call], vie
     subject_scope_bind(mut history, mut evidence, "a.dev", own_grants, SUB_A)
     replay_subject_scopes(tasks, clock, mut w.db, w.tables, mut history, evidence)?
     let stamp = subject_scope_pin(calls, w, history, true)
-    let pool = result.unwrap(
-        std.http_client.pool(n, clock, tasks, System, std.http_client.limits(1048576)))
+    let pool = result
+        .unwrap(std.http_client.pool(n, clock, tasks, System, std.http_client.limits(1048576)))
     let client = std.http_client.handle(pool)
     let args = "{\"fingerprint\":\"\(SUBJECT_SCOPE_KEY)\"}"
     let wire = subject_scope_http(client, views.http_base, clock, args, 200, stamp)?
-    require(wire ==
-        "{\"fingerprint\":\"\(SUBJECT_SCOPE_KEY)\",\"scopes\":[{\"scope\":\"a.dev\",\"role\":\"owner\",\"bind_leaf_index\":121},{\"scope\":\"z.dev\",\"role\":\"publisher\",\"bind_leaf_index\":0}]}",
-        "subject scopes returned the wrong ordered grants or leaf indices")?
+    require(
+        wire
+            == "{\"fingerprint\":\"\(SUBJECT_SCOPE_KEY)\",\"scopes\":[{\"scope\":\"a.dev\",\"role\":\"owner\",\"bind_leaf_index\":121},{\"scope\":\"z.dev\",\"role\":\"publisher\",\"bind_leaf_index\":0}]}",
+        "subject scopes returned the wrong ordered grants or leaf indices",
+    )?
     subject_scope_mcp(n, clock, views.mcp_address, args, wire)?
     // Each cursor step records the candidate and the preceding gap; exhaustion records the tail.
     subject_scope_read_bound(w, args, 3)?
     let unknown = "{\"fingerprint\":\"\(UNKNOWN_SCOPE_KEY)\"}"
     let empty = subject_scope_http(client, views.http_base, clock, unknown, 200, stamp)?
-    require(empty == "{\"fingerprint\":\"\(UNKNOWN_SCOPE_KEY)\",\"scopes\":[]}",
-        "unknown fingerprint did not return an empty result")?
+    require(
+        empty == "{\"fingerprint\":\"\(UNKNOWN_SCOPE_KEY)\",\"scopes\":[]}",
+        "unknown fingerprint did not return an empty result",
+    )?
     subject_scope_read_bound(w, unknown, 1)?
-    let broad = subject_scope_http(client, views.http_base, clock,
-        "{\"fingerprint\":\"\(OTHER_SCOPE_KEY)\"}", 422, stamp)?
+    let broad = subject_scope_http(
+        client,
+        views.http_base,
+        clock, "{\"fingerprint\":\"\(OTHER_SCOPE_KEY)\"}",
+        422,
+        stamp,
+    )?
     require(broad == "\"query too broad\"", "subject scope limit did not refuse explicitly")?
-    for invalid in ["{}", "{\"fingerprint\":42}",
+    for invalid in [
+        "{}",
+        "{\"fingerprint\":42}",
         "{\"fingerprint\":\"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"}",
-        "{\"fingerprint\":\"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB\"}"] {
+        "{\"fingerprint\":\"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB\"}",
+    ] {
         let _ = subject_scope_http(client, views.http_base, clock, invalid, 422, stamp)?
     }
     let intent = pending.sha256_hex(b"subject scopes rebind")
-    let _ = result.unwrap(tlog.append(mut history.logs.release,
-        make_rebind_entry("z.dev", 1, other_grants, 1730000001, SUB_B, intent)))
-    let _ = result.unwrap(tlog.append(mut history.logs.release,
-        make_rebind_entry("a.dev", 1, own_grants, 1730000001, SUB_A, intent)))
+    let _ = result
+        .unwrap(tlog.append(
+        mut history.logs.release,
+        make_rebind_entry("z.dev", 1, other_grants, 1730000001, SUB_B, intent),
+    ))
+    let _ = result
+        .unwrap(tlog.append(
+        mut history.logs.release,
+        make_rebind_entry("a.dev", 1, own_grants, 1730000001, SUB_A, intent),
+    ))
     replay_subject_scopes(tasks, clock, mut w.db, w.tables, mut history, evidence)?
-    let changed = subject_scope_http(client, views.http_base, clock, args, 200,
-        subject_scope_pin(calls, w, history, false))?
-    require(changed ==
-        "{\"fingerprint\":\"\(SUBJECT_SCOPE_KEY)\",\"scopes\":[{\"scope\":\"a.dev\",\"role\":\"owner\",\"bind_leaf_index\":123}]}",
-        "rebind kept a revoked grant or failed to update the retained grant's leaf index")?
+    let changed = subject_scope_http(
+        client,
+        views.http_base,
+        clock,
+        args,
+        200,
+        subject_scope_pin(calls, w, history, false),
+    )?
+    require(
+        changed
+            == "{\"fingerprint\":\"\(SUBJECT_SCOPE_KEY)\",\"scopes\":[{\"scope\":\"a.dev\",\"role\":\"owner\",\"bind_leaf_index\":123}]}",
+        "rebind kept a revoked grant or failed to update the retained grant's leaf index",
+    )?
     subject_scope_mcp(n, clock, views.mcp_address, args, changed)?
     subject_scope_read_bound(w, args, 2)
 }
 
 @test
-fn directory_subject_scopes(parent: Dir, n: Net, clock: Clock, random: Random, tasks: Tasks) ->
-    Result[(), String] waits {
+fn directory_subject_scopes(
+    parent: Dir,
+    n: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
     let mut w = web_db(parent, clock, random, tasks, list.new())
-    let (to, from): (Sender[directory_service.Call], Receiver[directory_service.Call]) =
-        channel.new(8)
+    let (
+        to,
+        from,
+    ): (Sender[directory_service.Call], Receiver[directory_service.Call]) = channel.new(8)
     let calls = channel.sender(to)
-    let dispatcher = task.spawn(tasks, bytes 67108864, (take from, clock, tasks),
-        readiness_dispatch)
+    let dispatcher = task.spawn(
+        tasks,
+        bytes 67108864,
+        (take from, clock, tasks),
+        readiness_dispatch,
+    )
     let views = start_discovery_views(take to, take dispatcher, None, n, clock, tasks, random)
     let checked = check_subject_scopes(mut w, calls, views, n, clock, tasks)
     let _ = channel.try_send(calls, ClosedListener)

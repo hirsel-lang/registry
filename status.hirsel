@@ -1,19 +1,30 @@
-pub fn advisory(data: Bytes, id: String, digest: String, release: pending.ReleaseRecord) -> Result[
-    bool, submit.Error] {
+pub fn advisory(
+    data: Bytes,
+    id: String,
+    digest: String,
+    release: pending.ReleaseRecord,
+) -> Result[bool, submit.Error] {
     if list.len(data) > submit.OSV_BYTES {
         return Error(TooLarge("registry.submit.osv_bytes", submit.OSV_BYTES))
     }
     match registry_auth.advisory(data, id, digest, release.identity, release.version) {
         Ok(withdrawn) => Ok(withdrawn),
-        Error(_) => Error(Invalid(
-            "OSV sidecar must be canonical, match the signed digest and advisory ID, and cover the affected release")),
+        Error(
+            _,
+        ) => Error(Invalid(
+            "OSV sidecar must be canonical, match the signed digest and advisory ID, and cover the affected release",
+        )),
     }
 }
 
 /// The sequencer indexes the last document per ID, including a withdrawal.
 /// Resolve those committed digests to return the effective advisory state.
-pub fn current(mut seq: commit.Sequencer, mut client: s3.Client, root: String, deadline: u64) ->
-    Result[Option[pending.RootStatus], submit.Error] waits {
+pub fn current(
+    mut seq: commit.Sequencer,
+    mut client: s3.Client,
+    root: String,
+    deadline: u64,
+) -> Result[Option[pending.RootStatus], submit.Error] waits {
     let Ok(Some(_)) = commit.sync_status(mut seq, mut client, deadline) else {
         return Error(Unavailable)
     }
@@ -26,8 +37,11 @@ pub fn current(mut seq: commit.Sequencer, mut client: s3.Client, root: String, d
     let Some(folded) = commit.root_status(seq, root) else {
         return Ok(None)
     }
-    let pending.RootStatus(last_leaf_hash: take last, state: take disposition,
-        advisories: take documents) = take folded
+    let pending.RootStatus(
+        last_leaf_hash: take last,
+        state: take disposition,
+        advisories: take documents,
+    ) = take folded
     let mut active: Map[String, String] = map.new()
     for (id, digest) in documents {
         let mut key = string.from("e/")
@@ -39,6 +53,9 @@ pub fn current(mut seq: commit.Sequencer, mut client: s3.Client, root: String, d
             map.insert(mut active, clone(id), clone(digest))
         }
     }
-    Ok(Some(pending.RootStatus(last_leaf_hash: take last, state: take disposition,
-        advisories: take active)))
+    Ok(Some(pending.RootStatus(
+        last_leaf_hash: take last,
+        state: take disposition,
+        advisories: take active,
+    )))
 }

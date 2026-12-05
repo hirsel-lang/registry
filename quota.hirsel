@@ -7,19 +7,29 @@ pub type BytesUsed = (u64, u64)
 
 fn add_bytes(a: BytesUsed, b: BytesUsed) -> BytesUsed {
     let low = int.wrapping_add(a.1, b.1)
-    (a.0 + b.0 + if low < a.1 {
-        1u64
-    } else {
-        0u64
-    }, low)
+    (
+        a.0
+            + b.0
+            + if low < a.1 {
+                1u64
+            } else {
+                0u64
+            },
+        low,
+    )
 }
 
 fn sub_bytes(a: BytesUsed, b: BytesUsed) -> BytesUsed {
-    (a.0 - b.0 - if a.1 < b.1 {
-        1u64
-    } else {
-        0u64
-    }, int.wrapping_sub(a.1, b.1))
+    (
+        a.0 -
+            b.0 -
+            if a.1 < b.1 {
+                1u64
+            } else {
+                0u64
+            },
+        int.wrapping_sub(a.1, b.1),
+    )
 }
 
 pub fn exceeds(amount: BytesUsed, limit: u64) -> bool {
@@ -70,8 +80,10 @@ fn advance_window(mut w: Window, now: u64) {
             if previous.count == used.count {
                 let _ = map.remove(mut w.totals, key.1)
             } else {
-                let remaining = Totals(count: previous.count - used.count,
-                    amount: sub_bytes(previous.amount, used.amount))
+                let remaining = Totals(
+                    count: previous.count - used.count,
+                    amount: sub_bytes(previous.amount, used.amount),
+                )
                 map.insert(mut w.totals, clone(key.1), remaining)
             }
             w.buckets = std.omap.remove(mut w.ids, w.buckets, key)
@@ -91,8 +103,15 @@ fn add_bucket(mut w: Window, time: u64, principal: String, used: Totals) {
         None => clone(used),
     }
     let total = sum(totals(w, principal), used)
-    let (take rows, _) = std.omap.insert_owned(mut w.ids, replace(mut w.buckets, std.omap.new()),
-        take key, take previous)
+    let (
+        take rows,
+        _,
+    ) = std.omap.insert_owned(
+        mut w.ids,
+        replace(mut w.buckets, std.omap.new()),
+        take key,
+        take previous,
+    )
     w.buckets = take rows
     map.insert(mut w.totals, clone(principal), take total)
 }
@@ -134,8 +153,14 @@ fn controls() -> Controls {
 }
 
 pub fn empty() -> State {
-    State(releases: window(DAY), subjects: window(DAY), genesis: window(HOUR), rebinds: controls(),
-        statuses: controls(), lifetime: map.new())
+    State(
+        releases: window(DAY),
+        subjects: window(DAY),
+        genesis: window(HOUR),
+        rebinds: controls(),
+        statuses: controls(),
+        lifetime: map.new(),
+    )
 }
 
 fn add_lifetime(mut state: State, scope: String, amount: BytesUsed) {
@@ -213,8 +238,14 @@ fn merge_controls(mut w: Controls, incoming: Controls) {
 }
 
 pub fn merge(mut state: State, take incoming: State) {
-    let State(releases: take releases, subjects: take subjects, genesis: take genesis,
-        rebinds: take rebinds, statuses: take statuses, lifetime: take amounts) = take incoming
+    let State(
+        releases: take releases,
+        subjects: take subjects,
+        genesis: take genesis,
+        rebinds: take rebinds,
+        statuses: take statuses,
+        lifetime: take amounts,
+    ) = take incoming
     merge_window(mut state.releases, releases)
     merge_window(mut state.subjects, subjects)
     merge_window(mut state.genesis, genesis)
@@ -235,15 +266,21 @@ pub fn release_usage(mut state: State, scope: String, now: u64) -> Option[Totals
     Some(totals(state.releases, scope))
 }
 
-pub fn genesis_usage(mut state: State, scope: String, signer: String, now: u64) -> Option[(u64,
-    u64)] {
+pub fn genesis_usage(
+    mut state: State,
+    scope: String,
+    signer: String,
+    now: u64,
+) -> Option[(u64, u64)] {
     if now < state.genesis.latest || now < state.subjects.latest {
         return None
     }
     advance_window(mut state.genesis, now)
     advance_window(mut state.subjects, now)
-    Some(
-        (totals(state.genesis, genesis_channel(scope)).count, totals(state.subjects, signer).count))
+    Some((
+        totals(state.genesis, genesis_channel(scope)).count,
+        totals(state.subjects, signer).count,
+    ))
 }
 
 pub fn lifetime(state: State, scope: String) -> BytesUsed {
@@ -259,8 +296,13 @@ fn control_totals(mut w: Controls, scope: String, signer: String, now: u64) -> O
     Some((totals(w.scope, scope).count, totals(w.subject, signer).count))
 }
 
-pub fn control_usage(mut state: State, kind: Control, scope: String, signer: String, now: u64) ->
-    Option[(u64, u64)] {
+pub fn control_usage(
+    mut state: State,
+    kind: Control,
+    scope: String,
+    signer: String,
+    now: u64,
+) -> Option[(u64, u64)] {
     match kind {
         Rebind => control_totals(mut state.rebinds, scope, signer, now),
         Status => control_totals(mut state.statuses, scope, signer, now),
@@ -268,6 +310,9 @@ pub fn control_usage(mut state: State, kind: Control, scope: String, signer: Str
 }
 
 pub fn bucket_counts(state: State) -> (u64, u64, u64) {
-    (std.omap.len(state.releases.buckets), std.omap.len(state.subjects.buckets), std.omap.len(
-        state.genesis.buckets))
+    (
+        std.omap.len(state.releases.buckets),
+        std.omap.len(state.subjects.buckets),
+        std.omap.len(state.genesis.buckets),
+    )
 }

@@ -182,7 +182,7 @@ fn library_admission(
     c: Compiler,
     tasks: Tasks,
     random: Random,
-    stage: Dir,
+    stage_dir: Dir,
 ) -> Result[(), String] waits {
     let mut context = c
     let bucket = start_bucket(tasks, 3364, list.new())
@@ -212,7 +212,7 @@ fn library_admission(
     let (freed, released): (Sender[String], Receiver[String]) = channel.new(2)
     let charge = result.unwrap(admit.Permit(scope: "acme.dev", freed: channel.sender(freed)))
     let checked = match admit.check(
-        stage,
+        stage_dir,
         tasks,
         main.staged_worker,
         mut context,
@@ -253,7 +253,7 @@ fn library_admission(
     frames[0u64].compressed = make_zstd_raw_alt(b"wrong")
     let wrong = result.unwrap(admit.Permit(scope: "acme.dev", freed: channel.sender(freed)))
     let refused = admit.check(
-        stage,
+        stage_dir,
         tasks,
         main.staged_worker,
         mut context,
@@ -267,14 +267,56 @@ fn library_admission(
         1730000000,
         DEADLINE,
     )
-    // A refused check settles its stage reader before the charge returns.
+    // A frame the stage refuses returns its charge before any check starts.
     let Ok(_) = channel.try_receive(released) else {
-        return Error("refused check kept its charge")
+        return Error("refused frame kept its charge")
     }
     let _ = take client
     let report = finish_bucket(take bucket)
     let Error(Invalid(_)) = refused else {
         return Error("wrong library root accepted")
+    }
+    // The compiler refuses this manifest before granting input credit, while the
+    // producer still owns the stage. The worker returns only after that reader has
+    // closed, and the charge comes back exactly once.
+    let held = result.unwrap(admit.Permit(scope: "acme.dev", freed: channel.sender(freed)))
+    let mut building = stage.begin(stage_dir, take held, policy.defaults(), 262144)
+        ?=> |_| "stage file creation failed"
+    let mut source_frame = commit.FrameInput(
+        root: string.from(LEAF_ROOT),
+        compressed: make_zstd_raw_alt(leaf_content()),
+    )
+    let mut at: u64 = 0
+    stage.append(
+        mut building,
+        source_frame.root,
+        list.len(source_frame.compressed),
+        scoped fn(mut out: Bytes) -> Result[u64, pending.PendingError] {
+            let count = list.len(source_frame.compressed) - at
+            list.append(mut out, list.slice(source_frame.compressed, at, at + count))
+            at += count
+            Ok(count)
+        },
+    )
+        ?=> |_| "stage refused the leaf frame"
+    let sealed = stage.seal(take building) ?=> |_| "stage could not seal"
+    let length = stage.manifest(sealed)[0u64].expanded
+    let manifest = compiler.LibraryManifest(
+        head: compiler.LibraryExtent(root: "not-a-digest", length),
+        closure: list.new(),
+        history: list.new(),
+    )
+    let parked = main.staged_worker(tasks, mut context, manifest, take sealed)
+    let Error(Rejected(reason)) = parked else {
+        return Error("compiler accepted a manifest with an invalid head digest")
+    }
+    require(reason == "invalid head digest", "the refusal came from somewhere else")?
+    let Ok(scope) = channel.try_receive(released) else {
+        return Error("compiler refusal kept the stage charge")
+    }
+    require(scope == "acme.dev", "compiler refusal released another scope")?
+    let Error(_) = channel.try_receive(released) else {
+        return Error("compiler refusal released the charge twice")
     }
     let mut started = false
     for request in report.requests {

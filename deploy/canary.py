@@ -153,11 +153,12 @@ def summarize(number, rounds, samples, failed, window_p99):
 
 def hirsel(args, package):
     """Run the 5309 stranger flow with the toolchain the deploy job supplies."""
-    toolchain = args.hirsel
-    if not toolchain:
+    if not args.hirsel:
         print(json.dumps({'probe': 'hirsel', 'reason': 'skipped', 'detail': 'no --hirsel'},
                          separators=(',', ':')), flush=True)
         return []
+    # Each step runs in its own scratch directory, so a relative path would name nothing.
+    toolchain = args.hirsel.resolve()
     if not os.access(toolchain, os.X_OK):
         return [{'probe': 'hirsel', 'reason': 'toolchain', 'detail': f'{toolchain} is not executable'}]
     identity = f'{package}@1.0.0'

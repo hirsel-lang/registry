@@ -21,7 +21,13 @@ Install the signed Linux Hirsel toolchain. Pass the directory containing the ins
 ```sh
 deploy/build.sh "$toolchain" "$image_dir"
 (cd "$image_dir" && fly deploy --local-only --no-public-ips)
+tools/ci-dispatch canary.yml main -R hirsel-lang/registry -f mode=post-deploy  # from an hl checkout
 ```
+
+The post-deploy canary (`deploy/canary.py`) reads the edge's read-only `CANARY_HOST` once a minute
+for 30 minutes, then runs `hirsel new`, `add` and `check` against live. Every request must
+answer 200 within 5 s, the window's p99 must stay under 1 s, and readiness and status must be
+`no-store`. A red canary is a red deploy.
 
 `config/registry.json` holds the deployment's trust pins, listener ports, enrollment keys
 and storage generation. The writer and Directory tools read it directly. The image build

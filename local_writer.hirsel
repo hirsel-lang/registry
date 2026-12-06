@@ -1,0 +1,150 @@
+// The loopback writer that deploy/local/boot starts beside front.local_main. It keeps the
+// registry in an in-process simulated bucket, signs with keys minted for this run, runs
+// Preview with no forges, and so admits self-certifying scopes only.
+
+const LOCAL_ACCESS_KEY: String = "local-boot"
+
+const LOCAL_OBJECT_BYTES: u64 = 67108864
+
+const LOCAL_BUCKET_BYTES: u64 = 1073741824
+
+fn local_bucket(take job: (Listener, s3.sim.Loopback, Clock)) waits {
+    let (take listener, take bucket, clock) = take job
+    let mut serving = take listener
+    let _ = s3.sim.serve_loopback(mut serving, take bucket, clock)
+}
+
+fn signing_key(random: Random, mut public: Bytes) -> Option[Secret] {
+    match secret.sign_key(Ed25519, random, "sign(ed25519)", mut public) {
+        Ok(take key) => Some(take key),
+        Error(_) => None,
+    }
+}
+
+fn log_key(random: Random, host_name: String, suffix: String) -> Option[(Secret, String)] {
+    let mut public: Bytes = list.with_capacity(32)
+    let key = signing_key(random, mut public)?
+    let mut name = string.from(host_name)
+    string.push(mut name, suffix)
+    Some((take key, local.log_verifier(name, public)))
+}
+
+fn record(state: Dir, err: Stderr, name: String, text: String) -> Result[(), Exit] waits {
+    std.file.replace(state, name, string.into_bytes(string.from(text)))
+        ?=> |_| policy.report(err, "cannot record the local trust pins")
+    Ok(())
+}
+
+pub fn local_main(
+    err: Stderr,
+    c: Compiler,
+    n: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    state: Dir,
+    stage_dir: Dir,
+) -> Result[(), Exit] waits {
+    let Some(front_port) = local.port(state, "front.port") else {
+        return Error(policy.report(err, "the local Front has not recorded its port"))
+    }
+    let mut origin = string.from("https://127.0.0.1:")
+    string.push_u64(mut origin, int.widen(front_port))
+    let host_name = deploy_config.host_name(origin) ?=> |reason| policy.report(err, reason)
+    let Some((release, release_key)) = log_key(random, host_name, "/log") else {
+        return Error(policy.report(err, "cannot mint the release log key"))
+    }
+    let Some((status, status_key)) = log_key(random, host_name, "/status") else {
+        return Error(policy.report(err, "cannot mint the status log key"))
+    }
+    // Nobody holds the legal key's private half, so a local registry has no takedowns.
+    let mut legal_public: Bytes = list.with_capacity(32)
+    if option.is_none(signing_key(random, mut legal_public)) {
+        return Error(policy.report(err, "cannot mint the legal key"))
+    }
+    let mut legal_key = string.new()
+    std.base64.encode(mut legal_key, legal_public)
+    let mut seed: Bytes = list.new()
+    list.fill(mut seed, 32, 0u8)
+    host.random(random, mut seed)
+    let Ok(root) = secret.seal(take seed, "kdf") else {
+        return Error(policy.report(err, "cannot seal the local bucket key"))
+    }
+    let Ok((listener, at)) = host.listen(n, std.net.localhost(0), 8) else {
+        return Error(policy.report(err, "cannot bind the local bucket"))
+    }
+    let bucket = s3.sim.Loopback(
+        bucket: string.from("registry"),
+        access_key: string.from(LOCAL_ACCESS_KEY),
+        aws_region: string.from("us-east-1"),
+        root: secret.share(root),
+        exists_status: 412,
+        max_body: LOCAL_OBJECT_BYTES,
+    )
+    let _bucket = task.spawn(
+        tasks,
+        bytes LOCAL_BUCKET_BYTES,
+        (take listener, take bucket, clock),
+        local_bucket,
+    )
+    let mut endpoint = string.from("http://127.0.0.1:")
+    string.push_u64(mut endpoint, int.widen(at.port))
+    let mut namespaces: List[String] = list.new()
+    list.push(mut namespaces, string.from("*"))
+    // Self-certifying scopes are proven offline, so these resolvers are never asked.
+    let mut resolvers: List[String] = list.new()
+    list.push(mut resolvers, string.from("https://first.resolver.invalid/dns-query"))
+    list.push(mut resolvers, string.from("https://second.resolver.invalid/dns-query"))
+    let deploy = deploy_config.RegistryDeploy(
+        trust: deploy_config.TrustSpec(
+            origin: clone(origin),
+            release_key: clone(release_key),
+            status_key: clone(status_key),
+            legal_key: clone(legal_key),
+            witness: Preview,
+        ),
+        storage: deploy_config.StorageGeneration(
+            endpoint: take endpoint,
+            aws_region: string.from("us-east-1"),
+            prefix: string.new(),
+            registry_bucket: string.from("registry"),
+            snapshot_bucket: string.from("snapshots"),
+        ),
+        forges: list.new(),
+        writer_port: 0,
+        mcp_port: 0,
+        json_port: 0,
+        namespaces: take namespaces,
+        resolvers: take resolvers,
+        quota_overrides: list.new(),
+        additional_origins: list.new(),
+        enrollment: KeyList(list.new()),
+    )
+    let (
+        profile,
+        _,
+    ) = policy.read_with_purge(state, c, list.new()) ?=> |reason| policy.report(err, reason)
+    policy.fund_http(profile, HANDLER_BYTES) ?=> |reason| policy.report(err, reason)
+    let mut configured = settings(profile, deploy, release, status, state)
+        ?=> |_| policy.report(err, "invalid local writer settings")
+    configured.bucket.style = Path
+    record(state, err, "release.key", release_key)?
+    record(state, err, "status.key", status_key)?
+    record(state, err, "legal.key", legal_key)?
+    let credentials = std.cred.from_secret(LOCAL_ACCESS_KEY, secret.share(root), "")
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 30000)
+    start(
+        c,
+        n,
+        clock,
+        random,
+        tasks,
+        err,
+        stage_dir,
+        take configured,
+        take credentials,
+        None,
+        Some(state),
+        deadline,
+    )
+}

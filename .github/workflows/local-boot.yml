@@ -1,0 +1,55 @@
+name: Registry local boot
+
+# Cuts the `local-boot-<sha>` release: one tarball per platform holding the loopback Front,
+# writer, deploy/local/boot and the pinned toolchain, with a .sha256 beside it. Dispatch
+# from an hl checkout with `tools/ci-dispatch local-boot.yml main -R hirsel-lang/registry`.
+# Only linux-x86_64 is built, as no Registry workflow runs on macOS.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  HIRSEL_JOBS: "2"
+
+jobs:
+  toolchain:
+    uses: ./.github/workflows/toolchain.yml
+
+  tarball:
+    needs: toolchain
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: hirsel-toolchain
+          path: ${{ runner.temp }}
+      - name: Pack the local boot
+        run: |
+          mkdir "$RUNNER_TEMP/hirsel"
+          tar --zstd -xf "$RUNNER_TEMP/hirsel.tar.zst" -C "$RUNNER_TEMP/hirsel"
+          rm "$RUNNER_TEMP/hirsel.tar.zst"
+          sh deploy/local/pack.sh "$RUNNER_TEMP/hirsel" "$RUNNER_TEMP/dist"
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HIRSEL_REVISION: ${{ needs.toolchain.outputs.revision }}
+        run: |
+          tag="local-boot-$GITHUB_SHA"
+          gh release create "$tag" "$RUNNER_TEMP"/dist/* --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "Local boot $GITHUB_SHA" --latest=false \
+            --notes "Loopback registry for registry $GITHUB_SHA and Hirsel $HIRSEL_REVISION. Unpack it and run ./boot; the Local boot section of the registry README covers its output."
+          {
+            echo "## Local boot"
+            echo
+            for asset in "$RUNNER_TEMP"/dist/*; do
+              echo "- https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/${asset##*/}"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"

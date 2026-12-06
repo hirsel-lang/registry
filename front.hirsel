@@ -418,6 +418,7 @@ fn serve(
     config: Arc[Config],
     intake: Sender[front_admission.Event],
     health: bool,
+    tls: bool,
 ) -> Result[(), std.http.ServeError] waits {
     let plan: scoped[view] fn() -> std.http.ConnectionPlan[
         Front,
@@ -459,6 +460,10 @@ fn serve(
         SUBMISSION_BODY
     }
     cfg.body_ms = 30000
+    // TLS ingress closes refused connections without a reply.
+    if tls {
+        cfg.refuse_max = 0
+    }
     cfg.handler_ms = if health {
         10000
     } else {
@@ -523,6 +528,7 @@ fn run_health(take task: Health) waits {
         cfg,
         intake,
         true,
+        false,
     ))
 }
 
@@ -621,7 +627,7 @@ pub fn main(
         trusted_pre_head_max: Some(64),
         resolve: front_policy.resolve,
     ))
-    serve(UnixIngress(take public, take source), net, clock, tasks, errors, cfg, gate, false)
+    serve(UnixIngress(take public, take source), net, clock, tasks, errors, cfg, gate, false, false)
         ?=> |_| "Registry HTTP front stopped"
     Ok(())
 }

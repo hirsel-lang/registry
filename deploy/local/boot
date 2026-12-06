@@ -1,0 +1,69 @@
+#!/bin/sh
+# Boot a throwaway Hirsel registry on 127.0.0.1: the Front and the writer from this
+# directory, with their state in a new temporary directory that is removed on exit.
+# Once it serves, stdout carries one JSON line:
+#   {"url":"https://127.0.0.1:PORT","ca":"STATE/ca.pem","release_key":"...",
+#    "status_key":"...","legal_key":"...","state":"STATE"}
+# Logs go to stderr. SIGTERM or SIGINT stops both processes and exits 0.
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+compiler=${HIRSEL_LAUNCH_COMPILER:-$root/toolchain/hirsel}
+state=$(mktemp -d "${TMPDIR:-/tmp}/hirsel-registry.XXXXXX")
+case $state in
+*'"'* | *'\'*)
+    rmdir "$state"
+    echo "boot: the state directory path needs no JSON escaping: $state" >&2
+    exit 2
+    ;;
+esac
+front=
+writer=
+nap=
+stop() {
+    trap - EXIT INT TERM
+    for pid in $nap $writer $front; do
+        kill "$pid" 2>/dev/null || true
+    done
+    wait
+    rm -rf "$state"
+}
+trap 'stop; exit 0' INT TERM
+trap stop EXIT
+alive() {
+    for pid in "$@"; do
+        kill -0 "$pid" 2>/dev/null || return 1
+    done
+}
+# Waits for a file the processes write, failing if one of them exits first.
+await() {
+    file=$1
+    shift
+    while [ ! -e "$file" ]; do
+        if ! alive "$@"; then
+            echo "boot: a registry process exited before writing $file" >&2
+            exit 1
+        fi
+        sleep 0.05
+    done
+}
+mkdir "$state/stage"
+cp -R "$root/assets" "$state/assets"
+cd "$state"
+"$root/bin/front" >&2 &
+front=$!
+await front.port "$front"
+# Hirsel gap: the writer's Net grant resolves its bucket's 127.0.0.1 endpoint, and only
+# the launcher provides a resolver, so it starts under `hirsel launcher run`.
+HIRSEL_LAUNCH_COMPILER=$compiler "$compiler" launcher run "$root/bin/writer" >&2 &
+writer=$!
+await ready "$front" "$writer"
+printf '{"url":"https://127.0.0.1:%s","ca":"%s/ca.pem","release_key":"%s","status_key":"%s","legal_key":"%s","state":"%s"}\n' \
+    "$(cat front.port)" "$state" "$(cat release.key)" "$(cat status.key)" "$(cat legal.key)" "$state"
+while alive "$front" "$writer"; do
+    sleep 1 &
+    nap=$!
+    wait "$nap" || true
+    nap=
+done
+echo "boot: a registry process exited" >&2
+exit 1

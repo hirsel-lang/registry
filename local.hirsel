@@ -1,0 +1,62 @@
+// The files the loopback boot (deploy/local/boot) passes between its Front and writer in
+// the run's state directory, and the C2SP verifier keys the writer mints for the run.
+
+const PORT_BYTES: u64 = 16
+
+const POLL_NS: u64 = 50000000
+
+/// Atomically records `port` in `name` as decimal text.
+pub fn announce(state: Dir, name: String, value: u16) -> Result[(), std.file.ReplaceError] waits {
+    let mut text = string.new()
+    string.push_u64(mut text, int.widen(value))
+    std.file.replace(state, name, string.into_bytes(take text))
+}
+
+/// The port the other boot process recorded in `name`, or None while it is unwritten.
+pub fn port(state: Dir, name: String) -> Option[u16] waits {
+    let mut raw = string.new()
+    if let Error(_) = std.file.read_string_bounded(state, mut raw, name, PORT_BYTES) {
+        return None
+    }
+    let Some(value) = tlog.note.parse_size(raw) else {
+        return None
+    }
+    if value == 0 || value > 65535 {
+        return None
+    }
+    Some(int.narrow(value))
+}
+
+/// Waits up to `wait_ms` for the other boot process to record `name`.
+pub fn await_port(state: Dir, clock: Clock, name: String, wait_ms: u64) -> Option[u16] waits {
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), wait_ms)
+    loop {
+        if let Some(found) = port(state, name) {
+            return Some(found)
+        }
+        if host.mono_ns(clock) >= deadline {
+            return None
+        }
+        std.clock.sleep_ns(clock, POLL_NS)
+    }
+}
+
+/// The note verifier key `name+id+base64(0x01 ‖ public)` of an Ed25519 log key, whose id
+/// is the first four bytes of SHA-256(name ‖ "\n" ‖ 0x01 ‖ public) in hex.
+pub fn log_verifier(name: String, public: Bytes) -> String {
+    let mut raw: Bytes = list.with_capacity(33)
+    list.push(mut raw, 1u8)
+    list.append(mut raw, public)
+    let mut hash = std.sha256.start()
+    let name_bytes = string.as_bytes(name)
+    std.sha256.add(mut hash, name_bytes, 0, list.len(name_bytes))
+    std.sha256.add_byte(mut hash, 10)
+    std.sha256.add(mut hash, raw, 0, list.len(raw))
+    let digest = tlog.hash_bytes(std.sha256.finish(hash))
+    let mut key = string.from(name)
+    string.push(mut key, "+")
+    std.hex.encode(mut key, list.slice(digest, 0, 4))
+    string.push(mut key, "+")
+    std.base64.encode(mut key, raw)
+    take key
+}

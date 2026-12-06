@@ -1,0 +1,106 @@
+// The loopback Front that deploy/local/boot starts: HTTPS on 127.0.0.1 under a CA minted
+// for this run, proxying to the writer that main.local_main records in the same state
+// directory. It serves no discovery, MCP or readiness listeners.
+
+const WRITER_WAIT_MS: u64 = 120000
+
+fn san(take name: std.x509_build.San) -> List[std.x509_build.San] {
+    let mut names: List[std.x509_build.San] = list.with_capacity(1)
+    list.push(mut names, take name)
+    take names
+}
+
+fn local_tls(state: Dir, clock: Clock, random: Random) -> Result[std.https.Server, String] waits {
+    let now = host.wall_ms(clock) / 1000 * 1000
+    let Some(not_before) = std.time.from_unix_ms(now - 3600000) else {
+        return Error("the wall clock is out of range")
+    }
+    let Some(not_after) = std.time.from_unix_ms(now + 2592000000) else {
+        return Error("the wall clock is out of range")
+    }
+    let mut ca = std.https.run_ca(random, "Hirsel local registry CA", not_before, not_after)
+        ?=> |_| "cannot mint the local CA"
+    let mut roots: Bytes = list.new()
+    std.https.push_roots(mut roots, ca)
+    std.file.replace(state, "ca.pem", take roots) ?=> |_| "cannot write ca.pem"
+    // The first identity is the default, served to clients that send no SNI.
+    let mut identities: List[std.https.Identity] = list.with_capacity(2)
+    list.push(
+        mut identities,
+        std.https.issue(mut ca, random, "127.0.0.1", san(Address(V4(127, 0, 0, 1))))
+            ?=> |_| "cannot issue the local certificate",
+    )
+    list.push(
+        mut identities,
+        std.https.issue(mut ca, random, "localhost", san(Dns("localhost")))
+            ?=> |_| "cannot issue the local certificate",
+    )
+    let Some(tls) = std.https.server(take identities) else {
+        return Error("cannot build the local TLS server")
+    }
+    Ok(take tls)
+}
+
+pub fn local_main(
+    net: Net,
+    clock: Clock,
+    tasks: Tasks,
+    errors: Stderr,
+    random: Random,
+    state: Dir,
+    files: Dir,
+) -> Result[(), String] waits {
+    let tls = local_tls(state, clock, random)?
+    let (
+        take listener,
+        bound,
+    ) = host.listen(net, std.net.localhost(0), 256) ?=> |_| "cannot bind the local Front"
+    local.announce(state, "front.port", bound.port) ?=> |_| "cannot record the Front port"
+    let Some(writer) = local.await_port(state, clock, "writer.port", WRITER_WAIT_MS) else {
+        return Error("the local writer did not record its port")
+    }
+    let mut name = string.from("127.0.0.1:")
+    string.push_u64(mut name, int.widen(bound.port))
+    let mut enrollment = string.from("[\"hirsel-enroll-v1\",\"https://")
+    string.push(mut enrollment, name)
+    string.push(mut enrollment, "\",\"")
+    string.push(mut enrollment, name)
+    string.push(mut enrollment, "\",[]]")
+    let mut mount: List[String] = list.with_capacity(1)
+    list.push(mut mount, string.from("assets"))
+    let manifest = assets.from_dir(files, take mount) ?=> |_| "cannot read Registry assets"
+    let map = sitemap(name)
+    let cfg = arc
+        .new(Config(
+        host: take name,
+        writer,
+        discovery: 0,
+        mcp: 0,
+        assets: take manifest,
+        asset_files: files,
+        enrollment: arc.new(string.into_bytes(take enrollment)),
+        sitemap: arc.new(take map),
+        qualification: false,
+    ))
+    let (
+        take gate,
+        take requests,
+    ): (Sender[front_admission.Event], Receiver[front_admission.Event]) = channel.new(256)
+    let _admit = task.spawn(tasks, bytes 67108864, (take requests, clock), front_admission.serve)
+    std.file.replace(state, "ready", list.new()) ?=> |_| "cannot record readiness"
+    let mut listeners: List[Listener] = list.with_capacity(1)
+    list.push(mut listeners, take listener)
+    serve(
+        TlsListeners(take listeners, std.https.terminator(take tls), None),
+        net,
+        clock,
+        tasks,
+        errors,
+        cfg,
+        gate,
+        false,
+        true,
+    )
+        ?=> |_| "local Registry front stopped"
+    Ok(())
+}

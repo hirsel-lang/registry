@@ -16,8 +16,6 @@ hirsel check . --frozen --package-store core/vendor
 hirsel test --workspace . --frozen --package-store core/vendor --rerun --test-timeout 300 -j 2 --backend cranelift,llvm
 ```
 
-Each push to `main` publishes the deploy image to `ghcr.io/hirsel-lang/registry-local`. The run summary of the `Registry laws` workflow names its digest; consumers pin that digest, never a tag.
-
 Run the Unix origin, readiness, and local edge checks with that same compiler.
 
 ```sh
@@ -29,3 +27,20 @@ See the [deployment runbook](deploy/README.md) and [qualification runbook](deplo
 ```sh
 HIRSEL_ACVP_DIR=/path/to/hirsel/core/core/tests/vectors/mldsa65/acvp python3 fixtures/generate.py
 ```
+
+## Local boot
+
+The `Registry local boot` workflow cuts a `local-boot-<sha>` release whose asset `registry-local-boot-linux-x86_64-<sha>.tar.gz` holds a loopback Front and writer, [`deploy/local/boot`](deploy/local/boot) and the pinned toolchain; its `.sha256` sits beside it. Cut one from an hl checkout with `tools/ci-dispatch local-boot.yml main -R hirsel-lang/registry`, or pack one locally with `sh deploy/local/pack.sh TOOLCHAIN OUTDIR`.
+
+```sh
+tar -xzf registry-local-boot-linux-x86_64-<sha>.tar.gz
+registry-local-boot-linux-x86_64-<sha>/boot
+```
+
+`boot` serves HTTPS on `127.0.0.1` at an ephemeral port, keeps the registry in memory under a CA, signing keys and state directory made for the run, and prints one JSON line once it serves:
+
+```json
+{"url":"https://127.0.0.1:PORT","ca":"STATE/ca.pem","release_key":"...","status_key":"...","legal_key":"...","state":"STATE"}
+```
+
+Point a client at it with `SSL_CERT_FILE` set to `ca` and a `user_v1.Route(prefix: Global, url, release_key, status_key, legal_key, quorum: Preview)`. It admits self-certifying scopes only (`hirsel registry enroll --self-certified`). SIGTERM or SIGINT stops both processes and removes the state directory.

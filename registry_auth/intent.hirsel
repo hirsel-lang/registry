@@ -192,17 +192,39 @@ pub fn valid_scope(s: String) -> bool {
     }
 }
 
+// Four canonical decimal octets: the loopback registry that deploy/local/boot serves on
+// 127.0.0.1 names itself by address, as no DNS name is sure to reach it on every host.
+fn ipv4_literal(s: String) -> bool {
+    let mut octets = 0u64
+    let mut at: u64 = 0
+    while let Some((part, next)) = std.string.next_split(s, at, ".") {
+        let Ok(n) = std.int.parse_uint(part, 10) else {
+            return false
+        }
+        if n > 255 || decimal(n) != part {
+            return false
+        }
+        octets += 1
+        at = next
+    }
+    octets == 4
+}
+
 fn valid_origin(s: String) -> bool {
     let Some(site) = std.string.strip_prefix(s, "https://") else {
         return false
     }
     match std.string.split_once(site, ":") {
-        None => dns_name(site),
+        None => dns_name(site) || ipv4_literal(site),
         Some((name, port)) => {
             let Ok(n) = std.int.parse_uint(port, 10) else {
                 return false
             }
-            dns_name(name) && n > 0 && n <= 65535 && n != 443 && decimal(n) == port
+            (dns_name(name) || ipv4_literal(name))
+                && n > 0
+                && n <= 65535
+                && n != 443
+                && decimal(n) == port
         },
     }
 }

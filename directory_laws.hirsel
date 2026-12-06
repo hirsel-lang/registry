@@ -1584,6 +1584,22 @@ fn directory_projection_catchup(
     // projector's head-2 generation holds fewer rows than the catch-up after it,
     // which cadence ratio 1 merges (Merge).
     let mut folds = 0u64
+    // Each Local projector publishes once in this window: the text rebuild, and
+    // a delta pass for every other. A publishing step that finds a pin request
+    // pending, its own or another projector's, waits one `Paged(0)` quantum,
+    // reported as a Fold; `tend` serves it again once the cut class takes that
+    // request (TEND-9). A reopen drops every request. So in one open, each of
+    // the k projectors still owing a publish waits at most once per request
+    // the k file: k * k. The two Fold stops end at their first wait, which
+    // the 16 counts. The open after them owes P; the Drop and Merge stops come
+    // only after the rebuild and then a delta publish, so the opens they start
+    // owe P - 1 and P - 2, and the Swap open folds nothing.
+    let projectors = list.len(store.projector_names(db))
+    let owing_by_open: Inline[u64, 3] = [projectors, projectors - 1, projectors - 2]
+    let mut pin_waits = 0u64
+    for owing in owing_by_open {
+        pin_waits += owing * owing
+    }
     let stops: Inline[directory.ReplayPhase, 6] = [Fold, Fold, Drop, Merge, Ready, Swap]
     for stop in stops {
         catchup_boundary(replay_catchup(
@@ -1626,7 +1642,10 @@ fn directory_projection_catchup(
             },
         )?
     }
-    require(observed_size == 30 && folds <= 16, "cold catch-up folded intermediate release heads")?
+    require(
+        observed_size == 30 && folds <= 16 + pin_waits,
+        "cold catch-up folded intermediate release heads",
+    )?
     // After publication a rebuild owes maintenance a whole-source text pass
     // (Fold), then the drop of the generation it replaces (Drop).
     let _ = store.rebuild(mut db, "text") ?=> |_| "schedule maintenance text rebuild"

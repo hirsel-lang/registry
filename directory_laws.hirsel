@@ -2215,12 +2215,17 @@ fn symbol_gram_band_model(
 }
 
 // §2.3 "T3's limit": every symbol whose signature holds the query is a
-// candidate the band fetches and checks. 4,711 exports with about 150
+// candidate the band may fetch and check. 4,711 exports with about 150
 // signature bytes each are today's corpus; at ten times that, the worst query
 // (one scalar that every signature holds) must still finish inside the
 // serving read's step bound over the folded projections, or the band needs a
-// candidate filter.
-const STEP_BOUND_SYMBOLS: u64 = 47110
+// candidate filter. A band that fetches every candidate costs steps in
+// proportion to the corpus, so today's corpus inside a tenth of the bound
+// pins the same per-symbol cost as ten times it inside the whole bound, at a
+// tenth of the fold (which alone ran past CI's 300 s on llvm).
+const STEP_BOUND_SYMBOLS: u64 = 4711
+
+const STEP_BOUND_SCALE: u64 = 10
 
 const STEP_BOUND_BATCH: u64 = 1000
 
@@ -2326,7 +2331,7 @@ fn symbol_gram_band_step_bound(
         verdict = match store.look(
             r,
             store.snapshot(db),
-            Some(directory_service.LOOK_STEPS),
+            Some(directory_service.LOOK_STEPS / STEP_BOUND_SCALE),
             (store.copy_env(tables), string.from("e")),
             step_bound_query,
         ) {
@@ -2340,7 +2345,7 @@ fn symbol_gram_band_step_bound(
             Ok(
                 Stopped(_, _),
             ) => Error(
-                "the gram band over \(STEP_BOUND_SYMBOLS) symbols passed the serving step bound",
+                "the gram band over \(STEP_BOUND_SYMBOLS) symbols passed 1/\(STEP_BOUND_SCALE) of the serving step bound",
             ),
             _ => Error("the step bound read failed"),
         }

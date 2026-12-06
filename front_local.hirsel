@@ -1,6 +1,8 @@
 // The loopback Front that deploy/local/boot starts: HTTPS on 127.0.0.1 under a CA minted
 // for this run, proxying to the writer that main.local_main records in the same state
-// directory. It serves no discovery, MCP or readiness listeners.
+// directory. When the state directory names a `discovery.port` before the Front starts
+// (deploy/e2e.py), the Directory routes proxy to that Discovery JSON listener; otherwise
+// they answer 503. It serves no MCP or separate readiness listener.
 
 const WRITER_WAIT_MS: u64 = 120000
 
@@ -59,6 +61,10 @@ pub fn local_main(
     let Some(writer) = local.await_port(state, clock, "writer.port", WRITER_WAIT_MS) else {
         return Error("the local writer did not record its port")
     }
+    let discovery = match local.port(state, "discovery.port") {
+        Some(port) => port,
+        None => 0,
+    }
     let mut name = string.from("127.0.0.1:")
     string.push_u64(mut name, int.widen(bound.port))
     let mut enrollment = string.from("[\"hirsel-enroll-v1\",\"https://")
@@ -74,7 +80,7 @@ pub fn local_main(
         .new(Config(
         host: take name,
         writer,
-        discovery: 0,
+        discovery,
         mcp: 0,
         assets: take manifest,
         asset_files: files,

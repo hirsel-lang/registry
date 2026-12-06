@@ -1,0 +1,970 @@
+#!/usr/bin/env python3
+"""Tier B: the Registry stack and the real CLI under one 512 MiB memory cap (plan §3.4, O7).
+
+The driver builds the loopback Front and writer (as deploy/local/pack.sh does) and Discovery
+from this checkout with the toolchain on --hirsel, then starts them the way start.py does, inside
+one systemd unit with MemoryMax=512M, MemorySwapMax=0 and a delegated cgroup per process. The
+driver and every `hirsel` client run outside the cap. Clients reach the stack only through the
+Front's HTTPS listener, as pkg.hirsel.ai's edge does.
+
+Each step names the bug it catches:
+1. Publish: 20 releases of a pinned slice of the public corpus (deploy/e2e_corpus.json, renamed
+   into a self-certified scope) go through `hirsel publish`; Discovery, started after them, must
+   project them all. A projection that never converges, a Store refusal (`Full(`), or a stack
+   that needs more than 512 MiB.
+2. Search (T-BM25-2): known answers for `/search`, `search`, `code_search` and `symbol_search`
+   whose lines are read from the pinned sources, then parity: a Discovery rebuilt from an empty
+   projection must answer all 40 queries exactly as the incrementally built one did; a single
+   client's p95 within 50 ms (G15). A lost or misranked definition, a code line that is not
+   found, an incremental projection that drifts from a fresh build.
+3. Caching (G-51): status-bearing answers are `no-store`, anonymous HTML 200s carry the Front's
+   shared max-age, `index.json`, `metadata.json` and `overview.md` are `no-store`. A cacheable
+   readiness answer or machine document.
+4. Degraded leg: Discovery restarted with a Store share that just opens its projection (read
+   from the `Full(OpeningShare(requested: …))` a 1 MiB share logs) cannot take the next release;
+   it keeps serving its last pin, readiness answers `{"degraded": …}`, and a restart with the full
+   share projects it. A refused commit that drops the serving pin or hides its error.
+5. Cold start: while Discovery is down and before its first projection is ready, `GET /` is a 503
+   with `Retry-After: 1` and `no-store`, never a timeout. A Front that waits on an absent upstream.
+6. Real CLI: `add` and `check` of a published release in a fresh application.
+O7 (verdict I2(b)): 8 open-loop clients, phase-staggered so the three Discovery readers are not
+   hit in lockstep, over 40 fixed queries while one release is published mid-run, so a refresh,
+   merge and retire are in flight: `/v1/discovery/ready` ≤ 250 ms at p100, query p99 ≤ 1 s,
+   every answer 200, zero `Full(` lines and `memory.peak` ≤ 512 MiB with no OOM
+   kill. A stall anywhere on the serving path while the projector works.
+
+`--inject-stall SECONDS` freezes the Discovery cgroup for that long right after the mid-run
+publish (a host stall of the projector's process, which no Store metering sees). O7 must then go
+red; the driver exits 0 only when it does, so the same command proves the law catches a stall.
+"""
+
+import argparse
+import concurrent.futures
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import socket
+import ssl
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from urllib.parse import quote
+
+ROOT = Path(__file__).resolve().parents[1]
+CORPUS = Path(__file__).with_name("e2e_corpus.json")
+MEMORY_MAX = 512 << 20
+LIVE_PAGE_CACHE = "public, max-age=5, stale-while-revalidate=30, stale-if-error=300"
+# The Store share of the 512 MiB Memory leg (verdict T4n: "O7 green on the 512 MiB share").
+STORE_BYTES = 512 << 20
+# The degraded leg first starts Discovery with this share, too small to open the projection; the
+# OpeningShare it then names is the share that opens and serves the projection but cannot commit
+# the next release.
+PROBE_STORE_BYTES = 1 << 20
+VOLUME_BYTES = 2 << 30
+# The writer's and Discovery's compiler designation (start.py's --hirsel-compiler-settings). The
+# grant funds its workers from the 512 MiB envelope and the writer needs two, so two 144 MiB check
+# workers, where the 4 GB Machine's deploy/settings.hcfg funds 384 MiB each.
+COMPILER_SETTINGS = """registry.Settings(host: Host(
+    registry: Some(Registry(check: Some(Check(memory_bytes: Some(150994944),
+        output_bytes: Some(16777216), raw_bytes: Some(16777216), total_bytes: Some(67108864),
+        history_bytes: Some(8388608))))),
+    compiler: Some(CompilerPool(workers: Some(2), queue: Some(8))),
+))
+"""
+LOOPBACK = "Listen 127.0.0.1/32 0-65535;Connect 127.0.0.1/32 1-65535"
+BOOT_SECONDS = 120
+STEP_SECONDS = 300
+CONVERGE_SECONDS = 300
+READY_P100_S = 0.250
+QUERY_P99_S = 1.0
+SINGLE_P95_S = 0.050
+CLIENTS = 8
+# Each client paces itself under the Front's per-visitor Directory bucket (20/s) and all of them
+# under its global one (120/s), so a 429 is a failure, not load shedding.
+CLIENT_INTERVAL_S = 0.125
+READY_INTERVAL_S = 0.1
+O7_LEAD_S = 15
+O7_TAIL_S = 15
+O7_MAX_S = 240
+
+
+class Failure(AssertionError):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise Failure(message)
+
+
+def log(message):
+    print(message, flush=True)
+
+
+# ---------------------------------------------------------------------------------------------
+# The stack, run inside the capped unit as `e2e.py stack WORK HIRSEL`.
+
+def own_cgroup():
+    return Path("/sys/fs/cgroup" + Path("/proc/self/cgroup").read_text().split("::", 1)[1].strip())
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def await_file(path, processes, seconds=BOOT_SECONDS):
+    end = time.monotonic() + seconds
+    while not path.exists():
+        for name, process in processes.items():
+            if process.poll() is not None:
+                raise RuntimeError(f"{name} exited {process.returncode} before writing {path.name}")
+        if time.monotonic() > end:
+            raise RuntimeError(f"no {path.name} within {seconds} s")
+        time.sleep(0.05)
+
+
+class Stack:
+    def __init__(self, work, hirsel):
+        self.work = work
+        self.hirsel = hirsel
+        self.cgroup = own_cgroup()
+        self.processes = {}
+        self.state = work / "state"
+        self.logs = work / "logs"
+        self.compiler = f"--hirsel-compiler-settings={work / 'compiler.hcfg'}"
+
+    def leaf(self, name):
+        path = self.cgroup / name
+        path.mkdir(exist_ok=True)
+        return path
+
+    def spawn(self, name, argv, cwd, env=None):
+        procs = self.leaf(name) / "cgroup.procs"
+        stderr = (self.logs / f"{name}.log").open("ab")
+        self.processes[name] = subprocess.Popen(
+            argv, cwd=cwd, env=env or dict(os.environ), stdin=subprocess.DEVNULL,
+            stdout=stderr, stderr=stderr, start_new_session=True,
+            preexec_fn=lambda: procs.write_text("0"))
+        stderr.close()
+
+    def stop(self, name):
+        process = self.processes.pop(name, None)
+        if process is None:
+            return
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGTERM)
+            try:
+                process.wait(30)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+
+    def discovery(self, share, fresh=False):
+        """(Re)start Discovery with Store share SHARE, over the same projection or, when FRESH,
+        over an empty one it must rebuild from the release log."""
+        self.stop("discovery")
+        home = self.work / "discovery"
+        (home / "config").mkdir(parents=True, exist_ok=True)
+        if fresh:
+            shutil.rmtree(home / "projection", ignore_errors=True)
+        (home / "projection").mkdir(exist_ok=True)
+        (home / "config/discovery-runtime.json").write_text(json.dumps({
+            "projection_volume_bytes": VOLUME_BYTES, "projection_store_bytes": share,
+            "public_reads": False}))
+        env = dict(os.environ, HIRSEL_LAUNCH_COMPILER=self.hirsel)
+        self.spawn("discovery", [self.hirsel, "launcher", "run", str(self.work / "bin/discovery"),
+                                 "--", self.compiler], home, env)
+
+    def freeze(self, seconds):
+        """Stall Discovery: freeze its cgroup for SECONDS, then thaw it (the injected stall)."""
+        switch = self.leaf("discovery") / "cgroup.freeze"
+        switch.write_text("1")
+        threading.Timer(seconds, switch.write_text, ["0"]).start()
+
+    def boot(self):
+        # The unit's own processes must leave its root before it can delegate controllers.
+        (self.leaf("supervisor") / "cgroup.procs").write_text(str(os.getpid()))
+        (self.cgroup / "cgroup.subtree_control").write_text("+memory +pids")
+        self.logs.mkdir(exist_ok=True)
+        (self.state / "stage").mkdir(parents=True)
+        shutil.copytree(ROOT / "deploy/assets", self.state / "assets")
+        json_port, mcp_port = free_port(), free_port()
+        # The Front reads Discovery's port once, before it serves (front_local.hirsel).
+        (self.state / "discovery.port").write_text(str(json_port))
+        self.spawn("front", [str(self.work / "bin/front")], self.state)
+        await_file(self.state / "front.port", self.processes)
+        env = dict(os.environ, HIRSEL_LAUNCH_COMPILER=self.hirsel)
+        (self.work / "compiler.hcfg").write_text(COMPILER_SETTINGS)
+        self.spawn("writer", [self.hirsel, "launcher", "run", str(self.work / "bin/writer"),
+                              "--", self.compiler], self.state, env)
+        await_file(self.state / "ready", self.processes)
+        port = int((self.state / "front.port").read_text())
+        writer = int((self.state / "writer.port").read_text())
+        trust = {
+            "origin": f"https://127.0.0.1:{port}",
+            "release_key": (self.state / "release.key").read_text(),
+            "status_key": (self.state / "status.key").read_text(),
+            "legal_key": (self.state / "legal.key").read_text(),
+            "witness": "Preview",
+        }
+        config = self.work / "discovery/config"
+        config.mkdir(parents=True)
+        (config / "registry.json").write_text(json.dumps({
+            "trust": trust,
+            "storage": {"endpoint": "http://127.0.0.1:1", "aws_region": "us-east-1", "prefix": "",
+                        "registry_bucket": "registry", "snapshot_bucket": "snapshots"},
+            "forges": [], "writer_port": writer, "mcp_port": mcp_port, "json_port": json_port,
+            "namespaces": ["*"],
+            "resolvers": ["https://first.resolver.invalid/dns-query",
+                          "https://second.resolver.invalid/dns-query"],
+            "quota_overrides": [], "additional_origins": [], "enrollment": {"KeyList": []},
+        }))
+        return {"url": trust["origin"], "port": port, "ca": str(self.state / "ca.pem"),
+                "release_key": trust["release_key"], "status_key": trust["status_key"],
+                "legal_key": trust["legal_key"], "cgroup": str(self.cgroup), "logs": str(self.logs)}
+
+    def serve(self):
+        try:
+            print(json.dumps(self.boot()), flush=True)
+            for line in sys.stdin:
+                words = line.split()
+                if words[:1] == ["discovery"]:
+                    self.discovery(int(words[1]), words[2:] == ["fresh"])
+                elif words[:1] == ["freeze"]:
+                    self.freeze(float(words[1]))
+                elif words[:1] == ["stop"]:
+                    break
+                for name, process in self.processes.items():
+                    if process.poll() is not None:
+                        raise RuntimeError(f"{name} exited {process.returncode}")
+                print("ok", flush=True)
+        except Exception as error:  # reported to the driver, which fails the run
+            print(json.dumps({"error": str(error)}), flush=True)
+        finally:
+            for name in list(self.processes):
+                self.stop(name)
+
+
+# ---------------------------------------------------------------------------------------------
+# The driver.
+
+def build(hirsel, out):
+    """The loopback Front and writer as deploy/local/pack.sh builds them, and Discovery with the
+    grants deploy/build.sh gives it, narrowed to loopback."""
+    out.mkdir(parents=True)
+    common = [hirsel, "build", ".", "--frozen", "--package-store", "core/vendor"]
+    jobs = {
+        "front": ["--entry", "hirsel.ai/registry@1/front/local_main",
+                  "--set", "build.root_limit=2147483648", "--grant", "Stderr", "--grant", "Clock",
+                  "--grant", "Tasks", "--grant", "Random", "--grant", f"Net={LOOPBACK}",
+                  "--dir", ".", "--dir", "assets"],
+        "writer": ["--entry", "hirsel.ai/registry@1/main/local_main",
+                   "--set", "build.root_limit=8589934592", "--grant", "Stderr", "--grant", "Compiler",
+                   "--grant", "Clock", "--grant", "Tasks", "--grant", "Random",
+                   "--grant", f"Net={LOOPBACK};Resolve 127.0.0.1", "--dir", ".", "--dir", "stage"],
+        "discovery": ["--entry", "hirsel.ai/registry@1/discovery/main",
+                      "--set", "build.root_limit=8589934592", "--grant", "Compiler",
+                      "--grant", "Stderr", "--grant", "Clock", "--grant", "Tasks", "--grant", "Random",
+                      "--grant", f"Net={LOOPBACK}", "--dir", "config", "--dir", "projection"],
+    }
+
+    def one(name):
+        result = subprocess.run([*common, *jobs[name], "--output", str(out / name)], cwd=ROOT,
+                                capture_output=True, text=True, timeout=1800)
+        require(result.returncode == 0, f"building {name} failed:\n{result.stdout}{result.stderr}")
+
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        list(pool.map(one, jobs))
+
+
+def fetch_corpus(work):
+    """Each pinned (repo, rev) checked out once; returns the package directories in slice order,
+    the mid-run package and the degraded leg's package."""
+    pins = json.loads(CORPUS.read_text())
+    trees = {}
+    for entry in [*pins["slice"], pins["mid_run"], pins["degraded"]]:
+        key = (entry["repo"], entry["rev"])
+        if key in trees:
+            continue
+        tree = work / "corpus" / f"{entry['repo']}-{entry['rev'][:12]}"
+        tree.mkdir(parents=True)
+        git = ["git", "-C", str(tree)]
+        for argv in ([*git, "init", "-q"],
+                     [*git, "fetch", "-q", "--depth", "1",
+                      f"https://github.com/hirsel-lang/{entry['repo']}.git", entry["rev"]],
+                     [*git, "-c", "advice.detachedHead=false", "checkout", "-q", "FETCH_HEAD"]):
+            subprocess.run(argv, check=True, timeout=STEP_SECONDS, stdin=subprocess.DEVNULL)
+        head = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True,
+                              text=True).stdout.strip()
+        require(head == entry["rev"], f"{entry['repo']} checked out {head}, pinned {entry['rev']}")
+        trees[key] = tree
+
+    def package(entry):
+        return trees[(entry["repo"], entry["rev"])] / entry["dir"]
+
+    return [package(e) for e in pins["slice"]], package(pins["mid_run"]), package(pins["degraded"])
+
+
+def config_text(registry):
+    route = (f"Route(prefix: Global, url: {json.dumps(registry['url'])}, "
+             f"release_key: {json.dumps(registry['release_key'])}, "
+             f"status_key: {json.dumps(registry['status_key'])}, "
+             f"legal_key: {json.dumps(registry['legal_key'])}, quorum: Preview)")
+    return f"user_v1.Config(routes: [{route}])\n"
+
+
+class User:
+    """One client with its own HOME, ssh key and config routing every scope to the stack."""
+
+    def __init__(self, hirsel, work, name, registry):
+        self.hirsel = hirsel
+        self.dir = work / name
+        self.env = dict(os.environ)
+        for variable, sub in (("HOME", "home"), ("XDG_CONFIG_HOME", "config"),
+                              ("XDG_CACHE_HOME", "cache"), ("XDG_STATE_HOME", "state"),
+                              ("XDG_DATA_HOME", "data")):
+            (self.dir / sub).mkdir(parents=True, mode=0o700)
+            self.env[variable] = str(self.dir / sub)
+        self.env["SSL_CERT_FILE"] = registry["ca"]
+        (self.dir / "config/hirsel").mkdir()
+        (self.dir / "config/hirsel/config.hcfg").write_text(config_text(registry))
+        ssh = self.dir / "home/.ssh"
+        ssh.mkdir(mode=0o700)
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", ssh / "id_ed25519"],
+                       check=True, timeout=STEP_SECONDS, stdin=subprocess.DEVNULL)
+
+    def run(self, step, *argv, cwd=None):
+        deadline = time.monotonic() + STEP_SECONDS
+        while True:
+            result = subprocess.run([self.hirsel, *argv], cwd=cwd or self.dir, env=self.env,
+                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=STEP_SECONDS)
+            text = result.stdout.decode(errors="replace") + result.stderr.decode(errors="replace")
+            # The writer rate-limits a scope's writes (exit 5); such a refusal is retried.
+            if not (result.returncode == 5 and "registry rate limit" in text
+                    and time.monotonic() < deadline):
+                break
+            time.sleep(1)
+        require(result.returncode == 0,
+                f"{step}: `hirsel {' '.join(map(str, argv))}` exited {result.returncode}\n{text}")
+        return json.loads(result.stdout) if "--json" in argv else text
+
+
+def stage_package(source, scope, into):
+    """SOURCE copied to INTO with its manifest renamed from hirsel.ai/NAME to SCOPE/NAME."""
+    shutil.copytree(source, into, ignore=shutil.ignore_patterns(".git"))
+    manifest = into / "hirsel.hcfg"
+    text, count = re.subn(r'name: "hirsel\.ai/([a-z0-9_]+)"', rf'name: "{scope}/\1"',
+                          manifest.read_text(), count=1)
+    require(count == 1, f"{source} names no hirsel.ai package")
+    manifest.write_text(text)
+    return re.search(rf'name: "({re.escape(scope)}/[a-z0-9_]+)"', text)[1]
+
+
+class Front:
+    """HTTPS to the stack's Front, from one loopback source address (one Front visitor)."""
+
+    def __init__(self, registry, source="127.0.0.1", timeout=30):
+        self.port = registry["port"]
+        self.host = f"127.0.0.1:{self.port}"
+        self.context = ssl.create_default_context(cafile=registry["ca"])
+        self.source = source
+        self.timeout = timeout
+        self.connection = None
+
+    def request(self, method, target, body=None, accept="application/json"):
+        """(status, headers, body, seconds). Keeps one connection; a failure reconnects once."""
+        headers = {"Host": self.host, "Accept": accept, "User-Agent": "registry-e2e"}
+        if body is not None:
+            body = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+        for attempt in (0, 1):
+            if self.connection is None:
+                self.connection = http.client.HTTPSConnection(
+                    "127.0.0.1", self.port, timeout=self.timeout, context=self.context,
+                    source_address=(self.source, 0))
+            started = time.monotonic()
+            try:
+                self.connection.request(method, target, body=body, headers=headers)
+                response = self.connection.getresponse()
+                data = response.read()
+                elapsed = time.monotonic() - started
+                fields = {k.lower(): v for k, v in response.getheaders()}
+                if fields.get("connection", "").lower() == "close":
+                    self.close()
+                return response.status, fields, data, elapsed
+            except (OSError, http.client.HTTPException):
+                self.close()
+                if attempt:
+                    raise
+
+    def close(self):
+        if self.connection is not None:
+            self.connection.close()
+            self.connection = None
+
+
+def tool(front, name, arguments):
+    status, fields, body, elapsed = front.request("POST", f"/v1/discovery/{name}", arguments)
+    require(status == 200, f"{name} {arguments} answered {status}: {body[:300]!r}")
+    return json.loads(body), fields, elapsed
+
+
+def ready_state(front):
+    status, fields, body, elapsed = front.request("GET", "/v1/discovery/ready")
+    return status, fields, body, elapsed
+
+
+def stack_logs(registry):
+    return {path.name: path.read_text(errors="replace") for path in Path(registry["logs"]).glob("*.log")}
+
+
+def full_lines(registry):
+    return [f"{name}: {line}" for name, text in stack_logs(registry).items()
+            for line in text.splitlines() if "Full(" in line]
+
+
+def memory(registry):
+    cgroup = Path(registry["cgroup"])
+    events = dict(line.split() for line in (cgroup / "memory.events").read_text().splitlines())
+    return int((cgroup / "memory.peak").read_text()), int(events.get("oom_kill", 0))
+
+
+def percentile(values, fraction):
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, max(0, int(round(fraction * len(ordered) + 0.5)) - 1))]
+
+# The fixed query set: package words and code terms drawn from the pinned slice's sources.
+QUERIES = [
+    "parse", "csv", "cron", "schedule", "decimal", "json", "yaml", "toml", "xml", "timezone",
+    "html", "escape", "math", "sqrt", "matrix", "bitpack", "sigv4", "signature", "acme",
+    "certificate", "dns", "cloudflare", "av1", "decode", "encode", "yuv", "schema", "validate",
+    "unicode", "normalize", "test", "assert", "writer", "reader", "error", "round", "format",
+    "token", "record", "parse_tree",
+]
+
+
+class Unit:
+    """The capped systemd unit running `e2e.py stack`, driven over its stdin."""
+
+    def __init__(self, prefix, work, hirsel):
+        name = f"registry-e2e-{os.getpid()}"
+        argv = [*prefix, "--quiet", "--wait", "--pipe", "--collect", "--unit", name,
+                "-p", f"MemoryMax={MEMORY_MAX}", "-p", "MemorySwapMax=0", "-p", "Delegate=yes",
+                f"--working-directory={work}",
+                f"--setenv=TMPDIR={os.environ.get('TMPDIR', '/tmp')}",
+                f"--setenv=PATH={os.environ['PATH']}", f"--setenv=HOME={os.environ['HOME']}",
+                "--", sys.executable, "-I", str(Path(__file__).resolve()), "stack", str(work),
+                hirsel]
+        self.process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        text=True)
+        self.registry = self.answer("boot")
+
+    def answer(self, what):
+        line = self.process.stdout.readline()
+        require(line, f"the stack unit ended during {what}")
+        if line.strip() == "ok":
+            return None
+        reply = json.loads(line)
+        require(not (isinstance(reply, dict) and "error" in reply),
+                f"stack {what}: {reply.get('error') if isinstance(reply, dict) else reply}")
+        return reply
+
+    def command(self, text):
+        self.process.stdin.write(text + "\n")
+        self.process.stdin.flush()
+        self.answer(text)
+
+    def close(self):
+        if self.process.poll() is None:
+            try:
+                self.process.stdin.write("stop\n")
+                self.process.stdin.close()
+            except OSError:
+                pass
+            try:
+                self.process.wait(60)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+
+
+class Logs:
+    """`Full(` lines counted per phase from each log's offset at the phase start."""
+
+    def __init__(self, registry):
+        self.dir = Path(registry["logs"])
+        self.marks = {}
+
+    def mark(self):
+        self.marks = {p.name: p.stat().st_size for p in self.dir.glob("*.log")}
+
+    def full(self):
+        lines = []
+        for path in self.dir.glob("*.log"):
+            with path.open("rb") as handle:
+                handle.seek(self.marks.get(path.name, 0))
+                text = handle.read().decode(errors="replace")
+            lines += [f"{path.name}: {line}" for line in text.splitlines() if "Full(" in line]
+        return lines
+
+
+def release_head(fields):
+    head = fields.get("hirsel-release-head", "")
+    return int(head.split()[0]) if head else -1
+
+
+def cold_answer(status, fields, elapsed, what):
+    """G-57: before Discovery is ready, GET / is a prompt 503 with Retry-After: 1 and no-store."""
+    require(elapsed < 2.0, f"{what}: GET / took {elapsed:.2f} s before readiness")
+    require(status == 503 and fields.get("retry-after") == "1"
+            and fields.get("cache-control") == "no-store",
+            f"{what}: GET / before readiness answered {status} {fields}")
+
+
+def await_ready(front, size, seconds=CONVERGE_SECONDS, what="Discovery", page=True):
+    """Poll until readiness is `true` at release head SIZE (or beyond); every GET / in between is
+    a cold answer or a live page. Returns the seconds it took."""
+    started = time.monotonic()
+    while True:
+        status, fields, body, _ = front.request("GET", "/v1/discovery/ready")
+        if status == 200 and body == b"true" and release_head(fields) >= size:
+            return time.monotonic() - started
+        if page:
+            got = front.request("GET", "/", accept="text/html")
+            if got[0] != 200:
+                cold_answer(got[0], got[1], got[3], what)
+        require(time.monotonic() - started < seconds,
+                f"{what}: not ready at release {size} within {seconds} s; last {status} {body[:200]!r}"
+                f" head {fields.get('hirsel-release-head')}")
+        time.sleep(0.25)
+
+
+def identity(release):
+    return f"{release['name']}@{release['version'].split('.')[0]}"
+
+
+def publish(user, source, scope, into):
+    name = stage_package(source, scope, into)
+    reply = user.run(f"publish {name}", "publish", "--json", cwd=into)
+    require(reply.get("ok") and reply.get("name") == name, f"publish {name}: {reply}")
+    return reply
+
+
+def search_keys(front):
+    """The ranked answers to every fixed query: package search identities and code-search hits."""
+    answers = {}
+    for query in QUERIES:
+        packages, _, _ = tool(front, "search", {"query": query, "limit": 10})
+        code, _, _ = tool(front, "code_search", {"query": query, "limit": 10})
+        answers[query] = ([hit["identity"] for hit in packages],
+                          [(hit["identity"], hit["path"], hit["line"]) for hit in code["hits"]])
+        time.sleep(0.1)  # one visitor's Directory bucket refills at 20 per second
+    return answers
+
+
+def source_line(tree, path, needle):
+    """The 1-based line of NEEDLE's first occurrence in a pinned source file: the oracle."""
+    for number, line in enumerate((tree / path).read_text().splitlines(), 1):
+        if needle in line:
+            return number
+    raise Failure(f"{tree / path} has no {needle!r}")
+
+
+def known_answers(front, scope, trees):
+    """Five answers read off the pinned sources, not off the code under test. SCOPE maps each
+    package to the scope that published it."""
+    packages, _, _ = tool(front, "search", {"query": "csv", "limit": 10})
+    require(packages and packages[0]["identity"] == f"{scope['csv']}/csv@1",
+            f"search csv: first hit {packages[:1]}")
+    packages, _, _ = tool(front, "search", {"query": "cron schedule", "limit": 10})
+    require(packages and packages[0]["identity"] == f"{scope['cron']}/cron@1",
+            f"search 'cron schedule': first hit {packages[:1]}")
+    symbols, _, _ = tool(front, "symbol_search", {"query": "parse", "limit": 50})
+    found = {(h["identity"], h["location"]["path"], h["location"]["line"]) for h in symbols["hits"]}
+    for package, path, needle in (("cron", "cron.hirsel", "pub fn parse("),
+                                  ("decimal", "decimal.hirsel", "pub fn parse(")):
+        want = (f"{scope[package]}/{package}@1", path, source_line(trees[package], path, needle))
+        require(want in found, f"symbol_search parse: no {want} in {sorted(found)}")
+    code, _, _ = tool(front, "code_search", {"query": "parse_tree", "limit": 50})
+    found = {(h["identity"], h["path"], h["line"]) for h in code["hits"]}
+    want = (f"{scope['json_value']}/json_value@1", "json_value.hirsel",
+            source_line(trees["json_value"], "json_value.hirsel", "fn parse_tree("))
+    require(want in found, f"code_search parse_tree: no {want} in {sorted(found)}")
+    status, _, page, _ = front.request("GET", "/search?q=csv", accept="text/html")
+    require(status == 200 and f"/p/{scope['csv']}/csv".encode() in page,
+            f"/search?q=csv answered {status} without a link to {scope['csv']}/csv")
+
+
+def single_client(front):
+    """G15: one client's tool answers, paced inside its visitor bucket, p95 within 50 ms."""
+    latencies = []
+    for query in QUERIES * 2:
+        for name in ("search", "code_search"):
+            _, _, elapsed = tool(front, name, {"query": query, "limit": 10})
+            latencies.append(elapsed)
+            time.sleep(0.06)
+    return percentile(latencies, 0.95)
+
+
+def caching(front, scope, release):
+    """G-51 on the Front's answers."""
+    name, version = release["name"], release["version"]
+    major = version.split(".")[0]
+    for target in ("/", "/search?q=csv", f"/p/{name}"):
+        status, fields, _, _ = front.request("GET", target, accept="text/html")
+        require(status == 200 and fields.get("cache-control") == LIVE_PAGE_CACHE,
+                f"anonymous {target}: {status} cache-control {fields.get('cache-control')!r}")
+    for target in ("/index.json", f"/p/{name}@{major}/{version}/metadata.json",
+                   f"/p/{name}@{major}/{version}/overview.md", "/v1/discovery/ready",
+                   f"/p/{scope}/no_such_package", "/search?q=" + "x" * 5000):
+        status, fields, _, _ = front.request("GET", target)
+        require(fields.get("cache-control") == "no-store"
+                and fields.get("cloudflare-cdn-cache-control") == "no-store",
+                f"{target[:80]}: {status} cache-control {fields.get('cache-control')!r} "
+                f"cdn {fields.get('cloudflare-cdn-cache-control')!r}")
+    status, fields, _, _ = front.request("POST", "/v1/discovery/search", {"query": "csv"})
+    require(status == 200 and fields.get("cache-control") == "no-store",
+            f"tool answer: {status} cache-control {fields.get('cache-control')!r}")
+
+
+def cli_add_check(user, release):
+    """The real CLI resolves, locks and checks a published release in a fresh application."""
+    user.run("new app", "new", "app")
+    app = user.dir / "app"
+    added = user.run("add", "add", f"{release['name']}@{release['version']}", "--json", cwd=app)
+    require(added.get("exit") == 0 and added.get("outcome", {}).get("kind") == "Applied",
+            f"add: exit {added.get('exit')} outcome {added.get('outcome')}")
+    lock = (app / "hirsel.lock").read_text()
+    require(release["root"] in lock, f"hirsel.lock does not pin {release['root']}:\n{lock}")
+    user.run("check", "check", "--locked", cwd=app)
+
+
+class Sampler(threading.Thread):
+    """One open-loop visitor: request k is due at start + k·interval and its latency runs from
+    then, so a stall counts every request it delays, not just the one in flight."""
+
+    def __init__(self, registry, source, interval, ask, origin, phase=0.0):
+        super().__init__(daemon=True)
+        self.front = Front(registry, source=source, timeout=10)
+        self.source = source
+        self.interval = interval
+        self.origin = origin
+        self.phase = phase
+        self.ask = ask
+        self.samples = []
+        self.errors = []
+        self.halt = threading.Event()
+
+    def run(self):
+        start = self.origin + self.phase
+        k = 0
+        while not self.halt.is_set():
+            due = start + k * self.interval
+            k += 1
+            pause = due - time.monotonic()
+            if pause > 0:
+                time.sleep(pause)
+            try:
+                status, body = self.ask(self.front, k)
+            except (OSError, http.client.HTTPException) as error:
+                status, body = None, repr(error)
+            done = time.monotonic()
+            self.samples.append(done - due)
+            if status != 200:
+                self.errors.append(f"{due - self.origin:.2f}s {self.source} {status} {body[:80]!r}")
+
+
+def o7(unit, front, alice, scope, mid_run, work, stall, logs):
+    """O7: 8 visitors querying and one polling readiness while one release is published."""
+    registry = unit.registry
+    _, fields, _, _ = front.request("GET", "/v1/discovery/ready")
+    size = release_head(fields)
+    heads = []
+
+    def query(client, front_, k):
+        word = QUERIES[(client * 5 + k) % len(QUERIES)]
+        name = ("search", "code_search", "symbol_search")[k % 3]
+        status, _, body, _ = front_.request("POST", f"/v1/discovery/{name}",
+                                            {"query": word, "limit": 10})
+        return status, body
+
+    def ready(front_, k):
+        status, fields_, body, _ = front_.request("GET", "/v1/discovery/ready")
+        heads.append(release_head(fields_))
+        return status, body
+
+    origin = time.monotonic() + 0.5
+    client_fronts = []
+    for i in range(CLIENTS):
+        # Phases spread the clients over the interval: 8 visitors, not one burst of 8.
+        client_fronts.append(Sampler(registry, f"127.0.0.{10 + i}", CLIENT_INTERVAL_S,
+                                     lambda front_, k, i=i: query(i, front_, k), origin,
+                                     phase=i * CLIENT_INTERVAL_S / CLIENTS))
+    poller = Sampler(registry, "127.0.0.30", READY_INTERVAL_S, ready, origin)
+    logs.mark()
+    for sampler in (*client_fronts, poller):
+        sampler.start()
+    started = origin
+    time.sleep(origin + O7_LEAD_S - time.monotonic())
+    release = publish(alice, mid_run, scope, work / "pkgs/mid_run")
+    published = time.monotonic() - started
+    if stall:
+        unit.command(f"freeze {stall}")
+    # Held until the new release is served (the refresh, merge and retire happened under load).
+    while not heads or heads[-1] < size + 1:
+        require(time.monotonic() - started < O7_MAX_S,
+                f"O7: release {size + 1} not served within {O7_MAX_S} s")
+        time.sleep(0.25)
+    served = time.monotonic() - started
+    time.sleep(O7_TAIL_S)
+    for sampler in (*client_fronts, poller):
+        sampler.halt.set()
+    for sampler in (*client_fronts, poller):
+        sampler.join(30)
+    queries = [s for c in client_fronts for s in c.samples]
+    query_errors = [e for c in client_fronts for e in c.errors]
+    packages, _, _ = tool(front, "search", {"query": "archive", "limit": 10})
+    peak, oom = memory(registry)
+    return {
+        "seconds": round(time.monotonic() - started, 1),
+        "published_at_s": round(published, 1),
+        "served_at_s": round(served, 1),
+        "mid_run": release["name"],
+        "mid_run_found": any(h["identity"] == identity(release) for h in packages),
+        "queries": len(queries),
+        "query_p99_s": round(percentile(queries, 0.99), 4),
+        "query_max_s": round(max(queries), 4),
+        "query_over_1s": sum(1 for q in queries if q > QUERY_P99_S),
+        "query_non_200": len(query_errors),
+        "query_non_200_first": query_errors[:8],
+        "readies": len(poller.samples),
+        "ready_p100_s": round(max(poller.samples), 4),
+        "ready_non_200": poller.errors,
+        "full_lines": logs.full(),
+        "memory_peak": peak,
+        "oom_kill": oom,
+    }
+
+
+def o7_failures(result):
+    failures = []
+    # A refusal is a query that did not get its answer: it spends the same 1% budget as a slow
+    # one, so a stall that turns into prompt 503s cannot pass as fast answers.
+    late = result["query_over_1s"] + result["query_non_200"]
+    if late > result["queries"] * (1 - 0.99):
+        failures.append(f"queries: {result['query_over_1s']} over {QUERY_P99_S} s and "
+                        f"{result['query_non_200']} refused of {result['queries']} (> 1%): "
+                        f"{result['query_non_200_first']}")
+    if result["ready_p100_s"] > READY_P100_S:
+        failures.append(f"ready p100 {result['ready_p100_s']} s > {READY_P100_S} s")
+    if result["ready_non_200"]:
+        failures.append(f"readiness refused: {result['ready_non_200'][:8]}")
+    if result["full_lines"]:
+        failures.append(f"{len(result['full_lines'])} Full( lines: {result['full_lines'][:3]}")
+    if result["memory_peak"] > MEMORY_MAX or result["oom_kill"]:
+        failures.append(f"memory.peak {result['memory_peak']} oom_kill {result['oom_kill']}")
+    if not result["mid_run_found"]:
+        failures.append(f"mid-run release {result['mid_run']} not found by search")
+    return failures
+
+
+def degraded(unit, front, alice, scope, source, work, logs):
+    """4430 risk 5: a refused projection keeps the old pin serving and says so."""
+    _, fields, _, _ = front.request("GET", "/v1/discovery/ready")
+    size = release_head(fields)
+    logs.mark()
+    unit.command(f"discovery {PROBE_STORE_BYTES}")
+    started = time.monotonic()
+    while True:
+        found = re.search(r"OpeningShare\(requested: (\d+)", "\n".join(logs.full()))
+        if found:
+            break
+        require(time.monotonic() - started < 120,
+                f"Discovery opened under a {PROBE_STORE_BYTES}-byte share or never said why")
+        time.sleep(0.25)
+    share = int(found[1])
+    unit.command(f"discovery {share}")
+    await_ready(front, size, what="starved Discovery", page=False)
+    logs.mark()
+    release = publish(alice, source, scope, work / "pkgs/degraded")
+    started = time.monotonic()
+    while True:
+        status, fields, body, _ = front.request("GET", "/v1/discovery/ready")
+        require(status == 200, f"degraded leg: readiness {status} {body[:200]!r}")
+        if body.startswith(b'{"degraded":'):
+            break
+        require(time.monotonic() - started < 120,
+                f"degraded leg: readiness never named the refusal; last {body[:200]!r}")
+        time.sleep(0.25)
+    reason = json.loads(body)["degraded"]
+    require(release_head(fields) == size,
+            f"degraded leg: serving head {fields.get('hirsel-release-head')}, old pin was {size}")
+    packages, _, _ = tool(front, "search", {"query": "csv", "limit": 10})
+    require(packages and packages[0]["identity"] == f"{scope}/csv@1",
+            "degraded leg: the old pin stopped answering search")
+    refusal = logs.full()
+    unit.command(f"discovery {STORE_BYTES}")
+    cleared = await_ready(front, size + 1, what="restored Discovery", page=False)
+    _, _, body, _ = front.request("GET", "/v1/discovery/ready")
+    require(body == b"true", f"restored Discovery still degraded: {body[:200]!r}")
+    packages, _, _ = tool(front, "search", {"query": "regex", "limit": 10})
+    require(any(h["identity"] == identity(release) for h in packages),
+            f"restored Discovery does not find {release['name']}")
+    return {"share": share, "reason": reason[:300], "refusal_full_lines": len(refusal),
+            "cleared_s": round(cleared, 1)}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser.add_argument("--hirsel", default=shutil.which("hirsel"),
+                        help="the pinned toolchain's hirsel (default: on PATH)")
+    parser.add_argument("--work", type=Path,
+                        help="scratch directory (default: a new one under TMPDIR, removed after)")
+    parser.add_argument("--systemd-run", default="systemd-run --user",
+                        help="how to start the capped unit, e.g. "
+                             "'sudo systemd-run --uid 1001 --gid 1001' where no user manager runs")
+    parser.add_argument("--inject-stall", type=float, default=0, metavar="SECONDS",
+                        help="freeze Discovery this long after the mid-run publish; O7 must go red")
+    args = parser.parse_args()
+    require(args.hirsel, "no hirsel on PATH; pass --hirsel")
+    hirsel = str(Path(args.hirsel).resolve())
+    work = args.work or Path(tempfile.mkdtemp(prefix="registry-e2e-"))
+    work.mkdir(parents=True, exist_ok=True)
+    os.chmod(work, 0o755)
+    begun = time.monotonic()
+    summary = {"stall_s": args.inject_stall}
+    unit = None
+    try:
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            built = pool.submit(build, hirsel, work / "bin")
+            fetched = pool.submit(fetch_corpus, work)
+            built.result()
+            slice_dirs, mid_run, degraded_dir = fetched.result()
+        summary["build_s"] = round(time.monotonic() - begun, 1)
+        log(f"built and fetched in {summary['build_s']} s")
+
+        unit = Unit(shlex.split(args.systemd_run), work, hirsel)
+        registry = unit.registry
+        logs = Logs(registry)
+        front = Front(registry)
+
+        # 5. Cold start, with Discovery not yet running.
+        status, fields, _, elapsed = front.request("GET", "/", accept="text/html")
+        cold_answer(status, fields, elapsed, "cold start")
+
+        # 1. Publish the slice. Every CLI is one Front visitor (127.0.0.1), whose submissions the
+        # Front admits six at once and then one per 10 s, so they go one after another.
+        users = [User(hirsel, work, f"user{i}", registry) for i in range(2)]
+        enrolled = users[0].run("enroll", "registry", "enroll", "--self-certified", "--json")
+        scopes = [enrolled["scope"]["name"]]
+        started = time.monotonic()
+        releases = [publish(users[0], source, scopes[0], work / "pkgs" / f"{n:02d}")
+                    for n, source in enumerate(slice_dirs)]
+        require(len(releases) == 20, f"{len(releases)} releases published")
+        summary["publish_s"] = round(time.monotonic() - started, 1)
+        by_name = {r["name"].rsplit("/", 1)[1]: r for r in releases}
+        trees = {r["name"].rsplit("/", 1)[1]: d for r, d in zip(releases, slice_dirs)}
+        scope_of = {r["name"].rsplit("/", 1)[1]: r["name"].rsplit("/", 1)[0] for r in releases}
+        log(f"published 20 releases in {summary['publish_s']} s")
+
+        # 1. Discovery starts after them and converges on every release; 5. GET / stays cold
+        # until it does.
+        logs.mark()
+        unit.command(f"discovery {STORE_BYTES}")
+        summary["converge_s"] = round(await_ready(front, 1, what="first projection"), 1)
+        _, fields, _, _ = front.request("GET", "/v1/discovery/ready")
+        size = release_head(fields)
+        for release in releases:
+            status, _, _, _ = front.request("GET", f"/p/{release['name']}", accept="text/html")
+            require(status == 200, f"/p/{release['name']} answered {status} after convergence")
+        full = logs.full()
+        require(not full, f"Full( while converging: {full[:3]}")
+        summary["release_head"] = size
+        log(f"Discovery converged at release {size} in {summary['converge_s']} s")
+
+        # 2. T-BM25-2: known answers, then parity with a projection rebuilt from nothing.
+        known_answers(front, scope_of, trees)
+        before = search_keys(front)
+        unit.command(f"discovery {STORE_BYTES} fresh")
+        summary["rebuild_s"] = round(await_ready(front, size, what="rebuilt projection"), 1)
+        after = search_keys(front)
+        differ = [q for q in QUERIES if before[q] != after[q]]
+        require(not differ, f"a rebuilt projection ranks differently for {differ[:5]}: "
+                            f"{[(before[q], after[q]) for q in differ[:2]]}")
+        summary["parity_queries"] = len(QUERIES)
+        summary["single_p95_s"] = round(single_client(front), 4)
+        require(summary["single_p95_s"] <= SINGLE_P95_S,
+                f"single-client p95 {summary['single_p95_s']} s > {SINGLE_P95_S} s")
+        log(f"T-BM25-2: parity over {len(QUERIES)} queries, single p95 {summary['single_p95_s']} s")
+
+        # 3. G-51.
+        caching(front, scope_of["csv"], by_name["csv"])
+
+        # 6. The real CLI.
+        cli_add_check(users[1], by_name["cron"])
+        log("caching and CLI add/check green")
+
+        # O7.
+        result = o7(unit, front, users[0], scopes[0], mid_run, work, args.inject_stall, logs)
+        summary["o7"] = result
+        failures = o7_failures(result)
+        summary["o7_failures"] = failures
+        log(f"O7: {json.dumps(result)}")
+
+        # 4. The degraded leg (after O7, whose Full( count it must not touch).
+        summary["degraded"] = degraded(unit, front, users[0], scopes[0], degraded_dir, work, logs)
+        log(f"degraded leg: {summary['degraded']}")
+
+        peak, oom = memory(registry)
+        summary["memory_peak"] = peak
+        summary["oom_kill"] = oom
+        require(peak <= MEMORY_MAX and not oom, f"memory.peak {peak}, oom_kill {oom}")
+    except Failure as error:
+        summary["failure"] = str(error)
+    except Exception as error:  # a harness fault is red too, with the same summary
+        summary["failure"] = f"{type(error).__name__}: {error}"
+    finally:
+        if unit is not None:
+            unit.close()
+            summary["logs_tail"] = {name: text[-2000:] for name, text in
+                                    stack_logs(unit.registry).items()} if "failure" in summary else None
+        summary["wall_s"] = round(time.monotonic() - begun, 1)
+    print(json.dumps(summary, indent=2), flush=True)
+    if "failure" in summary:
+        log(f"RED: {summary['failure']}")
+        return 1
+    if args.inject_stall:
+        o7_result = summary["o7"]
+        # The stall must show as latency, not only as a refusal the same run may see without it.
+        if (o7_result["ready_p100_s"] > READY_P100_S
+                or o7_result["query_p99_s"] > QUERY_P99_S):
+            log(f"O7 red under a {args.inject_stall} s stall, as it must be: "
+                f"{summary['o7_failures']}")
+            return 0
+        log(f"O7 latency stayed within bounds under a {args.inject_stall} s stall: the law "
+            f"missed it ({summary['o7_failures']})")
+        return 1
+    if summary["o7_failures"]:
+        log(f"RED: O7 {summary['o7_failures']}")
+        return 1
+    if args.work is None:
+        shutil.rmtree(work, ignore_errors=True)
+    log(f"green in {summary['wall_s']} s")
+    return 0
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["stack"]:
+        Stack(Path(sys.argv[2]), sys.argv[3]).serve()
+    else:
+        sys.exit(main())

@@ -79,3 +79,25 @@ jobs:
       - run: node --test tools/edge.test.mjs
       - run: python3 -I deploy/test_canary.py
 
+  e2e:
+    needs: toolchain
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: hirsel-toolchain
+          path: ${{ runner.temp }}
+      - name: Install the pinned toolchain
+        run: |
+          mkdir "$RUNNER_TEMP/hirsel"
+          tar --zstd -xf "$RUNNER_TEMP/hirsel.tar.zst" -C "$RUNNER_TEMP/hirsel"
+          printf '%s\n' "$RUNNER_TEMP/hirsel" >> "$GITHUB_PATH"
+      - name: Tier B and O7 under MemoryMax=512M
+        # The runner has no user manager, so the capped unit is a system unit run as this user.
+        run: |
+          python3 -I deploy/e2e.py --hirsel "$(command -v hirsel)" \
+            --systemd-run "sudo systemd-run --uid $(id -u) --gid $(id -g)"

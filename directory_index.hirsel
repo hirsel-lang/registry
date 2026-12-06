@@ -125,8 +125,40 @@ fn symbol_terms(_key: SymbolKey, row: Symbol) -> Result[search.Terms, Capacity] 
     Ok(search.analyze(search.tokenizer(list.new()), row.lexical))
 }
 
+// `grams` is already a row of folded tokens, each `g` and hex and each after
+// one space, so the row counts its grams as one passage without analyzing it.
 fn gram_terms(_key: SymbolKey, row: Symbol) -> Result[search.Terms, Capacity] {
-    Ok(search.analyze(search.tokenizer(list.new()), row.grams))
+    let mut slots: Map[String, u64] = map.new()
+    let mut terms: List[(String, List[(u64, u64)])] = list.new()
+    let mut tokens = 0u64
+    let mut at = 0u64
+    let end = string.byte_len(row.grams)
+    while at <= end {
+        let (piece, next) = match std.string.next_split(row.grams, at, " ") {
+            Some((piece, next)) => (string.from(piece), next),
+            None => (string.from(string.slice(row.grams, at, end)), end + 1),
+        }
+        at = next
+        if piece == "" {
+            continue
+        }
+        tokens += 1
+        match map.get(slots, piece) {
+            Some(slot) => {
+                terms[slot].1[0] = (0u64, terms[slot].1[0].1 + 1)
+            },
+            None => {
+                map.insert(mut slots, clone(piece), list.len(terms))
+                let mut occurs: List[(u64, u64)] = list.new()
+                list.push(mut occurs, (0u64, 1u64))
+                list.push(mut terms, (take piece, take occurs))
+            },
+        }
+    }
+    let mut spans: List[(u64, u64)] = list.new()
+    list.push(mut spans, (0u64, tokens))
+    // One passage holding each distinct gram once: `counted` refuses neither.
+    Ok(option.unwrap(search.counted(take spans, take terms)))
 }
 
 fn name(_key: SymbolKey, row: Symbol) -> Result[List[(String, String)], Capacity] {
@@ -175,7 +207,7 @@ pub fn declare(mut decl: store.Declare) -> Result[Index, store.Error] {
         mut decl,
         mut blocks,
         "code_text",
-        list.new(),
+        search.tokenizer(list.new()),
         code.describe(block_terms),
     )?
     let mut symbols = store.declare_table(
@@ -188,14 +220,14 @@ pub fn declare(mut decl: store.Declare) -> Result[Index, store.Error] {
         mut decl,
         mut symbols,
         "symbol_text",
-        list.new(),
+        search.tokenizer(list.new()),
         code.describe(symbol_terms),
     )?
     let symbol_grams = search.declare(
         mut decl,
         mut symbols,
         "symbol_grams",
-        list.new(),
+        search.tokenizer(list.new()),
         code.describe(gram_terms),
     )?
     let names = store.index(

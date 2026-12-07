@@ -60,6 +60,48 @@ const notFoundPage = `<!doctype html>
 <p><a href="/">Browse Hirsel packages</a></p></main>
 `;
 
+function positiveQ(raw) {
+  const q = raw.trim();
+  if (!q) return false;
+  const num = Number(q);
+  return Number.isFinite(num) && num > 0;
+}
+
+function selectsMedia(item, mediaType) {
+  const parts = item.split(';');
+  if (parts[0].trim().toLowerCase() !== mediaType) return false;
+  for (let i = 1; i < parts.length; i++) {
+    const param = parts[i].trim();
+    if (param.toLowerCase().startsWith('q=')) {
+      return positiveQ(param.slice(2));
+    }
+  }
+  return true;
+}
+
+function wantsText(headers) {
+  const accept = headers.get('Accept');
+  if (!accept) return false;
+  let text = false;
+  for (const item of accept.split(',')) {
+    if (selectsMedia(item, 'text/html') || selectsMedia(item, 'application/xhtml+xml')) {
+      return false;
+    }
+    if (selectsMedia(item, 'text/plain')) text = true;
+  }
+  return text;
+}
+
+function isDatastar(headers) {
+  return (headers.get('Datastar-Request') || '').trim().toLowerCase() === 'true';
+}
+
+function htmlPageRoute(path) {
+  return path === '/' || path === '/search' ||
+    (path.startsWith('/p/') && !staticFiles.has(path) &&
+     !path.endsWith('/metadata.json') && !path.endsWith('/overview.md'));
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -100,7 +142,10 @@ export default {
     }
 
     const headers = new Headers(request.headers);
-    const cacheable = staticRoute && path !== '/status/checkpoint' && !headers.has('Authorization');
+    const cacheable = !headers.has('Authorization') && (
+      (staticRoute && path !== '/status/checkpoint') ||
+      (htmlPageRoute(path) && !isDatastar(headers) && !(path === '/' && wantsText(headers)))
+    );
     if (cacheable) headers.delete('Cookie');
     // Cloudflare derives CF-Connecting-IP from x-real-ip on same-zone subrequests.
     const visitor = headers.get('CF-Connecting-IP');

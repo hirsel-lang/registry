@@ -36,3 +36,51 @@ test('sitemap reaches origin with GET and HEAD and refuses queries and POST', as
   assert.equal(post.headers.get('allow'), 'GET, HEAD');
   assert.deepEqual(methods, ['GET', 'HEAD']);
 });
+
+test('anonymous HTML on /, /search and /p/* is edge-cacheable while text/plain, SSE and metadata bypass cache', async (t) => {
+  const seen = [];
+  t.mock.method(globalThis, 'fetch', async (request, init) => {
+    seen.push({
+      url: request.url,
+      cookie: request.headers.get('cookie'),
+      cache: init?.cache ?? null,
+    });
+    return new Response('ok');
+  });
+
+  // Cacheable anonymous HTML routes strip Cookie and omit cache: no-store.
+  for (const [path, accept] of [
+    ['/', 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8'],
+    ['/', '*/*'],
+    ['/', 'text/html, text/plain'],
+    ['/search?q=parse', 'text/html'],
+    ['/p/hirsel.ai/json_value@1', 'text/html'],
+  ]) {
+    seen.length = 0;
+    const res = await edge.fetch(new Request(origin + path, {
+      headers: { Accept: accept, Cookie: 'hirsel_theme=dark' },
+    }), {});
+    assert.equal(res.status, 200);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].cookie, null, `${path} (${accept}) should strip Cookie`);
+    assert.equal(seen[0].cache, null, `${path} (${accept}) should allow edge caching`);
+  }
+
+  // text/plain on /, Datastar SSE on any HTML route, machine metadata, and Authorization must bypass cache.
+  for (const [path, headers] of [
+    ['/', { Accept: 'text/plain' }],
+    ['/', { Accept: 'TEXT/PLAIN; q=0.9' }],
+    ['/', { Accept: 'text/html', 'Datastar-Request': 'true' }],
+    ['/search?q=parse', { Accept: 'text/event-stream', 'Datastar-Request': 'true' }],
+    ['/p/hirsel.ai/json_value@1', { 'Datastar-Request': 'TRUE' }],
+    ['/p/hirsel.ai/json_value@1/1.0.0/metadata.json', { Accept: 'application/json' }],
+    ['/p/hirsel.ai/json_value@1/1.0.0/overview.md', { Accept: 'text/markdown' }],
+    ['/', { Accept: 'text/html', Authorization: 'Bearer token' }],
+  ]) {
+    seen.length = 0;
+    const res = await edge.fetch(new Request(origin + path, { headers }), {});
+    assert.equal(res.status, 200);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].cache, 'no-store', `${path} ${JSON.stringify(headers)} must bypass cache`);
+  }
+});

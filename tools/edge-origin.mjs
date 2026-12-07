@@ -5,9 +5,9 @@ import edge from '../deploy/edge.mjs';
 const [socketPath, expected] = process.argv.slice(2);
 const host = 'pkg.hirsel.ai';
 globalThis.fetch = (request, init) => new Promise((resolve, reject) => {
-  assert.equal(init?.cache, 'no-store');
   const headers = Object.fromEntries(request.headers);
   const target = new URL(request.url);
+  assert.equal(init?.cache, target.pathname === '/' ? undefined : 'no-store');
   const forwarded = http.request({
     socketPath, path: target.pathname + target.search, method: request.method,
     headers: { ...headers, host },

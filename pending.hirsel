@@ -120,9 +120,8 @@ pub fn sha256_hex(data: Bytes) -> String {
     hash_to_hex(std.sha256.hash(data))
 }
 
-/// Phase 0 Root::of: SHA-256 over length-framed "hirsel.library-root.v1" and length-framed C.
-fn start_library_root(size: u64) -> std.sha256.Sha256 {
-    let domain = string.as_bytes("hirsel.library-root.v1")
+// PROG-10 frames the domain and each part with a little-endian u64 length.
+fn start_payload_hash(domain: Bytes, size: u64) -> std.sha256.Sha256 {
     let mut h = std.sha256.start()
     let mut len_buf: Bytes = list.with_capacity(8)
     list.put_word_le(mut len_buf, list.len(domain))
@@ -134,10 +133,15 @@ fn start_library_root(size: u64) -> std.sha256.Sha256 {
     take h
 }
 
-pub fn library_root(expanded: Bytes) -> String {
-    let mut h = start_library_root(list.len(expanded))
-    std.sha256.add(mut h, expanded, 0, list.len(expanded))
+pub fn payload_hash(domain: Bytes, data: Bytes) -> String {
+    let mut h = start_payload_hash(domain, list.len(data))
+    std.sha256.add(mut h, data, 0, list.len(data))
     hash_to_hex(std.sha256.finish(h))
+}
+
+/// Phase 0 Root::of: SHA-256 over length-framed "hirsel.library-root.v1" and length-framed C.
+pub fn library_root(expanded: Bytes) -> String {
+    payload_hash(b"hirsel.library-root.v1", expanded)
 }
 
 fn declared_zstd_size(compressed: Bytes) -> Result[u64, PendingError] {
@@ -226,7 +230,7 @@ fn start_frame(
     }
     Ok(FrameDecoder(
         zstd: std.zstd.decoder(policy.zstd_window_bytes(profile), declared, None()),
-        hash: start_library_root(declared),
+        hash: start_payload_hash(b"hirsel.library-root.v1", declared),
         expanded: 0,
         declared: declared,
     ))

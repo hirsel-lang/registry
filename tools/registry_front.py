@@ -513,6 +513,14 @@ class FrontTest(unittest.TestCase):
                 self.assertEqual(status, expected)
                 self.assertEqual(fields['cache-control'], 'no-store')
                 self.assertEqual(fields['cloudflare-cdn-cache-control'], 'no-store')
+            # Docs resolve on the writer, not through Discovery's generated overviews.
+            docs = '/p/hirsel.ai/pkg@1/1.0.0/README.md'
+            status, fields, response = raw_response(self.origin, docs)
+            self.assertEqual((status, response), (200, b'writer-ok'))
+            self.assertEqual(fields['cache-control'], 'no-store')
+            self.assertEqual(fields['cloudflare-cdn-cache-control'], 'no-store')
+            self.assertEqual(raw_status(self.origin, docs + '?preview=1'), 400)
+            self.assertEqual(raw_status(self.origin, docs, 'POST', length=0), 405)
             for route, limit in (('/mcp', 65536), ('/v1/discovery/packages', 65536),
                                  ('/v1/submit', 513 * 1048576)):
                 self.assertEqual(raw_status(self.origin, route, 'POST', length=limit + 1), 413)

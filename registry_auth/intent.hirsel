@@ -33,7 +33,8 @@ pub type Publication: shareable + send {
     description: String,
     source_commit: Option[String],
     enrollment: Option[List[Grant]],
-    ceilings: Ceilings
+    ceilings: Ceilings,
+    docs: Option[String],
 }
 
 pub type Status: shareable + send =
@@ -719,7 +720,15 @@ fn action_fields(i: Intent) -> Result[(String, Option[String], String), Refusal]
                 Some(set) => grant_set(set)?,
                 None => string.from("null"),
             }
-            let mut body = string.from("[\"publish-v3\",")
+            if let Some(docs_digest) = view p.docs {
+                match std.string.strip_prefix(docs_digest, "sha256:") {
+                    Some(hex) if lower_hex(hex, 64) => (),
+                    _ => return Error(InvalidIntentField(
+                        "intent.docs must be a canonical SHA-256 digest",
+                    )),
+                }
+            }
+            let mut body = string.from("[\"publish-v4\",")
             string.push(mut body, quoted(p.identity))
             field(mut body, quoted(p.version))
             field(mut body, quoted(p.min_hirsel))
@@ -727,6 +736,7 @@ fn action_fields(i: Intent) -> Result[(String, Option[String], String), Refusal]
             field(mut body, nullable(p.source_commit))
             field(mut body, enrollment)
             field(mut body, ceiling_wire(p.ceilings)?)
+            field(mut body, nullable(p.docs))
             string.push(mut body, "]")
             Ok((string.from("publish"), Some(clone(p.root)), take body))
         },

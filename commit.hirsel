@@ -67,6 +67,7 @@ pub type PublishRequest: send {
     release_entry: Bytes,
     frames: List[FrameInput],
     evidence: List[EvidenceInput],
+    docs: Option[publisher_docs.Verified],
 }
 
 pub type RebindRequest: send {
@@ -585,6 +586,21 @@ fn validate_evidence(items: List[EvidenceInput]) -> Result[(), Error] {
     Ok(())
 }
 
+fn put_exact(
+    mut client: s3.Client,
+    key: String,
+    data: Bytes,
+    limit: u64,
+    deadline_ns: u64,
+) -> Result[(), Error] waits {
+    match checkpoint.put_no_clobber_readback(mut client, key, data, limit, deadline_ns) {
+        Ok(CreatedNew) => Ok(()),
+        Ok(ExistedBytes(existing)) if existing == data => Ok(()),
+        Ok(ExistedBytes(_)) => Error(IntegrityFailure),
+        Error(take e) => Error(map_cp_err(take e)),
+    }
+}
+
 fn store_evidence_list(
     mut client: s3.Client,
     items: List[EvidenceInput],
@@ -592,21 +608,7 @@ fn store_evidence_list(
 ) -> Result[(), Error] waits {
     for ev in items {
         let key = prefix_key("e/", ev.digest)
-        match checkpoint.put_no_clobber_readback(
-            mut client,
-            key,
-            ev.data,
-            order.max(list.len(ev.data), 1048576u64),
-            deadline_ns,
-        ) {
-            Ok(CreatedNew) => (),
-            Ok(ExistedBytes(existing)) => {
-                if existing != ev.data {
-                    return Error(IntegrityFailure)
-                }
-            },
-            Error(take e) => return Error(map_cp_err(take e)),
-        }
+        put_exact(mut client, key, ev.data, order.max(list.len(ev.data), 1048576u64), deadline_ns)?
     }
     Ok(())
 }
@@ -1331,6 +1333,15 @@ pub fn commit_verified_publish(
         on_step(AfterScopeEvidence)?
     }
     store_evidence_list(mut client, req.evidence, deadline_ns)?
+    if let Some(docs) = view req.docs {
+        put_exact(
+            mut client,
+            publisher_docs.object_key(docs),
+            publisher_docs.payload(docs),
+            publisher_docs.MAX_BYTES,
+            deadline_ns,
+        )?
+    }
     for f in req.frames {
         if let Some(_) = lookup_takedown(seq, f.root) {
             return Error(TakenDown)

@@ -99,7 +99,8 @@ function isDatastar(headers) {
 function htmlPageRoute(path) {
   return path === '/' || path === '/search' ||
     (path.startsWith('/p/') && !staticFiles.has(path) &&
-     !path.endsWith('/metadata.json') && !path.endsWith('/overview.md'));
+     !path.endsWith('/metadata.json') && !path.endsWith('/overview.md') &&
+     !/\/(?:README|USAGE)\.(?:md|json|html)$/.test(path));
 }
 
 export default {

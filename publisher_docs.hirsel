@@ -1,0 +1,227 @@
+// Packages §7, CAC-1 kind 12. The payload sits outside code C. Its independent
+// digest is signed by publish-v4 and its first 32 bytes bind it to P.
+pub const MAX_BYTES: u64 = 65536
+
+// JSON can escape each payload byte into six ASCII bytes, plus its envelope.
+pub const RESPONSE_BYTES: u64 = 524288
+
+pub opaque type Verified: send {
+    digest: String,
+    payload: Bytes,
+    readme: Option[String],
+    usage: Option[String],
+}
+
+pub fn payload(docs: Verified) -> View[Bytes] in docs noalloc {
+    view docs.payload
+}
+
+pub fn key(digest: String) -> String {
+    "d/\(digest)"
+}
+
+pub fn object_key(docs: Verified) -> String {
+    key(docs.digest)
+}
+
+fn hash(data: Bytes) -> String {
+    "sha256:\(pending.payload_hash(b"hirsel.package-docs.v1", data))"
+}
+
+// The entry cap limits a document length to three minimal unsigned LEB128 bytes.
+fn length(data: Bytes, mut at: u64) -> Option[u64] noalloc {
+    let mut n = 0u64
+    let mut scale = 1u64
+    for group in 0u64 .. 3 {
+        if at == list.len(data) {
+            return None
+        }
+        let b: u64 = int.widen(data[at])
+        at += 1
+        n += (b % 128) * scale
+        if b < 128 {
+            return if group != 0 && b == 0 {
+                None
+            } else {
+                Some(n)
+            }
+        }
+        scale *= 128
+    }
+    None
+}
+
+fn part(data: Bytes, mut at: u64, name: String) -> Result[Option[String], String] {
+    if at == list.len(data) {
+        return Error("missing \(name) tag in docs entry")
+    }
+    let tag = data[at]
+    at += 1
+    if tag == 0 {
+        return Ok(None)
+    }
+    if tag != 1 {
+        return Error("invalid \(name) tag in docs entry")
+    }
+    let Some(n) = length(data, mut at) else {
+        return Error("invalid \(name) length in docs entry")
+    }
+    if n > list.len(data) - at {
+        return Error("truncated \(name) in docs entry")
+    }
+    let raw = list.slice(data, at, at + n)
+    at += n
+    let Some(text) = string.view_utf8(raw) else {
+        return Error("\(name) in docs entry must be UTF-8")
+    }
+    Ok(Some(string.from(text)))
+}
+
+pub fn verify(digest: String, root: String, take data: Bytes) -> Result[Verified, String] {
+    if list.len(data) > MAX_BYTES {
+        return Error("docs entry exceeds 64 KiB")
+    }
+    if hash(data) != digest {
+        return Error("docs entry does not match the signed docs digest")
+    }
+    if list.len(data) < 32 {
+        return Error("docs entry must start with the package root")
+    }
+    let mut actual = string.new()
+    std.hex.encode(mut actual, list.slice(data, 0, 32))
+    if actual != root {
+        return Error("docs entry documents a different package root")
+    }
+    let mut at = 32u64
+    let readme = part(data, mut at, "README.md")?
+    let usage = part(data, mut at, "USAGE.md")?
+    if at != list.len(data) {
+        return Error("docs entry contains trailing bytes")
+    }
+    if option.is_none(readme) && option.is_none(usage) {
+        return Error("docs entry must contain README.md or USAGE.md")
+    }
+    Ok(Verified(digest: clone(digest), payload: take data, readme: take readme, usage: take usage))
+}
+
+pub type Document: send = Readme | Usage
+
+pub type Format: send = Markdown | Json | Html
+
+pub type Route: send {
+    identity: String,
+    version: String,
+    document: Document,
+    format: Format,
+}
+
+fn filename(document: Document) -> String noalloc {
+    match document {
+        Readme => "README.md",
+        Usage => "USAGE.md",
+    }
+}
+
+pub fn path(raw: Bytes) -> Option[Route] {
+    let text = string.view_utf8(raw)?
+    let (base, document, format) = if let Some(base) = std.string.strip_suffix(text, "/README.md") {
+        (base, Readme, Markdown)
+    } else if let Some(base) = std.string.strip_suffix(text, "/USAGE.md") {
+        (base, Usage, Markdown)
+    } else if let Some(base) = std.string.strip_suffix(text, "/README.json") {
+        (base, Readme, Json)
+    } else if let Some(base) = std.string.strip_suffix(text, "/USAGE.json") {
+        (base, Usage, Json)
+    } else if let Some(base) = std.string.strip_suffix(text, "/README.html") {
+        (base, Readme, Html)
+    } else if let Some(base) = std.string.strip_suffix(text, "/USAGE.html") {
+        (base, Usage, Html)
+    } else {
+        return None
+    }
+    let (identity, version) = directory_metadata.version_path(base)?
+    Some(Route(identity: take identity, version: take version, document, format))
+}
+
+pub const TRUST_LABEL: String = "Untrusted publisher text"
+
+const EXCERPT_BYTES: u64 = 4096
+
+fn excerpt(text: String) -> (View[String], bool) in text {
+    if string.byte_len(text) <= EXCERPT_BYTES {
+        return (view text, false)
+    }
+    let mut end = EXCERPT_BYTES
+    let raw = string.as_bytes(text)
+    while raw[end] >= 128 && raw[end] < 192 {
+        end -= 1
+    }
+    (string.slice(text, 0, end), true)
+}
+
+pub fn render(route: Route, docs: Option[Verified]) -> (u16, String, Bytes) {
+    let base = directory_graph.package_url(route.identity, Some(clone(route.version)))
+    let overview = "\(base)/overview.md"
+    let document = filename(route.document)
+    let text: Option[View[String]] = if let Some(verified) = view docs {
+        match route.document {
+            Readme => match view verified.readme {
+                Some(value) => Some(view value),
+                None => None,
+            },
+            Usage => match view verified.usage {
+                Some(value) => Some(view value),
+                None => None,
+            },
+        }
+    } else {
+        None
+    }
+    let status = if option.is_some(text) {
+        200u16
+    } else {
+        404u16
+    }
+    let (media, body) = match route.format {
+        Markdown => (
+            "text/plain; charset=utf-8",
+            match text {
+                Some(value) => clone(value),
+                None => "No authenticated \(document) was published. See the registry overview: \(overview)\n",
+            },
+        ),
+        Json => (
+            "application/json",
+            match text {
+                Some(
+                    value,
+                ) => "{\"document\":\(pending.quoted(document)),\"trust\":\(pending.quoted(TRUST_LABEL)),\"text\":\(pending.quoted(value)),\"overview_url\":\(pending.quoted(overview))}",
+                None => "{\"error\":\"publisher_document_not_found\",\"document\":\(pending.quoted(document)),\"overview_url\":\(pending.quoted(overview))}",
+            },
+        ),
+        Html => {
+            let mut html = string.from(
+                "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Publisher document</title><main><h1>\(document)</h1><p><a href=\"",
+            )
+            directory_html.text(mut html, overview)
+            string.push(mut html, "\">Registry overview</a></p>")
+            if let Some(value) = text {
+                let (shown, truncated) = excerpt(value)
+                string.push(mut html, "<p><strong>\(TRUST_LABEL)</strong></p><pre>")
+                directory_html.text(mut html, shown)
+                string.push(mut html, "</pre>")
+                if truncated {
+                    let raw = "\(base)/\(document)"
+                    string.push(mut html, "<p>Excerpt only. <a href=\"")
+                    directory_html.text(mut html, raw)
+                    string.push(mut html, "\">Read the complete publisher text</a>.</p>")
+                }
+            } else {
+                string.push(mut html, "<p>No authenticated \(document) was published.</p>")
+            }
+            string.push(mut html, "</main></html>")
+            ("text/html; charset=utf-8", take html)
+        },
+    }
+    (status, media, string.into_bytes(take body))
+}

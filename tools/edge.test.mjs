@@ -75,6 +75,8 @@ test('anonymous HTML on /, /search and /p/* is edge-cacheable while text/plain, 
     ['/p/hirsel.ai/json_value@1', { 'Datastar-Request': 'TRUE' }],
     ['/p/hirsel.ai/json_value@1/1.0.0/metadata.json', { Accept: 'application/json' }],
     ['/p/hirsel.ai/json_value@1/1.0.0/overview.md', { Accept: 'text/markdown' }],
+    ...['README', 'USAGE'].flatMap(name => ['md', 'json', 'html'].map(ext =>
+      [`/p/hirsel.ai/json_value@1/1.0.0/${name}.${ext}`, { Accept: 'text/html' }])),
     ['/', { Accept: 'text/html', Authorization: 'Bearer token' }],
   ]) {
     seen.length = 0;

@@ -127,6 +127,7 @@ pub type Submission: send {
     frames: List[commit.FrameInput],
     children: List[admit.Child],
     osv: Option[Bytes],
+    docs: Option[publisher_docs.Verified],
 }
 
 fn array_field(raw: String, field: String) -> Result[List[String], Error] {
@@ -210,8 +211,8 @@ pub fn parse_intent(raw: String) -> Result[registry_auth.Intent, Error] {
     let generation = decimal_field(row[4u64], "intent.generation")?
     let action: registry_auth.Action = if tag == "publish" {
         let body = array_field(row[6], "intent.publish")?
-        if list.len(body) != 8 || body[0] != "\"publish-v3\"" {
-            return Error(Invalid("intent.publish must have eight fields and the publish-v3 tag"))
+        if list.len(body) != 9 || body[0] != "\"publish-v4\"" {
+            return Error(Invalid("intent.publish must have nine fields and the publish-v4 tag"))
         }
         let enrollment: Option[List[registry_auth.Grant]] = if body[6] == "null" {
             None
@@ -241,6 +242,7 @@ pub fn parse_intent(raw: String) -> Result[registry_auth.Intent, Error] {
             source_commit: optional_field(body[5], "intent.source_commit")?,
             enrollment: take enrollment,
             ceilings: take ceilings,
+            docs: optional_field(body[8], "intent.docs")?,
         ))
     } else if tag == "enroll" || tag == "scope-rebind" {
         if row[5] != "null" {
@@ -306,6 +308,36 @@ pub fn parse_intent(raw: String) -> Result[registry_auth.Intent, Error] {
         return Error(Invalid("intent must match its canonical wire encoding"))
     }
     Ok(take i)
+}
+
+// A verified release leaf commits the exact bytes of its original intent.
+pub fn release_publication(
+    data: Bytes,
+    release: pending.ReleaseFields,
+    origin: String,
+) -> Result[registry_auth.Publication, String] {
+    if pending.sha256_hex(data) != release.auth.intent_digest {
+        return Error("publish intent digest mismatch")
+    }
+    let Some(raw) = string.view_utf8(data) else {
+        return Error("invalid publish intent")
+    }
+    let intent = parse_intent(raw) ?=> |_| "invalid publish intent"
+    let Publish(publication) = view intent.action else {
+        return Error("expected a publish intent")
+    }
+    if intent.origin != origin
+        || intent.scope != option.unwrap(registry_auth.scope_of_identity(release.identity))
+        || order.max(intent.generation, 1u64) != release.generation
+        || publication.root != release.root
+        || publication.identity != release.identity
+        || publication.version != release.version
+        || publication.min_hirsel != release.min_hirsel
+        || publication.description != release.description
+        || publication.source_commit != release.source_commit {
+        return Error("publish intent disagrees with release")
+    }
+    Ok(clone(publication))
 }
 
 fn chunk(body: Bytes, mut at: u64, cap: Cap) -> Result[Bytes, Error] {
@@ -420,6 +452,7 @@ pub fn metadata(
             frames: list.new(),
             children: take children,
             osv: None,
+            docs: None,
         ),
         take names,
     ))
@@ -499,6 +532,18 @@ pub fn read_frames(
                 field: "OSV sidecar",
             ))?,
         )
+    }
+    if let Publish(p) = view s.intent.action {
+        if let Some(digest) = view p.docs {
+            let data = read_chunk(Cap(
+                key: "registry.submit.docs_bytes",
+                limit: publisher_docs.MAX_BYTES,
+                max: publisher_docs.MAX_BYTES,
+                field: "publisher docs entry",
+            ))?
+            let docs = publisher_docs.verify(digest, p.root, take data) ?=> |e| Invalid(take e)
+            s.docs = Some(take docs)
+        }
     }
     Ok(take s)
 }
@@ -1111,6 +1156,7 @@ fn publish(
         release_entry: log_entry(fields)?,
         frames: clone(s.frames),
         evidence: take evidence,
+        docs: clone(s.docs),
     )
     let mut hints: List[String] = list.new()
     for hint in s.children {

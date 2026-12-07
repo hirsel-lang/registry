@@ -1,8 +1,7 @@
 // Registry §§3-4 static origin read plane:
-// Serves /log/..., /status/..., /c/<P>.zst, /e/<digest>, /versions/<name> and /deny/<scope>.json with
-// C2SP content types, no redirects, full-tile prefix fallback for historical partials,
-// strict denial of private keys (s/, l/, pending/, zero-byte deletion markers), and
-// committed takedown HTTP 410 enforcement even before/during frame cleanup.
+// Serves public log, status, frame, evidence, version, denial and exact publisher document routes.
+// No redirects; historical partials may fall back to full-tile prefixes. Private keys
+// and deletion markers are never served, and committed takedowns return HTTP 410.
 pub const CT_CHECKPOINT: String = "text/plain; charset=utf-8"
 
 pub const CT_TILE: String = "application/octet-stream"
@@ -37,6 +36,7 @@ pub type Target: send =
     | Frame(String)
     | Evidence(String)
     | VersionHint(String)
+    | PublisherDocument(publisher_docs.Route)
     | PrivateDenied
     | NotFound
 
@@ -210,7 +210,9 @@ pub fn parse_path(raw_path: String) -> Target {
     if trimmed == "s"
         || std.string.starts_with(trimmed, "s/")
         || trimmed == "l"
-        || std.string.starts_with(trimmed, "l/") {
+        || std.string.starts_with(trimmed, "l/")
+        || trimmed == "d"
+        || std.string.starts_with(trimmed, "d/") {
         return PrivateDenied
     }
     if let Some(rest) = std.string.strip_prefix(trimmed, "log/") {
@@ -232,6 +234,9 @@ pub fn parse_path(raw_path: String) -> Target {
             return Evidence(string.from(digest))
         }
         return NotFound
+    }
+    if let Some(route) = publisher_docs.path(string.as_bytes(raw_path)) {
+        return PublisherDocument(take route)
     }
     if let Some(name) = std.string.strip_prefix(trimmed, "versions/") {
         if valid_hint_name(name) {
@@ -654,6 +659,79 @@ pub fn serve_get_conditional(
     Buffered(serve_inline(mut seq, mut client, target, deadline_ns, response_bytes, if_none_match))
 }
 
+fn document(
+    mut seq: commit.Sequencer,
+    mut client: s3.Client,
+    route: publisher_docs.Route,
+    deadline_ns: u64,
+    response_bytes: u64,
+) -> StaticResponse waits {
+    // Resolve the exact label against the current signed release history. The leaf
+    // authenticates the intent sidecar, which in turn authenticates the docs object.
+    let Ok(Some(_)) = commit.sync_release(mut seq, mut client, deadline_ns) else {
+        return empty_status(503)
+    }
+    let Ok(Some(_)) = commit.sync_status(mut seq, mut client, deadline_ns) else {
+        return empty_status(503)
+    }
+    let label = pending.label_key_str(route.identity, route.version)
+    let mut docs: Option[publisher_docs.Verified] = None
+    if let Some(record) = map.get(seq.folded.labels, label) {
+        let root = clone(record.root)
+        let Some(raw) = tlog.entry_at(seq.logs.release.log, record.leaf_index) else {
+            return empty_status(503)
+        }
+        let Ok(Release(entry)) = pending.decode_release_entry(raw) else {
+            return empty_status(503)
+        }
+        if let Some((reason, message)) = commit.lookup_takedown(seq, root) {
+            return takedown_response(reason, message)
+        }
+        let Ok(
+            (_, data),
+        ) = checkpoint.fetch_object(
+            mut client, "e/\(entry.auth.intent_digest)",
+            4096,
+            submit.METADATA_BYTES,
+            deadline_ns,
+        ) else {
+            return empty_status(503)
+        }
+        let Ok(publication) = submit.release_publication(data, entry, seq.registry_origin) else {
+            return empty_status(503)
+        }
+        if let Some(digest) = view publication.docs {
+            let Ok(
+                (_, take payload),
+            ) = checkpoint.fetch_object(
+                mut client,
+                publisher_docs.key(digest),
+                4096,
+                publisher_docs.MAX_BYTES,
+                deadline_ns,
+            ) else {
+                return empty_status(503)
+            }
+            let Ok(take verified) = publisher_docs.verify(digest, root, take payload) else {
+                return empty_status(503)
+            }
+            docs = Some(take verified)
+        }
+    }
+    let (status, take media, take body) = publisher_docs.render(route, docs)
+    if list.len(body) > response_bytes {
+        return empty_status(503)
+    }
+    StaticResponse(
+        status,
+        content_type: take media,
+        cache_control: CC_NO_STORE,
+        edge_cache_control: None,
+        etag: None,
+        body: take body,
+    )
+}
+
 fn serve_inline(
     mut seq: commit.Sequencer,
     mut client: s3.Client,
@@ -665,6 +743,9 @@ fn serve_inline(
     match target {
         PrivateDenied => empty_status(403),
         NotFound => empty_status(404),
+        PublisherDocument(
+            route,
+        ) => document(mut seq, mut client, route, deadline_ns, response_bytes),
         Checkpoint(kind) => {
             let key = checkpoint.checkpoint_key(kind)
             if kind == Status {
@@ -953,7 +1034,23 @@ pub fn read_response(
         Buffered(take head) => {
             let mut metadata = take head
             apply_private_cache(mut metadata, authenticated)
-            Ok(Reply(to_http_response(take metadata)?))
+            let publisher = metadata.status == 200
+                && option.is_some(publisher_docs.path(std.http.path(req)))
+            let mut response = to_http_response(take metadata)?
+            if publisher {
+                std.http.header(
+                    mut response,
+                    b"x-hirsel-content-trust",
+                    string.into_bytes(string.from(publisher_docs.TRUST_LABEL)),
+                )?
+                std.http.header(mut response, b"x-content-type-options", b"nosniff")?
+                std.http.header(
+                    mut response,
+                    b"content-security-policy",
+                    b"default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+                )?
+            }
+            Ok(Reply(take response))
         },
         Object(take head, length, take source) => {
             let mut metadata = take head

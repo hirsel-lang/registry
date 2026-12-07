@@ -258,8 +258,9 @@ fn submit_from_http(
     req: std.http.Request,
     mut body: std.http.Responder,
     front: Front,
-) -> Result[static.StaticResponse, submit.Error] waits {
+) -> Result[(static.StaticResponse, bool), submit.Error] waits {
     let deadline = std.http.handler_deadline(req)
+    let mut close = false
     let reserved = body_budget(req, front.profile)
     let mut remaining = reserved
     let (
@@ -321,9 +322,13 @@ fn submit_from_http(
         loop {
             let mut chunk: Bytes = list.with_capacity(65536)
             let Ok(n) = std.http.read(mut body, mut chunk) else {
+                close = true
                 break
             }
             if let Error(_) = channel.send(chunks, take chunk) {
+                // The worker can refuse from a length prefix. Drain a bounded unread
+                // tail so a client still writing the body can receive that refusal.
+                close = n != 0 && !drain_refusal(mut body)
                 break
             }
             if n == 0 {
@@ -375,7 +380,7 @@ fn submit_from_http(
         }
     }
     match channel.receive_until(result_rx, At(front.clock, deadline)) {
-        Ok(take response) => Ok(take response),
+        Ok(take response) => Ok((take response, close)),
         Error(_) => Error(Unavailable),
     }
 }
@@ -410,7 +415,7 @@ fn upload(
 ) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let budget = body_budget(req, front.profile)
     match submit_from_http(req, mut body, front) {
-        Ok(take response) => upload_reply(take response, false),
+        Ok((take response, close)) => upload_reply(take response, close),
         Error(e) => {
             count_submission_refusal(front.refusals, e)
             // Drain small unread bodies before replying so clients read refusals; cap at 64 KiB

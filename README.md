@@ -28,6 +28,10 @@ See the [deployment runbook](deploy/README.md) and [qualification runbook](deplo
 HIRSEL_ACVP_DIR=/path/to/hirsel/core/core/tests/vectors/mldsa65/acvp python3 fixtures/generate.py
 ```
 
+## Publisher documents
+
+A `publish-v4` intent can authenticate a `README.md` and `USAGE.md` without changing the package code root. Request them explicitly at `/p/<identity>/<version>/README.md` or `/p/<identity>/<version>/USAGE.md`. The `.md` routes return the original UTF-8 bytes as plain text; the `.json` routes wrap the original text, and the `.html` routes show escaped excerpts. Successful responses include `X-Hirsel-Content-Trust: Untrusted publisher text`; JSON and HTML also show that label in the body. Responses are not cached. Unpublished documents return 404 with a link to the checked, generated `overview.md`.
+
 ## Local boot
 
 The `Registry local boot` workflow cuts a `local-boot-<sha>` release whose asset `registry-local-boot-linux-x86_64-<sha>.tar.gz` holds a loopback Front and writer, [`deploy/local/boot`](deploy/local/boot) and the pinned toolchain; its `.sha256` sits beside it. Cut one from an hl checkout with `tools/ci-dispatch local-boot.yml main -R hirsel-lang/registry`, or pack one locally with `sh deploy/local/pack.sh TOOLCHAIN OUTDIR`.

@@ -19,6 +19,7 @@ type Route: key =
     | DiscoveryToolRoute
     | ScopeRoute
     | LivenessRoute
+    | PublisherDocsRoute
 
 const DEFAULT_BODY: u64 = 1048576
 
@@ -79,6 +80,7 @@ fn decode_route(value: u64) -> Route noalloc {
         18u64 => DiscoveryToolRoute,
         19u64 => ScopeRoute,
         20u64 => LivenessRoute,
+        21u64 => PublisherDocsRoute,
         _ => WriterRoute,
     }
 }
@@ -105,6 +107,7 @@ fn encode_route(route: Route) -> u64 noalloc {
         DiscoveryToolRoute => 18,
         ScopeRoute => 19,
         LivenessRoute => 20,
+        PublisherDocsRoute => 21,
     }
 }
 
@@ -218,7 +221,9 @@ fn public_route(
     }
     let selected = decode_route(std.http.route_tag(req))
     let path = std.http.path(req)
-    let tag = if selected == PageRoute && option.is_some(directory_metadata.path(path)) {
+    let tag = if selected == PageRoute && option.is_some(publisher_docs.path(path)) {
+        PublisherDocsRoute
+    } else if selected == PageRoute && option.is_some(directory_metadata.path(path)) {
         ExactRoute
     } else {
         selected
@@ -276,13 +281,17 @@ fn public_route(
         },
         MissingDiscoveryRoute => front_policy.reply(404, b"", false),
         _ => {
-            let discovery = tag != WriterRoute && tag != StatusRoute && tag != SubmitRoute
+            let discovery = tag != WriterRoute
+                && tag != StatusRoute
+                && tag != SubmitRoute
+                && tag != PublisherDocsRoute
             let port = match tag {
-                WriterRoute | StatusRoute | SubmitRoute => state.cfg.writer,
+                WriterRoute | StatusRoute | SubmitRoute | PublisherDocsRoute => state.cfg.writer,
                 McpRoute => state.cfg.mcp,
                 _ => state.cfg.discovery,
             }
             let strip = tag == WriterRoute
+                || tag == PublisherDocsRoute
                 || tag == StatusRoute
                 || tag == ReadyRoute
                 || tag == ScriptRoute
@@ -297,6 +306,7 @@ fn public_route(
             let max = match tag {
                 IndexRoute => DIRECTORY_BODY,
                 ExactRoute => 262144,
+                PublisherDocsRoute => publisher_docs.RESPONSE_BYTES,
                 _ => UNBOUNDED,
             }
             let endpoint = front_proxy.Backend(
@@ -305,7 +315,9 @@ fn public_route(
                 discover: discovery,
                 gzip,
                 response_max: max,
-                deadline_ms: if tag == IndexRoute || tag == ExactRoute {
+                deadline_ms: if tag == PublisherDocsRoute
+                    || tag == IndexRoute
+                    || tag == ExactRoute {
                     5000
                 } else {
                     60000

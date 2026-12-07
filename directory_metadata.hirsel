@@ -54,21 +54,37 @@ pub fn path(raw: Bytes) -> Option[Result[Exact, directory_machine.Error]] {
     } else {
         return None
     }
-    let Some((name, version_path)) = std.string.split_once(versioned, "@") else {
+    let (identity, version) = version_parts(versioned)?
+    if !registry_auth.registry_identity(identity)
+        || !registry_auth.label_version(identity, version) {
+        return Some(Error(InvalidQuery))
+    }
+    Some(Ok(Exact(identity: take identity, version: take version, format)))
+}
+
+pub fn version_path(target: String) -> Option[(String, String)] {
+    let Some(tail) = std.string.strip_prefix(target, "/p/") else {
         return None
     }
-    let Some((major, version)) = std.string.split_once(version_path, "/") else {
+    let (identity, version) = version_parts(tail)?
+    if !registry_auth.registry_identity(identity)
+        || !registry_auth.label_version(identity, version) {
+        return None
+    }
+    Some((take identity, take version))
+}
+
+fn version_parts(versioned: String) -> Option[(String, String)] {
+    let Some((name, label_tail)) = std.string.split_once(versioned, "@") else {
+        return None
+    }
+    let Some((major, version)) = std.string.split_once(label_tail, "/") else {
         return None
     }
     if version == "src" || std.string.contains(version, "/") {
         return None
     }
-    let identity = "\(name)@\(major)"
-    if !registry_auth.registry_identity(identity)
-        || !registry_auth.label_version(identity, version) {
-        return Some(Error(InvalidQuery))
-    }
-    Some(Ok(Exact(identity: take identity, version: string.from(version), format)))
+    Some(("\(name)@\(major)", string.from(version)))
 }
 
 pub fn lookup(

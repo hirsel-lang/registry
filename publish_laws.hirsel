@@ -200,6 +200,7 @@ fn library_admission(
         source_commit: None,
         enrollment: None,
         ceilings: list.new(),
+        docs: None,
     )
     let mut frames: List[commit.FrameInput] = list.new()
     list.push(
@@ -1656,7 +1657,7 @@ fn http_namespace_refusal(
 // Read the bind and release through the public log endpoints. A receipt can
 // point at a valid release yet omit the bind, commit it in another head, or
 // point at leaves that were never covered by the signed checkpoint.
-fn first_publish_log(cl: std.http_client.Client) -> Result[(), String] waits {
+fn first_publish_log(cl: std.http_client.Client, metadata: String) -> Result[(), String] waits {
     let (checkpoint_status, wire) = exchange(cl, "GET", "/log/checkpoint", list.new())?
     require(checkpoint_status == 200, "first publish checkpoint")?
     let Ok(note) = string.from_utf8(take wire) else {
@@ -1685,7 +1686,7 @@ fn first_publish_log(cl: std.http_client.Client) -> Result[(), String] waits {
     let Ok(Release(release)) = pending.decode_release_entry(rows[1]) else {
         return Error("the second authenticated entry was not a release")
     }
-    let intent = result.unwrap(submit.parts(FIRST_KEY_META))
+    let intent = result.unwrap(submit.parts(metadata))
     let expected = pending.sha256_hex(string.as_bytes(intent[0]))
     require(
         scope == "acme.dev"
@@ -1696,6 +1697,121 @@ fn first_publish_log(cl: std.http_client.Client) -> Result[(), String] waits {
             && bind_auth.intent_digest == expected
             && release.auth.intent_digest == expected,
         "decoded batch does not commit the first publish intent",
+    )
+}
+
+fn docs_upload(
+    client: std.http_client.Client,
+    metadata: String,
+    take payload: Bytes,
+    extra: bool,
+) -> Result[(u16, Bytes), String] waits {
+    let mut parts = blob(FIRST_C)
+    list.push(mut parts, take payload)
+    if extra {
+        list.push(mut parts, b"unexpected trailer")
+    }
+    exchange(client, "POST", "/v1/submit", packet(metadata, parts))
+}
+
+fn docs_refusals(client: std.http_client.Client, payload: Bytes) -> Result[(), String] waits {
+    let mut oversized = clone(payload)
+    list.push(mut oversized, 120)
+    let (
+        size,
+        body,
+    ) = docs_upload(client, DOCS_META, take oversized, false) ?=> |e| "oversized docs: \(e)"
+    require(
+        size == 413 && body == b"[\"too-large\",\"registry.submit.docs_bytes\",\"65536\"]",
+        "docs cap is 64 KiB",
+    )?
+
+    let mut wrong_root = clone(payload)
+    for at in 0u64 .. 32 {
+        wrong_root[at] = 0
+    }
+    let mut changed = clone(payload)
+    changed[65535] = 121
+    let cases: Inline[
+        (String, Bytes, bool, String),
+        6,
+    ] = [
+        (DOCS_META, take changed, false, "signed docs digest"),
+        (DOCS_WRONG_ROOT_META, take wrong_root, false, "different package root"),
+        (
+            DOCS_INVALID_UTF8_META,
+            hex_bytes(string.as_bytes(DOCS_INVALID_UTF8)),
+            false,
+            "must be UTF-8",
+        ),
+        (
+            DOCS_NONMINIMAL_META,
+            hex_bytes(string.as_bytes(DOCS_NONMINIMAL)),
+            false,
+            "invalid README.md length",
+        ),
+        (DOCS_META, clone(payload), true, "trailing bytes"),
+        (FIRST_KEY_META, clone(payload), false, "trailing bytes"),
+    ]
+    for (meta, raw, extra, detail) in cases {
+        let (status, reply) = docs_upload(client, meta, clone(raw), extra) ?=> |e| "\(detail): \(e)"
+        require(
+            status == 422
+                && contains_raw(reply, string.as_bytes(detail)), "docs refusal: \(detail)",
+        )?
+    }
+    let (missing, reply) = exchange(client, "POST", "/v1/submit", packet(DOCS_META, blob(FIRST_C)))?
+    require(
+        missing == 422 && coded_body(take reply) == Some("invalid"),
+        "announced docs require a trailer",
+    )
+}
+
+fn docs_gets(client: std.http_client.Client) -> Result[(), String] waits {
+    let base = "/p/acme.dev/leaf@1/1.0.0"
+    let (readme, raw) = exchange_head(client, "GET", "\(base)/README.md", list.new())?
+    require(
+        std.http_client.status(readme) == 200
+            && raw == hex_bytes(string.as_bytes(DOCS_README))
+            && response_field(readme, b"content-type") == Some(b"text/plain; charset=utf-8")
+            && response_field(readme, b"x-hirsel-content-trust")
+                == Some(b"Untrusted publisher text")
+            && response_field(readme, b"cache-control") == Some(b"no-store"),
+        "explicit README returns only the authenticated bytes with an untrusted label",
+    )?
+    let (usage, raw_usage) = exchange(client, "GET", "\(base)/USAGE.md", list.new())?
+    let mut expected_usage: Bytes = list.with_capacity(65536)
+    list.append(mut expected_usage, b"# Usage\n")
+    let prefix = hex_bytes(string.as_bytes(DOCS_PREFIX))
+    for _ in list.len(prefix) .. 65536 {
+        list.push(mut expected_usage, 120)
+    }
+    require(
+        usage == 200 && raw_usage == expected_usage,
+        "USAGE round-trips at the exact entry cap",
+    )?
+    let (html, rendered) = exchange_head(client, "GET", "\(base)/README.html", list.new())?
+    require(
+        std.http_client.status(html) == 200
+            && response_field(html, b"content-type") == Some(b"text/html; charset=utf-8")
+            && response_field(html, b"cache-control") == Some(b"no-store")
+            && contains_raw(rendered, b"Untrusted publisher text")
+            && contains_raw(rendered, b"&lt;script&gt;alert(1)&lt;/script&gt;")
+            && !contains_raw(rendered, b"<script>"),
+        "HTML must escape publisher text and not share the raw representation",
+    )?
+    let (excerpt, shown) = exchange(client, "GET", "\(base)/USAGE.html", list.new())?
+    require(
+        excerpt == 200 && list.len(shown) < 8192 && contains_raw(shown, b"Excerpt only."),
+        "bounded HTML excerpt",
+    )?
+    let (json, state) = exchange_head(client, "GET", "\(base)/README.json", list.new())?
+    require(
+        std.http_client.status(json) == 200
+            && response_field(json, b"content-type") == Some(b"application/json")
+            && response_field(json, b"cache-control") == Some(b"no-store")
+            && contains_raw(state, b"\"trust\":\"Untrusted publisher text\""),
+        "JSON uses a separate explicit representation",
     )
 }
 
@@ -1737,6 +1853,19 @@ fn http_first_key(
     ))
     let client = std.http_client.handle(pool)
     let (open, _) = exchange(client, "GET", "/versions/begin-refusal", list.new())?
+    let (
+        missing,
+        missing_body,
+    ) = exchange_head(client, "GET", "/p/acme.dev/leaf@1/1.0.0/README.md", list.new())?
+    require(
+        std.http_client.status(missing) == 404
+            && response_field(missing, b"cache-control") == Some(b"no-store")
+            && std.string.contains(
+                result.unwrap(string.from_utf8(take missing_body)),
+                "/p/acme.dev/leaf@1/1.0.0/overview.md",
+            ),
+        "missing README must link to the overview and must not be cached",
+    )?
     let meta = result.unwrap(submit.parts(FIRST_KEY_META))
     let bad_signature = "[\(meta[0u64]),\(meta[1u64]),\(pending.quoted("AAAA")),\(meta[3u64]),\(meta[4u64])]"
     let (
@@ -1800,6 +1929,11 @@ fn http_first_key(
             list.push(mut failed, cat3(expected.1, " got ", pending.decimal(int.widen(code))))
         }
     }
+    let mut docs_payload = hex_bytes(string.as_bytes(DOCS_PREFIX))
+    for _ in list.len(docs_payload) .. 65536 {
+        list.push(mut docs_payload, 120)
+    }
+    docs_refusals(client, docs_payload)?
     let (close, _) = exchange(client, "GET", "/versions/end-refusal", list.new())?
     let mut failures = string.new()
     std.string.join(mut failures, failed, "; ")
@@ -1822,13 +1956,19 @@ fn http_first_key(
         "/v1/submit",
         packet(UNPUBLISHED_CHILD_META, blob(CHILD_C)),
     )?
-    let (code, reply) = exchange(client, "POST", "/v1/submit", packet(FIRST_KEY_META, frames))?
+    list.push(mut frames, take docs_payload)
+    let (
+        code,
+        reply,
+    ) = exchange(client, "POST", "/v1/submit", packet(DOCS_META, frames))
+        ?=> |e| "first publish with docs: \(e)"
     let wanted = cat3("[\"pkg.example/log\",\"1\",\"2\",", pending.quoted(FIRST_ROOT), "]")
     require(
         code == 200 && reply == string.as_bytes(wanted),
         "HTTP key enrollment and publish receipt",
     )?
-    first_publish_log(client)?
+    first_publish_log(client, DOCS_META)?
+    docs_gets(client)?
     publish_refusal_details(client, take unpublished)?
     let (get, data) = exchange(client, "GET", cat3("/c/", FIRST_ROOT, ".zst"), list.new())?
     require(get == 200 && data == frame, "HTTP static package bytes")?
@@ -1853,6 +1993,15 @@ fn http_first_key(
     require(
         publish == 200 && publish_receipt == string.as_bytes(expected),
         "the new publisher uses its grant at generation 2",
+    )?
+    let (
+        absent_status,
+        absent_body,
+    ) = exchange(client, "GET", "/p/acme.dev/extra@1/1.0.0/USAGE.html", list.new())?
+    require(
+        absent_status == 404
+            && contains_raw(absent_body, b"href=\"/p/acme.dev/extra@1/1.0.0/overview.md\""),
+        "a committed release without docs links to its generated overview",
     )?
     let (
         revoke,
@@ -1887,6 +2036,28 @@ fn http_first_key(
     )?
     let (private_code, _) = exchange(client, "GET", "/log/pending/0", list.new())?
     require(private_code == 403, "private key was served")?
+    let (
+        next,
+        next_receipt,
+    ) = exchange(client, "POST", "/v1/submit", packet(DOCS_NEXT_VERSION_META, blob(DOCS_NEXT_C)))?
+    require(
+        next == 200 && contains_raw(next_receipt, b"\"5\",\"6\""),
+        "publish the next version of the same package without docs",
+    )?
+    let (absent, _) = exchange(client, "GET", "/p/acme.dev/leaf@1/1.0.1/README.md", list.new())?
+    require(absent == 404, "a version does not inherit docs from another version of its package")?
+    let (taken, _) = exchange(client, "POST", "/v1/submit", takedown_packet(FIRST_ROOT, random))?
+    require(taken == 200, "commit a legal takedown for the documented root")?
+    let (
+        removal,
+        removal_body,
+    ) = exchange_head(client, "GET", "/p/acme.dev/leaf@1/1.0.0/README.md", list.new())?
+    require(
+        std.http_client.status(removal) == 410
+            && response_field(removal, b"cache-control") == Some(b"no-store")
+            && !contains_raw(removal_body, b"<script>"),
+        "a takedown never serves publisher bytes",
+    )?
     task.cancel(mut serving)
     let _ = task.join(take serving)
     let _ = take client
@@ -2926,6 +3097,7 @@ fn queued_packet(
             source_commit: None,
             enrollment: None,
             ceilings: list.new(),
+            docs: None,
         )),
     )
     let wire = result.unwrap(registry_auth.intent_wire(intent))

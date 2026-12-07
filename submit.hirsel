@@ -310,6 +310,23 @@ pub fn parse_intent(raw: String) -> Result[registry_auth.Intent, Error] {
     Ok(take i)
 }
 
+// A recorded v3 publication has the same fields as v4 except for docs. Check the
+// canonical arrays before adding that absent field. The caller authenticates the
+// original bytes, and new submissions still require the current wire format.
+fn recorded_intent(raw: String) -> Result[registry_auth.Intent, Error] {
+    let mut row = array_field(raw, "intent")?
+    if list.len(row) == 7 && row[2] == "\"publish\"" {
+        let mut body = array_field(row[6], "intent.publish")?
+        if list.len(body) == 8 && body[0] == "\"publish-v3\"" {
+            body[0] = string.from("\"publish-v4\"")
+            list.push(mut body, string.from("null"))
+            row[6] = admit.array(body)
+            return parse_intent(admit.array(row))
+        }
+    }
+    parse_intent(raw)
+}
+
 // A verified release leaf commits the exact bytes of its original intent.
 pub fn release_publication(
     data: Bytes,
@@ -322,7 +339,7 @@ pub fn release_publication(
     let Some(raw) = string.view_utf8(data) else {
         return Error("invalid publish intent")
     }
-    let intent = parse_intent(raw) ?=> |_| "invalid publish intent"
+    let intent = recorded_intent(raw) ?=> |_| "invalid publish intent"
     let Publish(publication) = view intent.action else {
         return Error("expected a publish intent")
     }

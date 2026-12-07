@@ -275,7 +275,7 @@ class RegistryConfigTest(unittest.TestCase):
             host = 'pkg-staging-config.hirsel.ai'
             owner = base64.b64encode(bytes(1952)).decode()
             driver = base / 'hirsel'
-            keygen = json.dumps({'subject': ['ml-dsa-65', owner]})
+            keygen = json.dumps({'v': 2, 'result': {'subject': ['ml-dsa-65', owner]}})
             driver.write_text(f'#!{sys.executable}\nprint({keygen!r})\n')
             driver.chmod(0o700)
             args = argparse.Namespace(image=image, keys=base / 'keys', client=base / 'client',

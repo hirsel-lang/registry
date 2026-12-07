@@ -94,7 +94,7 @@ def configure(args):
     hirsel = args.toolchain / 'hirsel' if args.command == 'build' else args.hirsel
     owner_kind, owner = json.loads(subprocess.check_output([
         hirsel.resolve(), 'registry', 'keygen', keys / 'owner.pem', '--json',
-    ]))['subject']
+    ]))['result']['subject']
     if owner_kind != 'ml-dsa-65':
         raise ValueError('expected an ML-DSA-65 owner')
     publisher = b64(public_key(keys / 'publisher.pem'))

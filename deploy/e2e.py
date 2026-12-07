@@ -556,8 +556,9 @@ def identity(release):
 def publish(user, source, scope, into):
     name = stage_package(source, scope, into)
     reply = user.run(f"publish {name}", "publish", "--json", cwd=into)
-    require(reply.get("ok") and reply.get("name") == name, f"publish {name}: {reply}")
-    return reply
+    require(reply["exit"] == 0 and reply["outcome"]["kind"] == "Committed"
+            and reply["result"]["name"] == name, f"publish {name}: {reply}")
+    return reply["result"]
 
 
 def search_keys(front):
@@ -866,7 +867,7 @@ def main():
         # Front admits six at once and then one per 10 s, so they go one after another.
         users = [User(hirsel, work, f"user{i}", registry) for i in range(2)]
         enrolled = users[0].run("enroll", "registry", "enroll", "--self-certified", "--json")
-        scopes = [enrolled["scope"]["name"]]
+        scopes = [enrolled["result"]["scope"]["name"]]
         started = time.monotonic()
         releases = [publish(users[0], source, scopes[0], work / "pkgs" / f"{n:02d}")
                     for n, source in enumerate(slice_dirs)]

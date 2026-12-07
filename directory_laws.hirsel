@@ -1146,6 +1146,35 @@ fn directory_search_latency(
     require(p95 <= 50000000, "G15 search p95 exceeded 50 ms")
 }
 
+/// bug: a card reaching a grant kind the Registry's list omits (`Places`, as hirsel.ai/tenants
+/// 1.0.0 does) fails every projection from that leaf on, so discovery serves a stale head.
+/// oracle: the reached modules of the published tenants card, plus the remaining CAP-4 kinds.
+@test
+fn reached_authority_kinds() -> Result[(), String] {
+    let card = directory_facts.object(
+        "{\"carried\":{},\"reached\":{\"effects/drive\":{\"kinds\":[\"Secret\",\"Places\"]},\"effects/register\":{\"kinds\":[\"Clock\",\"Tasks\"]},\"rollout/page\":{\"kinds\":[\"Places\"]},\"child/start\":{\"kinds\":[\"Seed\",\"Loader\"]},\"units/read\":{\"kinds\":[\"TelemetrySource\",\"Telemetry\"]}},\"verdict\":[\"Clock\",\"Tasks\",\"Secret\",\"Places\"]}",
+    )?
+    let reached = directory_facts.reached_kinds(card)?
+    for kind in [
+        "Secret",
+        "Places",
+        "Clock",
+        "Tasks",
+        "Seed",
+        "Loader",
+        "TelemetrySource",
+        "Telemetry",
+    ] {
+        require(list.contains(reached, kind), cat3("card lost reached kind ", kind, ""))?
+    }
+    require(list.len(reached) == 8, "reached kinds are not distinct")?
+    let unknown = directory_facts.object("{\"reached\":{\"a/b\":{\"kinds\":[\"Teleport\"]}}}")?
+    match directory_facts.reached_kinds(unknown) {
+        Error(e) if e == "unknown reached authority" => Ok(()),
+        _ => Error("an unknown grant kind was accepted"),
+    }
+}
+
 @test
 fn checked_signature_wildcard() -> Result[(), String] {
     let signature = "pub fn parse(take input: Bytes) -> Result[Json, Map[String, Error]]"

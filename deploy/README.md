@@ -29,6 +29,11 @@ for 30 minutes, then runs `hirsel new`, `add` and `check` against live. Every re
 answer 200 within 5 s, the window's p99 must stay under 1 s, and readiness and status must be
 `no-store`. A red canary is a red deploy.
 
+Between deploys the hourly scheduled canary runs a 60-second window (one round every 5 s)
+every 15 minutes for 5 hours and ends red at the first red window. GitHub starts `schedule`
+runs only every few hours under load, so one run keeps watching rather than relying on a
+`*/15` cron. A concurrency group keeps one watch running and the next queued.
+
 `config/registry.json` holds the deployment's trust pins, listener ports, enrollment keys
 and storage generation. The writer and Directory tools read it directly. The image build
 uses `registry_config.py` to write the front's host and loopback ports,

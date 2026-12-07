@@ -1,12 +1,15 @@
 name: Registry canary
 
-# Scheduled windows probe the live edge every 15 minutes. After `fly deploy` the deployer
+# GitHub starts a `schedule` run only every few hours under load (5-11 h apart in Dec 2026,
+# against a '*/15' cron), so a scheduled run is a watch: one 60-second window every
+# 15 minutes for 5 hours, ending red at the first red window. The hourly cron restarts
+# it; the concurrency group keeps one watch running and one queued. After `fly deploy` the deployer
 # dispatches the 30-minute post-deploy window (one round a minute) from an hl checkout:
 #   tools/ci-dispatch canary.yml main -R hirsel-lang/registry -f mode=post-deploy
 # A red run is a red deploy; GitHub's failed-run notification reaches the dispatcher.
 on:
   schedule:
-    - cron: '*/15 * * * *'
+    - cron: '23 * * * *'
   workflow_call:
     inputs:
       mode:
@@ -32,7 +35,10 @@ jobs:
   canary:
     needs: toolchain
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: ${{ github.event_name == 'schedule' && 345 || 45 }}
+    concurrency:
+      group: ${{ github.event_name == 'schedule' && 'canary-watch' || format('canary-{0}', github.run_id) }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -51,6 +57,10 @@ jobs:
         env:
           CANARY_HOST: ${{ secrets.CANARY_HOST }}
           MODE: ${{ inputs.mode || 'scheduled' }}
+          ROUNDS: ${{ github.event_name == 'schedule' && 20 || 1 }}
         run: |
           test -n "$CANARY_HOST" || { echo 'CANARY_HOST secret is not set' >&2; exit 1; }
-          python3 -I deploy/canary.py --mode "$MODE" --hirsel "$RUNNER_TEMP/hirsel/hirsel"
+          for round in $(seq "$ROUNDS"); do
+            python3 -I deploy/canary.py --mode "$MODE" --hirsel "$RUNNER_TEMP/hirsel/hirsel"
+            if [ "$round" -lt "$ROUNDS" ]; then sleep 840; fi
+          done

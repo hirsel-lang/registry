@@ -27,7 +27,9 @@ tools/ci-dispatch canary.yml main -R hirsel-lang/registry -f mode=post-deploy  #
 The post-deploy canary (`deploy/canary.py`) reads the edge's read-only `CANARY_HOST` once a minute
 for 30 minutes, then runs `hirsel new`, `add` and `check` against live. Every request must
 answer 200 within 5 s, the window's p99 must stay under 1 s, and readiness and status must be
-`no-store`. A red canary is a red deploy.
+`no-store`. A red p99 window logs each request that crossed the limit with its start time,
+connection setup (including DNS and TLS), time from connection to response headers, and body
+read time. A red canary is a red deploy.
 
 Between deploys the hourly scheduled canary runs a 60-second window (one round every 5 s)
 every 15 minutes for 5 hours and ends red at the first red window. GitHub starts `schedule`

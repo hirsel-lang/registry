@@ -48,11 +48,11 @@ class CanaryTest(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return server.server_address[1]
 
-    def canary(self, port):
+    def canary(self, port, p99_seconds='30'):
         return subprocess.run(
             [sys.executable, CANARY, '--base', f'http://127.0.0.1:{port}',
              '--mode', 'scheduled', '--window-seconds', '0', '--interval', '0',
-             '--slow-seconds', '0.8', '--p99-seconds', '30', '--timeout', '5',
+             '--slow-seconds', '0.8', '--p99-seconds', p99_seconds, '--timeout', '5',
              '--package', 'hirsel.ai/decimal'],
             capture_output=True, text=True, timeout=60,
         )
@@ -75,6 +75,24 @@ class CanaryTest(unittest.TestCase):
         failed = [row for row in self.records(result) if 'reasons' in row]
         self.assertEqual([(row['path'], row['reasons']) for row in failed],
                          [('/v1/discovery/ready', ['cache-control'])])
+
+    def test_p99_failure_reports_connection_and_response_timings(self):
+        readiness = '/v1/discovery/ready'
+        port = self.stub(delays={readiness: 0.4})
+        result = self.canary(port, p99_seconds='0.3')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        records = self.records(result)
+        self.assertTrue(any(row.get('reasons') == ['p99'] for row in records))
+        timing, = [row for row in records
+                   if row.get('probe') == 'p99-outlier' and row['path'] == readiness]
+        self.assertEqual(timing['status'], 200)
+        self.assertLess(timing['connect_seconds'], timing['headers_seconds'])
+        self.assertGreaterEqual(timing['headers_seconds'], 0.4)
+        self.assertGreaterEqual(timing['body_seconds'], 0.0)
+        self.assertGreaterEqual(
+            timing['seconds'],
+            timing['connect_seconds'] + timing['headers_seconds'] + timing['body_seconds'],
+        )
 
     def test_fast_responses_with_no_store_are_green(self):
         port = self.stub()

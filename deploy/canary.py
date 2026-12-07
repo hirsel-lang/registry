@@ -65,7 +65,9 @@ def probes(package):
 
 def read(scheme, host, port, path, timeout):
     """One GET. Fresh connection per request so a stalled route cannot poison the next."""
+    started_unix_seconds = time.time()
     started = time.monotonic()
+    connect_seconds = headers_seconds = body_seconds = None
     error = None
     status = 0
     headers = {}
@@ -73,19 +75,27 @@ def read(scheme, host, port, path, timeout):
     try:
         kind = http.client.HTTPSConnection if scheme == 'https' else http.client.HTTPConnection
         connection = kind(host, port, timeout=timeout)
+        connection.connect()
+        connected = time.monotonic()
+        connect_seconds = connected - started
         connection.request('GET', path, headers={'User-Agent': 'hirsel-registry-canary',
                                                   'Accept': '*/*'})
         response = connection.getresponse()
+        headers_received = time.monotonic()
+        headers_seconds = headers_received - connected
         status = response.status
         headers = {key.lower(): value for key, value in response.getheaders()}
         response.read()
+        body_seconds = time.monotonic() - headers_received
     except (OSError, http.client.HTTPException) as failure:
         error = type(failure).__name__
     finally:
         if connection is not None:
             connection.close()
     return {'path': path, 'status': status, 'seconds': time.monotonic() - started,
-            'cache_control': headers.get('cache-control'), 'error': error}
+            'cache_control': headers.get('cache-control'), 'error': error,
+            'started_unix_seconds': started_unix_seconds, 'connect_seconds': connect_seconds,
+            'headers_seconds': headers_seconds, 'body_seconds': body_seconds}
 
 
 def window(args, scheme, host, port, paths):
@@ -248,6 +258,11 @@ def main():
     failed, window_p99 = failures(args, samples)
     for failure in failed:
         print(json.dumps(failure, separators=(',', ':')), flush=True)
+    if window_p99 >= args.p99_seconds:
+        for sample in samples:
+            if sample['seconds'] >= args.p99_seconds:
+                timing = dict(sample, probe='p99-outlier')
+                print(json.dumps(timing, separators=(',', ':')), flush=True)
     summarize(1, rounds, samples, failed, window_p99)
 
     if failed:

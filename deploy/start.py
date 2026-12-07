@@ -33,11 +33,11 @@ STAGE = Path("/var/cache/registry-stage")
 SNAPSHOT_ENV = ("SNAPSHOT_ACCESS_KEY_ID", "SNAPSHOT_SECRET_ACCESS_KEY")
 # The writer replays its signed logs from the bucket before it listens.
 WRITER_START_SECONDS = 120
-# The Store share on the 4 GB Machine. The current Directory hydrates within 3 GiB and its
-# replay tail is refused at 2,650,091,410 resident bytes; a 3.5 GiB share was OOM-killed at
-# 3.8 GB RSS. Discovery serves its last complete pin, reports degraded and backs off when a
-# commit is refused. Only a larger Machine or Tiered residency raises this.
-PROJECTION_STORE_BYTES = 3 << 30
+# The Store share on the 1 GB Machine. T2 packed blocks hold the live corpus at
+# ~104 MiB anon RSS (~219 MiB peak), well inside the 512 MiB share verified by
+# Tier B / O7; Discovery serves its last complete pin, reports degraded and backs
+# off if a commit is refused before the guest can OOM.
+PROJECTION_STORE_BYTES = 512 << 20
 DISCOVERY_RESTART_DELAYS = (1, 2, 4)
 DISCOVERY_STABLE_SECONDS = 60
 

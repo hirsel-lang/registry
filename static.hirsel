@@ -1055,24 +1055,23 @@ pub fn read_response(
         Object(take head, length, take source) => {
             let mut metadata = take head
             apply_private_cache(mut metadata, authenticated)
-            let room = std.stream.Bounds(
-                event_max: 8192,
-                producer_bytes: 32768,
-                producer_steps: 1000000,
-            )
             let status = metadata.status
             let fields = response_fields(take metadata)
-            Ok(Stream(
-                std.stream.spec_relay_fixed(
-                    req,
-                    status,
-                    length,
-                    room,
-                    take fields,
-                    box.unbox(take source),
-                    30000,
-                )?,
-            ))
+            let mut upstream = box.unbox(take source)
+            let Ok(
+                ContentLength(advertised),
+            ) = std.http_client.limit_response(mut upstream, length) else {
+                return Error(InvalidStream)
+            }
+            if advertised != length {
+                return Error(InvalidStream)
+            }
+            let mut reply = std.http.response_relayed(status, take upstream, 30000)?
+            std.http.limit_relay(mut reply, std.http.relay_deadline(req))?
+            for (name, value) in fields {
+                std.http.header(mut reply, std.http.copy_bytes(name), std.http.copy_bytes(value))?
+            }
+            Ok(Reply(take reply))
         },
     }
 }

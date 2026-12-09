@@ -189,7 +189,7 @@ def intent(args):
 def package(path, name, version, expression, dependencies=''):
     path.mkdir(parents=True)
     (path / 'hirsel.hcfg').write_text(
-        f'pkg_v1.Package(name: "{name}", version: "{version}", min_hirsel: "0.4.4", '
+        f'pkg_v1.Package(name: "{name}", version: "{version}", min_hirsel: "0.5.0", '
         f'charge: ChargeV1, sources: [("lib.hirsel", "lib")], dependencies: [{dependencies}])\n'
     )
     (path / 'lib.hirsel').write_text(f'pub fn value() -> u64 {{ {expression} }}\n')

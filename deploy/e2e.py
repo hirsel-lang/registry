@@ -227,7 +227,7 @@ class Stack:
             "namespaces": ["*"],
             "resolvers": ["https://first.resolver.invalid/dns-query",
                           "https://second.resolver.invalid/dns-query"],
-            "quota_overrides": [], "additional_origins": [], "enrollment": {"KeyList": []},
+            "quota_overrides": [], "release_exempt_scopes": [], "additional_origins": [], "enrollment": {"KeyList": []},
         }))
         return {"url": trust["origin"], "port": port, "ca": str(self.state / "ca.pem"),
                 "release_key": trust["release_key"], "status_key": trust["status_key"],

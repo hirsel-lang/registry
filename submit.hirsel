@@ -583,6 +583,7 @@ pub type Config: send {
     namespaces: List[String],
     deny: Latest[DenySnapshot],
     quota_overrides: Map[String, ScopeQuota],
+    release_exempt_scopes: List[String],
 }
 
 pub type ScopeQuota: codec + send {
@@ -1482,7 +1483,6 @@ fn check_genesis_quota(
 }
 
 type ReleaseRoom: send {
-    releases: u64,
     day: u64,
     total: u64,
     quota: policy.QuotaLimits,
@@ -1492,6 +1492,7 @@ fn release_room(
     mut usage: quota.State,
     scope: String,
     q: policy.QuotaLimits,
+    release_count_exempt: bool,
     now: u64,
 ) -> Result[ReleaseRoom, Error] {
     let Some(used) = quota.release_usage(mut usage, scope, now) else {
@@ -1504,18 +1505,13 @@ fn release_room(
     if quota.exceeds(lifetime, q.bytes_total) {
         return Error(Quota(BytesTotal, q.bytes_total))
     }
-    Ok(ReleaseRoom(
-        releases: int.saturating_sub(q.releases, used.count),
-        day: q.bytes_day - used.amount.1,
-        total: q.bytes_total - lifetime.1,
-        quota: q,
-    ))
+    if !release_count_exempt && used.count >= q.releases {
+        return Error(Quota(Releases, q.releases))
+    }
+    Ok(ReleaseRoom(day: q.bytes_day - used.amount.1, total: q.bytes_total - lifetime.1, quota: q))
 }
 
 fn check_room(room: ReleaseRoom, compressed_bytes: u64) -> Result[(), Error] {
-    if room.releases == 0 {
-        return Error(Quota(Releases, room.quota.releases))
-    }
     if compressed_bytes > room.day {
         return Error(Quota(BytesDay, room.quota.bytes_day))
     }
@@ -1569,13 +1565,14 @@ fn check_quotas(
     mut usage: quota.State,
     s: Submission,
     q: policy.QuotaLimits,
+    release_count_exempt: bool,
     subject_limit: u64,
     now: u64,
 ) -> Result[Option[ReleaseRoom], Error] {
     let scope = view s.intent.scope
     let room = match s.intent.action {
         Publish(_) => {
-            let room = release_room(mut usage, scope, q, now)?
+            let room = release_room(mut usage, scope, q, release_count_exempt, now)?
             check_room(room, commit.compressed_bytes(s.frames))?
             Some(take room)
         },
@@ -1693,6 +1690,7 @@ pub fn plan(
     token_unspent(seq, registry_auth.fixed_audience_digest(v), digest)?
     let state = scope_state(seq, s.intent)
     let q = scope_quota(seq.profile, cfg.quota_overrides, s.intent.scope)
+    let release_count_exempt = list.contains(cfg.release_exempt_scopes, s.intent.scope)
     let mut unlogged_frame: Option[u64] = None
     for i in 0u64 .. list.len(roots) {
         let root = view roots[i]
@@ -1711,7 +1709,7 @@ pub fn plan(
             ?=> |e| auth_error(take e)
     }
     let subject_limit = policy.quota_for(seq.profile, false).releases
-    let room = check_quotas(mut seq.folded.quota, s, q, subject_limit, now)?
+    let room = check_quotas(mut seq.folded.quota, s, q, release_count_exempt, subject_limit, now)?
     if let Publish(p) = view s.intent.action {
         check_label(seq, p)?
         if !checkpoint.cosignatures_fresh(seq.logs.release.cfg, release.head, now) {
@@ -1918,11 +1916,19 @@ fn apply_verified(
         token_unspent(seq, registry_auth.fixed_audience_digest(v), digest)?
         let state = scope_state(seq, s.intent)
         let q = scope_quota(seq.profile, cfg.quota_overrides, s.intent.scope)
+        let release_count_exempt = list.contains(cfg.release_exempt_scopes, s.intent.scope)
         let subject_limit = policy.quota_for(seq.profile, false).releases
         let mut doc: Option[registry_auth.Enrollment] = None
         if let Unclaimed = state {
             registry_auth.check_genesis(s.intent, v, now_seconds()) ?=> |e| auth_error(take e)
-            let _ = check_quotas(mut seq.folded.quota, s, q, subject_limit, now_seconds())?
+            let _ = check_quotas(
+                mut seq.folded.quota,
+                s,
+                q,
+                release_count_exempt,
+                subject_limit,
+                now_seconds(),
+            )?
             doc = if let Some(work) = view prepared {
                 clone(work.enrollment)
             } else {
@@ -1955,7 +1961,14 @@ fn apply_verified(
         // any check or compile; the commit checks again at step 3.
         token_unspent(seq, auth_token(a)?, digest)?
         if let Unclaimed = state {} else {
-            let _ = check_quotas(mut seq.folded.quota, s, q, subject_limit, now_seconds())?
+            let _ = check_quotas(
+                mut seq.folded.quota,
+                s,
+                q,
+                release_count_exempt,
+                subject_limit,
+                now_seconds(),
+            )?
         }
         for frame in s.frames {
             if list.len(frame.compressed) > q.frame {
@@ -1974,7 +1987,7 @@ fn apply_verified(
             if !registry_auth.proof_current(v, now) {
                 return Error(Unauthorized)
             }
-            match check_quotas(mut usage, s, q, subject_limit, now) {
+            match check_quotas(mut usage, s, q, release_count_exempt, subject_limit, now) {
                 Ok(_) => Ok(()),
                 Error(Quota(take budget, limit)) => Error(Quota(take budget, limit)),
                 Error(_) => Error(IntegrityFailure),

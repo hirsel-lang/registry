@@ -628,6 +628,7 @@ fn publish_lifecycle(
         namespaces: namespaces(),
         deny: submit.deny_register(),
         quota_overrides: map.new(),
+        release_exempt_scopes: list.new(),
     )
     let mut seq = service_sequencer()
     let mut client = connect_client(bucket.endpoint, tasks, bucket.clock, 3369)
@@ -1065,6 +1066,7 @@ fn enroll_then_ci_publish(
         namespaces: namespaces(),
         deny: submit.deny_register(),
         quota_overrides: map.new(),
+        release_exempt_scopes: list.new(),
     )
     let mut seq = service_sequencer()
     let mut client = connect_client(bucket.endpoint, tasks, bucket.clock, 3385)
@@ -1245,6 +1247,7 @@ type Origin: send {
     random: Random,
     queue: Option[CompileGate],
     quota_seed: u64,
+    release_exempt_scopes: List[String],
     bind_seed: bool,
 }
 
@@ -1354,6 +1357,7 @@ fn serve_test_origin(take inputs: (Origin, Stderr)) waits {
         random,
         queue: take queue,
         quota_seed,
+        release_exempt_scopes: take release_exempt_scopes,
         bind_seed,
     ) = take job
     let mut client = connect_client(endpoint, tasks, clock, 3370)
@@ -1436,6 +1440,7 @@ fn serve_test_origin(take inputs: (Origin, Stderr)) waits {
         namespaces: namespaces(),
         deny: submit.deny_register(),
         quota_overrides: map.new(),
+        release_exempt_scopes: take release_exempt_scopes,
     )
     let signal = match queue {
         Some(g) => Some(channel.sender(g.reached)),
@@ -1593,6 +1598,7 @@ fn http_namespace_refusal(
             random: random,
             queue: None,
             quota_seed: 0,
+            release_exempt_scopes: list.new(),
             bind_seed: false,
         ),
         test_origin,
@@ -1839,6 +1845,7 @@ fn http_first_key(
             random: random,
             queue: None,
             quota_seed: 0,
+            release_exempt_scopes: list.new(),
             bind_seed: false,
         ),
         test_origin,
@@ -2560,6 +2567,7 @@ fn serve_forge_origin(take job: ForgeOrigin) waits {
         namespaces: take allowed,
         deny: submit.deny_register(),
         quota_overrides: map.new(),
+        release_exempt_scopes: list.new(),
     )
     let _ = main.serve(
         take site,
@@ -2943,6 +2951,7 @@ fn start_deny_writer(
             random: random,
             queue: None,
             quota_seed: 0,
+            release_exempt_scopes: list.new(),
             bind_seed: false,
         ),
         test_origin,
@@ -3164,6 +3173,7 @@ fn http_fair_compile(
                 reject: false,
             )),
             quota_seed: 0,
+            release_exempt_scopes: list.new(),
             bind_seed: false,
         ),
         test_origin,
@@ -3359,6 +3369,40 @@ fn http_log_quota(
     random: Random,
     stage: Dir,
 ) -> Result[(), String] waits {
+    release_quota_boundary(c, tasks, random, stage, false)
+}
+
+@test
+fn http_first_party_release_51(
+    c: Compiler,
+    tasks: Tasks,
+    random: Random,
+    stage: Dir,
+) -> Result[(), String] waits {
+    release_quota_boundary(c, tasks, random, stage, true)
+}
+
+fn release_quota_boundary(
+    c: Compiler,
+    tasks: Tasks,
+    random: Random,
+    stage: Dir,
+    exempt: bool,
+) -> Result[(), String] waits {
+    let seed = if exempt {
+        50u64
+    } else {
+        49u64
+    }
+    let mut scopes: List[String] = list.new()
+    list.push(
+        mut scopes,
+        if exempt {
+            "acme.dev"
+        } else {
+            "acme.dev.example"
+        },
+    )
     let bucket = start_bucket(tasks, 3375, list.new())
     let (network, link, docs) = document_network(tasks, bucket.clock)
     let (site, _) = result.unwrap(host.listen(network, std.net.localhost(3370), 8))
@@ -3375,7 +3419,8 @@ fn http_log_quota(
             tasks: tasks,
             random: random,
             queue: None,
-            quota_seed: 49,
+            quota_seed: seed,
+            release_exempt_scopes: take scopes,
             bind_seed: false,
         ),
         test_origin,
@@ -3389,14 +3434,14 @@ fn http_log_quota(
         std.http_client.limits(1048576),
     ))
     let client = std.http_client.handle(pool)
-    // registry.md:345-362. The fiftieth release fits. The fifty-first is
-    // refused, with the budget and limit, before another reservation.
     let first = queued_packet("acme.dev", "leaf", FIRST_ROOT, FIRST_C, random)
     let (code, _) = exchange(client, "POST", "/v1/submit", take first)?
-    require(code == 200, "release 50 fits")?
-    let (bundle_code, encoded) = exchange(client, "GET", "/log/tile/entries/000.p/51", list.new())?
+    require(code == 200, "release \(seed + 1) returned HTTP \(code)")?
+    let size = seed + 2
+    let path = "/log/tile/entries/000.p/\(size)"
+    let (bundle_code, encoded) = exchange(client, "GET", path, list.new())?
     require(bundle_code == 200, "read the committed log bundle")?
-    let entries = result.unwrap(pending.decode_entry_bundle(encoded, 51))
+    let entries = result.unwrap(pending.decode_entry_bundle(encoded, size))
     let mut releases = 0u64
     for raw in entries {
         let wire = result.unwrap(string.from_utf8(clone(raw)))
@@ -3408,13 +3453,15 @@ fn http_log_quota(
             }
         }
     }
-    require(releases == 50, "the release log reaches the configured count")?
-    let denied = queued_packet("acme.dev", "consumer", CHILD_ROOT, CHILD_C, random)
-    let (denial_code, body) = exchange(client, "POST", "/v1/submit", take denied)?
-    require(
-        denial_code == 429 && body == b"[\"quota\",\"releases\",\"50\"]",
-        "release 51 exceeds the derived limit",
-    )?
+    require(releases == seed + 1, "the release log reaches the configured count")?
+    if !exempt {
+        let denied = queued_packet("acme.dev", "consumer", CHILD_ROOT, CHILD_C, random)
+        let (denial_code, body) = exchange(client, "POST", "/v1/submit", take denied)?
+        require(
+            denial_code == 429 && body == b"[\"quota\",\"releases\",\"50\"]",
+            "release 51 exceeds the derived limit",
+        )?
+    }
     task.cancel(mut serving)
     let _ = task.join(take serving)
     let _ = take client
@@ -3538,6 +3585,7 @@ fn http_bind_channels(
             random: random,
             queue: None,
             quota_seed: 0,
+            release_exempt_scopes: list.new(),
             bind_seed: true,
         ),
         test_origin,
@@ -3625,6 +3673,7 @@ fn http_failed_attempts_use_quota(
             random: random,
             queue: None,
             quota_seed: 0,
+            release_exempt_scopes: list.new(),
             bind_seed: false,
         ),
         test_origin,

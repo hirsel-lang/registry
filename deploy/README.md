@@ -37,8 +37,9 @@ runs only every few hours under load, so one run keeps watching rather than rely
 `*/15` cron. A concurrency group keeps one watch running and the next queued.
 
 `config/registry.json` holds the deployment's trust pins, listener ports, enrollment keys
-and storage generation. The writer and Directory tools read it directly. The image build
-uses `registry_config.py` to write the front's host and loopback ports,
+and storage generation. Its `release_exempt_scopes` lists canonical scopes exempt from the
+rolling release count. Frame, byte and abuse limits still apply. The writer and Directory
+tools read the config directly. The image build uses `registry_config.py` to write the front's host and loopback ports,
 the built-in route for the Directory's install instructions, and the static
 enrollment document. The two buckets
 share `storage.prefix`. If both use

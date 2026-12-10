@@ -111,6 +111,7 @@ def configure(args):
     registry['forges'] = []
     registry['namespaces'] = [f'{host}/*']
     registry['quota_overrides'] = []
+    registry['release_exempt_scopes'] = []
     registry['additional_origins'] = []
     registry['enrollment'] = {'Grants': [
         {'Publisher': {'Ed25519': publisher}},

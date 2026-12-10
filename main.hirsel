@@ -422,6 +422,13 @@ fn settings(
     if list.len(resolvers) != 2 || resolvers[0u64] == resolvers[1u64] {
         return Error(Invalid("resolvers must contain two distinct entries"))
     }
+    let mut release_exempt_scopes: List[String] = list.new()
+    for scope in deploy.release_exempt_scopes {
+        if !registry_auth.valid_scope(scope) || list.contains(release_exempt_scopes, scope) {
+            return Error(Invalid("release exemptions must have distinct canonical scopes"))
+        }
+        list.push(mut release_exempt_scopes, clone(scope))
+    }
     let mut overrides: Map[String, submit.ScopeQuota] = map.new()
     for row in deploy.quota_overrides {
         if !registry_auth.valid_scope(row.scope) || map.contains(overrides, row.scope) {
@@ -435,6 +442,7 @@ fn settings(
             namespaces: clone(deploy.namespaces),
             deny: submit.deny_register(),
             quota_overrides: take overrides,
+            release_exempt_scopes: take release_exempt_scopes,
         ),
         bucket: deploy_config.bucket(deploy.storage, false),
         seq: commit.new(profile, take rc, take sc, clone(trust.origin), take legal),

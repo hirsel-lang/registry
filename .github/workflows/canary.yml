@@ -29,11 +29,7 @@ permissions:
   contents: read
 
 jobs:
-  toolchain:
-    uses: ./.github/workflows/toolchain.yml
-
   canary:
-    needs: toolchain
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ github.event_name == 'schedule' && 345 || 45 }}
     concurrency:
@@ -43,24 +39,37 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: hirsel-toolchain
-          path: ${{ runner.temp }}
-      - name: Install the pinned toolchain
+      - name: Install the signed Hirsel pre release
+        id: hirsel
+        env:
+          HIRSEL_HOME: ${{ runner.temp }}/hirsel-home
+          # Pin the bootstrap launcher. It resolves pre from the signed release catalog.
+          LAUNCHER_URL: https://github.com/hirsel-lang/hirsel/releases/download/v0.5.0-pre/hirsel-launcher-x86_64-unknown-linux-gnu
+          LAUNCHER_SHA256: 36255e392446c99115121d2813b2c7b4b97f5f18b65cf11f276decb869d9a5fe
+        shell: bash
         run: |
-          mkdir "$RUNNER_TEMP/hirsel"
-          tar --zstd -xf "$RUNNER_TEMP/hirsel.tar.zst" -C "$RUNNER_TEMP/hirsel"
+          launcher="$RUNNER_TEMP/hirsel-launcher"
+          curl -q --proto '=https' --proto-redir '=https' --fail --silent --show-error --location \
+            --output "$launcher" "$LAUNCHER_URL"
+          printf '%s  %s\n' "$LAUNCHER_SHA256" "$launcher" | sha256sum --check
+          chmod 700 "$launcher"
+          record=$("$launcher" toolchain setup resolve --json --version pre --checkout-root "$GITHUB_WORKSPACE" |
+            jq -er '.result.record_sha256')
+          root=$("$launcher" toolchain setup install --json --record "$record" --verify signature |
+            jq -er '.result.root')
+          test -x "$root/hirsel"
+          printf 'compiler=%s/hirsel\n' "$root" >> "$GITHUB_OUTPUT"
       - name: Test the canary probe
         run: python3 -I deploy/test_canary.py
       - name: Probe the read-only edge
         env:
           CANARY_HOST: ${{ secrets.CANARY_HOST }}
+          HIRSEL: ${{ steps.hirsel.outputs.compiler }}
           MODE: ${{ inputs.mode || 'scheduled' }}
           ROUNDS: ${{ github.event_name == 'schedule' && 20 || 1 }}
         run: |
           test -n "$CANARY_HOST" || { echo 'CANARY_HOST secret is not set' >&2; exit 1; }
           for round in $(seq "$ROUNDS"); do
-            python3 -I deploy/canary.py --mode "$MODE" --hirsel "$RUNNER_TEMP/hirsel/hirsel"
+            python3 -I deploy/canary.py --mode "$MODE" --hirsel "$HIRSEL"
             if [ "$round" -lt "$ROUNDS" ]; then sleep 840; fi
           done

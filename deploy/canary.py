@@ -26,8 +26,9 @@ import time
 from urllib.parse import urlsplit
 
 
-DEFAULT_PACKAGE = 'hirsel.ai/json_value'
-PACKAGE = re.compile(r'[a-z0-9][a-z0-9.-]*\.[a-z]{2,}/[a-z0-9][a-z0-9_]*')
+# Use an exact release so the post-deploy check can run during the registry's adoption wait.
+DEFAULT_PACKAGE = 'hirsel.ai/json_value@1.0.2'
+PACKAGE = re.compile(r'[a-z0-9][a-z0-9.-]*\.[a-z]{2,}/[a-z0-9][a-z0-9_]*(?:@[0-9]+\.[0-9]+\.[0-9]+)?')
 SLOW_SECONDS = 5.0
 P99_SECONDS = 1.0
 NO_STORE = ('/v1/discovery/ready', '/status/checkpoint')
@@ -161,7 +162,7 @@ def summarize(number, rounds, samples, failed, window_p99):
     print(json.dumps(summary, separators=(',', ':')), flush=True)
 
 
-def hirsel(args, package):
+def hirsel(args):
     """Run the 5309 stranger flow with the toolchain the deploy job supplies."""
     if not args.hirsel:
         print(json.dumps({'probe': 'hirsel', 'reason': 'skipped', 'detail': 'no --hirsel'},
@@ -171,7 +172,6 @@ def hirsel(args, package):
     toolchain = args.hirsel.resolve()
     if not os.access(toolchain, os.X_OK):
         return [{'probe': 'hirsel', 'reason': 'toolchain', 'detail': f'{toolchain} is not executable'}]
-    identity = f'{package}@1.0.0'
     failed = []
     with tempfile.TemporaryDirectory(prefix='hirsel-canary-') as scratch:
         root = Path(scratch)
@@ -186,7 +186,7 @@ def hirsel(args, package):
         store = str(root / 'store')
         steps = [
             ('new', [toolchain, 'new', 'app', '--place'], root),
-            ('add', [toolchain, 'add', identity, '--package-store', store], root / 'app'),
+            ('add', [toolchain, 'add', args.package, '--package-store', store], root / 'app'),
             ('check', [toolchain, 'check', '--package-store', store], root / 'app'),
         ]
         for name, command, cwd in steps:
@@ -223,7 +223,7 @@ def main():
     parser.add_argument('--timeout', type=float, default=15.0,
                         help='socket timeout per request (default 15)')
     parser.add_argument('--package', default=DEFAULT_PACKAGE,
-                        help=f'package identity probed on live (default {DEFAULT_PACKAGE})')
+                        help=f'package identity with an optional exact version (default {DEFAULT_PACKAGE})')
     parser.add_argument('--hirsel', type=Path,
                         help='released toolchain binary for the 5309 flow')
     args = parser.parse_args()
@@ -239,7 +239,8 @@ def main():
     if args.timeout <= args.slow_seconds:
         parser.error('--timeout must exceed --slow-seconds so a stall is measured, not cut short')
     if not PACKAGE.fullmatch(args.package):
-        parser.error('--package must be a registry identity such as hirsel.ai/json_value')
+        parser.error('--package must be a registry identity such as hirsel.ai/json_value@1.0.2')
+    package = args.package.split('@', 1)[0]
 
     base = args.base or os.environ.get('CANARY_HOST')
     if not base:
@@ -254,7 +255,7 @@ def main():
                       'slow_seconds': args.slow_seconds, 'p99_seconds': args.p99_seconds,
                       'package': args.package}, separators=(',', ':')), flush=True)
 
-    rounds, samples = window(args, scheme, host, port, probes(args.package))
+    rounds, samples = window(args, scheme, host, port, probes(package))
     failed, window_p99 = failures(args, samples)
     for failure in failed:
         print(json.dumps(failure, separators=(',', ':')), flush=True)
@@ -267,7 +268,7 @@ def main():
 
     if failed:
         return 1
-    failed = hirsel(args, args.package)
+    failed = hirsel(args)
     for failure in failed:
         print(json.dumps(failure, separators=(',', ':')), flush=True)
     return 1 if failed else 0

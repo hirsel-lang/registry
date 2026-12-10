@@ -310,6 +310,16 @@ fn directory_bucket_rebuild(
     for root in initial_roots {
         require(list.contains(loaded, "c/\(root).zst"), "missing initial source inventory")?
     }
+    let grouped = hit_roots(read_query(db, tables, "search", "{\"query\":\"acme.dev/codec\"}")?)
+    let versions = hit_roots(
+        read_query(db, tables, "search", "{\"query\":\"acme.dev/codec\",\"all_versions\":true}")?,
+    )
+    require(
+        list.contains(versions, roots.old)
+            && list.contains(versions, roots.latest)
+            && list.contains(grouped, roots.old) != list.contains(grouped, roots.latest),
+        "grouped search repeated an identity or all_versions lost a release",
+    )?
     let initial_reader = store.reader(db) ?=> |_| "cannot inspect rebuilt coverage"
     let initial = checked_coverage(db, tables, Code)?
     require(
@@ -323,11 +333,21 @@ fn directory_bucket_rebuild(
         "wrong BM25 ranking",
     )?
     let pure = hit_roots(
-        read_query(db, tables, "search", "{\"query\":\"quartz\",\"authority_within\":[]}")?,
+        read_query(
+            db,
+            tables,
+            "search",
+            "{\"query\":\"quartz\",\"filter\":{\"authority_within\":[]}}",
+        )?,
     )
     require(list.len(pure) == 1 && pure[0] == roots.old, "authority ceiling admitted Net")?
     require(
-        read_query(db, tables, "search", "{\"query\":\"quartz\",\"scope\":\"outside.dev\"}")?
+        read_query(
+            db,
+            tables,
+            "search",
+            "{\"query\":\"quartz\",\"filter\":{\"scope\":\"outside.dev\"}}",
+        )?
             == "[]",
         "scope filter leaked",
     )?
@@ -1137,9 +1157,9 @@ fn directory_search_latency(
             "{\"query\":",
             pending.quoted(topics[i % 8]),
             if i % 2 == 0 {
-                ",\"pure_only\":true,\"limit\":8}"
+                ",\"filter\":{\"pure_only\":true},\"limit\":8}"
             } else {
-                ",\"scope\":\"acme.dev\",\"limit\":8}"
+                ",\"filter\":{\"scope\":\"acme.dev\"},\"limit\":8}"
             },
         )
         let start = host.mono_ns(clock)
@@ -2062,13 +2082,19 @@ fn gram_band_parity(tx: store.Tx, env: (directory.Tables, String, bool)) -> Resu
     std.string.push_case_fold(mut folded, std.string.trim_ascii(text))
     let model = gram_model(tx, tables, folded, pure_only)?
     let q = directory_query.SymbolArgs(
+        identity: None,
         query: clone(text),
-        pure_only: if pure_only {
-            Some(true)
+        filter: if pure_only {
+            Some(directory_query.PackageFilter(
+                pure_only: Some(true),
+                authority: None,
+                authority_within: None,
+                scope: None,
+            ))
         } else {
             None
         },
-        authority: None,
+
         page: None,
         limit: None,
     )
@@ -2107,7 +2133,7 @@ fn symbol_page(
 ) -> Result[directory_index.Hits[directory_index.SymbolHit], String] waits {
     let mut args = cat2("{\"query\":", pending.quoted(text))
     if pure_only {
-        string.push(mut args, ",\"pure_only\":true")
+        string.push(mut args, ",\"filter\":{\"pure_only\":true}")
     }
     string.push(mut args, ",\"page\":\(page),\"limit\":\(limit)}")
     let format: std.json.Format[
@@ -2148,6 +2174,40 @@ fn scoped_gram_model(
 ) -> Result[List[ModelHit], String] {
     let (tables, folded, pure_only) = view env
     gram_model(tx, tables, folded, pure_only)
+}
+
+fn filtered_search_windows(db: store.Db, tables: directory.Tables) -> Result[(), String] waits {
+    for (tool, query) in [("code_search", "pub fn"), ("symbol_search", "tring")] {
+        let term = pending.quoted(query)
+        let raw = read_query(db, tables, tool, "{\"query\":\(term),\"limit\":2}")?
+        let rows = directory_facts.array(
+            directory_facts.member(directory_facts.object(raw)?, "hits")?,
+        )?
+        require(list.len(rows) != 0, "unfiltered \(tool) returned no fixture matches")?
+        let first = directory_facts.text(directory_facts.object(rows[0])?, "identity")?
+        let want_effectful = first != "acme.dev/gramc@1"
+        let filter = if want_effectful {
+            "{\"authority\":\"Net\",\"authority_within\":[\"Net\"],\"scope\":\"acme.dev\"}"
+        } else {
+            "{\"pure_only\":true,\"authority_within\":[],\"scope\":\"acme.dev\"}"
+        }
+        let args = "{\"query\":\(term),\"limit\":2,\"filter\":\(filter)}"
+        let page = directory_facts.object(read_query(db, tables, tool, args)?)?
+        let hits = directory_facts.array(directory_facts.member(page, "hits")?)?
+        require(
+            list.len(hits) == 2
+                && directory_facts.member(page, "has_more")?
+                    == "true", "filtered \(tool) exhausted its limit before filtering",
+        )?
+        for hit in hits {
+            let id = directory_facts.text(directory_facts.object(hit)?, "identity")?
+            require(
+                (id == "acme.dev/gramc@1")
+                    == want_effectful, "filtered \(tool) returned a release outside the shared package filter",
+            )?
+        }
+    }
+    Ok(())
 }
 
 @test
@@ -2193,6 +2253,7 @@ fn symbol_gram_band_model(
         directory.uninterrupted,
     )?
     let checked = scoped fn() -> Result[(), String] waits {
+        filtered_search_windows(db, tables)?
         // Mid-word substrings: no symbol is named by them and no signature holds
         // their atoms, so every hit comes from the gram band.
         let queries: Inline[
@@ -2337,9 +2398,10 @@ fn step_bound_rows(mut tx: store.Tx, env: (directory.Tables, u64)) -> Result[(),
 fn step_bound_query(tx: store.Tx, env: (directory.Tables, String)) -> Result[u64, String] {
     let (tables, text) = view env
     let q = directory_query.SymbolArgs(
+        filter: None,
+        identity: None,
         query: clone(text),
-        pure_only: None,
-        authority: None,
+
         page: None,
         limit: None,
     )
@@ -2607,7 +2669,7 @@ fn code_band_parity(
     let lines = code_model_lines(tx, tables, sources)?
     let model = code_model(lines, text)?
     let wanted = directory_code.query(text)?
-    let band = directory_hits.code_band(tx, tables, wanted, None, 100)
+    let band = directory_hits.code_band(tx, tables, wanted, None, 100, None)
         ?=> |_| "code band unavailable"
     let shown = order.min(list.len(model), 100u64)
     require(

@@ -112,7 +112,7 @@ fn web_root_negotiation() -> Result[(), String] {
         "text/html,application/xhtml+xml,*/*;q=0.8",
         "application/xhtml+xml",
         "TEXT/HTML",
-        "*/*",
+        "text/html, */*",
         "",
         "application/json",
         "text/plain;q=0",
@@ -131,8 +131,14 @@ fn web_root_negotiation() -> Result[(), String] {
     }
     let text: Inline[
         String,
-        4,
-    ] = ["text/plain", "TEXT/PLAIN;q=0.5", "text/plain, */*;q=0.1", "text/html;q=0, text/plain"]
+        5,
+    ] = [
+        "text/plain",
+        "TEXT/PLAIN;q=0.5",
+        "text/plain, */*;q=0.1",
+        "text/html;q=0, text/plain",
+        "*/*",
+    ]
     for accept in text {
         let mut fields: List[String] = list.new()
         list.push(mut fields, string.from(accept))
@@ -142,8 +148,12 @@ fn web_root_negotiation() -> Result[(), String] {
         require(
             reply.status == 200
                 && reply.content_type == "text/plain"
-                && reply.body
-                    == "single-operator signed-log wipeable preview (quorum 0), unwitnessed\n",
+                && std.string.starts_with(
+                    reply.body,
+                    "single-operator signed-log wipeable preview (quorum 0), unwitnessed\n",
+                )
+                && std.string.contains(reply.body, "llms /llms.txt\n")
+                && std.string.contains(reply.body, "index /index.json\n"),
             cat2("text label differs for ", accept),
         )?
         require(list.contains(reply.fields, ("vary", "Accept")), "text label lacks Vary")?
@@ -170,6 +180,12 @@ fn web_doc(
         leaf_index: leaf,
         source_commit: None,
         description: string.from(description),
+        topics: None,
+        modules: list.new(),
+        module_docs: map.new(),
+        exports_count: 0,
+        top_exports: list.new(),
+        install: directory_facts.install(identity, "pure", list.new()),
         search_text: cat3(identity, " ", description),
         signatures: list.new(),
         dependencies: list.new(),
@@ -212,6 +228,7 @@ fn web_facts(take exports: List[directory_facts.Export]) -> directory_facts.Fact
         authority: "{}",
         bindings: "[]",
         exports: take exports,
+        module_docs: map.new(),
     )
 }
 
@@ -425,7 +442,7 @@ fn page_get(
                 no_deny_rows,
             ) {
                 View(h) => take h,
-                Data(_) => fail("a page request answered data"),
+                _ => fail("a page request answered data"),
             }
         },
         Error(refused) => take refused,
@@ -2025,7 +2042,10 @@ fn check_every_route(w: WebDb) -> Result[u64, String] waits {
     let mut count = 0u64
     let routes = std.router.published_routes(directory_http.routes())
     for (method, pattern) in routes {
-        if method != "GET" || pattern == "/v1/discovery/ready" {
+        if method != "GET"
+            || pattern == "/v1/discovery/ready"
+            || pattern == "/llms.txt"
+            || pattern == "/index.json" {
             continue
         }
         let requests = route_samples(pattern)?
@@ -2181,7 +2201,7 @@ fn tool_get(w: WebDb, take query: directory_query.Query) -> Result[String, Strin
     ) {
         Data(Ok(text)) => Ok(take text),
         Data(Error(e)) => Error(mcp_hub.message(take e)),
-        View(_) => Error("a tool request answered a page"),
+        _ => Error("a tool request answered a page"),
     }
 }
 
@@ -2341,10 +2361,20 @@ fn web_scope_twins_match_pages(
     let mut guides: List[(String, String)] = list.new()
     for topic in ["enroll", "policy"] {
         let html = string.from(web_get(w, cat2("/", topic), "").body)
-        let json = tool_get(
-            w,
-            result.unwrap(directory_query.request("guide", cat3("{\"topic\":\"", topic, "\"}"))),
+        let reply = option.unwrap(directory_scope_web.guide_reply(web_site(), topic, false, true))
+        require(
+            reply.content_type == "text/markdown; charset=utf-8",
+            "guide returned the wrong media type",
         )?
+        let json = mcp.rpc.typed_json(option.unwrap(directory_scope_web.guide(topic)))
+        require(std.string.starts_with(reply.body, "# "), "guide Markdown omitted its title")?
+        let steps = directory_facts.member(directory_facts.object(json)?, "steps")?
+        for heading in json_texts(steps, "heading")? {
+            require(
+                std.string.contains(reply.body, "## \(heading)"),
+                "guide Markdown omitted a section",
+            )?
+        }
         list.push(mut guides, (take html, take json))
     }
     web_close(parent, take w)
@@ -2549,7 +2579,7 @@ fn web_scope_bounded_history(
     )
     let query = directory_query.request(
         "search",
-        "{\"query\":\"\",\"authority\":\"Net\",\"scope\":\"acme.dev\"}",
+        "{\"query\":\"\",\"filter\":{\"authority\":\"Net\",\"scope\":\"acme.dev\"}}",
     )?
     let filtered = store.look(
         reader,
@@ -2558,7 +2588,10 @@ fn web_scope_bounded_history(
         (store.copy_env(w.tables), take query, take denials),
         directory_query.answer,
     )
-    let json = tool_get(w, ScopeInfo(directory_scope.ScopeArgs(scope: "acme.dev")))
+    let json = tool_get(
+        w,
+        ScopeInfo(directory_scope.ScopeArgs(scope: Some("acme.dev"), fingerprint: None)),
+    )
     web_close(parent, take w)
     let (Ok(Seen(page)), Ok(Seen(atom))) = (take html, take feed) else {
         return Error("scope or Atom read did not complete")
@@ -2645,6 +2678,13 @@ fn flag_keys(raw: String) -> Result[List[String], String] {
         list.push(mut out, take key)
     }
     Ok(take out)
+}
+
+fn flags_at(tx: store.Tx, env: (directory.Tables, String)) -> Result[String, String] {
+    let doc = (store.fetch(tx, env.0.docs, env.1) ?=> |_| "cannot read release")
+        ?=> |_| "missing release"
+    let flags = directory_scope.flags(tx, env.0, doc) ?=> |_| "cannot read flags"
+    Ok(mcp.rpc.typed_json(flags))
 }
 
 fn flag_case(
@@ -2753,7 +2793,17 @@ fn web_flags_exactly_when_conditions_hold(
     let w = web_db_scoped(parent, clock, random, tasks, take rows, take scopes)
     let mut seen: List[(Result[String, String], String)] = list.new()
     for (root, url, _) in cases {
-        let json = tool_get(w, Flags(directory_scope.FlagArgs(root: clone(root))))
+        let reader = result.unwrap(store.reader(w.db))
+        let json = match store.look(
+            reader,
+            store.snapshot(w.db),
+            None,
+            (store.copy_env(w.tables), clone(root)),
+            flags_at,
+        ) {
+            Ok(Seen(seen)) => clone(seen.value),
+            _ => Error("flag lookup was not observed"),
+        }
         list.push(mut seen, (take json, string.from(web_get(w, url, "").body)))
     }
     web_close(parent, take w)

@@ -37,7 +37,7 @@ test('sitemap reaches origin with GET and HEAD and refuses queries and POST', as
   assert.deepEqual(methods, ['GET', 'HEAD']);
 });
 
-test('anonymous HTML on /, /search and /p/* is edge-cacheable while text/plain, SSE and metadata bypass cache', async (t) => {
+test('negotiated catalogue and package URLs bypass cache while HTML search can be cached', async (t) => {
   const seen = [];
   t.mock.method(globalThis, 'fetch', async (request, init) => {
     seen.push({
@@ -50,11 +50,7 @@ test('anonymous HTML on /, /search and /p/* is edge-cacheable while text/plain, 
 
   // Cacheable anonymous HTML routes strip Cookie and omit cache: no-store.
   for (const [path, accept] of [
-    ['/', 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8'],
-    ['/', '*/*'],
-    ['/', 'text/html, text/plain'],
     ['/search?q=parse', 'text/html'],
-    ['/p/hirsel.ai/json_value@1', 'text/html'],
   ]) {
     seen.length = 0;
     const res = await edge.fetch(new Request(origin + path, {
@@ -68,6 +64,18 @@ test('anonymous HTML on /, /search and /p/* is edge-cacheable while text/plain, 
 
   // text/plain on /, Datastar SSE on any HTML route, machine metadata, and Authorization must bypass cache.
   for (const [path, headers] of [
+    ['/llms.txt', {}],
+    ['/index.json', {}],
+    ['/', { Accept: 'text/html' }],
+    ['/', { Accept: '*/*' }],
+    ['/', { Accept: 'application/json' }],
+    ['/', { Accept: 'text/markdown' }],
+    ['/enroll', { Accept: 'text/markdown' }],
+    ['/policy', { Accept: 'text/html' }],
+    ['/p/hirsel.ai/json_value@1', { Accept: 'text/html' }],
+    ['/p/hirsel.ai/json_value@1', { Accept: 'text/markdown' }],
+    ['/p/hirsel.ai/json_value@1', { Accept: 'application/json' }],
+    ['/p/hirsel.ai/json_value@1/overview.md', {}],
     ['/', { Accept: 'text/plain' }],
     ['/', { Accept: 'TEXT/PLAIN; q=0.9' }],
     ['/', { Accept: 'text/html', 'Datastar-Request': 'true' }],

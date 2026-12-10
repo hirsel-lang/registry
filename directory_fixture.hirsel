@@ -406,7 +406,7 @@ fn sample_queries(roots: SampleRoots) -> List[(String, String)] {
         mut inputs,
         (
             "search",
-            "{\"query\":\"quartz\",\"pure_only\":true,\"scope\":\"acme.dev\",\"status\":\"retired\"}",
+            "{\"query\":\"quartz\",\"filter\":{\"pure_only\":true,\"scope\":\"acme.dev\"},\"status\":\"retired\"}",
         ),
     )
     list.push(
@@ -424,16 +424,11 @@ fn sample_queries(roots: SampleRoots) -> List[(String, String)] {
     list.push(mut inputs, ("search", "{\"query\":\"\",\"status\":\"advisory\"}"))
     list.push(mut inputs, ("releases", "{\"identity\":\"acme.dev/codec@1\"}"))
     list.push(mut inputs, ("interface", fixture_args(roots.latest)))
-    list.push(mut inputs, ("authority", fixture_args(roots.old)))
     list.push(
         mut inputs,
         (
             "diff",
-            cat3(
-                "{\"root_a\":",
-                pending.quoted(roots.old),
-                cat3(",\"root_b\":", pending.quoted(roots.latest), "}"),
-            ),
+            cat3("{\"a\":", fixture_args(roots.old), ",\"b\":{\"identity\":\"acme.dev/codec@1\"}}"),
         ),
     )
     list.push(mut inputs, ("advisories", cat3("{\"roots\":[", pending.quoted(roots.old), "]}")))
@@ -442,9 +437,7 @@ fn sample_queries(roots: SampleRoots) -> List[(String, String)] {
     list.push(mut inputs, ("dependencies", fixture_args(roots.latest)))
     list.push(mut inputs, ("dependents", "{\"identity\":\"acme.dev/codec@1\"}"))
     list.push(mut inputs, ("scope", "{\"scope\":\"acme.dev\"}"))
-    list.push(mut inputs, ("subject_scopes", "{\"fingerprint\":\"\(UNKNOWN_SCOPE_KEY)\"}"))
-    list.push(mut inputs, ("flags", fixture_args(roots.latest)))
-    list.push(mut inputs, ("guide", "{\"topic\":\"policy\"}"))
+    list.push(mut inputs, ("scope", "{\"fingerprint\":\"\(UNKNOWN_SCOPE_KEY)\"}"))
     list.push(mut inputs, ("source", cat3("{\"root\":", pending.quoted(roots.old), "}")))
     take inputs
 }
@@ -467,12 +460,12 @@ fn sample_answers(
         require(list.len(hits) == 1 && hits[0] == selected[i], "wrong filtered root")?
     }
     require(list.len(hit_roots(outputs[4])) == 2, "release history missing")?
-    let diff = result.unwrap(mcp.rpc.object(outputs[7]))
+    let diff = result.unwrap(mcp.rpc.object(outputs[6]))
     require(
         list.len(directory_facts.array(directory_facts.member(diff, "added")?)?) == 48,
         "diff missing exports",
     )?
-    require(std.string.find(outputs[8], 0, "OSV-1") != None, "advisory missing")?
+    require(std.string.find(outputs[7], 0, "OSV-1") != None, "advisory missing")?
     if let Ok(_) = read_query(db, tables, "interface", fixture_args(roots.reader)) {
         return Error("takedown exposed interface")
     }
@@ -507,7 +500,13 @@ fn checked_queries(tx: store.Tx, env: (directory.Tables, SearchFixture)) -> Resu
         let page = directory_hits.code_search(
             tx,
             tables,
-            directory_query.CodeArgs(query: string.from(q), page: None, limit: Some(100)),
+            directory_query.CodeArgs(
+                filter: None,
+                identity: None,
+                query: string.from(q),
+                page: None,
+                limit: Some(100),
+            ),
         )?
         let mut found = false
         for hit in page.hits {
@@ -527,7 +526,13 @@ fn checked_queries(tx: store.Tx, env: (directory.Tables, SearchFixture)) -> Resu
     let top = directory_hits.code_search(
         tx,
         tables,
-        directory_query.CodeArgs(query: "store.look", page: None, limit: Some(1)),
+        directory_query.CodeArgs(
+            filter: None,
+            identity: None,
+            query: "store.look",
+            page: None,
+            limit: Some(1),
+        ),
     )?
     require(
         list.len(top.hits) == 1
@@ -540,7 +545,13 @@ fn checked_queries(tx: store.Tx, env: (directory.Tables, SearchFixture)) -> Resu
     let repeated = directory_hits.code_search(
         tx,
         tables,
-        directory_query.CodeArgs(query: "store look", page: None, limit: Some(100)),
+        directory_query.CodeArgs(
+            filter: None,
+            identity: None,
+            query: "store look",
+            page: None,
+            limit: Some(100),
+        ),
     )?
     let mut hit_one = false
     let mut hit_three = false
@@ -567,9 +578,10 @@ fn checked_queries(tx: store.Tx, env: (directory.Tables, SearchFixture)) -> Resu
             tx,
             tables,
             directory_query.SymbolArgs(
+                filter: None,
+                identity: None,
                 query: string.from(q),
-                pure_only: None,
-                authority: None,
+
                 page: None,
                 limit: None,
             ),
@@ -582,7 +594,13 @@ fn checked_queries(tx: store.Tx, env: (directory.Tables, SearchFixture)) -> Resu
     let absent = directory_hits.code_search(
         tx,
         tables,
-        directory_query.CodeArgs(query: "store read_source", page: None, limit: None),
+        directory_query.CodeArgs(
+            filter: None,
+            identity: None,
+            query: "store read_source",
+            page: None,
+            limit: None,
+        ),
     )?
     require(
         list.len(absent.hits) == 0
@@ -601,9 +619,15 @@ fn checked_queries(tx: store.Tx, env: (directory.Tables, SearchFixture)) -> Resu
         tx,
         tables,
         directory_query.SymbolArgs(
+            filter: Some(directory_query.PackageFilter(
+                pure_only: Some(true),
+                authority: None,
+                authority_within: None,
+                scope: None,
+            )),
+            identity: None,
             query: "one",
-            pure_only: Some(true),
-            authority: None,
+
             page: None,
             limit: None,
         ),
@@ -619,9 +643,10 @@ fn checked_queries(tx: store.Tx, env: (directory.Tables, SearchFixture)) -> Resu
         tx,
         tables,
         directory_query.SymbolArgs(
+            filter: None,
+            identity: None,
             query: "Bytes -> Result",
-            pure_only: None,
-            authority: None,
+
             page: None,
             limit: None,
         ),
@@ -634,9 +659,10 @@ fn checked_queries(tx: store.Tx, env: (directory.Tables, SearchFixture)) -> Resu
         tx,
         tables,
         directory_query.SymbolArgs(
+            filter: None,
+            identity: None,
             query: "Bytes -> Result[_, _]",
-            pure_only: None,
-            authority: None,
+
             page: None,
             limit: None,
         ),
@@ -650,9 +676,10 @@ fn checked_queries(tx: store.Tx, env: (directory.Tables, SearchFixture)) -> Resu
             tx,
             tables,
             directory_query.SymbolArgs(
+                filter: None,
+                identity: None,
                 query: string.from(query),
-                pure_only: None,
-                authority: None,
+
                 page: None,
                 limit: None,
             ),
@@ -667,7 +694,7 @@ fn checked_queries(tx: store.Tx, env: (directory.Tables, SearchFixture)) -> Resu
         filter,
     ) = directory_query.request(
         "search",
-        "{\"query\":\"\",\"depends_on_identity\":\"acme.dev/codec@1\",\"authority\":\"Net\"}",
+        "{\"query\":\"\",\"depends_on_identity\":\"acme.dev/codec@1\",\"filter\":{\"authority\":\"Net\"}}",
     )? else {
         return Error("invalid dependency filter")
     }
@@ -681,7 +708,13 @@ fn checked_queries(tx: store.Tx, env: (directory.Tables, SearchFixture)) -> Resu
         "identity and authority filter lost a matching version",
     )?
     let mut pure_filter: directory_query.SearchArgs = clone(filter)
-    pure_filter.pure_only = Some(true)
+    pure_filter
+        .filter = Some(directory_query.PackageFilter(
+        pure_only: Some(true),
+        authority: Some("Net"),
+        authority_within: None,
+        scope: None,
+    ))
     let none = directory_query.packages(tx, tables, pure_filter, 1, 20) ?=> |_| "pure graph lookup"
     require(list.len(none.releases) == 0, "pure and reached Net returned an identity")?
     let Some(
@@ -774,7 +807,10 @@ fn checked_queries(tx: store.Tx, env: (directory.Tables, SearchFixture)) -> Resu
 fn stale_pure_read(tx: store.Tx, tables: directory.Tables) -> Result[(), String] {
     let Search(
         filter,
-    ) = directory_query.request("search", "{\"query\":\"staleness\",\"pure_only\":true}")? else {
+    ) = directory_query.request(
+        "search",
+        "{\"query\":\"staleness\",\"filter\":{\"pure_only\":true}}",
+    )? else {
         return Error("invalid stale-pure filter")
     }
     let page = directory_query.packages(tx, tables, filter, 1, 20) ?=> |_| "stale-pure lookup"
@@ -931,6 +967,8 @@ fn typed_fixture(
     (take value)?
     let exhausted_reader = store.reader(db) ?=> |_| "exhausted-query reader"
     let query: directory_query.Query = Code(directory_query.CodeArgs(
+        filter: None,
+        identity: None,
         query: "store.look",
         page: None,
         limit: Some(1),

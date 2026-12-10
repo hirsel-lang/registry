@@ -6,9 +6,13 @@ pub type Request: send =
     | Page(directory_web.Page, directory_web.Site)
     | Fragment(directory_web.Page, directory_web.Site)
     | MachineIndex(directory_machine.Index)
+    | MachineLlms(directory_llms.Catalog)
     | MachineMetadata(directory_metadata.Exact)
 
-pub type Answer: send = Data(Result[String, mcp_hub.Error]) | View(directory_html.Html)
+pub type Answer: send =
+    Data(Result[String, mcp_hub.Error])
+    | Entity(directory_machine.Entity)
+    | View(directory_html.Html)
 
 pub type ReleaseFreshness: send =
     Current(directory_graph.Head)
@@ -72,7 +76,11 @@ pub fn read_tool(
     denials: DenialReader,
 ) -> Result[String, mcp_hub.Error] waits {
     let rows = if let ScopeInfo(q) = query {
-        denials(q.scope) ?=> |reason| Temporary(take reason)
+        if let Some(scope) = view q.scope {
+            denials(scope) ?=> |reason| Temporary(take reason)
+        } else {
+            list.new()
+        }
     } else {
         list.new()
     }
@@ -108,7 +116,7 @@ pub fn read_tool(
     }
     if let Source(q) = query {
         if let Some(path) = view q.path {
-            return mcp_hub.source(profile, q.root, path, frame, extract)
+            return mcp_hub.source(profile, data, path, frame, extract)
         }
     }
     Ok(take data)
@@ -228,12 +236,18 @@ pub fn answer(
                 },
                 directory_machine.index,
             )
-            Data(
-                match take read {
-                    Ok(value) => result.map_err(take value, mcp_hub.machine_error),
-                    Error(e) => Error(take e),
+            entity_answer(take read)
+        },
+        MachineLlms(args) => {
+            let read = read_snapshot(
+                reader,
+                snapshot,
+                scoped fn() -> (directory.Tables, directory_llms.Catalog) {
+                    (store.copy_env(tables), store.copy_env(args))
                 },
+                directory_llms.catalog,
             )
+            entity_answer(take read)
         },
         Tool(query) => {
             if let Error(take reason) = directory_query.validate(query) {
@@ -266,24 +280,75 @@ pub fn answer(
     }
 }
 
+fn entity_answer(
+    take read: Result[Result[directory_machine.Entity, directory_machine.Error], mcp_hub.Error],
+) -> Answer {
+    match take read {
+        Ok(Ok(entity)) => Entity(take entity),
+        Ok(Error(e)) => Data(Error(Machine(take e))),
+        Error(e) => Data(Error(take e)),
+    }
+}
+
+pub fn info_request(request: Request) -> Option[directory_query.InfoArgs] {
+    match request {
+        Tool(Info(q)) => Some(clone(q)),
+        JsonTool(name, arguments) if name == "info" => {
+            if let Ok(Info(q)) = directory_query.request(name, arguments) {
+                Some(take q)
+            } else {
+                None
+            }
+        },
+        _ => None,
+    }
+}
+
 pub type CoveringAge = scoped fn(
     directory_graph.Head,
     directory_graph.Head,
     u64,
 ) -> Result[Option[u64], String] waits
 
+pub fn info(
+    reader: store.Reader,
+    pin: Pin,
+    q: directory_query.InfoArgs,
+    now: u64,
+    age: CoveringAge,
+) -> Answer waits {
+    match directory_query.target(q.root, q.identity, q.version) {
+        Ok(
+            target,
+        ) => metadata(
+            reader,
+            pin,
+            target,
+            None,
+            q.include_interface != Some(false),
+            q.module,
+            now,
+            age,
+        ),
+        Error(e) => Data(Error(Request(take e))),
+    }
+}
+
 pub fn metadata(
     reader: store.Reader,
     pin: Pin,
-    exact: directory_metadata.Exact,
+    target: directory_metadata.Target,
+    format: Option[directory_metadata.Representation],
+    include_interface: bool,
+    module: Option[String],
     now: u64,
     age: CoveringAge,
 ) -> Answer waits {
     let read = read_snapshot(
         reader,
         pin.snapshot,
-        scoped fn() -> (directory.Tables, directory_metadata.Exact) {
-            (store.copy_env(pin.tables), store.copy_env(exact))
+        scoped fn() -> (directory.Tables, directory_metadata.Target) {
+            (store.copy_env(pin.tables), store.copy_env(target))
         },
         directory_metadata.lookup,
     )
@@ -300,20 +365,44 @@ pub fn metadata(
         Error(e) => return Data(Error(Temporary(take e))),
     }
     let rendered = bound bytes 8388608 {
-        directory_metadata.render(data, exact.format, proof, now)
+        directory_metadata.render(
+            data,
+            option.unwrap_or(format, Json),
+            proof,
+            now,
+            include_interface,
+            module,
+        )
     }
-    Data(
-        match take rendered {
-            Ok(wire) => result.map_err(take wire, mcp_hub.machine_error),
-            Error(_) => Error(QueryTooBroad),
-        },
-    )
+    let body = match take rendered {
+        Ok(Ok(body)) => take body,
+        Ok(Error(e)) => return Data(Error(Machine(take e))),
+        Error(_) => return Data(Error(QueryTooBroad)),
+    }
+    let Some(representation) = format else {
+        return Data(Ok(take body))
+    }
+    let root = directory_machine.hash16(data.label.root)
+    let status = directory_machine.hash16(data.status.hash)
+    let (suffix, tag) = match representation {
+        Json => ("metadata.json", "json"),
+        Markdown => ("overview.md", "md"),
+    }
+    let url = directory_graph.package_url(data.doc.identity, Some(clone(data.doc.version)))
+    let body_hash = pending.sha256_hex(string.as_bytes(body))
+    let validator = directory_machine.hash16(body_hash)
+    Entity(directory_machine.Entity(
+        body: take body,
+        etag: "\"meta-\(root)-\(status)-\(tag).\(validator)\"",
+        content_location: Some("\(url)/\(suffix)"),
+    ))
 }
 
 /// The snapshot decides whether a release exists and whether it is taken down.
 pub fn requires_head(value: Answer) -> bool {
     match value {
-        Data(Ok(_))
+        Entity(_)
+            | Data(Ok(_))
             | Data(Error(Machine(MissingRelease)))
             | Data(Error(Machine(TakenDown))) => true,
         Data(Error(_)) => false,
@@ -348,7 +437,7 @@ pub fn fenced(
     }
     refresh()
     match prepared {
-        Data(_) => Data(Error(Temporary("status checkpoint unavailable or changed"))),
+        Entity(_) | Data(_) => Data(Error(Temporary("status checkpoint unavailable or changed"))),
         View(_) => View(directory_web.unavailable()),
     }
 }

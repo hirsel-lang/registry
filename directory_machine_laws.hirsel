@@ -25,7 +25,12 @@ fn machine_set_head(
     store.put(mut tx, env.0.heads, env.1, clone(env.2))
 }
 
-fn index_answers(take lane: discovery.Lane) waits {
+fn changed_catalog_status() -> directory_graph.Head {
+    directory_graph.Head(size: 1, hash: pending.sha256_hex(b"catalog status update"))
+}
+
+fn index_answers(take input: (discovery.Lane, Dir)) waits {
+    let (take lane, observer) = take input
     discovery.answers(
         take lane,
         policy.defaults(),
@@ -34,7 +39,10 @@ fn index_answers(take lane: discovery.Lane) waits {
         },
         fixture_extract,
         no_deny_rows,
-        scoped fn(_deadline: u64) -> Result[directory_graph.Head, String] {
+        scoped fn(_deadline: u64) -> Result[directory_graph.Head, String] waits {
+            if let Ok(_) = std.dir.stat(observer, "status-advanced") {
+                return Ok(changed_catalog_status())
+            }
             Ok(directory_graph.empty_head())
         },
         scoped fn(_deadline: u64) -> Result[directory_graph.Head, String] {
@@ -45,15 +53,15 @@ fn index_answers(take lane: discovery.Lane) waits {
     )
 }
 
-fn index_dispatch(take job: (Receiver[directory_service.Call], Clock, Tasks)) waits {
-    let (take calls, clock, tasks) = take job
+fn index_dispatch(take job: (Receiver[directory_service.Call], Clock, Tasks, Dir)) waits {
+    let (take calls, clock, tasks, observer) = take job
     discovery.dispatch(
         take calls,
         clock,
         1,
         None,
         scoped fn(take lane: discovery.Lane) -> Task[()] {
-            task.spawn(tasks, bytes 50331648, take lane, index_answers)
+            task.spawn(tasks, bytes 50331648, (take lane, observer), index_answers)
         },
     )
 }
@@ -74,8 +82,6 @@ fn machine_http(
     path: String,
     want: u16,
 ) -> Result[Bytes, String] waits {
-    let mut headers: List[(String, String)] = list.new()
-    list.push(mut headers, ("If-None-Match", "*"))
     let (
         status,
         cache,
@@ -86,16 +92,19 @@ fn machine_http(
         client,
         base,
         path,
-        headers,
+        list.new(),
         std.clock.deadline_after_ms(host.mono_ns(clock), 7000),
     )?
     require(status == want, "unexpected status \(status) for \(path)")?
-    require(cache == "no-store" && etag == None, "machine GET supplied a cache validator")?
+    if status == 200 {
+        require(cache == "private, no-cache" && etag != None, "machine GET omitted its validator")?
+    } else {
+        require(cache == "no-store" && etag == None, "machine refusal was cacheable")?
+    }
     Ok(take body)
 }
 
-// The exact-version page is anonymous Directory HTML: briefly shared and servable stale, still
-// without a validator, while its metadata.json and overview.md stay no-store.
+// Exact-version HTML goes through the live Directory on every request.
 fn page_http(
     client: std.http_client.Client,
     base: String,
@@ -119,8 +128,8 @@ fn page_http(
     )?
     require(status == 200, "unexpected status \(status) for \(path)")?
     require(
-        cache == directory_web.LIVE_PAGE_CACHE && etag == None,
-        "anonymous exact-version page lost its live cache policy or gained a validator",
+        cache == "no-store" && etag == None,
+        "anonymous exact-version HTML can bypass the Directory",
     )?
     Ok(take body)
 }
@@ -193,11 +202,112 @@ fn machine_page(
     Error("index never ended")
 }
 
+fn catalog_members(mut tx: store.Tx, tables: directory.Tables) -> Result[(), store.Error] {
+    let members: Inline[
+        (String, pending.LifecycleState),
+        3,
+    ] = [
+        ("catalogue", Active),
+        ("retired", Retired("old", "retired")),
+        ("removed", TakenDown("legal", "removed")),
+    ]
+    for (name, state) in members {
+        let identity = "hirsel.ai/\(name)@1"
+        let doc = web_doc(identity, "1.0.0", 0, state, "Official checked package")
+        let root = pending.sha256_hex(string.as_bytes(identity))
+        store.put(mut tx, tables.docs, clone(root), take doc)?
+        let link = directory_graph.Link(
+            identity: clone(identity),
+            version: "1.0.0",
+            root: take root,
+        )
+        // The real reader excludes nonactive rows even in an inconsistent projection.
+        store.put(mut tx, tables.graph.current, take identity, take link)?
+    }
+    let top = directory_graph.Link(
+        identity: "acme.dev/user_99@1",
+        version: "1.0.0",
+        root: pending.sha256_hex(b"acme.dev/user_99@1"),
+    )
+    store.put(mut tx, tables.used_by, ("acme.dev/user_99@1", "acme.dev/user_00@1"), take top)
+}
+
+fn check_llms_catalog(
+    client: std.http_client.Client,
+    base: String,
+    clock: Clock,
+    calls: Sender[directory_service.Call],
+    observer: Dir,
+    mut w: WebDb,
+) -> Result[(), String] waits {
+    directory.commit_value(
+        store.run(mut w.db, None, store.copy_env(w.tables), catalog_members),
+        "catalog members",
+    )?
+    result.unwrap(channel.send(calls, Projection(machine_projection(w, 0))))
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 7000)
+    let (
+        tag,
+        body,
+    ) = check_conditional_route(client, base, "/llms.txt", "private, no-cache", deadline)?
+    let text = string.view_utf8(body) ?=> |_| "llms.txt is not UTF-8"
+    let top = std.string.find(text, 0, "[acme.dev/user_99@1]")
+        ?=> |_| "catalog omitted the most-used community package"
+    let early = std.string.find(text, 0, "[acme.dev/user_00@1]")
+        ?=> |_| "catalog omitted the alphabetical tie winner"
+    require(
+        list.len(body) <= 32768
+            && list.len(body) <= 16384
+            && std.string.contains(
+                text,
+                "[hirsel.ai/catalogue@1](/p/hirsel.ai/catalogue@1/overview.md)",
+            )
+            && !std.string.contains(text, "hirsel.ai/retired@1")
+            && !std.string.contains(text, "hirsel.ai/removed@1")
+            && std.string.contains(text, "more packages in /index.json")
+            && top < early,
+        "catalog failed its budget, lifecycle exclusion or ordering",
+    )?
+    let mut matched: List[(String, String)] = list.new()
+    list.push(mut matched, ("If-None-Match", clone(tag)))
+    std.file.replace(observer, "status-advanced", b"advanced")
+        ?=> |_| "cannot advance the fresh status observation"
+    let (stale, _, _, _, _) = http_get_headers(client, base, "/llms.txt", matched, deadline)?
+    require(stale == 503, "an older status pin reused the catalog validator")?
+    let kind: checkpoint.LogKind = Status
+    directory.commit_value(
+        store.run(
+            mut w.db,
+            None,
+            (store.copy_env(w.tables), kind, changed_catalog_status()),
+            machine_set_head,
+        ),
+        "advance catalog status pin",
+    )?
+    result.unwrap(channel.send(calls, Projection(machine_projection(w, 0))))
+    let (
+        current,
+        _,
+        next,
+        head,
+        served,
+    ) = http_get_headers(client, base, "/llms.txt", matched, deadline)?
+    require(
+        current == 200
+            && next != None
+            && next != Some(clone(tag))
+            && head != None
+            && served == body,
+        "new verified status failed to invalidate an unchanged catalog body",
+    )
+}
+
 fn check_machine_index(
     client: std.http_client.Client,
     base: String,
     clock: Clock,
     calls: Sender[directory_service.Call],
+    observer: Dir,
     mut w: WebDb,
 ) -> Result[(), String] waits {
     for invalid in [
@@ -227,7 +337,7 @@ fn check_machine_index(
     let wide = index_json(client, base, clock, "/index.json?limit=100", 200)?
     let wide_rows = directory_facts.array(directory_facts.member(wide, "packages")?)?
     require(
-        list.len(wide_rows) < 100 && list.len(wide_rows) >= 50,
+        list.len(wide_rows) < 100 && list.len(wide_rows) >= 40,
         "index did not apply byte bound",
     )?
     machine_page(client, base, clock, 100)?
@@ -277,7 +387,7 @@ fn check_machine_index(
             "index head reset",
         )?
     }
-    Ok(())
+    check_llms_catalog(client, base, clock, calls, observer, mut w)
 }
 
 /// A GET uses exclusive continuation and a pinned head pair, even under a smaller byte budget
@@ -300,7 +410,15 @@ fn machine_index_http(
         to,
         from,
     ): (Sender[directory_service.Call], Receiver[directory_service.Call]) = channel.new(8)
-    let worker = task.spawn(tasks, bytes 67108864, (take from, clock, tasks), index_dispatch)
+    let mut observer_name = string.from("registry-catalog-observer-")
+    string.reserve(mut observer_name, host.TEMP_NAME_SPARE_BYTES)
+    let observer = host.mkdtemp(parent, mut observer_name) ?=> |_| "cannot open catalog observer"
+    let worker = task.spawn(
+        tasks,
+        bytes 67108864,
+        (take from, clock, tasks, observer),
+        index_dispatch,
+    )
     let (stop, stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
     let server = task.spawn(
         tasks,
@@ -316,6 +434,7 @@ fn machine_index_http(
         loopback(addr),
         clock,
         to,
+        observer,
         mut w,
     )
     let _ = channel.try_send(stop, 1u64)
@@ -323,6 +442,7 @@ fn machine_index_http(
     let _ = channel.send(to, ClosedListener)
     let _ = task.join(take worker)
     web_close(parent, take w)
+    let _ = std.dir.remove_all(parent, observer_name)
     verdict
 }
 
@@ -342,6 +462,14 @@ fn exact_fixture_labels(
     let identity = "acme.dev/checked@1"
     for version in ["1.0.0", "1.1.0", "1.2.0", "1.3.0-alpha", "1.4.0", "1.5.0"] {
         let root = pending.library_root(string.as_bytes(cat3(identity, ":", version)))
+        if version == "1.0.0" {
+            let link = directory_graph.Link(
+                identity: clone(identity),
+                version: clone(version),
+                root: clone(root),
+            )
+            store.put(mut tx, env.0.graph.current, clone(identity), take link)?
+        }
         let label = directory_metadata.Label(root: take root, covering: clone(env.1))
         store.put(mut tx, env.0.labels, (string.from(identity), clone(version)), take label)?
     }
@@ -459,6 +587,100 @@ fn check_exact_json(
     Ok(())
 }
 
+fn check_discovery_media(
+    client: std.http_client.Client,
+    base: String,
+    clock: Clock,
+    prefix: String,
+) -> Result[(), String] waits {
+    for (
+        accept,
+        content,
+        marker,
+    ) in [
+        ("text/html", "text/html; charset=utf-8", "<main"),
+        ("text/plain", "text/plain", "llms /llms.txt"),
+        ("*/*", "text/plain", "index /index.json"),
+        ("text/markdown", "text/markdown; charset=utf-8", "# Hirsel Package Registry"),
+        ("application/json", "application/json", "\"packages\":["),
+    ] {
+        let mut headers: List[(String, String)] = list.new()
+        list.push(mut headers, ("Accept", clone(accept)))
+        let (
+            status,
+            media,
+            cache,
+            vary,
+            _,
+            body,
+        ) = fetch_with_headers(
+            client,
+            "GET",
+            cat2(base, "/"),
+            headers,
+            list.new(),
+            std.clock.deadline_after_ms(host.mono_ns(clock), 7000),
+        )?
+        require(
+            status == 200
+                && media == content
+                && cache == "no-store"
+                && vary == "Accept", "root failed to negotiate \(accept)",
+        )?
+        let text = string.view_utf8(body) ?=> |_| "root body is not UTF-8"
+        require(std.string.contains(text, marker), "wrong root representation for \(accept)")?
+    }
+    for (
+        suffix,
+        accept,
+        format,
+    ) in [
+        ("overview.md", "text/markdown", "text/markdown; charset=utf-8"),
+        ("metadata.json", "application/json", "application/json"),
+    ] {
+        let alias = string.slice(prefix, 0, string.byte_len(prefix) - 1)
+        let location = "\(prefix)1.0.0/\(suffix)"
+        let path = "\(alias)/\(suffix)"
+        let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 7000)
+        let (
+            _,
+            expected,
+        ) = check_conditional_route(client, base, location, "private, no-cache", deadline)?
+        let mut data: Bytes = list.new()
+        let req = std.http_client.Fetch(
+            method: "GET",
+            url: cat2(base, path),
+            headers: list.new(),
+            body: list.new(),
+        )
+        let head = std.http_client.fetch_all(client, mut data, req, deadline)
+            ?=> |_| "package alias unavailable"
+        require(
+            std.http_client.status(head) == 200
+                && response_field(head, b"content-location")
+                    == Some(string.into_bytes(clone(location)))
+                && response_field(head, b"cloudflare-cdn-cache-control") == Some(b"no-store")
+                && data == expected,
+            "current alias failed to resolve the exact representation",
+        )?
+        let mut headers: List[(String, String)] = list.new()
+        list.push(mut headers, ("Accept", clone(accept)))
+        let (
+            status,
+            media,
+            _,
+            vary,
+            _,
+            body,
+        ) = fetch_with_headers(client, "GET", cat2(base, alias), headers, list.new(), deadline)?
+        require(
+            status == 200 && media == format && vary == "Accept" && body == expected,
+            "package negotiation failed to serve the current alias",
+        )?
+    }
+    Ok(())
+}
+
 fn exact_arm(
     parent: Dir,
     net: Net,
@@ -490,17 +712,12 @@ fn exact_arm(
         ),
     )
     list.push(mut rows, web_row(web_doc(id, "1.3.0-alpha", 0, Active, "Preview"), take facts))
-    // The preview header is ten bytes longer. Each version uses the same fixed-width fields.
-    let at_cap = if witness == None {
-        261588u64
-    } else {
-        261598u64
-    }
-    for (version, width) in [("1.4.0", at_cap), ("1.5.0", at_cap + 1)] {
+    for (version, width) in [("1.4.0", 262000u64), ("1.5.0", 265000u64)] {
         let mut signature = string.new()
         std.string.push_repeat(mut signature, "x", width)
         let mut wide_exports: List[directory_facts.Export] = list.new()
         list.push(mut wide_exports, web_export("lib", "example", signature, "Checked."))
+        list.push(mut wide_exports, web_export("small", "tiny", "pub fn tiny() -> u64", "Tiny."))
         list.push(
             mut rows,
             web_row(
@@ -553,6 +770,7 @@ fn exact_arm(
     let base = loopback(addr)
     let path = "\(prefix)1.0.0/metadata.json"
     let checked = scoped fn(mut hand: ClockHand) -> Result[(), String] waits {
+        check_discovery_media(client, base, host_clock, prefix)?
         let html = page_http(client, base, host_clock, "\(prefix)1.0.0")?
         let html_text = string.view_utf8(html) ?=> |_| "HTML UTF-8"
         require(std.string.contains(html_text, "Version one"), "HTML selected a different version")?
@@ -566,7 +784,39 @@ fn exact_arm(
             first,
             witness != None,
         )?
+        let (
+            _,
+            _,
+            earlier,
+            _,
+            _,
+        ) = http_get_headers(
+            client,
+            base,
+            path,
+            list.new(),
+            std.clock.deadline_after_ms(host.mono_ns(host_clock), 7000),
+        )?
         clock.set_wall(mut hand, (first + 1) * 1000)
+        let mut conditional: List[(String, String)] = list.new()
+        list.push(
+            mut conditional,
+            ("If-None-Match", earlier ?=> |_| "cooldown omitted its validator"),
+        )
+        let (
+            updated,
+            _,
+            _,
+            _,
+            _,
+        ) = http_get_headers(
+            client,
+            base,
+            path,
+            conditional,
+            std.clock.deadline_after_ms(host.mono_ns(host_clock), 7000),
+        )?
+        require(updated == 200, "metadata returned 304 across the eligibility transition")?
         check_exact_json(
             client,
             base,
@@ -577,8 +827,7 @@ fn exact_arm(
             first + 1,
             witness != None,
         )?
-        let mut conditional: List[(String, String)] = list.new()
-        list.push(mut conditional, ("If-None-Match", "*"))
+        let conditional: List[(String, String)] = list.new()
         let (
             status,
             media,
@@ -594,12 +843,14 @@ fn exact_arm(
             std.clock.deadline_after_ms(host.mono_ns(host_clock), 7000),
         )?
         require(
-            status == 200 && media == "text/markdown; charset=utf-8" && cache == "no-store",
+            status == 200
+                && media == "text/markdown; charset=utf-8"
+                && cache == "private, no-cache",
             "Markdown GET selected another representation or cache policy",
         )?
         let text = string.view_utf8(md) ?=> |_| "overview UTF-8"
         require(
-            std.string.starts_with(text, "# Registry overview")
+            std.string.starts_with(text, "# acme.dev/checked@1 1.0.0")
                 && std.string.contains(text, "    pub fn example() -> u64"),
             "Markdown representation lost its checked export",
         )?
@@ -625,13 +876,81 @@ fn exact_arm(
             first + 1,
             witness != None,
         )?
-        let bounded = machine_http(client, base, host_clock, "\(prefix)1.4.0/overview.md", 200)?
-        require(list.len(bounded) == 262144, "Markdown should fit at the exact byte ceiling")?
-        let overflow = machine_http(client, base, host_clock, "\(prefix)1.5.0/overview.md", 422)?
-        require(
-            overflow == b"{\"error\":\"page_limit_exceeded\"}",
-            "over-limit Markdown should be refused whole",
-        )?
+        for version in ["1.4.0", "1.5.0"] {
+            let overview = machine_http(
+                client,
+                base,
+                host_clock, "\(prefix)\(version)/overview.md",
+                200,
+            )?
+            let content = string.view_utf8(overview) ?=> |_| "overview is not UTF-8"
+            require(
+                list.len(overview) <= 262144
+                    && std.string.contains(content, "POST /v1/discovery/interface"),
+                "an oversized overview did not link to the remaining interface within budget",
+            )?
+            let raw = machine_http(
+                client,
+                base,
+                host_clock, "\(prefix)\(version)/metadata.json",
+                200,
+            )?
+            let json = directory_facts.object(
+                string.from_utf8(take raw) ?=> |_| "metadata is not UTF-8",
+            )?
+            require(
+                map.get(json, "checked_interface") == None
+                    && directory_facts.member(json, "interface_cursor")? == "[0,0]"
+                    && directory_facts.member(json, "interface_truncated")? == "true",
+                "oversized interface did not return a continuation",
+            )?
+        }
+        for (extra, filtered) in [("", false), (",\"module\":\"small\"", true)] {
+            let args = "{\"identity\":\"acme.dev/checked@1\",\"version\":\"1.5.0\"\(extra)}"
+            let (
+                status,
+                _,
+                _,
+                _,
+                _,
+                raw,
+            ) = fetch_with_headers(
+                client,
+                "POST",
+                cat2(base, "/v1/discovery/info"),
+                list.new(),
+                string.into_bytes(take args),
+                std.clock.deadline_after_ms(host.mono_ns(host_clock), 7000),
+            )?
+            require(status == 200, "info refused metadata for a release with a large interface")?
+            let card = directory_facts.object(
+                string.from_utf8(take raw) ?=> |_| "info is not UTF-8",
+            )?
+            require(
+                directory_facts.text(card, "version")? == "1.5.0",
+                "info returned another release",
+            )?
+            if filtered {
+                let rows = directory_facts.array(
+                    directory_facts.member(card, "checked_interface")?,
+                )?
+                require(
+                    list.len(rows) == 1,
+                    "info passed an unfiltered interface to the byte limit",
+                )?
+                let export = directory_facts.object(rows[0])?
+                require(
+                    directory_facts.text(export, "signature")? == "pub fn tiny() -> u64",
+                    "info omitted the selected module's signature",
+                )?
+            } else {
+                require(
+                    directory_facts.member(card, "interface_cursor")? == "[0,0]"
+                        && directory_facts.member(card, "interface_truncated")? == "true",
+                    "info lost the continuation for a large checked interface",
+                )?
+            }
+        }
         let gone = machine_http(client, base, host_clock, "\(prefix)1.2.0/metadata.json", 410)?
         require(gone == b"{\"error\":\"release_taken_down\"}", "takedown exposed metadata")?
         let missing = machine_http(client, base, host_clock, "\(prefix)1.9.9/metadata.json", 404)?

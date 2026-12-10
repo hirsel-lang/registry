@@ -1,0 +1,113 @@
+const TARGET_BYTES: u64 = 16384
+
+const MAX_BYTES: u64 = 32768
+
+// Every rendered row uses at least 40 bytes, so this retains enough ranked rows
+// to fill the target even when every retained package has the shortest row.
+const COMMUNITY_CANDIDATES: u64 = TARGET_BYTES / 40
+
+const COMMUNITY: String =
+    "\n## Community packages (top by dependents; full list in /index.json)\n\n"
+
+pub type Catalog: send {
+    witness: deploy_config.WitnessPolicy
+}
+
+fn package_line(doc: directory_facts.Document) -> String {
+    let identity = view doc.identity
+    let mut authority = string.new()
+    if doc.verdict == "kinds" {
+        std.string.join(mut authority, doc.kinds, "+")
+    } else {
+        string.push(mut authority, doc.verdict)
+    }
+    "- [\(identity)](/p/\(identity)/overview.md) (\(doc.version), \(authority)): \(directory_metadata.inline(doc.description))\n"
+}
+
+pub fn catalog(
+    tx: store.Tx,
+    env: (directory.Tables, Catalog),
+) -> Result[directory_machine.Entity, directory_machine.Error] {
+    let (tables, args) = view env
+    let release = directory_graph.head(tx, tables, Release) ?=> |_| Unavailable
+    let status = directory_graph.head(tx, tables, Status) ?=> |_| Unavailable
+    let release_hash = directory_machine.hash16(release.hash)
+    let status_hash = directory_machine.hash16(status.hash)
+    let trust = if deploy_config.preview(args.witness) {
+        "preview-unwitnessed"
+    } else {
+        "witnessed"
+    }
+    let mut body = string.from(
+        "# Hirsel Package Registry (pkg.hirsel.ai)\n\n> Signed, compiler-checked Hirsel libraries with verified public interfaces and reached authority.\n\n",
+    )
+    string.push(mut body, "Trust: \(trust) | Release head: \(release.size) \(release_hash)\n")
+    string.push(
+        mut body,
+        "CLI: `hirsel search \"<query>\" --json` | `hirsel info <id>` | `hirsel add <id> [--allow K1,K2]`\n",
+    )
+    string.push(
+        mut body,
+        "APIs: `POST /v1/discovery/{search,info,symbol_search,code_search,interface,source}` | `POST /mcp` | `GET /index.json`\n",
+    )
+    string.push(
+        mut body,
+        "Package docs: `GET /p/<id>@<major>/overview.md` (or `metadata.json`, or `Accept: text/markdown` on `/p/<id>@<major>`)\n",
+    )
+    string.push(
+        mut body,
+        "Guides: `/enroll` | `/policy` (both support `Accept: text/markdown`)\n\n## Official packages (hirsel.ai/*)\n\n",
+    )
+    let mut community: List[(u64, String)] = list.new()
+    let mut community_count = 0u64
+    let mut rows = store.range(tx, tables.graph.current, Unbounded, Unbounded) ?=> |_| Unavailable
+    while let Some((identity, link)) = store.next_in(tx, mut rows) ?=> |_| Unavailable {
+        let doc = (store.fetch(tx, tables.docs, link.root) ?=> |_| Unavailable) ?=> |_| Unavailable
+        if doc.lifecycle != Active {
+            continue
+        }
+        if directory_facts.official(doc) {
+            let row = package_line(doc)
+            if string.byte_len(body) + string.byte_len(row) > MAX_BYTES {
+                return Error(TooLarge)
+            }
+            string.push(mut body, row)
+            continue
+        }
+        community_count += 1
+        let users = store.totals(tx, tables.used_count, identity) ?=> |_| Unavailable
+        let mut place = 0u64
+        while place < list.len(community) && community[place].0 >= users.count {
+            place += 1
+        }
+        if place < COMMUNITY_CANDIDATES {
+            list.insert(mut community, place, (users.count, package_line(doc)))
+            if list.len(community) > COMMUNITY_CANDIDATES {
+                let _ = list.pop(mut community)
+            }
+        }
+    }
+    string.push(mut body, COMMUNITY)
+    let mut remaining = community_count
+    for (_, row) in community {
+        // Reserve room for the omission notice, including a 20-digit count.
+        if string.byte_len(body) + string.byte_len(row) + 82 > TARGET_BYTES {
+            break
+        }
+        string.push(mut body, row)
+        remaining -= 1
+    }
+    if remaining != 0 {
+        string.push(
+            mut body, "\n\(remaining) more packages in /index.json and POST /v1/discovery/search\n",
+        )
+    }
+    if string.byte_len(body) > MAX_BYTES {
+        return Error(TooLarge)
+    }
+    Ok(directory_machine.Entity(
+        body: take body,
+        etag: "\"llms-\(release_hash)-\(status_hash)\"",
+        content_location: None,
+    ))
+}

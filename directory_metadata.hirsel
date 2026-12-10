@@ -1,8 +1,9 @@
-pub type Representation: send = Json | Markdown
+pub type Representation: key + send = Json | Markdown
+
+pub type Target: send = Identity(String, Option[String]) | Root(String)
 
 pub type Exact: send {
-    identity: String,
-    version: String,
+    target: Target,
     format: Representation
 }
 
@@ -17,7 +18,9 @@ pub type Metadata: send {
     release: directory_graph.Head,
     status: directory_graph.Head,
     doc: directory_facts.Document,
-    facts: directory_facts.Facts
+    facts: directory_facts.Facts,
+    flags: List[directory_scope.Flag],
+    dependents_count: u64
 }
 
 type Eligibility: codec {
@@ -54,24 +57,38 @@ pub fn path(raw: Bytes) -> Option[Result[Exact, directory_machine.Error]] {
     } else {
         return None
     }
-    let (identity, version) = version_parts(versioned)?
-    if !registry_auth.registry_identity(identity)
-        || !registry_auth.label_version(identity, version) {
+    let Some(target) = package_target(versioned) else {
         return Some(Error(InvalidQuery))
     }
-    Some(Ok(Exact(identity: take identity, version: take version, format)))
+    Some(Ok(Exact(target: take target, format)))
+}
+
+fn package_target(tail: String) -> Option[Target] {
+    if let Some((identity, version)) = version_parts(tail) {
+        if registry_auth.registry_identity(identity)
+            && registry_auth.label_version(identity, version) {
+            return Some(Identity(take identity, Some(take version)))
+        }
+    } else if registry_auth.registry_identity(tail) {
+        return Some(Identity(clone(tail), None))
+    }
+    None
+}
+
+pub fn negotiated(raw: Bytes, format: Representation) -> Option[Exact] {
+    let text = string.view_utf8(raw)?
+    let tail = std.string.strip_prefix(text, "/p/")?
+    Some(Exact(target: package_target(tail)?, format))
 }
 
 pub fn version_path(target: String) -> Option[(String, String)] {
     let Some(tail) = std.string.strip_prefix(target, "/p/") else {
         return None
     }
-    let (identity, version) = version_parts(tail)?
-    if !registry_auth.registry_identity(identity)
-        || !registry_auth.label_version(identity, version) {
-        return None
+    if let Some(Identity(identity, Some(version))) = package_target(tail) {
+        return Some((take identity, take version))
     }
-    Some((take identity, take version))
+    None
 }
 
 fn version_parts(versioned: String) -> Option[(String, String)] {
@@ -87,16 +104,49 @@ fn version_parts(versioned: String) -> Option[(String, String)] {
     Some(("\(name)@\(major)", string.from(version)))
 }
 
+pub fn resolve(
+    tx: store.Tx,
+    tables: directory.Tables,
+    target: Target,
+) -> Result[Label, directory_machine.Error] {
+    let (identity, version) = match target {
+        Root(root) => {
+            let doc = (store.fetch(tx, tables.docs, root) ?=> |_| Unavailable)
+                ?=> |_| MissingRelease
+            (clone(doc.identity), clone(doc.version))
+        },
+        Identity(id, Some(v)) => (clone(id), clone(v)),
+        Identity(id, None) => {
+            let link = (store.fetch(tx, tables.graph.current, id) ?=> |_| Unavailable)
+                ?=> |_| MissingRelease
+            (clone(id), clone(link.version))
+        },
+    }
+    let label = store.fetch(tx, tables.labels, (take identity, take version)) ?=> |_| Unavailable
+    let Some(found) = take label else {
+        return Error(MissingRelease)
+    }
+    Ok(take found)
+}
+
+pub fn selected_root(
+    tx: store.Tx,
+    tables: directory.Tables,
+    target: Target,
+) -> Result[String, directory_machine.Error] {
+    if let Root(root) = target {
+        return Ok(clone(root))
+    }
+    let label = resolve(tx, tables, target)?
+    Ok(clone(label.root))
+}
+
 pub fn lookup(
     tx: store.Tx,
-    env: (directory.Tables, Exact),
+    env: (directory.Tables, Target),
 ) -> Result[Metadata, directory_machine.Error] {
     let (tables, wanted) = view env
-    let label = (
-        store.fetch(tx, tables.labels, (clone(wanted.identity), clone(wanted.version)))
-            ?=> |_| Unavailable
-    )
-        ?=> |_| MissingRelease
+    let label = resolve(tx, tables, wanted)?
     let doc = (store.fetch(tx, tables.docs, label.root) ?=> |_| Unavailable) ?=> |_| Unavailable
     if pending.taken_down(doc.lifecycle) {
         return Error(TakenDown)
@@ -104,12 +154,16 @@ pub fn lookup(
     let facts = (store.fetch(tx, tables.facts, label.root) ?=> |_| Unavailable) ?=> |_| Unavailable
     let release = directory_graph.head(tx, tables, Release) ?=> |_| Unavailable
     let status = directory_graph.head(tx, tables, Status) ?=> |_| Unavailable
+    let flags = directory_scope.flags(tx, tables, doc) ?=> |_| Unavailable
+    let users = store.totals(tx, tables.used_count, doc.identity) ?=> |_| Unavailable
     Ok(Metadata(
         label: take label,
         release: take release,
         status: take status,
         doc: take doc,
         facts: take facts,
+        flags: take flags,
+        dependents_count: users.count,
     ))
 }
 
@@ -152,33 +206,44 @@ fn eligibility(
     ))
 }
 
-fn put_exports(
-    mut wire: String,
-    exports: List[directory_facts.Export],
-) -> Result[(), directory_machine.Error] {
-    string.push(mut wire, "[")
+// The cursor is an index and byte offset into the paginated interface tool.
+fn put_exports(mut wire: String, exports: List[directory_facts.Export], module: Option[String]) {
+    let mut rows = string.from("[")
     let mut first = true
     for item in exports {
+        if let Some(path) = view module {
+            if item.module_path != path {
+                continue
+            }
+        }
         let row = "{\"module_path\":\(pending.quoted(item.module_path)),\"name\":\(pending.quoted(item.name)),\"definition\":\(pending.quoted(item.definition)),\"signature\":\(pending.quoted(item.signature)),\"item\":\(item.item)}"
-        if string.byte_len(wire) + string.byte_len(row) + 2 > METADATA_BYTES {
-            return Error(TooLarge)
+        if string.byte_len(rows) + string.byte_len(row) + 2 > 65536 {
+            string.push(mut wire, ",\"interface_truncated\":true,\"interface_cursor\":[0,0]")
+            return
         }
         if !first {
-            string.push(mut wire, ",")
+            string.push(mut rows, ",")
         }
         first = false
-        string.push(mut wire, row)
+        string.push(mut rows, row)
     }
-    string.push(mut wire, "]")
-    Ok(())
+    string.push(mut rows, "]")
+    string.push(mut wire, ",\"checked_interface\":")
+    string.push(mut wire, rows)
 }
 
-fn json(data: Metadata, age: Eligibility) -> Result[String, directory_machine.Error] {
+fn json(
+    data: Metadata,
+    age: Eligibility,
+    include_interface: bool,
+    module: Option[String],
+) -> Result[String, directory_machine.Error] {
     let info = view data.doc
     let url = directory_graph.package_url(info.identity, Some(clone(info.version)))
     let mut wire = string.from(
-        "{\"schema\":1,\"identity\":\(pending.quoted(info.identity)),\"version\":\(pending.quoted(info.version)),\"root\":\(pending.quoted(data.label.root))",
+        "{\"schema\":1,\"origin\":\"registry\",\"identity\":\(pending.quoted(info.identity)),\"version\":\(pending.quoted(info.version)),\"root\":\(pending.quoted(data.label.root))",
     )
+    let description = pending.quoted(info.description)
     let authority = view data.facts.authority
     if string.byte_len(authority) > METADATA_BYTES {
         return Error(TooLarge)
@@ -187,11 +252,27 @@ fn json(data: Metadata, age: Eligibility) -> Result[String, directory_machine.Er
         mut wire, ",\"release_head\":\(directory_machine.head_json(data.release)),\"status_head\":\(directory_machine.head_json(data.status)),\"selection\":\(mcp.rpc.typed_json(age))",
     )
     string.push(
-        mut wire, ",\"overview\":{\"url\":\(pending.quoted(url)),\"publisher_description\":\(pending.quoted(info.description)),\"authority_verdict\":\(pending.quoted(info.verdict))},\"authority\":",
+        mut wire, ",\"overview\":{\"url\":\(pending.quoted(url)),\"publisher_description\":\(description),\"authority_verdict\":\(pending.quoted(info.verdict))},\"authority\":",
     )
     string.push(mut wire, authority)
-    string.push(mut wire, ",\"checked_interface\":")
-    put_exports(mut wire, data.facts.exports)?
+    string.push(
+        mut wire, ",\"description\":\(description),\"official\":\(mcp.rpc.typed_json(directory_facts.official(info))),\"status\":\(pending.quoted(pending.lifecycle_tag(info.lifecycle)))",
+    )
+    string.push(
+        mut wire, ",\"flags\":\(mcp.rpc.typed_json(data.flags)),\"advisories\":\(mcp.rpc.encode_object(info.advisories)),\"deps_count\":\(map.len(data.facts.ceilings)),\"dependents_count\":\(data.dependents_count)",
+    )
+    string.push(
+        mut wire, ",\"modules\":\(mcp.rpc.typed_json(info.modules)),\"install\":\(pending.quoted(info.install))",
+    )
+    if let Some(topics) = view info.topics {
+        string.push(mut wire, ",\"topics\":\(mcp.rpc.typed_json(topics))")
+    }
+    if map.len(data.facts.module_docs) != 0 {
+        string.push(mut wire, ",\"module_docs\":\(mcp.rpc.typed_json(data.facts.module_docs))")
+    }
+    if include_interface {
+        put_exports(mut wire, data.facts.exports, module)
+    }
     string.push(mut wire, "}")
     if string.byte_len(wire) > METADATA_BYTES {
         return Error(TooLarge)
@@ -210,29 +291,99 @@ fn code_block(mut wire: String, text: String) {
     }
 }
 
+pub fn inline(text: String) -> String {
+    let clean = directory_html.sanitize(text)
+    let mut out = string.new()
+    let mut at = 0u64
+    let size = string.byte_len(clean)
+    for i in 0u64 .. size {
+        let byte = string.as_bytes(clean)[i]
+        if byte == b'\r' || byte == b'\n' || byte == b'\t' {
+            string.push(mut out, string.slice(clean, at, i))
+            string.push(mut out, " ")
+            at = i + 1
+        } else if list.contains(b"\\`*_{}[]<>()!#|&", byte) {
+            string.push(mut out, string.slice(clean, at, i))
+            string.push(mut out, "\\")
+            at = i
+        }
+    }
+    string.push(mut out, string.slice(clean, at, size))
+    take out
+}
+
 fn markdown(data: Metadata, age: Eligibility) -> Result[String, directory_machine.Error] {
     let doc = view data.doc
-    let mut text = string.from("# Registry overview\n\n")
-    code_block(mut text, "\(doc.identity)/\(doc.version)")
+    let mut text = string.from("# \(doc.identity) \(doc.version)\n\n\(inline(doc.description))\n\n")
+    if directory_facts.official(doc) {
+        string.push(mut text, "Official package\n")
+    } else {
+        string.push(mut text, "Scope: \(doc.scope)\n")
+    }
+    if let Some(topics) = view doc.topics {
+        string.push(mut text, "Topics: ")
+        std.string.join(mut text, topics, ", ")
+        string.push(mut text, "\n")
+    }
+    string.push(mut text, "\n## Install & Authority\n\n")
+    code_block(mut text, doc.install)
+    string.push(mut text, "\n")
+    code_block(mut text, "Authority verdict: \(doc.verdict)")
+    if doc.verdict == "conditional" {
+        code_block(mut text, "Caller-supplied capabilities")
+    }
+    if list.len(doc.reached) != 0 {
+        let mut reached = string.from("Reached kinds: ")
+        std.string.join(mut reached, doc.reached, ", ")
+        code_block(mut text, reached)
+    }
     code_block(mut text, "Package root: \(data.label.root)")
     code_block(mut text, "Signed release head: \(data.release.size) \(data.release.hash)")
     code_block(mut text, "Signed status head: \(data.status.size) \(data.status.hash)")
     code_block(mut text, "Trust mode: \(age.trust_mode)")
-    code_block(mut text, "As of: \(age.as_of)")
-    code_block(mut text, "Verified age anchor: \(age.age_anchor)")
-    code_block(mut text, "Default eligible after: \(age.default_eligible_after)")
     code_block(mut text, "Automatic selection: \(age.reason)")
-    code_block(mut text, "Authority verdict: \(doc.verdict)")
-    string.push(mut text, "\n## Checked interface\n\n")
-    for item in data.facts.exports {
-        code_block(mut text, item.definition)
-        code_block(mut text, item.signature)
-        string.push(mut text, "\n")
-        if string.byte_len(text) > METADATA_BYTES {
-            return Error(TooLarge)
+    code_block(mut text, "Active advisories: \(map.len(doc.advisories))")
+    if list.len(doc.modules) != 0 {
+        if let Some(usage) = map.get(data.facts.module_docs, doc.modules[0]) {
+            string.push(mut text, "\n## Overview & Usage\n\n\(usage)\n")
         }
     }
+    string.push(mut text, "\n## Public Interface by Module\n\n")
+    let mut last: Option[String] = None
+    for item in data.facts.exports {
+        let mut row = string.new()
+        if last != Some(clone(item.module_path)) {
+            string.push(mut row, "### \(inline(item.module_path))\n\n")
+            last = Some(clone(item.module_path))
+        }
+        let fields = object_doc(item.item)
+        if let Some(summary) = view fields {
+            string.push(mut row, "\(inline(summary))\n\n")
+        }
+        code_block(mut row, item.signature)
+        string.push(mut row, "\n")
+        if string.byte_len(text) + string.byte_len(row) + 90 > METADATA_BYTES {
+            string.push(
+                mut text,
+                "More exports are available through POST /v1/discovery/interface.\n",
+            )
+            break
+        }
+        string.push(mut text, row)
+    }
+    if string.byte_len(text) > METADATA_BYTES {
+        return Error(TooLarge)
+    }
     Ok(take text)
+}
+
+fn object_doc(item: String) -> Option[String] {
+    let Ok(fields) = directory_facts.object(item) else {
+        return None
+    }
+    let doc = mcp.rpc.field_text(fields, "doc")?
+    let (first, _) = std.string.next_split(doc, 0, "\n")?
+    Some(string.from(first))
 }
 
 pub fn render(
@@ -240,10 +391,12 @@ pub fn render(
     format: Representation,
     witness: Option[u64],
     now: u64,
+    include_interface: bool,
+    module: Option[String],
 ) -> Result[String, directory_machine.Error] {
     let age = eligibility(data.doc, witness, now)?
     match format {
-        Json => json(data, age),
+        Json => json(data, age, include_interface, module),
         Markdown => markdown(data, age),
     }
 }

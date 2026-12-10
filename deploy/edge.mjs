@@ -35,7 +35,7 @@ function allowedMethods(path) {
   if (path === '/v1/submit' || /^\/v1\/discovery\/[^/]+$/.test(path) && path !== '/v1/discovery/ready') {
     return ['POST'];
   }
-  if (path === '/' || path === '/search' || path === '/index.json' || path === '/v1/discovery/ready' || denial.test(path) ||
+  if (path === '/' || path === '/search' || path === '/llms.txt' || path === '/index.json' || path === '/v1/discovery/ready' || denial.test(path) ||
       ['/p/', '/s/'].some(prefix => path.startsWith(prefix))) {
     return ['GET', 'HEAD'];
   }
@@ -60,45 +60,14 @@ const notFoundPage = `<!doctype html>
 <p><a href="/">Browse Hirsel packages</a></p></main>
 `;
 
-function positiveQ(raw) {
-  const q = raw.trim();
-  if (!q) return false;
-  const num = Number(q);
-  return Number.isFinite(num) && num > 0;
-}
-
-function selectsMedia(item, mediaType) {
-  const parts = item.split(';');
-  if (parts[0].trim().toLowerCase() !== mediaType) return false;
-  for (let i = 1; i < parts.length; i++) {
-    const param = parts[i].trim();
-    if (param.toLowerCase().startsWith('q=')) {
-      return positiveQ(param.slice(2));
-    }
-  }
-  return true;
-}
-
-function wantsText(headers) {
-  const accept = headers.get('Accept');
-  if (!accept) return false;
-  let text = false;
-  for (const item of accept.split(',')) {
-    if (selectsMedia(item, 'text/html') || selectsMedia(item, 'application/xhtml+xml')) {
-      return false;
-    }
-    if (selectsMedia(item, 'text/plain')) text = true;
-  }
-  return text;
-}
-
 function isDatastar(headers) {
   return (headers.get('Datastar-Request') || '').trim().toLowerCase() === 'true';
 }
 
 function htmlPageRoute(path) {
-  return path === '/' || path === '/search' ||
+  return path === '/search' ||
     (path.startsWith('/p/') && !staticFiles.has(path) &&
+     !/@[0-9]+(?:\/[^/]+)?$/.test(path) &&
      !path.endsWith('/metadata.json') && !path.endsWith('/overview.md') &&
      !/\/(?:README|USAGE)\.(?:md|json|html)$/.test(path));
 }
@@ -144,8 +113,8 @@ export default {
 
     const headers = new Headers(request.headers);
     const cacheable = !headers.has('Authorization') && (
-      (staticRoute && path !== '/status/checkpoint') ||
-      (htmlPageRoute(path) && !isDatastar(headers) && !(path === '/' && wantsText(headers)))
+      (staticRoute && !['/status/checkpoint', '/enroll', '/policy'].includes(path)) ||
+      (htmlPageRoute(path) && !isDatastar(headers))
     );
     if (cacheable) headers.delete('Cookie');
     // Cloudflare derives CF-Connecting-IP from x-real-ip on same-zone subrequests.

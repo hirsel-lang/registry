@@ -84,65 +84,87 @@ fn split(s: String, sep: u8) -> List[String] {
     take parts
 }
 
-// RFC 9110 §12.4.2 qvalue: "0" ["." 0*3DIGIT] / "1" ["." 0*3("0")].
-fn positive_q(data: Bytes) -> bool noalloc {
+// RFC 9110 qvalues are expressed here in thousandths.
+fn quality_value(data: Bytes) -> u64 noalloc {
     let n = list.len(data)
     if n == 0 || n > 5 || (data[0] != b'0' && data[0] != b'1') {
-        return false
+        return 0
     }
     if n > 1 && data[1] != b'.' {
-        return false
+        return 0
+    }
+    let mut weight = 100u64
+    let mut value = if data[0] == b'1' {
+        1000u64
+    } else {
+        0u64
     }
     for i in 2u64 .. n {
         if data[i] < b'0' || data[i] > b'9' || (data[0] == b'1' && data[i] != b'0') {
-            return false
+            return 0
         }
+        value += int.widen(data[i] - b'0') * weight
+        weight /= 10
     }
-    for b in data {
-        if b >= b'1' && b <= b'9' {
-            return true
-        }
-    }
-    false
+    value
 }
 
-/// True iff the media range names `media` (case-insensitively) with a q absent or above zero.
-fn selects(range: String, media: String) -> bool noalloc {
+fn media_quality(range: String, media: String) -> u64 noalloc {
     let Some((kind, next)) = std.string.next_split(range, 0, ";") else {
-        return false
+        return 0
     }
     if !std.http1.equal_ascii(std.http1.trim_ows(string.as_bytes(kind)), string.as_bytes(media)) {
-        return false
+        return 0
     }
     let mut at = next
     while let Some((parameter, after)) = std.string.next_split(range, at, ";") {
         let setting = std.http1.trim_ows(string.as_bytes(parameter))
         let n = list.len(setting)
         if n >= 2 && std.http1.equal_ascii(list.slice(setting, 0, 2), string.as_bytes("q=")) {
-            return positive_q(std.http1.trim_ows(list.slice(setting, 2, n)))
+            return quality_value(std.http1.trim_ows(list.slice(setting, 2, n)))
         }
         at = after
     }
-    true
+    1000
 }
 
-/// True iff some Accept field selects text/plain and none selects text/html or
-/// application/xhtml+xml. Browsers, */*, an absent Accept and any other type get the page.
-fn wants_text(accept: List[String]) -> bool noalloc {
-    let mut text = false
+fn quality(accept: List[String], media: String) -> u64 noalloc {
+    let mut best = 0u64
     for field in accept {
         let mut at = 0u64
         while let Some((item, next)) = std.string.next_split(field, at, ",") {
-            if selects(item, "text/html") || selects(item, "application/xhtml+xml") {
-                return false
-            }
-            if selects(item, "text/plain") {
-                text = true
-            }
+            best = order.max(best, media_quality(item, media))
             at = next
         }
     }
-    text
+    best
+}
+
+pub type Media: key + send = Html | Plain | Markdown | Json
+
+pub fn negotiate(accept: List[String], root: bool, json: bool) -> Media noalloc {
+    let html = order.max(quality(accept, "text/html"), quality(accept, "application/xhtml+xml"))
+    let md = quality(accept, "text/markdown")
+    let data = if json {
+        quality(accept, "application/json")
+    } else {
+        0
+    }
+    let plain = if root {
+        quality(accept, "text/plain")
+    } else {
+        0
+    }
+    if md > html && md >= data && md >= plain {
+        return Markdown
+    }
+    if data > html && data >= plain {
+        return Json
+    }
+    if plain > html || (root && html == 0 && quality(accept, "*/*") != 0) {
+        return Plain
+    }
+    Html
 }
 
 pub const PREVIEW_LABEL: String =
@@ -161,13 +183,16 @@ fn root_text(witness: deploy_config.WitnessPolicy) -> String {
             PREVIEW_LABEL
         },
     )
-    string.push(mut body, "\n")
+    string.push(
+        mut body,
+        "\nllms /llms.txt\nindex /index.json\nmcp /mcp\ndiscovery /v1/discovery/\n",
+    )
     take body
 }
 
-/// The machine trust label for GET / when the client asks for text/plain; None means the page.
+/// The machine trust label and discovery pointers for GET /.
 pub fn root(accept: List[String], witness: deploy_config.WitnessPolicy) -> Option[Reply] {
-    if !wants_text(accept) {
+    if negotiate(accept, true, true) != Plain {
         return None
     }
     let mut fields: List[(String, String)] = list.new()
@@ -1829,15 +1854,20 @@ fn catalogue_rows(
     f: Find,
 ) -> Result[(directory_query.Catalogue, List[Row]), ()] {
     let args = directory_query.SearchArgs(
+        filter: Some(directory_query.PackageFilter(
+            pure_only: Some(f.pure),
+            authority: clone(f.authority),
+            authority_within: None,
+            scope: None,
+        )),
+        all_versions: None,
         query: "",
-        authority_within: None,
-        pure_only: Some(f.pure),
-        scope: None,
+
         status: None,
         signature: None,
         depends_on: None,
         depends_on_identity: None,
-        authority: clone(f.authority),
+
         limit: None,
     )
     let listed = directory_query.catalogue(tx, tables, args, clone(f.sort), f.page, CATALOGUE_PAGE)
@@ -2203,15 +2233,20 @@ fn package_results(
         return catalogue_results(tx, tables, site, f, sse)
     }
     let args = directory_query.SearchArgs(
+        filter: Some(directory_query.PackageFilter(
+            pure_only: Some(f.pure),
+            authority: clone(f.authority),
+            authority_within: None,
+            scope: None,
+        )),
+        all_versions: None,
         query: clone(f.q),
-        authority_within: None,
-        pure_only: Some(f.pure),
-        scope: None,
+
         status: None,
         signature: None,
         depends_on: None,
         depends_on_identity: clone(f.depends_on),
-        authority: clone(f.authority),
+
         limit: None,
     )
     let found = directory_query.packages(tx, tables, args, f.page, PAGE_SIZE) ?=> |_| ()
@@ -2295,9 +2330,15 @@ fn symbol_results(
         return prompt(site, f, sse)
     }
     let args = directory_query.SymbolArgs(
+        filter: Some(directory_query.PackageFilter(
+            pure_only: Some(f.pure),
+            authority: clone(f.authority),
+            authority_within: None,
+            scope: None,
+        )),
+        identity: None,
         query: clone(f.q),
-        pure_only: Some(f.pure),
-        authority: clone(f.authority),
+
         page: Some(f.page),
         limit: Some(PAGE_SIZE),
     )
@@ -2426,6 +2467,8 @@ fn code_results(
         return prompt(site, f, sse)
     }
     let args = directory_query.CodeArgs(
+        filter: None,
+        identity: None,
         query: clone(f.q),
         page: Some(f.page),
         limit: Some(PAGE_SIZE),

@@ -7,7 +7,7 @@ const host = 'pkg.hirsel.ai';
 globalThis.fetch = (request, init) => new Promise((resolve, reject) => {
   const headers = Object.fromEntries(request.headers);
   const target = new URL(request.url);
-  assert.equal(init?.cache, target.pathname === '/' ? undefined : 'no-store');
+  assert.equal(init?.cache, 'no-store');
   const forwarded = http.request({
     socketPath, path: target.pathname + target.search, method: request.method,
     headers: { ...headers, host },
@@ -25,7 +25,7 @@ globalThis.fetch = (request, init) => new Promise((resolve, reject) => {
 });
 
 const routes = [
-  '/', '/index.json?limit=1&after=cursor',
+  '/', '/llms.txt', '/index.json?limit=1&after=cursor',
   '/p/hirsel.ai/pkg@1/1.0.0/metadata.json',
   '/p/hirsel.ai/pkg@1/1.0.0/overview.md',
 ];

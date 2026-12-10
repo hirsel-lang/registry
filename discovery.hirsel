@@ -1329,24 +1329,32 @@ pub fn answers(
             Readiness => true,
             _ => false,
         }
+        let info = directory_service.info_request(job.request)
         let machine = match view job.request {
-            MachineIndex(_) | MachineMetadata(_) => true,
-            _ => false,
+            MachineIndex(_) | MachineLlms(_) | MachineMetadata(_) => true,
+            _ => option.is_some(info),
         }
+        let covering_age = scoped fn(
+            covering: directory_graph.Head,
+            served: directory_graph.Head,
+            now: u64,
+        ) -> Result[Option[u64], String] waits {
+            age(covering, served, now, job.deadline)
+        }
+        let now = host.wall_ms(lane.clock) / 1000
         let prepared = if let MachineMetadata(exact) = view job.request {
             directory_service.metadata(
                 lane.reader,
                 pin,
-                exact,
-                host.wall_ms(lane.clock) / 1000,
-                scoped fn(
-                    covering: directory_graph.Head,
-                    served: directory_graph.Head,
-                    now: u64,
-                ) -> Result[Option[u64], String] waits {
-                    age(covering, served, now, job.deadline)
-                },
+                exact.target,
+                Some(exact.format),
+                true,
+                None,
+                now,
+                covering_age,
             )
+        } else if let Some(q) = view info {
+            directory_service.info(lane.reader, pin, q, now, covering_age)
         } else {
             directory_service.answer(
                 profile,

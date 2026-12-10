@@ -69,39 +69,62 @@ fn read_calls(take job: DiscoveryReader) waits {
             },
             _ => false,
         }
-        let value = directory_service.answer(
-            policy.defaults(),
-            job.reader,
-            job.snapshot,
-            job.tables,
-            request,
-            scoped fn(root: String) -> Result[Bytes, String] {
-                if inventory {
-                    return Error("inventory fetched a frame")
-                }
-                if root == job.current_root {
-                    return Ok(clone(job.current_frame))
-                }
-                if root != pending.library_root(fixture_content()) {
-                    return Error("wrong frame key")
-                }
-                Ok(clone(job.frame))
-            },
-            scoped fn(
-                content: Bytes,
-                path: String,
-                limit: u64,
-            ) -> Result[String, mcp_hub.Error] waits {
-                if inventory {
-                    return Error(Internal)
-                }
-                if path == "crashed.hirsel" {
-                    return Error(Internal)
-                }
-                discovery.compiler_source(job.compiler, content, path, limit)
-            },
-            no_deny_rows,
-        )
+        let stamped = result
+            .unwrap(directory_service.release_head(job.reader, job.snapshot, job.tables))
+        let value = if let Some(q) = directory_service.info_request(request) {
+            let pin = directory_service.Pin(
+                snapshot: clone(job.snapshot),
+                tables: store.copy_env(job.tables),
+                head: clone(stamped),
+            )
+            directory_service.info(
+                job.reader,
+                pin,
+                q,
+                1800000000,
+                scoped fn(
+                    _covering: directory_graph.Head,
+                    _served: directory_graph.Head,
+                    _now: u64,
+                ) -> Result[Option[u64], String] {
+                    Ok(None)
+                },
+            )
+        } else {
+            directory_service.answer(
+                policy.defaults(),
+                job.reader,
+                job.snapshot,
+                job.tables,
+                request,
+                scoped fn(root: String) -> Result[Bytes, String] {
+                    if inventory {
+                        return Error("inventory fetched a frame")
+                    }
+                    if root == job.current_root {
+                        return Ok(clone(job.current_frame))
+                    }
+                    if root != pending.library_root(fixture_content()) {
+                        return Error("wrong frame key")
+                    }
+                    Ok(clone(job.frame))
+                },
+                scoped fn(
+                    content: Bytes,
+                    path: String,
+                    limit: u64,
+                ) -> Result[String, mcp_hub.Error] waits {
+                    if inventory {
+                        return Error(Internal)
+                    }
+                    if path == "crashed.hirsel" {
+                        return Error(Internal)
+                    }
+                    discovery.compiler_source(job.compiler, content, path, limit)
+                },
+                no_deny_rows,
+            )
+        }
         let guarded = directory_service.fenced(
             job.reader,
             job.snapshot,
@@ -112,12 +135,11 @@ fn read_calls(take job: DiscoveryReader) waits {
             },
             scoped fn() {},
         )
-        let stamped = directory_service.release_head(job.reader, job.snapshot, job.tables)
         let _ = channel.try_send(
             reply,
             directory_service.Response(
                 answer: take guarded,
-                head: Some(result.unwrap(take stamped)),
+                head: Some(take stamped),
                 release_freshness: None,
             ),
         )
@@ -166,10 +188,116 @@ fn dispatched(
     Ok((take text, string.byte_len(envelope)))
 }
 
+fn selector_http(
+    client: std.http_client.Client,
+    clock: Clock,
+    address: Addr,
+    name: String,
+    arguments: String,
+    want: u16,
+) -> Result[String, String] waits {
+    let path = "/v1/discovery/\(name)"
+    let mut body: List[std.http_client.Segment] = list.new()
+    list.push(mut body, Plain(string.into_bytes(clone(arguments))))
+    let req = std.http_client.Fetch(
+        method: "POST",
+        url: cat2(loopback(address), path),
+        headers: list.new(),
+        body: take body,
+    )
+    let mut data: Bytes = list.new()
+    let head = std.http_client.fetch_all(
+        client,
+        mut data,
+        req,
+        std.clock.deadline_after_ms(host.mono_ns(clock), 5000),
+    )
+        ?=> |_| "cannot read selector HTTP reply for \(name)"
+    let status = std.http_client.status(head)
+    let wire = string.from_utf8(take data) ?=> |_| "selector response is not UTF-8"
+    require(status == want, "HTTP \(name) returned \(status), wanted \(want): \(wire)")?
+    Ok(take wire)
+}
+
+fn check_selector_parity(
+    client: std.http_client.Client,
+    clock: Clock,
+    http: Addr,
+    net: Net,
+    peer: mcp.streamable_http.Endpoint,
+    session: mcp.streamable_http.Session,
+    tool: mcp.metadata.ToolDefinition,
+    roots: SampleRoots,
+) -> Result[(), String] waits {
+    let name = mcp.metadata.tool_name(tool)
+    let id = "{\"identity\":\"acme.dev/codec@1\""
+    let root = "{\"root\":\(pending.quoted(roots.latest))"
+    let other = "{\"root\":\(pending.quoted(roots.old))"
+    let (a, b) = if name == "info" || name == "interface" {
+        ("\(root),\"module\":\"other\"}", "\(id),\"module\":\"other\"}")
+    } else if name == "source" {
+        (
+            "\(other),\"path\":\"leaf.hirsel\"}", "\(id),\"version\":\"1.0.0\",\"path\":\"leaf.hirsel\"}",
+        )
+    } else if name == "diff" {
+        ("{\"a\":\(other)},\"b\":\(root)}}", "{\"a\":\(id),\"version\":\"1.0.0\"},\"b\":\(id)}}")
+    } else if name == "search" {
+        ("{\"query\":\"numeric conversion\"}", string.new())
+    } else {
+        return Ok(())
+    }
+    let wire = selector_http(client, clock, http, name, a, 200)?
+    let (via_mcp, _) = dispatched(net, clock, peer, session, tool, a)?
+    require(via_mcp == wire, "MCP and HTTP disagree on \(name)")?
+    if b != "" {
+        require(
+            selector_http(client, clock, http, name, b, 200)?
+                == wire, "HTTP selectors disagree on \(name)",
+        )?
+        let (by_identity, _) = dispatched(net, clock, peer, session, tool, b)?
+        require(by_identity == wire, "MCP selectors disagree on \(name)")?
+    }
+    if name == "info" {
+        let obj = directory_facts.object(wire)?
+        require(
+            directory_facts.text(obj, "root")? == roots.latest,
+            "info returned the wrong release",
+        )?
+        let exports = directory_facts.array(directory_facts.member(obj, "checked_interface")?)?
+        require(list.len(exports) == 1, "info did not filter the checked interface by module")?
+        let item = directory_facts.object(exports[0])?
+        require(
+            directory_facts.text(item, "module_path")? == "other"
+                && std.string.contains(directory_facts.text(item, "signature")?, "input: Bytes"),
+            "info did not filter the checked interface by module",
+        )?
+        let conflict = "\(root),\"identity\":\"acme.dev/codec@1\"}"
+        let _ = selector_http(client, clock, http, name, conflict, 422)?
+        if let Ok(_) = dispatched(net, clock, peer, session, tool, conflict) {
+            return Error("MCP accepted conflicting release selectors")
+        }
+    }
+    if name == "search" {
+        let rows = directory_facts.array(wire)?
+        require(list.len(rows) > 0, "search returned no checked card")?
+        let row = directory_facts.object(rows[0])?
+        require(
+            directory_facts.text(row, "root")? == roots.latest
+                && directory_facts.text(row, "install")? == "hirsel add acme.dev/codec@1"
+                && directory_facts.member(row, "exports_count")? == "49"
+                && std.string.contains(directory_facts.member(row, "top_exports")?, "fn one"),
+            "search lost projected card data",
+        )?
+    }
+    Ok(())
+}
+
 fn check_tools(
     n: Net,
     clock: Clock,
     address: Addr,
+    http_address: Addr,
+    tasks: Tasks,
     roots: SampleRoots,
     expected_bytes: List[String],
     out: Stdout,
@@ -220,25 +348,25 @@ fn check_tools(
     require(list.len(listed.rejected) == 0, "discovery catalog contains invalid schemas")?
     let mut remaining: Map[String, String] = map.new()
     map.insert(mut remaining, "advisories", "roots")
-    map.insert(mut remaining, "authority", "root")
-    map.insert(mut remaining, "diff", "root_a root_b")
-    map.insert(mut remaining, "interface", "root module cursor")
+    map.insert(mut remaining, "info", "root identity version include_interface module")
+    map.insert(mut remaining, "diff", "a b")
+    map.insert(mut remaining, "interface", "root identity version module cursor")
     map.insert(mut remaining, "releases", "identity")
     map.insert(
         mut remaining,
         "search",
-        "query authority_within pure_only scope status signature depends_on depends_on_identity authority limit",
+        "query all_versions filter status signature depends_on depends_on_identity limit",
     )
-    map.insert(mut remaining, "source", "root path first")
-    map.insert(mut remaining, "code_search", "query page limit")
-    map.insert(mut remaining, "symbol_search", "query pure_only authority page limit")
+    map.insert(mut remaining, "source", "root identity version path first")
+    map.insert(mut remaining, "code_search", "query identity filter page limit")
+    map.insert(mut remaining, "symbol_search", "query identity filter page limit")
     map.insert(mut remaining, "dependencies", "root after limit")
     map.insert(mut remaining, "dependents", "identity after limit")
-    map.insert(mut remaining, "scope", "scope")
-    map.insert(mut remaining, "subject_scopes", "fingerprint")
-    map.insert(mut remaining, "flags", "root")
-    map.insert(mut remaining, "guide", "topic")
+    map.insert(mut remaining, "scope", "scope fingerprint")
     let inputs = sample_queries(roots)
+    let pool = result
+        .unwrap(std.http_client.pool(n, clock, tasks, System, std.http_client.limits(1048576)))
+    let client = std.http_client.handle(pool)
     for tool in listed.tools {
         let name = mcp.metadata.tool_name(tool)
         let Some(names) = map.remove(mut remaining, name) else {
@@ -254,6 +382,10 @@ fn check_tools(
             count += 1
         }
         require(map.len(properties) == count, "unexpected schema properties")?
+        check_selector_parity(client, clock, http_address, n, peer, session, tool, roots)?
+        if name == "info" {
+            continue
+        }
         if name == "interface" {
             let mut cursor = string.from("null")
             let mut exports = 0u64
@@ -316,9 +448,7 @@ fn check_tools(
                         wire == expected_bytes[index],
                         "MCP tool disagrees with read-only snapshot",
                     )?
-                    if name == "flags" {
-                        let _ = directory_facts.array(wire)?
-                    } else if name == "search" || name == "releases" {
+                    if name == "search" || name == "releases" {
                         require(list.len(directory_facts.array(wire)?) > 0, "empty tool result")?
                     } else {
                         require(map.len(directory_facts.object(wire)?) > 0, "empty tool result")?
@@ -339,7 +469,7 @@ fn check_tools(
             string.from("{\"scope\":\"acme.dev\"}")
         } else if name == "code_search" {
             string.from("{\"query\":\"store.look\"}")
-        } else if name == "interface" {
+        } else if name == "interface" || name == "info" {
             fixture_args(roots.latest)
         } else {
             continue
@@ -655,7 +785,18 @@ fn dispatch_law(
         false,
     )
     let load = warm_load(n, c, tasks, json_address, roots.latest, out)
-    let checked = check_tools(n, c, address, roots, expected, out, cfg_dir, newer)
+    let checked = check_tools(
+        n,
+        c,
+        address,
+        json_address,
+        tasks,
+        roots,
+        expected,
+        out,
+        cfg_dir,
+        newer,
+    )
     let revoked = check_json_queries(
         n,
         c,
@@ -1136,8 +1277,7 @@ fn dispatch_skips_expired_calls(
 /// bug: /enroll and /policy queue behind the live Directory snapshot with no-store instead of
 /// serving directly with a deterministic build ETag, minute TTL and conditional 304;
 /// /p/datastar-rocket.js or /p/register.js ignores If-None-Match; stray queries on static routes
-/// are accepted; anonymous HTML on /, /search and /p/* cannot be served stale through a Discovery
-/// outage; or a 503, an authenticated page, a scope page, a feed or readiness becomes cacheable.
+/// are accepted; anonymous search HTML cannot be served stale through a Discovery outage; or a 503, an authenticated page, a scope page, a feed or readiness becomes cacheable.
 /// oracle: RFC 9110 §13.1.2 (304 with empty body, matching ETag and Cache-Control), RFC 5861
 /// (stale-while-revalidate, stale-if-error), registry.md (/enroll, /policy,
 /// /p/datastar-rocket.js and /p/register.js use minute TTL + deterministic ETag and reject stray
@@ -1252,14 +1392,23 @@ fn web_conditional_guides_and_script_http(
         list.push(mut html_accept, ("Accept", "text/html"))
         let (rs, rcc, ret, _, _) = http_get_headers(client, base, "/", html_accept, deadline)?
         require(
-            rs == 200 && rcc == directory_web.LIVE_PAGE_CACHE && ret == None,
-            "anonymous HTML root must be briefly cacheable and servable stale",
+            rs == 200 && rcc == "no-store" && ret == None,
+            "anonymous HTML root must revalidate at the Directory",
         )?
         for page in ["/search?q=codec", "/p/acme.dev/codec@1"] {
             let (ps, pcc, pet, _, _) = http_get_headers(client, base, page, list.new(), deadline)?
             require(
-                ps == 200 && pcc == directory_web.LIVE_PAGE_CACHE && pet == None,
-                cat2("anonymous Directory page must be briefly cacheable: ", page),
+                ps == 200
+                    && pcc
+                        == (
+                            if page == "/p/acme.dev/codec@1" {
+                                "no-store"
+                            } else {
+                                directory_web.LIVE_PAGE_CACHE
+                            }
+                        )
+                    && pet == None,
+                cat2("wrong HTML cache policy for ", page),
             )?
             let mut auth_headers: List[(String, String)] = list.new()
             list.push(mut auth_headers, ("Authorization", "Bearer tok"))
@@ -1277,11 +1426,11 @@ fn web_conditional_guides_and_script_http(
             ts == 200 && tcc == "no-store" && tet == None,
             "plain-text root must stay no-store without ETag",
         )?
-        // A bare GET / selects the HTML page, which is anonymous and briefly cacheable.
+        // A bare GET / selects the HTML page and shares its cache policy.
         let (bs, bcc, bet, _, _) = http_get_headers(client, base, "/", list.new(), deadline)?
         require(
-            bs == 200 && bcc == directory_web.LIVE_PAGE_CACHE && bet == None,
-            "bare GET / must answer the briefly cacheable HTML page",
+            bs == 200 && bcc == "no-store" && bet == None,
+            "bare GET / must answer HTML with no-store",
         )?
         // Scope pages, feeds and readiness stay strictly no-store.
         for live in ["/s/acme.dev", "/s/acme.dev/feed.atom", "/v1/discovery/ready"] {
@@ -1398,7 +1547,7 @@ fn subject_scope_http(
     list.push(mut segments, Plain(string.into_bytes(clone(args))))
     let request = std.http_client.Fetch(
         method: "POST",
-        url: "\(base)/v1/discovery/subject_scopes",
+        url: "\(base)/v1/discovery/scope",
         headers: list.new(),
         body: take segments,
     )
@@ -1473,16 +1622,16 @@ fn subject_scope_mcp(
         ?=> |_| "subject scopes MCP list failed"
     let listed = mcp.metadata.tools(catalog.body) ?=> |_| "subject scopes MCP catalog invalid"
     for tool in listed.tools {
-        if mcp.metadata.tool_name(tool) == "subject_scopes" {
+        if mcp.metadata.tool_name(tool) == "scope" {
             let (wire, _) = dispatched(n, clock, peer, session, tool, args)?
             return require(wire == expected, "subject scopes MCP and HTTP disagree")
         }
     }
-    Error("missing subject_scopes MCP tool")
+    Error("missing scope MCP tool")
 }
 
 fn subject_scope_read_bound(w: WebDb, args: String, reads: u64) -> Result[(), String] waits {
-    let query = directory_query.request("subject_scopes", args)?
+    let query = directory_query.request("scope", args)?
     let reader = result.unwrap(store.reader(w.db))
     let Ok(
         Seen(seen),

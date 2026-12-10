@@ -25,45 +25,81 @@ pub fn query(
     let snapshot = store.read_only_snapshot(captured)
     let pins = discovery.trust(profile, cfg.trust)?
     let pool = discovery.connection_pool(profile, n, clock, tasks)?
-    let prepared = directory_service.read_tool(
-        profile,
-        reader,
-        snapshot,
-        tables,
-        wanted,
-        scoped fn(root: String) -> Result[Bytes, String] waits {
-            discovery.frame(
-                profile,
-                std.http_client.handle(pool),
-                discovery.writer_origin(cfg),
-                root,
-                clock,
-            )
-        },
-        scoped fn(content: Bytes, path: String, limit: u64) -> Result[String, mcp_hub.Error] waits {
-            discovery.compiler_source(c, content, path, limit)
-        },
-        scoped fn(scope: String) -> Result[List[directory_scope.Denial], String] waits {
-            discovery.deny_rows(
-                std.http_client.handle(pool),
-                discovery.writer_origin(cfg),
-                scope,
-                clock,
-            )
-        },
-    )
+    let prepared = if let Info(q) = view wanted {
+        let head = directory_service.release_head(reader, snapshot, tables)
+            ?=> |_| "cannot read release head"
+        let pin = directory_service.Pin(
+            snapshot: clone(snapshot),
+            tables: clone(tables),
+            head: take head,
+        )
+        let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 5000)
+        directory_service.info(
+            reader,
+            pin,
+            q,
+            host.wall_ms(clock) / 1000,
+            scoped fn(
+                covering: directory_graph.Head,
+                served: directory_graph.Head,
+                now: u64,
+            ) -> Result[Option[u64], String] waits {
+                discovery.covering_age(
+                    std.http_client.handle(pool),
+                    discovery.writer_origin(cfg),
+                    pins,
+                    covering,
+                    served,
+                    now,
+                    deadline,
+                )
+            },
+        )
+    } else {
+        Data(directory_service.read_tool(
+            profile,
+            reader,
+            snapshot,
+            tables,
+            wanted,
+            scoped fn(root: String) -> Result[Bytes, String] waits {
+                discovery.frame(
+                    profile,
+                    std.http_client.handle(pool),
+                    discovery.writer_origin(cfg),
+                    root,
+                    clock,
+                )
+            },
+            scoped fn(
+                content: Bytes,
+                path: String,
+                limit: u64,
+            ) -> Result[String, mcp_hub.Error] waits {
+                discovery.compiler_source(c, content, path, limit)
+            },
+            scoped fn(scope: String) -> Result[List[directory_scope.Denial], String] waits {
+                discovery.deny_rows(
+                    std.http_client.handle(pool),
+                    discovery.writer_origin(cfg),
+                    scope,
+                    clock,
+                )
+            },
+        ))
+    }
     match directory_service.fenced(
         reader,
         snapshot,
         tables,
-        Data(take prepared),
+        take prepared,
         scoped fn() -> Result[directory_graph.Head, String] waits {
             discovery.fresh_status(std.http_client.handle(pool), cfg, pins, clock)
         },
         scoped fn() {},
     ) {
         Data(data) => result.map_err(take data, mcp_hub.message),
-        View(_) => Error("invalid CLI result"),
+        _ => Error("invalid CLI result"),
     }
 }
 

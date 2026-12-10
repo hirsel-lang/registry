@@ -149,12 +149,47 @@ fn code_hit(
     ))
 }
 
+fn current_filter(
+    tx: store.Tx,
+    tables: directory.Tables,
+    identity: Option[String],
+) -> Result[Option[String], String] {
+    let Some(id) = view identity else {
+        return Ok(None)
+    }
+    let link = store.fetch(tx, tables.graph.current, id) ?=> |_| "current release unavailable"
+    match take link {
+        Some(row) => Ok(Some(clone(row.root))),
+        None => Ok(Some("")),
+    }
+}
+
 pub fn code_search(
     tx: store.Tx,
     tables: directory.Tables,
     q: directory_query.CodeArgs,
 ) -> Result[directory_index.Hits[directory_index.CodeHit], String] {
-    code_search_in(tx, tables, q, None)
+    let root = current_filter(tx, tables, q.identity)?
+    code_search_in(tx, tables, q, root)
+}
+
+fn package_allowed(
+    tx: store.Tx,
+    tables: directory.Tables,
+    root: String,
+    filter: Option[directory_query.PackageFilter],
+    mut admitted: Map[String, bool],
+) -> Result[bool, store.Error] {
+    let Some(wanted) = view filter else {
+        return Ok(true)
+    }
+    if let Some(cached) = map.get(admitted, root) {
+        return Ok(cached)
+    }
+    let doc = store.fetch(tx, tables.docs, root)? ?=> |_| NotFound
+    let matches = directory_query.matches_filter(doc, wanted)
+    map.insert(mut admitted, clone(root), matches)
+    Ok(matches)
 }
 
 /// The code band: the lines that hold every atom of `wanted` as `verify` reads
@@ -167,7 +202,9 @@ pub fn code_band(
     wanted: List[directory_code.Atom],
     root: Option[String],
     k: u64,
+    filter: Option[directory_query.PackageFilter],
 ) -> Result[List[search.Hit[directory_index.LineKey]], store.Error] {
+    let mut admitted: Map[String, bool] = map.new()
     search.query_rarest(
         tx,
         tables.index.code_text,
@@ -182,6 +219,9 @@ pub fn code_band(
                 if key.0 != r {
                     return Ok(Excluded)
                 }
+            }
+            if !package_allowed(tx, tables, key.0, filter, mut admitted)? {
+                return Ok(Excluded)
             }
             let block = store.fetch(tx, tables.index.blocks, key)? ?=> |_| NotFound
             let source = line_text(block, block.first_line + passage)?
@@ -203,7 +243,8 @@ pub fn code_search_in(
     let page = window(q.page, q.limit)?
     let wanted = directory_code.query(q.query)?
     let info = coverage(tx, tables, Code)?
-    let hits = code_band(tx, tables, wanted, root, page.want) ?=> |_| "code search unavailable"
+    let hits = code_band(tx, tables, wanted, root, page.want, q.filter)
+        ?=> |_| "code search unavailable"
     let mut result: List[directory_index.CodeHit] = list.new()
     for i in order.min(page.start, list.len(hits)) .. order.min(page.stop, list.len(hits)) {
         list.push(
@@ -220,21 +261,9 @@ pub fn code_search_in(
     ))
 }
 
-fn eligible(
-    row: directory_index.Symbol,
-    q: directory_query.SymbolArgs,
-    root: Option[String],
-) -> bool noalloc {
+fn in_root(row: directory_index.Symbol, root: Option[String]) -> bool noalloc {
     if let Some(r) = view root {
-        if row.hit.root != r {
-            return false
-        }
-    }
-    if q.pure_only == Some(true) && !row.pure {
-        return false
-    }
-    if let Some(kind) = view q.authority {
-        return list.contains(row.reached, kind)
+        return row.hit.root == r
     }
     true
 }
@@ -281,19 +310,23 @@ fn lexical_match(row: directory_index.Symbol, terms: List[directory_code.Atom]) 
 fn equality_band(
     tx: store.Tx,
     ix: store.Index[(String, String), directory_index.SymbolKey, directory_index.Symbol, ()],
-    q: directory_query.SymbolArgs,
+    tables: directory.Tables,
+    filter: Option[directory_query.PackageFilter],
     root: Option[String],
     folded: String,
     band: u8,
     k: u64,
     mut hits: List[directory_index.SymbolHit],
 ) -> Result[(), store.Error] {
+    let mut admitted: Map[String, bool] = map.new()
     let mut cursor = store.lookup_prefix(tx, ix, folded, std.codec.key_string())?
     while list.len(hits) < k {
         let Some((_, row)) = store.next_indexed(mut cursor)? else {
             break
         }
-        if eligible(row, q, root) && rank_band(row, folded) == band {
+        if in_root(row, root)
+            && rank_band(row, folded) == band
+            && package_allowed(tx, tables, row.hit.root, filter, mut admitted)? {
             list.push(mut hits, clone(row.hit))
         }
     }
@@ -350,6 +383,7 @@ pub fn gram_band(
 ) -> Result[List[search.Hit[directory_index.SymbolKey]], String] {
     let (gram_query, _) = grams(folded, false, 200)?
     let mut signature = string.new()
+    let mut admitted: Map[String, bool] = map.new()
     let ranked = search.query_groups(
         tx,
         tables.index.symbol_grams,
@@ -361,7 +395,8 @@ pub fn gram_band(
             _passage: u64,
         ) -> Result[search.Membership, store.Error] {
             let row = store.fetch(tx, tables.index.symbols, key)? ?=> |_| NotFound
-            if !eligible(row, q, root) {
+            if !in_root(row, root)
+                || !package_allowed(tx, tables, row.hit.root, q.filter, mut admitted)? {
                 return Ok(Excluded)
             }
             std.string.clear(mut signature)
@@ -399,7 +434,8 @@ pub fn symbol_search(
     tables: directory.Tables,
     q: directory_query.SymbolArgs,
 ) -> Result[directory_index.Hits[directory_index.SymbolHit], String] {
-    symbol_search_in(tx, tables, q, None)
+    let root = current_filter(tx, tables, q.identity)?
+    symbol_search_in(tx, tables, q, root)
 }
 
 /// symbol_search over one release's exports when root names its content root.
@@ -410,20 +446,35 @@ pub fn symbol_search_in(
     root: Option[String],
 ) -> Result[directory_index.Hits[directory_index.SymbolHit], String] {
     let page = window(q.page, q.limit)?
-    if let Some(kind) = view q.authority {
-        if !registry_auth.authority_kind(kind) {
-            return Error("unknown authority kind")
-        }
-    }
     let words = directory_code.query(q.query)?
     let mut folded = string.new()
     std.string.push_case_fold(mut folded, std.string.trim_ascii(q.query))
     let info = coverage(tx, tables, Symbols)?
     let mut hits: List[directory_index.SymbolHit] = list.new()
     if folded != "" {
-        equality_band(tx, tables.index.names, q, root, folded, 0, page.want, mut hits)
+        equality_band(
+            tx,
+            tables.index.names,
+            tables,
+            q.filter,
+            root,
+            folded,
+            0,
+            page.want,
+            mut hits,
+        )
             ?=> |_| "symbol name lookup failed"
-        equality_band(tx, tables.index.definitions, q, root, folded, 1, page.want, mut hits)
+        equality_band(
+            tx,
+            tables.index.definitions,
+            tables,
+            q.filter,
+            root,
+            folded,
+            1,
+            page.want,
+            mut hits,
+        )
             ?=> |_| "qualified name lookup failed"
     }
     let structural = std.string.contains(folded, "->")
@@ -433,6 +484,7 @@ pub fn symbol_search_in(
             string.push(mut candidates, " fnshape")
         }
         let mut held: Map[directory_index.SymbolKey, directory_index.SymbolHit] = map.new()
+        let mut accepted: Map[String, bool] = map.new()
         let ranked = search.query_groups(
             tx,
             tables.index.symbol_text,
@@ -444,7 +496,9 @@ pub fn symbol_search_in(
                 _passage: u64,
             ) -> Result[search.Membership, store.Error] {
                 let row = store.fetch(tx, tables.index.symbols, key)? ?=> |_| NotFound
-                if rank_band(row, folded) != 2 || !eligible(row, q, root) {
+                if rank_band(row, folded) != 2
+                    || !in_root(row, root)
+                    || !package_allowed(tx, tables, row.hit.root, q.filter, mut accepted)? {
                     return Ok(Excluded)
                 }
                 let admitted = if structural {

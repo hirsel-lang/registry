@@ -119,6 +119,7 @@ fn send_conditional(
                 string.into_bytes(clone(value)),
             )?
         }
+        set_head(mut reply, head)?
         return Ok(Reply(take reply))
     }
     send(take r, head)
@@ -152,7 +153,8 @@ fn query(
         Error(QueryTooBroad) => response(422, pending.quoted(mcp_hub.message(QueryTooBroad))),
         Error(Request(e)) => response(422, pending.quoted(e)),
         Error(Temporary(e)) => response(503, pending.quoted(e)),
-        Error(Internal) | Error(Machine(_)) => response(500, "[\"internal\"]"),
+        Error(Machine(e)) => machine_error(e),
+        Error(Internal) => response(500, "[\"internal\"]"),
     }
 }
 
@@ -212,8 +214,8 @@ fn bad_static_query() -> Result[std.http.Outcome, std.http.HandlerError] {
 
 /// Anonymous `/`, `/search` and `/p/*` pages may be reused briefly and served stale through a
 /// Discovery outage. Scope pages, authenticated requests and SSE patches stay no-store.
-fn page_cache(path: Bytes, authenticated: bool) -> directory_web.PageCache {
-    if authenticated {
+fn page_cache(path: Bytes, authenticated: bool, negotiated: bool) -> directory_web.PageCache {
+    if authenticated || negotiated {
         return Private
     }
     let Some(text) = string.view_utf8(path) else {
@@ -235,13 +237,17 @@ fn web(
     let path = std.http.path(req)
     if let Some(exact) = directory_metadata.path(path) {
         let Ok(wanted) = take exact else {
-            return machine_reply(Error(InvalidQuery), None, Json)
+            return machine_error(InvalidQuery)
         }
-        let format = wanted.format
+        let media: directory_web.Media = if wanted.format == Json {
+            Json
+        } else {
+            Markdown
+        }
         if std.http.target(req) != path {
-            return machine_reply(Error(InvalidQuery), None, format)
+            return machine_error(InvalidQuery)
         }
-        return machine_get(front, req, MachineMetadata(take wanted), format)
+        return machine_get(front, req, MachineMetadata(take wanted), media, false)
     }
     let authenticated = match std.http.field_at(req, b"authorization", 0) {
         Some(_) => true,
@@ -259,6 +265,7 @@ fn web(
         }
         return send_conditional(req, directory_web.module_reply(Registration, authenticated), None)
     }
+    let accept = accept_fields(req)
     if path == b"/enroll" || path == b"/policy" {
         if std.http.target(req) != path {
             return send(
@@ -277,7 +284,13 @@ fn web(
         }
         return send_conditional(
             req,
-            option.unwrap(directory_scope_web.guide_reply(front.site, topic, authenticated)),
+            option
+                .unwrap(directory_scope_web.guide_reply(
+                front.site,
+                topic,
+                authenticated,
+                directory_web.negotiate(accept, false, false) == Markdown,
+            )),
             None,
         )
     }
@@ -286,10 +299,36 @@ fn web(
         return feed(take scope, front, deadline)
     }
     let sse = is_datastar(req)
-    let vary = path == b"/"
+    let home = path == b"/"
+    let package = option.is_some(directory_metadata.negotiated(path, Json))
+    let vary = home || package
     if vary && !sse {
-        if let Some(text) = directory_web.root(accept_fields(req), front.site.trust.witness) {
-            return send(take text, None)
+        let media = directory_web.negotiate(accept, home, true)
+        if home {
+            if let Some(text) = directory_web.root(accept, front.site.trust.witness) {
+                return send(take text, None)
+            }
+            if media == Markdown {
+                return machine_get(
+                    front,
+                    req,
+                    MachineLlms(directory_llms.Catalog(witness: clone(front.site.trust.witness))),
+                    Markdown,
+                    true,
+                )
+            }
+            if media == Json {
+                let page = result.unwrap(directory_machine.parse_index(b""))
+                return machine_get(front, req, MachineIndex(take page), Json, true)
+            }
+        } else if media == Json || media == Markdown {
+            let format: directory_metadata.Representation = if media == Json {
+                Json
+            } else {
+                Markdown
+            }
+            let wanted = option.unwrap(directory_metadata.negotiated(path, format))
+            return machine_get(front, req, MachineMetadata(take wanted), media, true)
         }
     }
     let (
@@ -312,7 +351,28 @@ fn web(
     if sse {
         send(directory_web.sse_reply(take rendered), head)
     } else {
-        send(directory_web.html_reply(take rendered, vary, page_cache(path, authenticated)), head)
+        let mut reply = directory_web.html_reply(
+            take rendered,
+            vary,
+            page_cache(path, authenticated, vary),
+        )
+        if package {
+            list.push(mut reply.fields, ("cloudflare-cdn-cache-control", "no-store"))
+            if reply.status == 200 {
+                let target = option.unwrap(string.view_utf8(path))
+                list.push(
+                    mut reply.fields,
+                    ("link", "<\(target)/overview.md>; rel=\"alternate\"; type=\"text/markdown\""),
+                )
+                list.push(
+                    mut reply.fields,
+                    (
+                        "link", "<\(target)/metadata.json>; rel=\"alternate\"; type=\"application/json\"",
+                    ),
+                )
+            }
+        }
+        send(take reply, head)
     }
 }
 
@@ -343,36 +403,61 @@ fn feed(
     Ok(Reply(take reply))
 }
 
-fn machine_reply(
-    take result: Result[String, directory_machine.Error],
-    head: Option[directory_graph.Head],
-    format: directory_metadata.Representation,
-) -> Result[std.http.Outcome, std.http.HandlerError] {
-    match take result {
-        Ok(wire) => {
-            let mut reply = std.http.response(200, string.into_bytes(take wire), false)?
-            let content_type = match format {
-                Json => b"application/json",
-                Markdown => b"text/markdown; charset=utf-8",
-            }
-            std.http.header(mut reply, b"content-type", take content_type)?
-            std.http.header(mut reply, b"x-content-type-options", b"nosniff")?
-            set_head(mut reply, head)?
-            std.http.header(mut reply, b"cache-control", b"no-store")?
-            Ok(Reply(take reply))
-        },
-        Error(e) => {
-            let code = match e {
-                InvalidQuery => 400u16,
-                MissingRelease => 404u16,
-                StaleCursor => 409u16,
-                TakenDown => 410u16,
-                TooLarge => 422u16,
-                Unavailable => 503u16,
-            }
-            response(code, "{\"error\":\"\(directory_machine.error_code(e))\"}")
-        },
+fn machine_error(e: directory_machine.Error) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let code = match e {
+        InvalidQuery => 400u16,
+        MissingRelease => 404u16,
+        StaleCursor => 409u16,
+        TakenDown => 410u16,
+        TooLarge => 422u16,
+        Unavailable => 503u16,
     }
+    response(code, "{\"error\":\"\(directory_machine.error_code(e))\"}")
+}
+
+fn machine_reply(
+    req: std.http.Request,
+    take entity: directory_machine.Entity,
+    head: Option[directory_graph.Head],
+    media: directory_web.Media,
+    vary: bool,
+) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let directory_machine.Entity(
+        body: take body,
+        etag: take etag,
+        content_location: take location,
+    ) = take entity
+    let mut fields: List[(String, String)] = list.new()
+    if vary {
+        list.push(mut fields, ("vary", "Accept"))
+    }
+    if let Some(url) = take location {
+        list.push(mut fields, ("content-location", take url))
+    }
+    list.push(mut fields, ("etag", take etag))
+    list.push(
+        mut fields,
+        (
+            "cache-control",
+            if std.http.path(req) == b"/" {
+                "no-store"
+            } else {
+                "private, no-cache"
+            },
+        ),
+    )
+    list.push(mut fields, ("cloudflare-cdn-cache-control", "no-store"))
+    list.push(mut fields, ("x-content-type-options", "nosniff"))
+    let content_type = match media {
+        Json => "application/json",
+        Markdown => "text/markdown; charset=utf-8",
+        _ => "text/plain; charset=utf-8",
+    }
+    send_conditional(
+        req,
+        directory_web.Reply(status: 200, content_type, body: take body, fields: take fields),
+        head,
+    )
 }
 
 fn machine_index(
@@ -382,16 +467,35 @@ fn machine_index(
     front: Front,
 ) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let Ok(page) = directory_machine.parse_index(std.http.query(req)) else {
-        return machine_reply(Error(InvalidQuery), None, Json)
+        return machine_error(InvalidQuery)
     }
-    machine_get(front, req, MachineIndex(take page), Json)
+    machine_get(front, req, MachineIndex(take page), Json, false)
+}
+
+fn machine_llms(
+    req: std.http.Request,
+    _scratch: Region,
+    mut _responder: std.http.Responder,
+    front: Front,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    if std.http.target(req) != std.http.path(req) {
+        return machine_error(InvalidQuery)
+    }
+    machine_get(
+        front,
+        req,
+        MachineLlms(directory_llms.Catalog(witness: clone(front.site.trust.witness))),
+        Plain,
+        false,
+    )
 }
 
 fn machine_get(
     front: Front,
     req: std.http.Request,
     take request: directory_service.Request,
-    format: directory_metadata.Representation,
+    media: directory_web.Media,
+    vary: bool,
 ) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let deadline = order.min(
         std.http.handler_deadline(req),
@@ -399,27 +503,25 @@ fn machine_get(
     )
     match directory_service.call_until(front.ctx, take request, front.clock, deadline) {
         Ok(
-            directory_service.Response(answer: Data(Ok(take wire)), head, ..),
-        ) => machine_reply(Ok(take wire), head, format),
+            directory_service.Response(answer: Entity(take entity), head, ..),
+        ) => machine_reply(req, take entity, head, media, vary),
         Ok(
             directory_service.Response(answer: Data(Error(Machine(take reason))), ..),
-        ) => machine_reply(Error(take reason), None, format),
+        ) => machine_error(take reason),
         Ok(
             directory_service.Response(answer: Data(Error(QueryTooBroad)), ..),
-        ) => machine_reply(Error(TooLarge), None, format),
-        _ => machine_reply(Error(Unavailable), None, format),
+        ) => machine_error(TooLarge),
+        _ => machine_error(Unavailable),
     }
 }
 
-fn route_table(machine: bool) -> std.router.Router[Front] {
+fn route_table() -> std.router.Router[Front] {
     let mut table: std.router.Builder[Front] = std.router.builder()
     result
         .unwrap(std.router.add(mut table, "GET", "/v1/discovery/ready", std.router.raw(readiness)))
     result.unwrap(std.router.add(mut table, "POST", "/v1/discovery/{tool}", std.router.raw(query)))
-    if machine {
-        result
-            .unwrap(std.router.add(mut table, "GET", "/index.json", std.router.raw(machine_index)))
-    }
+    result.unwrap(std.router.add(mut table, "GET", "/index.json", std.router.raw(machine_index)))
+    result.unwrap(std.router.add(mut table, "GET", "/llms.txt", std.router.raw(machine_llms)))
     result.unwrap(std.router.add(mut table, "GET", "/", std.router.raw(web)))
     result.unwrap(std.router.add(mut table, "GET", "/search", std.router.raw(web)))
     result.unwrap(std.router.add(mut table, "GET", "/p/{path...}", std.router.raw(web)))
@@ -431,7 +533,7 @@ fn route_table(machine: bool) -> std.router.Router[Front] {
 
 /// The catalogue routes inherited by the discovery listener.
 pub fn routes() -> std.router.Router[Front] {
-    route_table(false)
+    route_table()
 }
 
 pub fn serve(
@@ -457,7 +559,7 @@ pub fn serve(
         tasks,
         errors,
         take config,
-        route_table(true),
+        route_table(),
         256,
         scoped fn() -> Front {
             Front(

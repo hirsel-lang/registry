@@ -626,12 +626,19 @@ def caching(front, scope, release):
     """G-51 on the Front's answers."""
     name, version = release["name"], release["version"]
     major = version.split(".")[0]
-    for target in ("/", "/search?q=csv", f"/p/{name}"):
+    for target in ("/search?q=csv", f"/p/{name}"):
         status, fields, _, _ = front.request("GET", target, accept="text/html")
         require(status == 200 and fields.get("cache-control") == LIVE_PAGE_CACHE,
                 f"anonymous {target}: {status} cache-control {fields.get('cache-control')!r}")
-    for target in ("/index.json", f"/p/{name}@{major}/{version}/metadata.json",
-                   f"/p/{name}@{major}/{version}/overview.md", "/v1/discovery/ready",
+    for target in ("/llms.txt", "/index.json", f"/p/{name}@{major}/{version}/metadata.json",
+                   f"/p/{name}@{major}/{version}/overview.md"):
+        status, fields, _, _ = front.request("GET", target)
+        require(status == 200 and fields.get("cache-control") == "private, no-cache"
+                and fields.get("cloudflare-cdn-cache-control") == "no-store" and fields.get("etag"),
+                f"{target}: {status}, missing status-fenced cache policy")
+    status, fields, _, _ = front.request("GET", "/", accept="text/html")
+    require(status == 200 and fields.get("cache-control") == "no-store", "root HTML cache policy")
+    for target in ("/v1/discovery/ready",
                    f"/p/{scope}/no_such_package", "/search?q=" + "x" * 5000):
         status, fields, _, _ = front.request("GET", target)
         require(fields.get("cache-control") == "no-store"

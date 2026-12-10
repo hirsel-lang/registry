@@ -1,26 +1,33 @@
+pub type PackageFilter: codec + send {
+    pure_only: Option[bool],
+    authority: Option[String],
+    authority_within: Option[List[String]],
+    scope: Option[String]
+}
+
 pub type SearchArgs: codec + send {
     query: String,
-    authority_within: Option[List[String]],
-    pure_only: Option[bool],
-    scope: Option[String],
+    all_versions: Option[bool],
+    filter: Option[PackageFilter],
     status: Option[String],
     signature: Option[String],
     depends_on: Option[String],
     depends_on_identity: Option[String],
-    authority: Option[String],
     limit: Option[u64]
 }
 
 pub type CodeArgs: codec + send {
     query: String,
+    identity: Option[String],
+    filter: Option[PackageFilter],
     page: Option[u64],
     limit: Option[u64]
 }
 
 pub type SymbolArgs: codec + send {
     query: String,
-    pure_only: Option[bool],
-    authority: Option[String],
+    identity: Option[String],
+    filter: Option[PackageFilter],
     page: Option[u64],
     limit: Option[u64]
 }
@@ -41,19 +48,31 @@ pub type ReleasesArgs: codec + send {
     identity: String
 }
 
-pub type RootArgs: codec + send {
-    root: String
+pub type InfoArgs: codec + send {
+    root: Option[String],
+    identity: Option[String],
+    version: Option[String],
+    include_interface: Option[bool],
+    module: Option[String]
 }
 
 pub type InterfaceArgs: codec + send {
-    root: String,
+    root: Option[String],
+    identity: Option[String],
+    version: Option[String],
     module: Option[String],
     cursor: Option[List[u64]]
 }
 
+pub type Selector: codec + send {
+    root: Option[String],
+    identity: Option[String],
+    version: Option[String]
+}
+
 pub type DiffArgs: codec + send {
-    root_a: String,
-    root_b: String
+    a: Selector,
+    b: Selector
 }
 
 pub type AdvisoryArgs: codec + send {
@@ -61,7 +80,9 @@ pub type AdvisoryArgs: codec + send {
 }
 
 pub type SourceArgs: codec + send {
-    root: String,
+    root: Option[String],
+    identity: Option[String],
+    version: Option[String],
     path: Option[String],
     first: Option[u64]
 }
@@ -70,7 +91,7 @@ pub type Query: send =
     Search(SearchArgs)
     | Releases(ReleasesArgs)
     | Interface(InterfaceArgs)
-    | Authority(RootArgs)
+    | Info(InfoArgs)
     | Diff(DiffArgs)
     | Advisories(AdvisoryArgs)
     | Source(SourceArgs)
@@ -79,13 +100,10 @@ pub type Query: send =
     | Dependencies(DependenciesArgs)
     | Dependents(DependentsArgs)
     | ScopeInfo(directory_scope.ScopeArgs)
-    | SubjectScopes(directory_scope.SubjectScopesArgs)
-    | Flags(directory_scope.FlagArgs)
-    | GuideInfo(directory_scope_web.GuideArgs)
     | Feed(String, String)
 
 fn parse[T: codec](raw: String) -> Result[T, String] {
-    let format: std.json.Format[T] = result.unwrap(std.json.interop(std.json.IgnoreUnknown))
+    let format: std.json.Format[T] = result.unwrap(std.json.interop(std.json.RejectUnknown))
     if string.byte_len(raw) > policy.MCP_REQUEST_BYTES {
         return Error("tool arguments exceed byte limit")
     }
@@ -110,8 +128,8 @@ pub fn request(name: String, raw: String) -> Result[Query, String] {
         Releases(parse(raw)?)
     } else if name == "interface" {
         Interface(parse(raw)?)
-    } else if name == "authority" {
-        Authority(parse(raw)?)
+    } else if name == "info" {
+        Info(parse(raw)?)
     } else if name == "diff" {
         Diff(parse(raw)?)
     } else if name == "advisories" {
@@ -120,12 +138,6 @@ pub fn request(name: String, raw: String) -> Result[Query, String] {
         Source(parse(raw)?)
     } else if name == "scope" {
         ScopeInfo(parse(raw)?)
-    } else if name == "subject_scopes" {
-        SubjectScopes(parse(raw)?)
-    } else if name == "flags" {
-        Flags(parse(raw)?)
-    } else if name == "guide" {
-        GuideInfo(parse(raw)?)
     } else {
         return Error("unknown discovery tool")
     }
@@ -133,25 +145,97 @@ pub fn request(name: String, raw: String) -> Result[Query, String] {
     Ok(take query)
 }
 
-pub fn validate(query: Query) -> Result[(), String] {
-    match query {
-        Code(q) => {
-            let _ = directory_hits.window(q.page, q.limit)?
-            let _ = directory_code.query(q.query)?
-        },
-        Symbols(q) => {
-            let _ = directory_hits.window(q.page, q.limit)?
-            let _ = directory_code.query(q.query)?
-            if let Some(kind) = q.authority {
+fn validate_identity(identity: Option[String]) -> Result[(), String] {
+    if let Some(id) = view identity {
+        if !registry_auth.registry_identity(id) {
+            return Error("invalid registry identity")
+        }
+    }
+    Ok(())
+}
+
+pub fn target(
+    root: Option[String],
+    identity: Option[String],
+    version: Option[String],
+) -> Result[directory_metadata.Target, String] {
+    if let Some(r) = view root {
+        if identity != None || version != None || !pending.lower_hex(r, 64) {
+            return Error("invalid release root or conflicting selectors")
+        }
+        return Ok(Root(clone(r)))
+    }
+    let Some(id) = view identity else {
+        return Error("identity or root is required")
+    }
+    validate_identity(identity)?
+    if let Some(v) = view version {
+        if !registry_auth.label_version(id, v) {
+            return Error("invalid release version")
+        }
+    }
+    Ok(Identity(clone(id), clone(version)))
+}
+
+fn validate_filter(filter: Option[PackageFilter]) -> Result[(), String] {
+    if let Some(q) = view filter {
+        if let Some(kind) = view q.authority {
+            if !registry_auth.authority_kind(kind) {
+                return Error("unknown authority kind")
+            }
+        }
+        if let Some(ceiling) = view q.authority_within {
+            for kind in ceiling {
                 if !registry_auth.authority_kind(kind) {
                     return Error("unknown authority kind")
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+pub fn matches_filter(doc: directory_facts.Document, filter: PackageFilter) -> bool noalloc {
+    if let Some(scope) = view filter.scope {
+        if !std.string.starts_with(doc.scope, scope) {
+            return false
+        }
+    }
+    if filter.pure_only == Some(true) && doc.verdict != "pure" {
+        return false
+    }
+    if let Some(ceiling) = view filter.authority_within {
+        if doc.verdict == "unknown" {
+            return false
+        }
+        for kind in doc.kinds {
+            if !list.contains(ceiling, kind) {
+                return false
+            }
+        }
+    }
+    if let Some(kind) = view filter.authority {
+        return list.contains(doc.reached, kind)
+    }
+    true
+}
+
+pub fn validate(query: Query) -> Result[(), String] {
+    match query {
+        Code(q) => {
+            validate_identity(q.identity)?
+            validate_filter(q.filter)?
+            let _ = directory_hits.window(q.page, q.limit)?
+            let _ = directory_code.query(q.query)?
+        },
+        Symbols(q) => {
+            validate_identity(q.identity)?
+            validate_filter(q.filter)?
+            let _ = directory_hits.window(q.page, q.limit)?
+            let _ = directory_code.query(q.query)?
         },
         Source(q) => {
-            if !pending.lower_hex(q.root, 64) {
-                return Error("invalid source root or path")
-            }
+            let _ = target(q.root, q.identity, q.version)?
             if let Some(path) = view q.path {
                 if q.first != None || !directory_source.path_ok(path) {
                     return Error("invalid source root or path")
@@ -177,27 +261,30 @@ pub fn validate(query: Query) -> Result[(), String] {
             let _ = directory_graph.cursor(q.after, "dependents", q.identity)?
         },
         ScopeInfo(q) => {
-            if !registry_auth.valid_scope(q.scope) {
-                return Error("invalid scope")
+            match (view q.scope, view q.fingerprint) {
+                (Some(scope), None) if registry_auth.valid_scope(scope) => {},
+                (None, Some(key)) if directory_scope.valid_fingerprint(key) => {},
+                _ => return Error("expected a valid scope or subject fingerprint"),
             }
         },
-        SubjectScopes(q) => {
-            if !directory_scope.valid_fingerprint(q.fingerprint) {
-                return Error("invalid subject fingerprint")
-            }
+        Info(q) => {
+            let _ = target(q.root, q.identity, q.version)?
+        },
+        Interface(q) => {
+            let _ = target(q.root, q.identity, q.version)?
+        },
+        Diff(q) => {
+            let _ = target(q.a.root, q.a.identity, q.a.version)?
+            let _ = target(q.b.root, q.b.identity, q.b.version)?
         },
         Search(q) => {
+            validate_filter(q.filter)?
             if string.byte_len(q.query) > 200 {
                 return Error("query exceeds 200 bytes")
             }
             if let Some(target) = q.depends_on_identity {
                 if q.depends_on != None || !registry_auth.registry_identity(target) {
                     return Error("invalid dependency identity or conflicting selectors")
-                }
-            }
-            if let Some(kind) = q.authority {
-                if !registry_auth.authority_kind(kind) {
-                    return Error("unknown authority kind")
                 }
             }
         },
@@ -218,22 +305,9 @@ fn allows_filters(doc: directory_facts.Document, q: SearchArgs) -> bool noalloc 
     } else if pending.lifecycle_tag(doc.lifecycle) != wanted {
         return false
     }
-    if let Some(scope) = view q.scope {
-        if !std.string.starts_with(doc.scope, scope) {
+    if let Some(filter) = view q.filter {
+        if !matches_filter(doc, filter) {
             return false
-        }
-    }
-    if q.pure_only == Some(true) && doc.verdict != "pure" {
-        return false
-    }
-    if let Some(ceiling) = view q.authority_within {
-        if doc.verdict == "unknown" {
-            return false
-        }
-        for k in doc.kinds {
-            if !list.contains(ceiling, k) {
-                return false
-            }
         }
     }
     if let Some(root) = view q.depends_on {
@@ -243,11 +317,6 @@ fn allows_filters(doc: directory_facts.Document, q: SearchArgs) -> bool noalloc 
     }
     if let Some(id) = view q.depends_on_identity {
         if !list.contains(doc.dependency_ids, id) {
-            return false
-        }
-    }
-    if let Some(kind) = view q.authority {
-        if !list.contains(doc.reached, kind) {
             return false
         }
     }
@@ -304,6 +373,30 @@ fn summary(root: String, doc: directory_facts.Document) -> String {
     mcp.rpc.encode_object(f)
 }
 
+fn card(root: String, doc: directory_facts.Document) -> String {
+    let mut fields: mcp.rpc.Fields = map.new()
+    mcp.rpc.put(mut fields, "root", pending.quoted(root))
+    mcp.rpc.put(mut fields, "identity", pending.quoted(doc.identity))
+    mcp.rpc.put(mut fields, "version", pending.quoted(doc.version))
+    mcp.rpc.put(mut fields, "status", pending.quoted(pending.lifecycle_tag(doc.lifecycle)))
+    mcp.rpc.put(mut fields, "official", mcp.rpc.typed_json(directory_facts.official(doc)))
+    mcp.rpc.put(mut fields, "advisory_count", pending.decimal(map.len(doc.advisories)))
+    mcp.rpc.put(mut fields, "description", pending.quoted(doc.description))
+    if let Some(topics) = view doc.topics {
+        mcp.rpc.put(mut fields, "topics", mcp.rpc.typed_json(topics))
+    }
+    mcp.rpc.put(mut fields, "authority", directory_facts.authority_json(doc))
+    mcp.rpc.put(mut fields, "modules", mcp.rpc.typed_json(doc.modules))
+    mcp.rpc.put(mut fields, "exports_count", pending.decimal(doc.exports_count))
+    mcp.rpc.put(mut fields, "top_exports", mcp.rpc.typed_json(doc.top_exports))
+    mcp.rpc.put(mut fields, "install", pending.quoted(doc.install))
+    let url = directory_graph.package_url(doc.identity, Some(clone(doc.version)))
+    let overview = pending.quoted("\(url)/overview.md")
+    let metadata = pending.quoted("\(url)/metadata.json")
+    mcp.rpc.put(mut fields, "urls", "{\"overview\":\(overview),\"metadata\":\(metadata)}")
+    mcp.rpc.encode_object(fields)
+}
+
 fn browse(
     tx: store.Tx,
     tables: directory.Tables,
@@ -313,20 +406,21 @@ fn browse(
         Some(s) => clone(s),
         None => "active",
     }
-    let facet = if let Some(kind) = q.authority {
-        "kind:\(kind)"
-    } else if q.pure_only == Some(true) {
-        "pure"
-    } else if let Some(ceiling) = q.authority_within {
-        if list.len(ceiling) == 0 {
-            "empty-authority"
-        } else {
-            ""
+    let mut facet = string.new()
+    let mut scope: Option[String] = None
+    if let Some(filter) = view q.filter {
+        scope = clone(filter.scope)
+        if let Some(kind) = view filter.authority {
+            facet = "kind:\(kind)"
+        } else if filter.pure_only == Some(true) {
+            facet = "pure"
+        } else if let Some(ceiling) = view filter.authority_within {
+            if list.len(ceiling) == 0 {
+                facet = "empty-authority"
+            }
         }
-    } else {
-        ""
     }
-    if let Some(prefix) = q.scope {
+    if let Some(prefix) = view scope {
         // Registry identities are ASCII and begin with their full scope.
         let high = "\(prefix)\u{10ffff}"
         return store.lookup(
@@ -504,10 +598,7 @@ pub fn packages(
 }
 
 fn search_rows(tx: store.Tx, tables: directory.Tables, q: SearchArgs) -> Result[String, String] {
-    let k = match q.limit {
-        Some(n) => n,
-        None => 20u64,
-    }
+    let k = option.unwrap_or(q.limit, 10u64)
     if k == 0 || k > 100 {
         return Error("limit must be 1 to 100")
     }
@@ -519,66 +610,50 @@ fn search_rows(tx: store.Tx, tables: directory.Tables, q: SearchArgs) -> Result[
             return Error("unknown release status")
         }
     }
+    let all = q.all_versions == Some(true)
     let mut rows: List[String] = list.new()
     if q.query != "" {
-        let mut failed = false
-        let Ok(
-            hits,
-        ) = search.query(
+        let hits = search.query_groups(
             tx,
             tables.text_index,
             directory_facts.release_terms(q.query),
             k,
             search.defaults(),
-            scoped fn(root: String) -> bool {
-                match store.fetch(tx, tables.docs, root) {
-                    Ok(Some(doc)) => allows(doc, q),
-                    _ => {
-                        failed = true;
-                        false
-                    },
+            scoped fn(root: String, _passage: u64) -> Result[search.Membership, store.Error] {
+                let doc = store.fetch(tx, tables.docs, root)? ?=> |_| NotFound
+                if !allows(doc, q) {
+                    return Ok(Excluded)
                 }
+                if all {
+                    return Ok(Individual)
+                }
+                Ok(Group(clone(doc.identity)))
             },
-        ) else {
-            return Error("BM25 lookup failed")
-        }
-        if failed {
-            return Error("release lookup failed")
-        }
+        )
+            ?=> |_| "BM25 lookup failed"
         for hit in hits {
-            let Ok(Some(doc)) = store.fetch(tx, tables.docs, hit.key) else {
-                return Error("release lookup failed")
-            }
-            list.push(mut rows, summary(hit.key, doc))
-        }
-    } else if let Some(root) = view q.depends_on {
-        let Ok(
-            cursor,
-        ) = store.lookup(tx, tables.dependents, Included(clone(root)), Included(clone(root))) else {
-            return Error("dependent lookup failed")
-        }
-        let mut iter = take cursor
-        while list.len(rows) < k {
-            match store.next_indexed(mut iter) {
-                Ok(Some((r, doc))) => if allows(doc, q) {
-                    list.push(mut rows, summary(r, doc))
-                },
-                Ok(None) => break,
-                Error(_) => return Error("dependent lookup failed"),
-            }
+            list.push(mut rows, card(hit.key, doc_for(tx, tables, hit.key)?))
         }
     } else {
-        let Ok(cursor) = browse(tx, tables, q) else {
-            return Error("release lookup failed")
+        let cursor = if let Some(root) = view q.depends_on {
+            store.lookup(tx, tables.dependents, Included(clone(root)), Included(clone(root)))
+        } else {
+            browse(tx, tables, q)
         }
+            ?=> |_| "release lookup failed"
         let mut iter = take cursor
+        let mut seen: Map[String, bool] = map.new()
         while list.len(rows) < k {
-            match store.next_indexed(mut iter) {
-                Ok(Some((r, doc))) => if allows(doc, q) {
-                    list.push(mut rows, summary(r, doc))
-                },
-                Ok(None) => break,
-                Error(_) => return Error("release lookup failed"),
+            let Some(
+                (root, doc),
+            ) = store.next_indexed(mut iter) ?=> |_| "release lookup failed" else {
+                break
+            }
+            if allows(doc, q) && (all || map.get(seen, doc.identity) == None) {
+                if !all {
+                    map.insert(mut seen, clone(doc.identity), true)
+                }
+                list.push(mut rows, card(root, doc))
             }
         }
     }
@@ -622,14 +697,35 @@ fn doc_for(
     }
 }
 
+fn selected_root(
+    tx: store.Tx,
+    tables: directory.Tables,
+    root: Option[String],
+    identity: Option[String],
+    version: Option[String],
+) -> Result[String, String] {
+    let selected = target(root, identity, version)?
+    selected_live_root(tx, tables, selected)
+}
+
+fn selected_live_root(
+    tx: store.Tx,
+    tables: directory.Tables,
+    target: directory_metadata.Target,
+) -> Result[String, String] {
+    let root = directory_metadata.selected_root(tx, tables, target)
+        ?=> directory_machine.error_message
+    if pending.taken_down(doc_for(tx, tables, root)?.lifecycle) {
+        return Error("release taken down")
+    }
+    Ok(take root)
+}
+
 fn facts_for(
     tx: store.Tx,
     tables: directory.Tables,
     root: String,
 ) -> Result[directory_facts.Facts, String] {
-    if pending.taken_down(doc_for(tx, tables, root)?.lifecycle) {
-        return Error("release taken down")
-    }
     match store.fetch(tx, tables.facts, root) {
         Ok(Some(facts)) => Ok(take facts),
         _ => Error("checked facts unavailable"),
@@ -686,10 +782,16 @@ fn with_next(mut fields: mcp.rpc.Fields, next: Option[String]) {
     )
 }
 
-fn symbol_json(page: directory_index.Hits[directory_index.SymbolHit]) -> Result[String, String] {
+fn symbol_json(
+    tx: store.Tx,
+    tables: directory.Tables,
+    page: directory_index.Hits[directory_index.SymbolHit],
+) -> Result[String, String] {
     let mut rows: List[String] = list.new()
     for hit in page.hits {
         let mut obj = directory_facts.object(mcp.rpc.typed_json(hit))?
+        let doc = doc_for(tx, tables, hit.root)?
+        mcp.rpc.put(mut obj, "authority", directory_facts.authority_json(doc))
         if let None = view hit.location {
             mcp.rpc.put(mut obj, "location", "null")
         }
@@ -770,7 +872,7 @@ pub fn bounded(query: Query) -> bool noalloc {
         Symbols(_) => true,
         Dependencies(_) => true,
         Dependents(_) => true,
-        SubjectScopes(_) => true,
+        ScopeInfo(q) => q.fingerprint != None,
         Source(q) => q.path == None,
         _ => false
     }
@@ -783,7 +885,7 @@ pub fn answer(
     let tables = view inputs.0
     match view inputs.1 {
         Code(q) => Ok(mcp.rpc.typed_json(directory_hits.code_search(tx, tables, q)?)),
-        Symbols(q) => symbol_json(directory_hits.symbol_search(tx, tables, q)?),
+        Symbols(q) => symbol_json(tx, tables, directory_hits.symbol_search(tx, tables, q)?),
         Dependencies(q) => Ok(forward_json(directory_graph.dependencies(tx, tables, q)?)),
         Dependents(q) => {
             let page = directory_graph.dependents(tx, tables, q)?
@@ -794,7 +896,8 @@ pub fn answer(
         Search(q) => search_rows(tx, tables, q),
         Releases(q) => releases(tx, tables, q.identity),
         Interface(q) => {
-            let facts = facts_for(tx, tables, q.root)?
+            let root = selected_root(tx, tables, q.root, q.identity, q.version)?
+            let facts = facts_for(tx, tables, root)?
             let mut rows: List[String] = list.new()
             for export in facts.exports {
                 if q.module == None || q.module == Some(clone(export.module_path)) {
@@ -808,8 +911,12 @@ pub fn answer(
             }
             directory_page.page(rows, index, offset)
         },
-        Authority(q) => Ok(string.from(facts_for(tx, tables, q.root)?.authority)),
-        Diff(q) => Ok(diff(facts_for(tx, tables, q.root_a)?, facts_for(tx, tables, q.root_b)?)),
+        Info(_) => Error("release age verifier unavailable"),
+        Diff(q) => {
+            let a = selected_root(tx, tables, q.a.root, q.a.identity, q.a.version)?
+            let b = selected_root(tx, tables, q.b.root, q.b.identity, q.b.version)?
+            Ok(diff(facts_for(tx, tables, a)?, facts_for(tx, tables, b)?))
+        },
         Advisories(q) => {
             let mut out: mcp.rpc.Fields = map.new()
             for root in q.roots {
@@ -822,26 +929,19 @@ pub fn answer(
             Ok(mcp.rpc.encode_object(out))
         },
         Source(q) => {
-            if pending.taken_down(doc_for(tx, tables, q.root)?.lifecycle) {
-                return Error("release taken down")
-            }
+            let root = selected_root(tx, tables, q.root, q.identity, q.version)?
             if q.path != None {
-                return Ok("null")
+                return Ok(take root)
             }
-            source_inventory(
-                tx,
-                tables.index,
-                q.root,
-                match q.first {
-                    Some(first) => first,
-                    None => 0u64,
-                },
-            )
+            source_inventory(tx, tables.index, root, option.unwrap_or(q.first, 0u64))
         },
-        ScopeInfo(q) => directory_scope.scope_json(tx, tables, q.scope, inputs.2),
-        SubjectScopes(q) => directory_scope.subject_scopes_json(tx, tables, q.fingerprint),
-        Flags(q) => directory_scope.flags_json(tx, tables, q.root),
-        GuideInfo(q) => directory_scope_web.guide_json(q.topic),
+        ScopeInfo(q) => if let Some(scope) = view q.scope {
+            directory_scope.scope_json(tx, tables, scope, inputs.2)
+        } else if let Some(key) = view q.fingerprint {
+            directory_scope.subject_scopes_json(tx, tables, key)
+        } else {
+            Error("expected scope or fingerprint")
+        },
         Feed(scope, origin) => directory_scope_web.feed_text(tx, tables, scope, origin),
     }
 }

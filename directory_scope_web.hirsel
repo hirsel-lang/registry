@@ -1,5 +1,5 @@
 // The Directory's scope pages (registry.md "Directory scope pages"): `/s/SCOPE`, its Atom feed,
-// the `/enroll` guide and `/policy`. Each renders the value its JSON twin returns.
+// the `/enroll` guide and `/policy`.
 /// One step of a guide: a heading, its prose and the commands it runs.
 pub type Step: codec + send {
     heading: String,
@@ -7,16 +7,12 @@ pub type Step: codec + send {
     commands: List[String]
 }
 
-/// The `/enroll` and `/policy` pages and the `guide` tool's answer.
+/// Content shared by each guide's HTML and Markdown representations.
 pub type Guide: codec + send {
     topic: String,
     title: String,
     lead: String,
     steps: List[Step]
-}
-
-pub type GuideArgs: codec + send {
-    topic: String
 }
 
 const FLAG_DATA: html.Name = option.unwrap(html.name("flag"))
@@ -144,13 +140,6 @@ pub fn guide(topic: String) -> Option[Guide] {
         Some(policy_guide())
     } else {
         None
-    }
-}
-
-pub fn guide_json(topic: String) -> Result[String, String] {
-    match guide(topic) {
-        Some(g) => Ok(mcp.rpc.typed_json(g)),
-        None => Error("unknown guide topic"),
     }
 }
 
@@ -430,30 +419,39 @@ pub fn guide_reply(
     site: directory_web.Site,
     topic: String,
     authenticated: bool,
+    markdown: bool,
 ) -> Option[directory_web.Reply] {
     let g = guide(topic)?
-    let page = guide_page(site, g)
-    let mut fields: List[(String, String)] = list.new()
-    list.push(mut fields, ("content-security-policy", directory_html.policy(page)))
-    list.push(mut fields, ("x-content-type-options", "nosniff"))
-    list.push(mut fields, ("referrer-policy", "strict-origin-when-cross-origin"))
-    let canon = directory_html.canonical(page)
-    if canon != "" {
-        let mut link = string.from("<")
-        string.push(mut link, canon)
-        string.push(mut link, ">; rel=\"canonical\"")
-        list.push(mut fields, ("link", take link))
+    let cache: directory_web.PageCache = if authenticated {
+        Private
+    } else {
+        Guide
     }
-    let body = directory_html.into_body(take page)
-    let mut cache = string.from("no-store")
-    if !authenticated {
-        cache = string.from("public, max-age=60, must-revalidate")
+    if !markdown {
+        return Some(directory_web.html_reply(guide_page(site, g), true, cache))
+    }
+    let mut body = string.from("# \(g.title)\n\n\(g.lead)\n")
+    for step in g.steps {
+        string.push(mut body, "\n## \(step.heading)\n\n\(step.text)\n")
+        if list.len(step.commands) != 0 {
+            string.push(mut body, "\n")
+            for command in step.commands {
+                string.push(mut body, "    \(command)\n")
+            }
+        }
+    }
+    let mut fields: List[(String, String)] = list.new()
+    list.push(mut fields, ("vary", "Accept"))
+    list.push(mut fields, ("x-content-type-options", "nosniff"))
+    if authenticated {
+        list.push(mut fields, ("cache-control", "no-store"))
+    } else {
+        list.push(mut fields, ("cache-control", "public, max-age=60, must-revalidate"))
         list.push(mut fields, ("etag", static.bytes_etag(string.as_bytes(body))))
     }
-    list.push(mut fields, ("cache-control", take cache))
     Some(directory_web.Reply(
         status: 200,
-        content_type: "text/html; charset=utf-8",
+        content_type: "text/markdown; charset=utf-8",
         body: take body,
         fields: take fields,
     ))

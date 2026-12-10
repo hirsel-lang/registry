@@ -17,6 +17,24 @@ pub fn error_code(reason: Error) -> String noalloc {
     }
 }
 
+pub fn error_message(take reason: Error) -> String noalloc {
+    match reason {
+        MissingRelease => "unknown release root",
+        TakenDown => "release taken down",
+        _ => error_code(reason),
+    }
+}
+
+pub type Entity: send {
+    body: String,
+    etag: String,
+    content_location: Option[String]
+}
+
+pub fn hash16(hash: String) -> View[String] in hash noalloc {
+    string.slice(hash, 0, order.min(string.byte_len(hash), 16))
+}
+
 const PAGE_BYTES: u64 = 65536
 
 const QUERY_BYTES: u64 = 2048
@@ -39,7 +57,11 @@ type Package: codec {
     description: String,
     url: String,
     metadata_url: String,
-    overview_url: String
+    overview_url: String,
+    official: bool,
+    authority_verdict: String,
+    topics: Option[List[String]],
+    install: String
 }
 
 fn cursor(text: String) -> Result[Cursor, Error] {
@@ -120,11 +142,15 @@ fn package_json(link: directory_graph.Link, doc: directory_facts.Document) -> St
         url: take url,
         metadata_url: take metadata_url,
         overview_url: take overview_url,
+        official: directory_facts.official(doc),
+        authority_verdict: clone(doc.verdict),
+        topics: clone(doc.topics),
+        install: clone(doc.install),
     ))
 }
 
 /// Pages the Directory's active stable-first selection for each package major.
-pub fn index(tx: store.Tx, env: (directory.Tables, Index)) -> Result[String, Error] {
+pub fn index(tx: store.Tx, env: (directory.Tables, Index)) -> Result[Entity, Error] {
     let (tables, page) = view env
     let release = directory_graph.head(tx, tables, Release) ?=> |_| Unavailable
     let status = directory_graph.head(tx, tables, Status) ?=> |_| Unavailable
@@ -173,5 +199,6 @@ pub fn index(tx: store.Tx, env: (directory.Tables, Index)) -> Result[String, Err
         string.push(mut wire, "null")
     }
     string.push(mut wire, "}")
-    Ok(take wire)
+    let etag = static.bytes_etag(string.as_bytes(wire))
+    Ok(Entity(body: take wire, etag: take etag, content_location: None))
 }

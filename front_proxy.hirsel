@@ -169,11 +169,19 @@ fn cache_fields(
     let target = std.http.path(req)
     // Package documents agents read for current state are never shared, whatever the origin says.
     if target == b"/v1/discovery/ready"
+        || target == b"/llms.txt"
         || ends(target, b"/index.json")
         || ends(target, b"/metadata.json")
         || ends(target, b"/overview.md")
         || option.is_some(directory_metadata.path(target))
         || option.is_some(publisher_docs.path(target)) {
+        if status == 200 || status == 304 {
+            if let Some(cache) = get_field(fields, b"cache-control") {
+                if cache == b"private, no-cache" {
+                    return (b"private, no-cache", b"no-store")
+                }
+            }
+        }
         return (b"no-store", b"no-store")
     }
     if (method != b"GET" && method != b"HEAD")
@@ -313,6 +321,7 @@ pub fn proxy(
     let length = std.http_client.advertised_length(std.http_client.head(up))
     let mut fields = outbound(req, up, status, backend.qualification)
     let negotiate = backend.gzip
+        && get_field(fields, b"content-location") == None
         && compressible(fields)
         && get_field(fields, b"content-encoding") == None
     if negotiate {

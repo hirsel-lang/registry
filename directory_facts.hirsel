@@ -10,7 +10,8 @@ pub type Facts: codec + send {
     ceilings: Map[String, List[String]],
     authority: String,
     bindings: String,
-    exports: List[Export]
+    exports: List[Export],
+    module_docs: Map[String, String]
 }
 
 pub type Document: codec + send {
@@ -21,6 +22,12 @@ pub type Document: codec + send {
     leaf_index: u64,
     source_commit: Option[String],
     description: String,
+    topics: Option[List[String]],
+    modules: List[String],
+    module_docs: Map[String, String],
+    exports_count: u64,
+    top_exports: List[String],
+    install: String,
     search_text: String,
     signatures: List[String],
     dependencies: List[String],
@@ -99,6 +106,24 @@ fn add_word(mut out: String, value: String) {
     string.push(mut out, value)
 }
 
+pub fn official(doc: Document) -> bool noalloc {
+    doc.scope == "hirsel.ai"
+}
+
+pub fn install(identity: String, verdict: String, kinds: List[String]) -> String {
+    let mut command = string.from("hirsel add ")
+    string.push(mut command, identity)
+    if verdict == "kinds" && list.len(kinds) != 0 {
+        string.push(mut command, " --allow ")
+        std.string.join(mut command, kinds, ",")
+    }
+    take command
+}
+
+pub fn authority_json(doc: Document) -> String {
+    "{\"verdict\":\(pending.quoted(doc.verdict)),\"kinds\":\(mcp.rpc.typed_json(doc.kinds)),\"reached\":\(mcp.rpc.typed_json(doc.reached))}"
+}
+
 pub fn decode(
     release: pending.ReleaseFields,
     index: u64,
@@ -137,6 +162,18 @@ pub fn decode(
     }
     let mut words = string.from(release.identity)
     add_word(mut words, release.description)
+    let topics = match map.get(header, "topics") {
+        Some(raw) if raw != "null" => Some(strings(raw)?),
+        _ => None,
+    }
+    if let Some(tags) = view topics {
+        for tag in tags {
+            add_word(mut words, tag)
+        }
+    }
+    let mut modules: List[String] = list.new()
+    let mut module_docs: Map[String, String] = map.new()
+    let mut top_exports: List[String] = list.new()
     let mut signatures: List[String] = list.new()
     let mut exports: List[Export] = list.new()
     let api = object(member(fields, "interface")?)?
@@ -144,6 +181,10 @@ pub fn decode(
         let module_fields = object(raw)?
         let mut path = string.new()
         std.string.join(mut path, strings(member(module_fields, "path")?)?, "/")
+        list.push(mut modules, clone(path))
+        if let Some(doc) = mcp.rpc.field_text(module_fields, "doc") {
+            map.insert(mut module_docs, clone(path), take doc)
+        }
         for item in array(member(module_fields, "items")?)? {
             let export = object(item)?
             let name = text(export, "name")?
@@ -151,6 +192,13 @@ pub fn decode(
             add_word(mut words, name)
             if let Some(doc) = mcp.rpc.field_text(export, "doc") {
                 add_word(mut words, doc)
+            }
+            if list.len(top_exports) < 6 {
+                if let Some(kind) = mcp.rpc.field_text(export, "kind") {
+                    if kind == "function" || kind == "type" {
+                        list.push(mut top_exports, clone(signature))
+                    }
+                }
             }
             list.push(mut signatures, clone(signature))
             list.push(
@@ -182,6 +230,8 @@ pub fn decode(
             string.from("kinds")
         },
     }
+    let install = install(release.identity, verdict, kinds)
+    let exports_count = list.len(exports)
     Ok((
         Document(
             identity: clone(release.identity),
@@ -191,6 +241,12 @@ pub fn decode(
             leaf_index: index,
             source_commit: clone(release.source_commit),
             description: clone(release.description),
+            topics: take topics,
+            modules: take modules,
+            module_docs: clone(module_docs),
+            exports_count,
+            top_exports: take top_exports,
+            install: take install,
             search_text: release_terms(words),
             signatures: take signatures,
             dependencies: take deps,
@@ -206,6 +262,7 @@ pub fn decode(
             authority: take authority,
             bindings: take bindings,
             exports: take exports,
+            module_docs: take module_docs,
         ),
     ))
 }

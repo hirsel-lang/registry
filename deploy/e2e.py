@@ -335,7 +335,12 @@ class User:
                               ("XDG_DATA_HOME", "data")):
             (self.dir / sub).mkdir(parents=True, mode=0o700)
             self.env[variable] = str(self.dir / sub)
-        self.env["SSL_CERT_FILE"] = registry["ca"]
+        # The stack's CA for the Front, plus the system roots: publish proves min_hirsel from the
+        # public hirsel.ai toolchain tag record.
+        bundle = self.dir / "ca-bundle.pem"
+        bundle.write_text(Path(ssl.get_default_verify_paths().cafile).read_text()
+                          + Path(registry["ca"]).read_text())
+        self.env["SSL_CERT_FILE"] = str(bundle)
         (self.dir / "config/hirsel").mkdir()
         (self.dir / "config/hirsel/config.hcfg").write_text(config_text(registry))
         ssh = self.dir / "home/.ssh"

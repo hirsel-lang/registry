@@ -1,20 +1,123 @@
 pub fn compose() -> app.App {
-    let front = app.program_entry("front", ".", "front.main")
-    let writer = app.program_entry("writer", ".", "main.static_main")
-    let discovery = app.program_entry("discovery", ".", "discovery.main")
+    let front = app.place_entry("front", ".", "front.main")
+    let writer = app.place_entry("writer", ".", "main.static_main")
+    let discovery = app.place_entry("discovery", ".", "discovery.main")
     let discovery_cli = app.program_entry("discovery_cli", ".", "discovery_cli.main")
-    let prepare_directory = app.program_entry("prepare_directory", ".", "directory_prepare.main")
-    let snapshot_length = app.program_entry("snapshot_length", ".", "directory_prepare.length")
+    let prepare_directory = app.place_entry("prepare_directory", ".", "directory_prepare.main")
+    let snapshot_length = app.place_entry("snapshot_length", ".", "directory_prepare.length")
 
     app.new(
         "registry",
         [
-            app.entry(front),
-            app.entry(writer),
-            app.entry(discovery),
+            app.host(front),
+            app.root_limit(front, 2147483648u64),
+            app.grants(
+                front,
+                [
+                    "Stderr",
+                    "Clock",
+                    "Tasks",
+                    "ReadOnlyDir(\"/etc/hirsel/registry-front\")",
+                    "ReadOnlyDir(\"/opt/registry/assets\")",
+                    "Net(UnixRoot { label: \"tunnel\", path: \"/run/registry-tunnel\" })",
+                    "Net(UnixListen { label: \"tunnel\", path: \"origin.sock\" })",
+                    "Net(Listen { cidr: \"0.0.0.0/0\", first_port: 8081, last_port: 8081 })",
+                    "Net(Listen { cidr: \"::/0\", first_port: 8081, last_port: 8081 })",
+                    "Net(Connect { cidr: \"127.0.0.1/32\", first_port: 8111, last_port: 8111, public_only: None })",
+                    "Net(Connect { cidr: \"127.0.0.1/32\", first_port: 8112, last_port: 8112, public_only: None })",
+                    "Net(Connect { cidr: \"127.0.0.1/32\", first_port: 8113, last_port: 8113, public_only: None })",
+                ],
+            ),
+            app.host(writer),
+            app.root_limit(writer, 4294967296u64),
+            app.grants(
+                writer,
+                [
+                    "Compiler",
+                    "Stderr",
+                    "Clock",
+                    "Tasks",
+                    "Random",
+                    "Dir(\"/etc/hirsel/registry\")",
+                    "Dir(\"/var/cache/registry-stage\")",
+                    "Net(Listen { cidr: \"127.0.0.1/32\", first_port: 8111, last_port: 8111 })",
+                    "Net(Connect { cidr: \"0.0.0.0/0\", first_port: 1, last_port: 65535, public_only: Some(true) })",
+                    "Net(Connect { cidr: \"::/0\", first_port: 1, last_port: 65535, public_only: Some(true) })",
+                    "Net(Resolve(\"*\"))",
+                    "Net(Tls(\"* 1-65535 System\"))",
+                    "Env([\"AWS_ACCESS_KEY_ID\"])",
+                    "Secret bucket_secret registry_bucket_secret kdf",
+                    "Secret release_signer registry_release_signer sign(ed25519)",
+                    "Secret status_signer registry_status_signer sign(ed25519)",
+                ],
+            ),
+            app.host(discovery),
+            app.root_limit(discovery, 8589934592u64),
+            app.grants(
+                discovery,
+                [
+                    "Compiler",
+                    "Stderr",
+                    "Clock",
+                    "Tasks",
+                    "Random",
+                    "Dir(\"/etc/hirsel/registry\")",
+                    "Dir(\"/data/projection\")",
+                    "Net(Listen { cidr: \"127.0.0.1/32\", first_port: 8112, last_port: 8112 })",
+                    "Net(Listen { cidr: \"127.0.0.1/32\", first_port: 8113, last_port: 8113 })",
+                    "Net(Connect { cidr: \"127.0.0.1/32\", first_port: 8111, last_port: 8111, public_only: None })",
+                    "Net(Connect { cidr: \"0.0.0.0/0\", first_port: 443, last_port: 443, public_only: Some(true) })",
+                    "Net(Connect { cidr: \"::/0\", first_port: 443, last_port: 443, public_only: Some(true) })",
+                    "Net(Resolve(\"pkg.hirsel.ai\"))",
+                    "Net(Tls(\"pkg.hirsel.ai 443-443 System\"))",
+                ],
+            ),
             app.entry(discovery_cli),
-            app.entry(prepare_directory),
-            app.entry(snapshot_length),
+            app.job(prepare_directory),
+            app.root_limit(prepare_directory, 4294967296u64),
+            app.grants(
+                prepare_directory,
+                [
+                    "Compiler",
+                    "Stderr",
+                    "Clock",
+                    "Tasks",
+                    "Random",
+                    "Dir(\"/etc/hirsel/registry\")",
+                    "Dir(\"/data/projection\")",
+                    "Net(Connect { cidr: \"127.0.0.1/32\", first_port: 8111, last_port: 8111, public_only: None })",
+                    "Net(Connect { cidr: \"0.0.0.0/0\", first_port: 443, last_port: 443, public_only: Some(true) })",
+                    "Net(Connect { cidr: \"::/0\", first_port: 443, last_port: 443, public_only: Some(true) })",
+                    "Net(Resolve(\"pkg.hirsel.ai\"))",
+                    "Net(Tls(\"pkg.hirsel.ai 443-443 System\"))",
+                    "Net(Resolve(\"*.fly.storage.tigris.dev\"))",
+                    "Net(Tls(\"*.fly.storage.tigris.dev 443-443 System\"))",
+                    "Env([\"SNAPSHOT_ACCESS_KEY_ID\"])",
+                    "Secret snapshot_secret registry_snapshot_secret kdf",
+                ],
+            ),
+            app.job(snapshot_length),
+            app.root_limit(snapshot_length, 4294967296u64),
+            app.grants(
+                snapshot_length,
+                [
+                    "Stdout",
+                    "Stderr",
+                    "Clock",
+                    "Tasks",
+                    "Random",
+                    "Dir(\"/etc/hirsel/registry\")",
+                    "Net(Connect { cidr: \"127.0.0.1/32\", first_port: 8111, last_port: 8111, public_only: None })",
+                    "Net(Connect { cidr: \"0.0.0.0/0\", first_port: 443, last_port: 443, public_only: Some(true) })",
+                    "Net(Connect { cidr: \"::/0\", first_port: 443, last_port: 443, public_only: Some(true) })",
+                    "Net(Resolve(\"pkg.hirsel.ai\"))",
+                    "Net(Tls(\"pkg.hirsel.ai 443-443 System\"))",
+                    "Net(Resolve(\"*.fly.storage.tigris.dev\"))",
+                    "Net(Tls(\"*.fly.storage.tigris.dev 443-443 System\"))",
+                    "Env([\"SNAPSHOT_ACCESS_KEY_ID\"])",
+                    "Secret snapshot_secret registry_snapshot_secret kdf",
+                ],
+            ),
         ],
     )
 }

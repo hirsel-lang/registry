@@ -830,7 +830,7 @@ def degraded(unit, front, alice, scope, source, work, logs):
     cleared = await_ready(front, size + 1, what="restored Discovery", page=False)
     _, _, body, _ = front.request("GET", "/v1/discovery/ready")
     require(body == b"true", f"restored Discovery still degraded: {body[:200]!r}")
-    packages, _, _ = tool(front, "search", {"query": "regex", "limit": 10})
+    packages, _, _ = tool(front, "search", {"query": release["name"].rsplit("/", 1)[1], "limit": 10})
     require(any(h["identity"] == identity(release) for h in packages),
             f"restored Discovery does not find {release['name']}")
     return {"share": share, "reason": reason[:300], "refusal_full_lines": len(refusal),

@@ -1763,3 +1763,148 @@ fn directory_subject_scopes(
     web_close(parent, take w)
     take checked
 }
+
+// The first fenced call claims the hold and keeps its lane until that call's own deadline.
+fn held_answers(take job: (discovery.Lane, Clock, Sender[()], Sender[()], Sender[()])) waits {
+    let (take lane, clock, take claim, take entered, take fences) = take job
+    discovery.answers(
+        take lane,
+        policy.defaults(),
+        scoped fn(_root: String) -> Result[Bytes, String] {
+            Error("unexpected frame read")
+        },
+        fixture_extract,
+        no_deny_rows,
+        scoped fn(deadline: u64) -> Result[directory_graph.Head, String] waits {
+            let _ = channel.try_send(fences, ())
+            if let Ok(()) = channel.try_send(claim, ()) {
+                let _ = channel.try_send(entered, ())
+                let (open, never): (Sender[()], Receiver[()]) = channel.new(1)
+                let _ = channel.receive_until(never, At(clock, deadline))
+                let _ = take open
+            }
+            Ok(directory_graph.empty_head())
+        },
+        scoped fn(_deadline: u64) -> Result[directory_graph.Head, String] {
+            Error("release checkpoint unused")
+        },
+        no_metadata_age,
+        scoped fn() {},
+    )
+}
+
+fn held_dispatch(
+    take job: (Receiver[directory_service.Call], Clock, Tasks, Sender[()], Sender[()], Sender[()]),
+) waits {
+    let (take calls, clock, tasks, take claim, take entered, take fences) = take job
+    discovery.dispatch(
+        take calls,
+        clock,
+        1,
+        None,
+        scoped fn(take lane: discovery.Lane) -> Task[()] {
+            task.spawn(
+                tasks,
+                bytes 50331648,
+                (
+                    take lane,
+                    clock,
+                    channel.sender(claim),
+                    channel.sender(entered),
+                    channel.sender(fences),
+                ),
+                held_answers,
+            )
+        },
+    )
+}
+
+fn search_call(
+    deadline: u64,
+    take reply: Sender[directory_service.Response],
+) -> directory_service.Call {
+    Call(
+        request: JsonTool(string.from("search"), string.from("{\"query\":\"json\",\"limit\":10}")),
+        deadline,
+        started: None,
+        reply: take reply,
+    )
+}
+
+/// bug: readiness shares the query reader lanes, so queries that hold every lane turn a ready
+/// Discovery into a prompt 503 "false" (e2e O7, job 151385408205: one refusal 1 s after a publish).
+/// oracle: with the one query lane held inside its status fence, readiness answers "true" through
+/// its own status fence, and a second query is still refused at once as "directory busy".
+@test
+fn readiness_has_its_own_reader(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let w = web_db(parent, clock, random, tasks, list.new())
+    let (
+        to,
+        from,
+    ): (Sender[directory_service.Call], Receiver[directory_service.Call]) = channel.new(8)
+    let (claim, claimed): (Sender[()], Receiver[()]) = channel.new(1)
+    let (entered, holding): (Sender[()], Receiver[()]) = channel.new(1)
+    let (fences, fenced): (Sender[()], Receiver[()]) = channel.new(8)
+    result.unwrap(channel.send(to, Projection(web_projection(w, 2))))
+    let dispatcher = task.spawn(
+        tasks,
+        bytes 134217728,
+        (take from, clock, tasks, take claim, take entered, take fences),
+        held_dispatch,
+    )
+    let (
+        held_tx,
+        held_rx,
+    ): (Sender[directory_service.Response], Receiver[directory_service.Response]) = channel.new(1)
+    let hold = std.clock.deadline_after_ms(host.mono_ns(clock), 3000)
+    result.unwrap(channel.send(to, search_call(hold, take held_tx)))
+    let wait = std.clock.deadline_after_ms(host.mono_ns(clock), 2000)
+    let held = channel.receive_until(holding, At(clock, wait))
+    let (
+        ready_tx,
+        ready_rx,
+    ): (Sender[directory_service.Response], Receiver[directory_service.Response]) = channel.new(1)
+    result
+        .unwrap(channel.send(
+        to,
+        Call(request: Readiness, deadline: wait, started: None, reply: take ready_tx),
+    ))
+    let ready = channel.receive_until(ready_rx, At(clock, wait))
+    let (
+        busy_tx,
+        busy_rx,
+    ): (Sender[directory_service.Response], Receiver[directory_service.Response]) = channel.new(1)
+    result.unwrap(channel.send(to, search_call(wait, take busy_tx)))
+    let busy = channel.receive_until(busy_rx, At(clock, wait))
+    let still_held = channel.try_receive(held_rx)
+    result.unwrap(channel.send(to, ClosedListener))
+    result.unwrap(task.join(take dispatcher))
+    let mut fence_calls = 0u64
+    while let Ok(()) = channel.try_receive(fenced) {
+        fence_calls += 1
+    }
+    let _ = take claimed
+    web_close(parent, take w)
+    if let Error(_) = held {
+        return Error("the held query never reached its status fence")
+    }
+    match ready {
+        Ok(directory_service.Response(answer: Data(Ok(body)), ..)) if body == "true" => {},
+        _ => return Error("readiness was refused while a query held the query reader"),
+    }
+    match busy {
+        Ok(
+            directory_service.Response(answer: Data(Error(Temporary(reason))), ..),
+        ) if reason == "directory busy" => {},
+        _ => return Error("a query was not refused while the query reader was held"),
+    }
+    if let Ok(_) = still_held {
+        return Error("the held query finished before readiness was checked")
+    }
+    require(fence_calls == 2, "readiness skipped its status fence")
+}

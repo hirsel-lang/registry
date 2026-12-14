@@ -839,7 +839,7 @@ fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
                 floor = Some(boot)
                 if sent == None {
                     announce(
-                        policy.discovery_readers(job.profile),
+                        policy.discovery_lanes(job.profile),
                         job.events,
                         db,
                         tables,
@@ -873,7 +873,7 @@ fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
                             retry_ms = 0
                             retry_at = 0
                             announce(
-                                policy.discovery_readers(job.profile),
+                                policy.discovery_lanes(job.profile),
                                 job.events,
                                 db,
                                 tables,
@@ -895,7 +895,7 @@ fn refresh_loop(job: RefreshJob) -> Result[(), String] waits {
                             // Serve the last complete pin even when it is behind the boot floor.
                             // Its release lag is reported with every readiness answer.
                             announce(
-                                policy.discovery_readers(job.profile),
+                                policy.discovery_lanes(job.profile),
                                 job.events,
                                 db,
                                 tables,
@@ -1047,10 +1047,18 @@ pub fn main(
         serve_json,
     )
     let slots = policy.discovery_readers(profile)
+    // Every lane, readiness's included, can hold one status check at a time.
     let (
         heads,
         verifier,
-    ) = start_status(slots, tasks, clock, std.http_client.handle(pool), clone(cfg), clone(pins))
+    ) = start_status(
+        policy.discovery_lanes(profile),
+        tasks,
+        clock,
+        std.http_client.handle(pool),
+        clone(cfg),
+        clone(pins),
+    )
     let (
         take recorder,
         take flight_writer,
@@ -1449,6 +1457,9 @@ pub fn dispatch(
     spawn: scoped fn(take Lane) -> Task[()],
 ) waits {
     let (available, idle): (Sender[u64], Receiver[u64]) = channel.new(slots)
+    // The reader after the query lanes answers readiness only, so queries holding every query
+    // lane never refuse readiness on a serving Directory; readiness overflows onto a query lane.
+    let (ready_available, ready_idle): (Sender[u64], Receiver[u64]) = channel.new(1)
     let mut workers: List[Task[()]] = list.new()
     let mut queues: List[Sender[Work]] = list.new()
     let mut active: Option[Arc[directory_service.Pin]] = None
@@ -1467,8 +1478,13 @@ pub fn dispatch(
             Projection(directory_service.Ready(readers: take readers, pin: take pin)) => {
                 for take reader in readers {
                     let index = list.len(queues)
-                    if index == slots {
+                    if index > slots {
                         break
+                    }
+                    let lane_available = if index == slots {
+                        channel.sender(ready_available)
+                    } else {
+                        channel.sender(available)
                     }
                     let (to, inbox): (Sender[Work], Receiver[Work]) = channel.new(1)
                     list.push(
@@ -1477,13 +1493,13 @@ pub fn dispatch(
                             reader: take reader,
                             clock,
                             inbox: take inbox,
-                            available: channel.sender(available),
+                            available: channel.sender(lane_available),
                             index,
                             recorder: directory_flight.share(recorder),
                         )),
                     )
                     list.push(mut queues, take to)
-                    result.unwrap(channel.try_send(available, index))
+                    result.unwrap(channel.try_send(lane_available, index))
                 }
                 active = Some(arc.new(take pin))
             },
@@ -1513,7 +1529,14 @@ pub fn dispatch(
                     continue
                 }
                 if let Some(pin) = view active {
-                    if let Ok(index) = channel.try_receive(idle) {
+                    let lane = match view request {
+                        Readiness => match channel.try_receive(ready_idle) {
+                            Ok(index) => Ok(index),
+                            Error(_) => channel.try_receive(idle),
+                        },
+                        _ => channel.try_receive(idle),
+                    }
+                    if let Ok(index) = lane {
                         let reason = match request {
                             Readiness => {
                                 let reason: Option[String] = clone(degraded)

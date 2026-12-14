@@ -11,5 +11,9 @@ COPY front_config/ /etc/hirsel/registry-front/
 RUN chmod 0755 /etc/hirsel/registry-front && chmod 0644 /etc/hirsel/registry-front/*.json
 COPY --from=tunnel /usr/local/bin/cloudflared /usr/local/bin/cloudflared
 COPY start.py projection_volume.py /opt/registry/
+# The writer runs /opt/hirsel's compiler worker only on a publish; refuse a toolchain or service
+# binary this image's glibc cannot load before the image ships.
+COPY glibc_gate.py /tmp/glibc_gate.py
+RUN python3 -I /tmp/glibc_gate.py /opt/hirsel /opt/registry && rm /tmp/glibc_gate.py
 # Fly replaces CMD with the release command.
 CMD ["python3", "-u", "/opt/registry/start.py"]

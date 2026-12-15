@@ -27,7 +27,7 @@ from urllib.parse import urlsplit
 
 
 # Use an exact release so the post-deploy check can run during the registry's adoption wait.
-DEFAULT_PACKAGE = 'hirsel.ai/json_value@1.0.4'
+DEFAULT_PACKAGE = 'hirsel.ai/bitpack@1.0.1'
 PACKAGE = re.compile(r'[a-z0-9][a-z0-9.-]*\.[a-z]{2,}/[a-z0-9][a-z0-9_]*(?:@[0-9]+\.[0-9]+\.[0-9]+)?')
 SLOW_SECONDS = 5.0
 P99_SECONDS = 1.0

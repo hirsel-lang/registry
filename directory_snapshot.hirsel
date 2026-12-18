@@ -315,11 +315,19 @@ pub fn unpack(data: Bytes, root: Dir, limit: u64) -> Result[(), String] waits {
             ?=> |_| "snapshot is not a valid zstd stream"
         at += step.consumed
         parse(mut u, mut buf)?
-        if at == n && (step.stop == Done || step.produced == 0) {
-            break
-        }
-        if step.consumed == 0 && step.produced == 0 && step.stop != Done {
-            return Error("snapshot record exceeds the unpack buffer")
+        match step.stop {
+            Done if at == n => break,
+            Done if u.ended => return Error("snapshot has data after its end"),
+            Done => {},
+            NeedInput => {
+                let _ = finish_file(mut u)
+                return Error("snapshot is truncated")
+            },
+            NeedOutput => {
+                if step.consumed == 0 && step.produced == 0 {
+                    return Error("snapshot record exceeds the unpack buffer")
+                }
+            },
         }
     }
     let _ = finish_file(mut u)

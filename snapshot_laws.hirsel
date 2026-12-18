@@ -1,5 +1,66 @@
 const SNAPSHOT_GENERATION: String = "registry-search-law"
 
+// RFC 8878 §3.1.1. A raw block holds the 29 archive bytes through TAG_END.
+// The last block repeats one byte zero times, then comes XXH64(seed 0) low 32 LE.
+fn snapshot_frame() -> Bytes {
+    b"\x28\xb5\x2f\xfd\x24\x1d\xe8\x00\x00hirsel-directory-snapshot-1\nZ\x03\x00\x00\x00\xe4\x0d\x41\x4b"
+}
+
+@test
+fn snapshot_frame_checksum(parent: Dir) -> Result[(), String] waits {
+    let frame = snapshot_frame()
+    let n = list.len(frame)
+    directory_snapshot.unpack(frame, parent, 29)?
+    for cut in 1u64 .. 5 {
+        require(
+            directory_snapshot.unpack(list.slice(frame, 0, n - cut), parent, 29)
+                == Error("snapshot is truncated"),
+            "accepted a cut checksum",
+        )?
+    }
+    Ok(())
+}
+
+@test
+fn snapshot_frame_body(parent: Dir) -> Result[(), String] waits {
+    let frame = snapshot_frame()
+    let body = list.len(frame) - 4
+    require(
+        directory_snapshot.unpack(list.slice(frame, 0, body - 1), parent, 29)
+            == Error("snapshot is truncated"),
+        "accepted a missing final RLE byte",
+    )
+}
+
+@test
+fn snapshot_frame_prefix(parent: Dir) -> Result[(), String] waits {
+    let frame = snapshot_frame()
+    let mut extra = clone(frame)
+    for i in 0u64 .. 3 {
+        list.push(mut extra, frame[i])
+        require(
+            directory_snapshot.unpack(extra, parent, 29)
+                == Error("snapshot has data after its end"),
+            "accepted a partial next frame",
+        )?
+    }
+    Ok(())
+}
+
+@test
+fn snapshot_frame_boundary(parent: Dir) -> Result[(), String] waits {
+    let empty = b"\x28\xb5\x2f\xfd\x20\x00\x01\x00\x00"
+    let mut before = clone(empty)
+    list.append(mut before, snapshot_frame())
+    directory_snapshot.unpack(before, parent, 29)?
+    let mut after = snapshot_frame()
+    list.append(mut after, empty)
+    require(
+        directory_snapshot.unpack(after, parent, 29) == Error("snapshot has data after its end"),
+        "accepted an empty frame after the archive",
+    )
+}
+
 fn law_head(size: u64, fill: String) -> directory_graph.Head {
     let mut hash = string.new()
     string.push_repeat(mut hash, fill, 64)

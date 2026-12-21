@@ -31,6 +31,7 @@ pub type Publication: shareable + send {
     version: String,
     min_hirsel: String,
     description: String,
+    license: Option[String],
     source_commit: Option[String],
     enrollment: Option[List[Grant]],
     ceilings: Ceilings,
@@ -709,6 +710,12 @@ fn action_fields(i: Intent) -> Result[(String, Option[String], String), Refusal]
                     "intent.root must be a 64-digit lowercase hexadecimal root",
                 ))
             }
+            if let Some(license) = view p.license {
+                source.spdx.check(license)
+                    ?=> |why| InvalidIntentField(
+                        "intent.license must be null or an SPDX license expression: \(why)",
+                    )
+            }
             if let Some(commit) = p.source_commit {
                 if !lower_hex(commit, 40) && !lower_hex(commit, 64) {
                     return Error(InvalidIntentField(
@@ -728,11 +735,12 @@ fn action_fields(i: Intent) -> Result[(String, Option[String], String), Refusal]
                     )),
                 }
             }
-            let mut body = string.from("[\"publish-v4\",")
+            let mut body = string.from("[\"publish-v5\",")
             string.push(mut body, quoted(p.identity))
             field(mut body, quoted(p.version))
             field(mut body, quoted(p.min_hirsel))
             field(mut body, quoted(p.description))
+            field(mut body, nullable(p.license))
             field(mut body, nullable(p.source_commit))
             field(mut body, enrollment)
             field(mut body, ceiling_wire(p.ceilings)?)

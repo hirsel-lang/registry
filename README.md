@@ -30,7 +30,7 @@ HIRSEL_ACVP_DIR=/path/to/hirsel/core/core/tests/vectors/mldsa65/acvp python3 fix
 
 ## Publisher documents
 
-A `publish-v4` intent can authenticate a `README.md` and `USAGE.md` without changing the package code root. Request them explicitly at `/p/<identity>/<version>/README.md` or `/p/<identity>/<version>/USAGE.md`. The `.md` routes return the original UTF-8 bytes as plain text; the `.json` routes wrap the original text, and the `.html` routes show escaped excerpts. Successful responses include `X-Hirsel-Content-Trust: Untrusted publisher text`; JSON and HTML also show that label in the body. Responses are not cached. Unpublished documents return 404 with a link to the checked, generated `overview.md`.
+A `publish-v5` intent can authenticate a `README.md` and `USAGE.md` without changing the package code root. Request them explicitly at `/p/<identity>/<version>/README.md` or `/p/<identity>/<version>/USAGE.md`. The `.md` routes return the original UTF-8 bytes as plain text; the `.json` routes wrap the original text, and the `.html` routes show escaped excerpts. Successful responses include `X-Hirsel-Content-Trust: Untrusted publisher text`; JSON and HTML also show that label in the body. Responses are not cached. Unpublished documents return 404 with a link to the checked, generated `overview.md`.
 
 ## Local boot
 

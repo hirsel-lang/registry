@@ -211,16 +211,16 @@ pub fn parse_intent(raw: String) -> Result[registry_auth.Intent, Error] {
     let generation = decimal_field(row[4u64], "intent.generation")?
     let action: registry_auth.Action = if tag == "publish" {
         let body = array_field(row[6], "intent.publish")?
-        if list.len(body) != 9 || body[0] != "\"publish-v4\"" {
-            return Error(Invalid("intent.publish must have nine fields and the publish-v4 tag"))
+        if list.len(body) != 10 || body[0] != "\"publish-v5\"" {
+            return Error(Invalid("intent.publish must have ten fields and the publish-v5 tag"))
         }
-        let enrollment: Option[List[registry_auth.Grant]] = if body[6] == "null" {
+        let enrollment: Option[List[registry_auth.Grant]] = if body[7] == "null" {
             None
         } else {
-            Some(grants(body[6])?)
+            Some(grants(body[7])?)
         }
         let mut ceilings: registry_auth.Ceilings = list.new()
-        for item in array_field(body[7], "intent.ceilings")? {
+        for item in array_field(body[8], "intent.ceilings")? {
             let pair = array_field(item, "intent.ceilings entry")?
             if list.len(pair) != 2 {
                 return Error(Invalid(
@@ -239,10 +239,11 @@ pub fn parse_intent(raw: String) -> Result[registry_auth.Intent, Error] {
             version: text_field(body[2], "intent.version")?,
             min_hirsel: text_field(body[3], "intent.min_hirsel")?,
             description: text_field(body[4], "intent.description")?,
-            source_commit: optional_field(body[5], "intent.source_commit")?,
+            license: optional_field(body[5], "intent.license")?,
+            source_commit: optional_field(body[6], "intent.source_commit")?,
             enrollment: take enrollment,
             ceilings: take ceilings,
-            docs: optional_field(body[8], "intent.docs")?,
+            docs: optional_field(body[9], "intent.docs")?,
         ))
     } else if tag == "enroll" || tag == "scope-rebind" {
         if row[5] != "null" {
@@ -310,23 +311,6 @@ pub fn parse_intent(raw: String) -> Result[registry_auth.Intent, Error] {
     Ok(take i)
 }
 
-// A recorded v3 publication has the same fields as v4 except for docs. Check the
-// canonical arrays before adding that absent field. The caller authenticates the
-// original bytes, and new submissions still require the current wire format.
-fn recorded_intent(raw: String) -> Result[registry_auth.Intent, Error] {
-    let mut row = array_field(raw, "intent")?
-    if list.len(row) == 7 && row[2] == "\"publish\"" {
-        let mut body = array_field(row[6], "intent.publish")?
-        if list.len(body) == 8 && body[0] == "\"publish-v3\"" {
-            body[0] = string.from("\"publish-v4\"")
-            list.push(mut body, string.from("null"))
-            row[6] = admit.array(body)
-            return parse_intent(admit.array(row))
-        }
-    }
-    parse_intent(raw)
-}
-
 // A verified release leaf commits the exact bytes of its original intent.
 pub fn release_publication(
     data: Bytes,
@@ -339,7 +323,7 @@ pub fn release_publication(
     let Some(raw) = string.view_utf8(data) else {
         return Error("invalid publish intent")
     }
-    let intent = recorded_intent(raw) ?=> |_| "invalid publish intent"
+    let intent = parse_intent(raw) ?=> |_| "invalid publish intent"
     let Publish(publication) = view intent.action else {
         return Error("expected a publish intent")
     }
@@ -351,6 +335,7 @@ pub fn release_publication(
         || publication.version != release.version
         || publication.min_hirsel != release.min_hirsel
         || publication.description != release.description
+        || publication.license != release.license
         || publication.source_commit != release.source_commit {
         return Error("publish intent disagrees with release")
     }
@@ -1111,6 +1096,41 @@ fn check_label(seq: commit.Sequencer, p: registry_auth.Publication) -> Result[()
     Ok(())
 }
 
+// The release log leaf for an admitted publication. `when` is its quoted commit time.
+pub fn release_entry(
+    p: registry_auth.Publication,
+    when: String,
+    generation: u64,
+    compiler_id: String,
+    facts_digest: String,
+    compressed_bytes: u64,
+    auth: String,
+) -> Result[Bytes, Error] {
+    let mut fields: List[String] = list.new()
+    list.push(mut fields, pending.quoted("release"))
+    list.push(mut fields, pending.quoted(p.identity))
+    list.push(mut fields, pending.quoted(p.version))
+    list.push(mut fields, pending.quoted(p.min_hirsel))
+    list.push(mut fields, pending.quoted(p.root))
+    list.push(mut fields, pending.quoted(p.description))
+    list.push(mut fields, optional_wire(p.license))
+    list.push(mut fields, optional_wire(p.source_commit))
+    list.push(mut fields, clone(when))
+    list.push(mut fields, pending.quoted(pending.decimal(order.max(generation, 1u64))))
+    list.push(mut fields, pending.quoted(compiler_id))
+    list.push(mut fields, pending.quoted(facts_digest))
+    list.push(mut fields, pending.quoted(pending.decimal(compressed_bytes)))
+    list.push(mut fields, clone(auth))
+    log_entry(fields)
+}
+
+fn optional_wire(value: Option[String]) -> String {
+    match value {
+        Some(text) => pending.quoted(text),
+        None => string.from("null"),
+    }
+}
+
 fn publish(
     checked: Checked,
     mut seq: commit.Sequencer,
@@ -1144,26 +1164,6 @@ fn publish(
     let when = pending.quoted(pending.decimal(now_seconds()))
     let mut scope_evidence: List[commit.EvidenceInput] = list.new()
     let bind = scope_bind(mut scope_evidence, s.intent.scope, a, when)?
-    let mut fields: List[String] = list.new()
-    list.push(mut fields, pending.quoted("release"))
-    list.push(mut fields, pending.quoted(p.identity))
-    list.push(mut fields, pending.quoted(p.version))
-    list.push(mut fields, pending.quoted(p.min_hirsel))
-    list.push(mut fields, pending.quoted(p.root))
-    list.push(mut fields, pending.quoted(p.description))
-    list.push(
-        mut fields,
-        match p.source_commit {
-            Some(hash) => pending.quoted(hash),
-            None => string.from("null"),
-        },
-    )
-    list.push(mut fields, clone(when))
-    list.push(mut fields, pending.quoted(pending.decimal(order.max(s.intent.generation, 1u64))))
-    list.push(mut fields, pending.quoted(checked.compiler_id))
-    list.push(mut fields, pending.quoted(checked.facts_digest))
-    list.push(mut fields, pending.quoted(pending.decimal(commit.compressed_bytes(s.frames))))
-    list.push(mut fields, clone(a.auth))
     let req = commit.PublishRequest(
         scope: clone(s.intent.scope),
         identity: clone(p.identity),
@@ -1174,7 +1174,15 @@ fn publish(
         intent_digest: take digest,
         scope_bind_entry: take bind,
         scope_bind_evidence: take scope_evidence,
-        release_entry: log_entry(fields)?,
+        release_entry: release_entry(
+            p,
+            when,
+            s.intent.generation,
+            checked.compiler_id,
+            checked.facts_digest,
+            commit.compressed_bytes(s.frames),
+            a.auth,
+        )?,
         frames: clone(s.frames),
         evidence: take evidence,
         docs: clone(s.docs),

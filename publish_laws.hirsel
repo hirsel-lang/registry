@@ -177,6 +177,15 @@ const ORIGIN_BYTES: u64 = 134217728
 
 const LEAF_ROOT: String = "69b7a10d247b86797d9ab69b080e6d22bbe9cdce188affd45010971c8e8dbe5d"
 
+fn compiler_worker(
+    tasks: Tasks,
+    mut c: Compiler,
+    manifest: compiler.LibraryManifest,
+    take sealed: stage.Sealed[admit.Permit],
+) -> Result[(compiler.CheckedLibrary, admit.Permit), compiler.Refusal] waits {
+    main.staged_worker(tasks, mut c, manifest, take sealed)
+}
+
 @test
 fn library_admission(
     c: Compiler,
@@ -197,6 +206,7 @@ fn library_admission(
         version: "1.0.0",
         min_hirsel: "0.6.0",
         description: "leaf",
+        license: None,
         source_commit: None,
         enrollment: None,
         ceilings: list.new(),
@@ -215,7 +225,7 @@ fn library_admission(
     let checked = match admit.check(
         stage_dir,
         tasks,
-        main.staged_worker,
+        compiler_worker,
         mut context,
         take charge,
         mut seq,
@@ -256,7 +266,7 @@ fn library_admission(
     let refused = admit.check(
         stage_dir,
         tasks,
-        main.staged_worker,
+        compiler_worker,
         mut context,
         take wrong,
         mut seq,
@@ -519,7 +529,7 @@ fn run_submit(
     submit.apply(
         st.stage,
         st.tasks,
-        main.staged_worker,
+        compiler_worker,
         mut context,
         mut seq,
         mut client,
@@ -1609,6 +1619,7 @@ fn http_namespace_refusal(
         bucket.clock,
         tasks,
         System,
+        PublicWeb1,
         std.http_client.limits(1048576),
     ))
     let client = std.http_client.handle(pool)
@@ -1639,6 +1650,14 @@ fn http_namespace_refusal(
         "a complete upload for the wrong origin must receive the same refusal",
     )?
     let (
+        license_code,
+        license_body,
+    ) = exchange(client, "POST", "/v1/submit", packet(MALFORMED_LICENSE_META, blob(FIRST_C)))?
+    require(
+        license_code == 422 && coded_body(take license_body) == Some("invalid"),
+        "a signed malformed license must refuse before the compiler",
+    )?
+    let (
         next,
         worker_refusal,
     ) = exchange(client, "POST", "/v1/submit", packet(FIRST_KEY_META, blob(FIRST_C)))?
@@ -1656,7 +1675,13 @@ fn http_namespace_refusal(
     let _ = task.join(take documents)
     let _ = take network
     let _ = task.join(take link)
-    let _ = finish_bucket(take bucket)
+    let report = finish_bucket(take bucket)
+    for row in report.requests {
+        require(
+            row.method != "PUT" || !std.string.starts_with(row.key, "l/"),
+            "a refused publication reserved a label",
+        )?
+    }
     Ok(())
 }
 
@@ -1697,6 +1722,7 @@ fn first_publish_log(cl: std.http_client.Client, metadata: String) -> Result[(),
     require(
         scope == "acme.dev"
             && release.identity == "acme.dev/leaf@1"
+            && release.license == Some("MIT OR Apache-2.0")
             && release.version == "1.0.0"
             && release.root == FIRST_ROOT
             && release.generation == 1
@@ -1856,6 +1882,7 @@ fn http_first_key(
         bucket.clock,
         tasks,
         System,
+        PublicWeb1,
         std.http_client.limits(1048576),
     ))
     let client = std.http_client.handle(pool)
@@ -2577,7 +2604,7 @@ fn serve_forge_origin(take job: ForgeOrigin) waits {
         take lookup,
         c,
         c,
-        main.staged_worker,
+        compiler_worker,
         stage,
         clock,
         random,
@@ -2685,7 +2712,14 @@ fn gitlab_genesis_submit(
         serve_forge_origin,
     )
     let pool = result
-        .unwrap(std.http_client.pool(root, clock, tasks, System, std.http_client.limits(1048576)))
+        .unwrap(std.http_client.pool(
+        root,
+        clock,
+        tasks,
+        System,
+        PublicWeb1,
+        std.http_client.limits(1048576),
+    ))
     let url = "http://127.0.0.1:3404/v1/submit"
     let refused = run_post(PostJob(
         client: std.http_client.handle(pool),
@@ -2815,6 +2849,7 @@ fn oidc_jwks_cache_and_stalled_issuer_get(
         bucket.clock,
         tasks,
         System,
+        PublicWeb1,
         std.http_client.limits(1048576),
     ))
     let http_cl = std.http_client.handle(pool)
@@ -3002,7 +3037,8 @@ fn http_denial(
     limits.decode = false
     limits.redirects = Return
     limits.idle_ns = 0
-    let upstream = result.unwrap(std.http_client.pool(network, bucket.clock, tasks, System, limits))
+    let upstream = result
+        .unwrap(std.http_client.pool(network, bucket.clock, tasks, System, PublicWeb1, limits))
     let client = std.http_client.handle(upstream)
     let (
         publish,
@@ -3103,6 +3139,7 @@ fn queued_packet(
             version: "1.0.0",
             min_hirsel: "0.6.0",
             description: "queue law",
+            license: None,
             source_commit: None,
             enrollment: None,
             ceilings: list.new(),
@@ -3184,6 +3221,7 @@ fn http_fair_compile(
         bucket.clock,
         tasks,
         System,
+        PublicWeb1,
         std.http_client.limits(1048576),
     ))
     let client = std.http_client.handle(pool)
@@ -3431,6 +3469,7 @@ fn release_quota_boundary(
         bucket.clock,
         tasks,
         System,
+        PublicWeb1,
         std.http_client.limits(1048576),
     ))
     let client = std.http_client.handle(pool)
@@ -3596,6 +3635,7 @@ fn http_bind_channels(
         bucket.clock,
         tasks,
         System,
+        PublicWeb1,
         std.http_client.limits(1048576),
     ))
     let client = std.http_client.handle(pool)
@@ -3684,6 +3724,7 @@ fn http_failed_attempts_use_quota(
         bucket.clock,
         tasks,
         System,
+        PublicWeb1,
         std.http_client.limits(1048576),
     ))
     let client = std.http_client.handle(pool)

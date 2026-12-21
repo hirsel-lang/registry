@@ -44,19 +44,14 @@ pub fn path(raw: Bytes) -> Option[Result[Exact, directory_machine.Error]] {
     let Some(tail) = std.string.strip_prefix(text, "/p/") else {
         return None
     }
-    let (
-        versioned,
-        format,
-    ): (
-        View[String],
-        Representation,
-    ) = if let Some(base) = std.string.strip_suffix(tail, "/metadata.json") {
-        (base, Json)
-    } else if let Some(base) = std.string.strip_suffix(tail, "/overview.md") {
-        (base, Markdown)
+    let (suffix, format): (u64, Representation) = if std.string.ends_with(tail, "/metadata.json") {
+        (string.byte_len("/metadata.json"), Json)
+    } else if std.string.ends_with(tail, "/overview.md") {
+        (string.byte_len("/overview.md"), Markdown)
     } else {
         return None
     }
+    let versioned = string.slice(tail, 0, string.byte_len(tail) - suffix)
     let Some(target) = package_target(versioned) else {
         return Some(Error(InvalidQuery))
     }
@@ -256,7 +251,7 @@ fn json(
     )
     string.push(mut wire, authority)
     string.push(
-        mut wire, ",\"description\":\(description),\"official\":\(mcp.rpc.typed_json(directory_facts.official(info))),\"status\":\(pending.quoted(pending.lifecycle_tag(info.lifecycle)))",
+        mut wire, ",\"description\":\(description),\"license\":\(mcp.rpc.typed_json(info.license)),\"official\":\(mcp.rpc.typed_json(directory_facts.official(info))),\"status\":\(pending.quoted(pending.lifecycle_tag(info.lifecycle)))",
     )
     string.push(
         mut wire, ",\"flags\":\(mcp.rpc.typed_json(data.flags)),\"advisories\":\(mcp.rpc.encode_object(info.advisories)),\"deps_count\":\(map.len(data.facts.ceilings)),\"dependents_count\":\(data.dependents_count)",
@@ -320,6 +315,7 @@ fn markdown(data: Metadata, age: Eligibility) -> Result[String, directory_machin
     } else {
         string.push(mut text, "Scope: \(doc.scope)\n")
     }
+    string.push(mut text, "License: \(directory_facts.license_text(doc))\n")
     if let Some(topics) = view doc.topics {
         string.push(mut text, "Topics: ")
         std.string.join(mut text, topics, ", ")

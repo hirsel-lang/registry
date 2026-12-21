@@ -40,7 +40,7 @@ fn live_clock(take input: std.sim.world.World) waits {
     std.sim.world.run(mut world)
 }
 
-fn ed25519_secret(pkcs8_hex: String) -> Secret {
+fn ed25519_secret(pkcs8_hex: String) -> Secret[Bytes] {
     let mut raw: Bytes = list.new()
     assert(std.hex.decode(mut raw, string.as_bytes(pkcs8_hex)))
     result.unwrap(secret.seal(take raw, "sign(ed25519)"))
@@ -173,7 +173,7 @@ type WitnessLogState: send {
 type SimWitness: send {
     name: String,
     id: u32,
-    signing_key: Secret,
+    signing_key: Secret[Bytes],
     clock_s: u64,
     release_state: WitnessLogState,
     status_state: WitnessLogState,
@@ -587,7 +587,7 @@ fn make_release_entry(
         cat3(
             ",",
             pending.quoted(version),
-            cat3(",\"0.6.0\",", pending.quoted(root), ",\"fixture\",null,"),
+            cat3(",\"0.6.0\",", pending.quoted(root), ",\"fixture\",null,null,"),
         ),
     )
     let p2 = cat3(
@@ -2089,7 +2089,8 @@ fn takedown_and_static_plane(tasks: Tasks, random: Random) -> Result[(), String]
     let (network, link, take server) = edge_network(tasks, bucket.clock, events)
     let mut limits = std.http_client.limits(65536)
     limits.redirects = Return
-    let pool = result.unwrap(std.http_client.pool(network, bucket.clock, tasks, System, limits))
+    let pool = result
+        .unwrap(std.http_client.pool(network, bucket.clock, tasks, System, PublicWeb1, limits))
     reader.purge = edge_target(pool)
     seq.purge = edge_target(pool)
     let mut settings = policy.empty()
@@ -2430,7 +2431,7 @@ fn serve_conditional_origin(take job: ConditionalOrigin) waits {
         take lookup,
         c,
         c,
-        main.staged_worker,
+        compiler_worker,
         stage,
         clock,
         random,
@@ -2594,6 +2595,7 @@ fn conditional_reads_and_static_query_guards(
         bucket.clock,
         tasks,
         System,
+        PublicWeb1,
         std.http_client.limits(1048576),
     ))
     let client = std.http_client.handle(pool)

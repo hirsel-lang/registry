@@ -428,52 +428,48 @@ pub const THEME_BOOT: String =
 pub const THEME_TOGGLE: String =
     "(()=>{const root=document.documentElement,os=matchMedia('(prefers-color-scheme: dark)');const COLOR={light:'#f8f6ef',dark:'#14211e'};const saved=()=>{try{const m=document.cookie.match(/(?:^|;\\s*)hirsel_theme=(dark|light)(?:;|$)/);if(m)return m[1];const v=localStorage.getItem('hirsel-theme');if(v==='dark'||v==='light')return v;}catch(e){}return null;};const label=t=>t==='dark'?'Switch to light theme':'Switch to dark theme';function apply(t){const was=root.dataset.theme;root.dataset.theme=t;root.style.colorScheme=t;const meta=document.querySelector('meta[name=\"theme-color\"]');if(meta)meta.content=COLOR[t];document.querySelectorAll('.theme-tg').forEach(b=>{b.setAttribute('aria-label',label(t));b.title=label(t);});if(was!==t)dispatchEvent(new CustomEvent('hirsel:theme',{detail:t}));}function store(t){try{localStorage.setItem('hirsel-theme',t);}catch(e){}const h=location.hostname;document.cookie='hirsel_theme='+t+'; path=/; max-age=31536000; SameSite=Lax'+(h==='hirsel.ai'||h.endsWith('.hirsel.ai')?'; domain=.hirsel.ai':'')+(location.protocol==='https:'?'; Secure':'');}apply(root.dataset.theme==='dark'?'dark':'light');document.querySelectorAll('.theme-tg').forEach(b=>b.addEventListener('click',()=>{const next=root.dataset.theme==='dark'?'light':'dark';store(next);apply(next);}));os.addEventListener('change',()=>{if(!saved())apply(os.matches?'dark':'light');});addEventListener('storage',e=>{if(e.key==='hirsel-theme'&&(e.newValue==='dark'||e.newValue==='light'))apply(e.newValue);});})();"
 
-fn flat_css_bytes(source: String) -> FrozenBytes {
-    let raw = string.as_bytes(source)
-    let mut out: Bytes = list.with_capacity(list.len(raw))
-    for c in raw {
-        if c == b'\n' || c == b'\r' {
+// CSP pins the rendered style element, whose writer turns line endings into spaces.
+fn flat_css_bytes() -> FrozenBytes {
+    let raw = string.as_bytes(REGISTRY_CSS)
+    let mut out: Bytes = list.new()
+    let mut start = 0u64
+    for i in 0u64 .. list.len(raw) {
+        if raw[i] == b'\n' {
+            list.append(mut out, list.slice(raw, start, i))
             list.push(mut out, b' ')
-        } else {
-            list.push(mut out, c)
+            start = i + 1
         }
     }
+    list.append(mut out, list.slice(raw, start, list.len(raw)))
     bytebuf.freeze(take out)
 }
 
-const REGISTRY_CSS_BYTES: FrozenBytes = flat_css_bytes(REGISTRY_CSS)
-
-const THEME_BOOT_BYTES: FrozenBytes = bytebuf.freeze(string.into_bytes(string.from(THEME_BOOT)))
-
-const THEME_TOGGLE_BYTES: FrozenBytes = bytebuf.freeze(string.into_bytes(string.from(THEME_TOGGLE)))
-
-fn push_hash_bytes(mut s: String, raw: Bytes) {
-    string.push(mut s, "'sha256-")
-    std.base64.encode(mut s, tlog.hash_bytes(std.sha256.hash(raw)))
-    string.push(mut s, "'")
+fn theme_boot_bytes() -> FrozenBytes {
+    let mut out: Bytes = list.new()
+    list.append(mut out, string.as_bytes(THEME_BOOT))
+    bytebuf.freeze(take out)
 }
 
-fn csp() -> String {
-    let mut s = string.from("default-src 'none'; style-src ")
-    push_hash_bytes(mut s, bytebuf.as_bytes(REGISTRY_CSS_BYTES))
-    string.push(
-        mut s,
-        "; font-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; script-src ",
-    )
-    push_hash_bytes(mut s, string.as_bytes(THEME_BOOT))
-    string.push(mut s, " ")
-    push_hash_bytes(mut s, string.as_bytes(THEME_TOGGLE))
-    // 'unsafe-eval' is required by Datastar Rocket's expression evaluator (datastar-rocket.js
-    // compiles data-on:*, data-text, data-class, data-signals, and data-effect expressions via
-    // Function(...) unless per-request nonces are injected, which is incompatible with static
-    // cacheable guides and static hash-pinned CSP). All untrusted metadata is escaped before HTML
-    // emission and verified inert by web_hostile_fields_render_inert.
-    string.push(mut s, " 'self' 'unsafe-eval'")
-    take s
+fn theme_toggle_bytes() -> FrozenBytes {
+    let mut out: Bytes = list.new()
+    list.append(mut out, string.as_bytes(THEME_TOGGLE))
+    bytebuf.freeze(take out)
 }
+
+const REGISTRY_CSS_BYTES: FrozenBytes = flat_css_bytes()
+
+const THEME_BOOT_BYTES: FrozenBytes = theme_boot_bytes()
+
+const THEME_TOGGLE_BYTES: FrozenBytes = theme_toggle_bytes()
 
 /// The Content-Security-Policy value for all registry pages.
-pub const CSP: String = csp()
+/// 'unsafe-eval' is required by Datastar Rocket's expression evaluator (datastar-rocket.js
+/// compiles data-on:*, data-text, data-class, data-signals, and data-effect expressions via
+/// Function(...) unless per-request nonces are injected, which is incompatible with static
+/// cacheable guides and static hash-pinned CSP). All untrusted metadata is escaped before HTML
+/// emission and verified inert by web_hostile_fields_render_inert.
+pub const CSP: String =
+    "default-src 'none'; style-src 'sha256-4O2s9Rm4JA7mhPBXaCq6UshVZ16o5NazoaJHSK/UNjw='; font-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; script-src 'sha256-mGOo9BjDkJNtWQ4FWm1/PLNeTivcQWzgTSFtcfcoFuU=' 'sha256-7UcodNC4YlErN9qWxVyCBNaN4v8QShPvecZd36EjfPY=' 'self' 'unsafe-eval'"
 
 const MONTHS: String = "JanFebMarAprMayJunJulAugSepOctNovDec"
 

@@ -370,6 +370,7 @@ fn summary(root: String, doc: directory_facts.Document) -> String {
         mcp.rpc.put(mut f, "source_commit", pending.quoted(source))
     }
     mcp.rpc.put(mut f, "description", pending.quoted(doc.description))
+    mcp.rpc.put(mut f, "license", mcp.rpc.typed_json(doc.license))
     mcp.rpc.encode_object(f)
 }
 
@@ -382,6 +383,7 @@ fn card(root: String, doc: directory_facts.Document) -> String {
     mcp.rpc.put(mut fields, "official", mcp.rpc.typed_json(directory_facts.official(doc)))
     mcp.rpc.put(mut fields, "advisory_count", pending.decimal(map.len(doc.advisories)))
     mcp.rpc.put(mut fields, "description", pending.quoted(doc.description))
+    mcp.rpc.put(mut fields, "license", mcp.rpc.typed_json(doc.license))
     if let Some(topics) = view doc.topics {
         mcp.rpc.put(mut fields, "topics", mcp.rpc.typed_json(topics))
     }
@@ -635,13 +637,12 @@ fn search_rows(tx: store.Tx, tables: directory.Tables, q: SearchArgs) -> Result[
             list.push(mut rows, card(hit.key, doc_for(tx, tables, hit.key)?))
         }
     } else {
-        let cursor = if let Some(root) = view q.depends_on {
+        let mut iter = if let Some(root) = view q.depends_on {
             store.lookup(tx, tables.dependents, Included(clone(root)), Included(clone(root)))
+                ?=> |_| "release lookup failed"
         } else {
-            browse(tx, tables, q)
+            browse(tx, tables, q) ?=> |_| "release lookup failed"
         }
-            ?=> |_| "release lookup failed"
-        let mut iter = take cursor
         let mut seen: Map[String, bool] = map.new()
         while list.len(rows) < k {
             let Some(
@@ -661,17 +662,13 @@ fn search_rows(tx: store.Tx, tables: directory.Tables, q: SearchArgs) -> Result[
 }
 
 fn releases(tx: store.Tx, tables: directory.Tables, identity: String) -> Result[String, String] {
-    let Ok(
-        cursor,
-    ) = store.lookup(
+    let mut iter = store.lookup(
         tx,
         tables.identities,
         Included(string.from(identity)),
         Included(string.from(identity)),
-    ) else {
-        return Error("identity lookup failed")
-    }
-    let mut iter = take cursor
+    )
+        ?=> |_| "identity lookup failed"
     let mut rows: List[String] = list.new()
     loop {
         match store.next_indexed(mut iter) {

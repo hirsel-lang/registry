@@ -1,27 +1,100 @@
-// The first production release at head 103 uses the pre-docs wire format.
-@test
-fn read_logged_v3_publication() -> Result[(), String] {
-    let raw =
-        "[\"hirsel-intent-v1\",\"https://pkg.hirsel.ai\",\"publish\",\"hirsel.ai\",\"1\",\"2bcf0023b294eee8f0e63d5a918d84ac9ce6881f86f99d57cd96a37e6e33cc82\",[\"publish-v3\",\"hirsel.ai/decimal@1\",\"1.0.0\",\"0.4.4\",\"Exact fixed-point decimal arithmetic.\",\"c4f7eb4ff95cdc151bf3fdb1b977ccaf9187980e\",null,[]]]"
-    let Ok(
-        Release(entry),
-    ) = pending.decode_release_entry(
-        b"[\"release\",\"hirsel.ai/decimal@1\",\"1.0.0\",\"0.4.4\",\"2bcf0023b294eee8f0e63d5a918d84ac9ce6881f86f99d57cd96a37e6e33cc82\",\"Exact fixed-point decimal arithmetic.\",\"c4f7eb4ff95cdc151bf3fdb1b977ccaf9187980e\",\"1796227591\",\"1\",\"965154dc8952d0358fc1f6186b838f8f50201bf054625c2298aea1d6654bd109\",\"17223cbe7bedd5991eea07a8727def6bdf2f609d4644caefb9fdf048143205ce\",\"5045\",[[\"ed25519\",\"B5HHzBcfK5JVluHN0/Uo7Nyj1rLhtEnFPDDOLt9pLWk=\"],\"5bcda54cd6b2884ee1ac70a0197a12ad9199b4b7fd5792f75fd922609523a3bd\",null,\"LmWJh46cnllZtabq21Pn41JErSmTm+GFcDdOYefAseT3HLbTVMvlGlbg8oXoC13delg/FI9TSDcsfpPQAqatCQ==\"]]",
-    ) else {
-        return Error("invalid historical release fixture")
+const LICENSE_LAW_ORIGIN: String = "https://pkg.example"
+
+fn signed_publication(metadata: String) -> Result[submit.Submission, String] {
+    let (
+        s,
+        _,
+    ) = submit.metadata(policy.defaults(), string.into_bytes(clone(metadata))) ?=> |e| refused_as(e)
+    let mut proof: Bytes = list.new()
+    require(std.base64.decode(mut proof, string.as_bytes(s.proof)), "the fixture proof is base64")?
+    let _ = registry_auth.verify_key(s.intent, s.subject, proof) ?=> |_| "unproven"
+    Ok(take s)
+}
+
+fn refused_as(e: submit.Error) -> String {
+    let (code, body) = submit.refusal(e)
+    "\(code) \(result.unwrap(string.from_utf8(take body)))"
+}
+
+fn license_replay(metadata: String, entry: String, license: String) -> Result[(), String] {
+    let s = signed_publication(metadata)?
+    let Publish(admitted) = view s.intent.action else {
+        return Error("expected a publication")
     }
-    let publication = submit.release_publication(
-        string.as_bytes(raw),
-        entry,
-        "https://pkg.hirsel.ai",
+    let raw = string.as_bytes(entry)
+    let Ok(Release(row)) = pending.decode_release_entry(raw) else {
+        return Error("the release entry did not decode")
+    }
+    let intent = result.unwrap(submit.parts(metadata))
+    let auth = result.unwrap(submit.parts(entry))
+    let rebuilt = submit.release_entry(
+        admitted,
+        pending.quoted("1369353600"),
+        1,
+        row.compiler_id,
+        row.facts_digest,
+        5045,
+        auth[13],
+    )
+    require(result.is_ok(rebuilt) && result.unwrap(take rebuilt) == raw, "rebuilt release entry")?
+    let (
+        doc,
+        _,
+    ) = directory_facts.decode(
+        row,
+        1,
+        string.as_bytes(LICENSE_FACTS),
+        string.as_bytes(intent[0]),
+        LICENSE_LAW_ORIGIN,
     )?
-    if publication.docs != None || publication.identity != "hirsel.ai/decimal@1" {
-        return Error("incorrect historical publication")
+    require(directory_facts.license_text(doc) == license, "the directory shows the signed license")
+}
+
+@test
+fn licenses_bind_admission_replay_and_the_directory() -> Result[(), String] {
+    license_replay(LICENSED_META, LICENSED_ENTRY, "MIT OR Apache-2.0")?
+    license_replay(UNLICENSED_META, UNLICENSED_ENTRY, "unknown")?
+    let mut relicensed = string.new()
+    std.string.push_replaced(mut relicensed, LICENSED_META, "MIT OR Apache-2.0", "MIT")
+    require(refusal_of(signed_publication(relicensed)) == "unproven", "a changed license")?
+    require(
+        std.string.starts_with(
+            refusal_of(signed_publication(MALFORMED_LICENSE_META)),
+            "422 [\"invalid\",\"intent.license must be null or an SPDX license expression: ",
+        ),
+        "a signed malformed license",
+    )?
+    require(
+        refusal_of(signed_publication(V4_META))
+            == "422 [\"invalid\",\"intent.publish must have ten fields and the publish-v5 tag\"]",
+        "a signed publish-v4 intent",
+    )?
+    require(
+        result.is_err(pending.decode_release_entry(string.as_bytes(V4_ENTRY))),
+        "a publish-v4 release entry",
+    )?
+    let mut tampered = string.new()
+    std.string.push_replaced(mut tampered, LICENSED_ENTRY, "MIT OR Apache-2.0", "MIT")
+    require(
+        refusal_of(license_replay(LICENSED_META, tampered, "MIT")) == "rebuilt release entry",
+        "a tampered entry differs from the signed publication",
+    )?
+    let Ok(Release(row)) = pending.decode_release_entry(string.as_bytes(tampered)) else {
+        return Error("the tampered entry must stay well formed")
     }
-    if let Ok(_) = submit.parse_intent(raw) {
-        return Error("accepted a historical intent for a new submission")
+    let intent = result.unwrap(submit.parts(LICENSED_META))
+    require(
+        refusal_of(submit.release_publication(string.as_bytes(intent[0]), row, LICENSE_LAW_ORIGIN))
+            == "publish intent disagrees with release",
+        "replay of a tampered license",
+    )
+}
+
+fn refusal_of[T](take outcome: Result[T, String]) -> String {
+    match take outcome {
+        Ok(_) => string.from("accepted"),
+        Error(take why) => take why,
     }
-    Ok(())
 }
 
 @test
@@ -365,21 +438,22 @@ fn directory_bucket_rebuild(
     let over_root: String = clone(over.root)
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, take over, None, random))
     require(
-        list
-            .len((
-            refresh_bucket(
-                tasks,
-                clock,
-                source_compiler,
-                mut db,
-                tables,
-                mut history,
-                mut c,
-                witnesses.a.clock_s,
-                None,
-            )
-                ?=> |e| cat2("oversize winner: ", e)
-        ))
+        list.len(
+            (
+                refresh_bucket(
+                    tasks,
+                    clock,
+                    source_compiler,
+                    mut db,
+                    tables,
+                    mut history,
+                    mut c,
+                    witnesses.a.clock_s,
+                    None,
+                )
+                    ?=> |e| cat2("oversize winner: ", e)
+            ),
+        )
             == 1,
         "oversize winner read count",
     )?
@@ -520,21 +594,22 @@ fn directory_bucket_rebuild(
     )
     let _ = result.unwrap(do_status(mut seq, mut c, mut witnesses, take retire_over, None, random))
     require(
-        list
-            .len((
-            refresh_bucket(
-                tasks,
-                clock,
-                source_compiler,
-                mut db,
-                tables,
-                mut history,
-                mut c,
-                witnesses.a.clock_s,
-                None,
-            )
-                ?=> |e| cat2("restore reader: ", e)
-        ))
+        list.len(
+            (
+                refresh_bucket(
+                    tasks,
+                    clock,
+                    source_compiler,
+                    mut db,
+                    tables,
+                    mut history,
+                    mut c,
+                    witnesses.a.clock_s,
+                    None,
+                )
+                    ?=> |e| cat2("restore reader: ", e)
+            ),
+        )
             == 1,
         "retirement failed to restore the eligible winner",
     )?
@@ -647,21 +722,22 @@ fn directory_bucket_rebuild(
     )
     let _ = result.unwrap(do_status(mut seq, mut c, mut witnesses, take advice, None, random))
     require(
-        list
-            .len((
-            refresh_bucket(
-                tasks,
-                clock,
-                source_compiler,
-                mut db,
-                tables,
-                mut history,
-                mut c,
-                witnesses.a.clock_s,
-                None,
-            )
-                ?=> |e| cat2("advisory: ", e)
-        ))
+        list.len(
+            (
+                refresh_bucket(
+                    tasks,
+                    clock,
+                    source_compiler,
+                    mut db,
+                    tables,
+                    mut history,
+                    mut c,
+                    witnesses.a.clock_s,
+                    None,
+                )
+                    ?=> |e| cat2("advisory: ", e)
+            ),
+        )
             == 0,
         "advisory caused a frame read",
     )?
@@ -726,21 +802,22 @@ fn directory_bucket_rebuild(
     )
     let _ = result.unwrap(do_status(mut seq, mut c, mut witnesses, take withdraw, None, random))
     require(
-        list
-            .len((
-            refresh_bucket(
-                tasks,
-                clock,
-                source_compiler,
-                mut db,
-                tables,
-                mut history,
-                mut c,
-                witnesses.a.clock_s,
-                None,
-            )
-                ?=> |e| cat2("withdraw prerelease: ", e)
-        ))
+        list.len(
+            (
+                refresh_bucket(
+                    tasks,
+                    clock,
+                    source_compiler,
+                    mut db,
+                    tables,
+                    mut history,
+                    mut c,
+                    witnesses.a.clock_s,
+                    None,
+                )
+                    ?=> |e| cat2("withdraw prerelease: ", e)
+            ),
+        )
             == 0,
         "removed root caused a frame read",
     )?

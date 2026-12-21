@@ -1,6 +1,6 @@
 # Fonts
 
-Copied from hirsel-site `site/fonts/`, which subsets the Google Fonts latin files.
+Copied from hirsel-site `site/fonts/`.
 
-- `archivo-black-latin.woff2`: Archivo Black, SIL Open Font License 1.1.
-- `inter-latin.woff2`: Inter (variable, weights 400 to 600 used), SIL Open Font License 1.1.
+- `geist.woff2`: Geist (variable, weights 200 to 900), SIL Open Font License 1.1 (see [geist-LICENSE](geist-LICENSE)).
+- `jetbrains-mono-latin.woff2`: JetBrains Mono (weights 400 to 700), SIL Open Font License 1.1 (see [jetbrains-mono-LICENSE](jetbrains-mono-LICENSE)).

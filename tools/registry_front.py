@@ -349,7 +349,7 @@ class FrontTest(unittest.TestCase):
                 self.assertEqual(raw_status(self.origin, '/v1/discovery/ready'), 200)
 
             for path, mime in (('/assets/favicon.svg', 'image/svg+xml'),
-                               ('/assets/fonts/inter-latin.woff2', 'font/woff2')):
+                               ('/assets/fonts/geist.woff2', 'font/woff2')):
                 status, headers, body = raw_response(self.origin, path)
                 self.assertEqual(status, 200)
                 self.assertEqual(headers['content-type'], mime)

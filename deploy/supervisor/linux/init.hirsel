@@ -1,0 +1,156 @@
+// Linux x86-64 PID 1 for the immutable image. The only peer is the fixed
+// Direct program /opt/registry/supervisor. Never accept commands on inherited
+// stdin or let an exec'd service keep the CLOEXEC control descriptor.
+const policy: Inline[u64, 4] = [0x6765722f74706f2f, 0x75732f7972747369, 0x726f736976726570, 0]
+
+@private_kernel
+fn dispatch(header: u64, data: u64, size: u64, reply: u64) -> bool noalloc {
+    let op = rt.load64(header)
+    let a = rt.load64(header + 8)
+    let b = rt.load64(header + 16)
+    let w = rt.stack_alloc(264, 8)
+    rt.zero(w, 264)
+    let mut count = 0
+    let mut start = 0
+    let mut i = 0
+    while i < size && count < 32 && (op != 4 || count == 0) {
+        if rt.load8(data + i) == 0 {
+            rt.store64(w + count * 8, data + start)
+            count = count + 1
+            start = i + 1
+        }
+        i = i + 1
+    }
+    let path = rt.load64(w)
+    let other = rt.load64(w + 8)
+    let third = rt.load64(w + 16)
+    if op == 4 && count == 1 {
+        sender(a, path, data + start, size - start)
+    } else if start != size {
+        false
+    } else if op == 1 && count == 1 {
+        read_file(path, reply)
+    } else if op == 2 && count == 1 {
+        let stat = rt.stack_alloc(256, 8)
+        let rc = inspect(path, stat)
+        if rc == 0 {
+            rt.store64(reply + 8, 1)
+        }
+        rc == 0 || rc == 0 - 2
+    } else if op == 3 && count == 1 {
+        directory(path, a, a, 448)
+    } else if op == 5 && count == 2 {
+        directory(path, a, b, 1480) && retire(other, a, b)
+    } else if op == 6 && count == 0 {
+        if listening(a) {
+            rt.store64(reply + 8, 1)
+        }
+        true
+    } else if op == 7 && count == 2 {
+        write_file(path, other, 0)
+    } else if op == 8 && count == 2 {
+        different_mount(path, other, true) && unused(other)
+    } else if op == 9 && count == 3 {
+        rt.syscall(272, 0x20000) == 0
+            && rt.syscall(165, 0, path, 0, 0x44000, 0) == 0
+            && rt.syscall(165, other, third, 0, 4096, 0) == 0
+    } else if op == 10 && count == 6 {
+        delegate(w, a)
+    } else if op == 11 && count == 4 {
+        fresh_image(path, other, third, rt.load64(w + 24), a)
+    } else if op == 12 && count == 1 {
+        reserve(path, a, false)
+    } else if op == 13 && count == 2 {
+        mounted(path, other, a, b, reply)
+    } else if op == 14 && count == 3 {
+        remove_old(path) && write_file(path, third, 0xc0) && rt.syscall(82, path, other) == 0
+    } else if op == 16 && count == 0 {
+        reap(reply)
+    } else if (op == 15 || op == 17 || op == 18)
+        && count >= 4
+        && ((a >= 11001 && a <= 11004) || (a == 0 && op == 18)) {
+        invoke(w, count, op, a, b, reply)
+    } else {
+        false
+    }
+}
+
+@private_kernel
+fn receive(fd: u64, p: u64, n: u64) -> bool noalloc {
+    let mut i = 0
+    let mut ok = true
+    while ok && i < n && !stopped() {
+        let size = rt.syscall(0, fd, p + i, n - i)
+        if size > 0 && size <= n - i {
+            i = i + size
+        } else {
+            ok = false
+        }
+    }
+    i == n
+}
+
+@private_kernel
+fn serve(fd: u64, data: u64) noalloc {
+    let header = rt.stack_alloc(32, 8)
+    let reply = rt.stack_alloc(4128, 8)
+    let mut ok = true
+    while ok && !stopped() && receive(fd, header, 32) {
+        let size = rt.load64(header + 24)
+        ok = size <= 65536 && receive(fd, data, size)
+        if ok {
+            rt.zero(reply, 32)
+            if dispatch(header, data, size, reply) {
+                rt.store64(reply, 1)
+            }
+            rt.zero(data, size)
+            let n = 32 + rt.load64(reply + 24)
+            ok = rt.syscall(44, fd, reply, n, 0x4000, 0, 0) == n
+        }
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_registry_init(argc: u64, argv: u64, env: u64) -> u64 noalloc {
+    let pair = rt.stack_alloc(8, 8)
+    let data = c.calloc(65536, 1)
+    if argc > 2 || data == 0 || rt.syscall(53, 1, 0x80001, 0, pair) != 0 {
+        125
+    } else {
+        let pid = rt.syscall(57)
+        let fd = rt.load32(pair)
+        let other = rt.load32(pair + 4)
+        if pid == 0 {
+            rt.store64(argv, rt.global(policy))
+            if rt.syscall(33, other, 0) == 0 && rt.syscall(33, other, 1) == 1 {
+                let failed = rt.syscall(59, rt.global(policy), argv, env)
+            }
+            125
+        } else if rt.sys_errno(pid) != 0 {
+            125
+        } else {
+            let closed = rt.syscall(3, other)
+            let term = c.signal(15, rt.ptr(stop))
+            let intr = c.signal(2, rt.ptr(stop))
+            let a = c.siginterrupt(15, 1)
+            let b = c.siginterrupt(2, 1)
+            let mask = rt.syscall(95, 18)
+            serve(fd, data)
+            let closed_peer = rt.syscall(3, fd)
+            c_void.free(data)
+            if stopped() {
+                let signalled = rt.syscall(62, pid, 15)
+            }
+            let reply = rt.stack_alloc(32, 8)
+            let ok = wait_for(pid, reply)
+            cleanup()
+            if stopped() {
+                0
+            } else if ok {
+                rt.load64(reply + 8)
+            } else {
+                125
+            }
+        }
+    }
+}

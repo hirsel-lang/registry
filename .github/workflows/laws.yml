@@ -10,6 +10,7 @@ permissions:
 
 env:
   HIRSEL_JOBS: "2"
+  HIRSEL_MAX_JOBS: "2"
 
 jobs:
   toolchain:
@@ -36,7 +37,7 @@ jobs:
           tar --zstd -xf "$RUNNER_TEMP/hirsel.tar.zst" -C "$RUNNER_TEMP/hirsel"
           printf '%s\n' "$RUNNER_TEMP/hirsel" >> "$GITHUB_PATH"
       - name: Check formatting
-        run: hirsel fmt --check .
+        run: git ls-files -z '*.hirsel' ':!deploy/supervisor/**' | xargs -0 -n1 hirsel fmt --check
       - name: Check frozen package closure
         run: |
           hirsel lock . --frozen --package-store core/vendor
@@ -73,7 +74,23 @@ jobs:
           mkdir "$RUNNER_TEMP/hirsel"
           tar --zstd -xf "$RUNNER_TEMP/hirsel.tar.zst" -C "$RUNNER_TEMP/hirsel"
           printf '%s\n' "$RUNNER_TEMP/hirsel" >> "$GITHUB_PATH"
-      - run: python3 -m unittest discover -s deploy -p test_qualify.py -v
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: hirsel-lang/hirsel
+          ref: 87addda33ce49b206ee8370647e13989b4c21f2b
+          path: direct
+          persist-credentials: false
+      - name: Build and test the native supervisor
+        env:
+          REGISTRY_SUPERVISOR_BIN: ${{ runner.temp }}/supervisor
+        run: |
+          HIRSEL_DIRECT=$(cd direct && tools/compiler-cycle native)
+          export HIRSEL_DIRECT HIRSEL_RT_BUILD="$PWD/direct/compiler/registry-rt-build"
+          (cd direct/compiler && "$HIRSEL_DIRECT" build hirsel-runtime-build --frozen -o registry-rt-build)
+          (cd deploy/supervisor && "$HIRSEL_DIRECT" fmt --check . &&
+            "$HIRSEL_DIRECT" test . --frozen --all --filter projection --rerun --test-timeout 300 -j 2)
+          deploy/build.sh supervisor "$REGISTRY_SUPERVISOR_BIN"
+          python3 -m unittest discover -s deploy -p test_qualify.py -v
       - run: python3 tools/registry_front.py --hirsel "$(command -v hirsel)" -v
       - run: python3 tools/registry_front_curl.py --hirsel "$(command -v hirsel)"
       - run: node --test tools/edge.test.mjs

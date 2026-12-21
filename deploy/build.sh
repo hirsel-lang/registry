@@ -5,8 +5,28 @@ toolchain=$(realpath "$1")
 mkdir -p "$2"
 out=$(realpath "$2")
 repo=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
-driver="$toolchain/hirsel"
 cd "$repo"
+# The services and the checked supervisor have independent frozen closures.
+# Build the latter with Direct and its matching Linux runtime object builder.
+supervisor() {
+    : "${HIRSEL_DIRECT:?set HIRSEL_DIRECT to the Direct hirsel executable}"
+    : "${HIRSEL_RT_BUILD:?set HIRSEL_RT_BUILD to hirsel-runtime-build}"
+    (
+        cd deploy/supervisor
+        "$HIRSEL_DIRECT" build . --frozen --grant Stdin --grant Stdout --grant Stderr \
+            --grant Clock --grant Args --grant ReadOnlyDir=/etc/hirsel/registry \
+            --grant Env=REGISTRY_LOG_DER,REGISTRY_STATUS_DER,AWS_ACCESS_KEY_ID,AWS_SECRET_ACCESS_KEY,SNAPSHOT_ACCESS_KEY_ID,SNAPSHOT_SECRET_ACCESS_KEY,REGISTRY_TUNNEL_TOKEN \
+            -o supervisor.bin
+        mv supervisor.bin "$out/supervisor"
+        "$HIRSEL_RT_BUILD" --runtime-build --emit=obj --target=linux-x86_64 linux >"$out/init.o"
+        cc -Wl,-z,noexecstack,--defsym,main=hirsel_core_registry_init "$out/init.o" -o "$out/registry-init"
+        rm "$out/init.o"
+        chmod 0700 "$out/registry-init" "$out/supervisor"
+    )
+}
+supervisor
+if [ "$1" = supervisor ]; then exit 0; fi
+driver="$toolchain/hirsel"
 if [ "$#" -gt 2 ]; then
     set -- --host "$3"
 else
@@ -61,5 +81,5 @@ build prepare_directory directory_prepare/main 4294967296 --dir /data/projection
     --grant 'Env=SNAPSHOT_ACCESS_KEY_ID' --grant 'Secret:snapshot_secret=env:SNAPSHOT_SECRET_ACCESS_KEY kdf' \
     --output "$out/snapshot_length"
 cp deploy/settings.hcfg "$out/config/"
-cp -r deploy/.dockerignore deploy/assets deploy/Dockerfile deploy/fly.toml deploy/start.py deploy/projection_volume.py \
+cp -r deploy/.dockerignore deploy/assets deploy/Dockerfile deploy/fly.toml \
     deploy/glibc_gate.py "$out/"

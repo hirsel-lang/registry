@@ -1,6 +1,6 @@
 # Qualify a staging registry
 
-Use a new `hirsel-pkg-stage-*` Fly app, a new `pkg-staging-*.hirsel.ai` hostname and a new run ID. Keep the staging image and throwaway keys in separate directories. Record the registry commit and the installed Linux toolchain version. Pass the directory containing the installed compiler and its toolchain manifest to the staging image builder.
+Use a new `hirsel-pkg-stage-*` Fly app, a new `pkg-staging-*.hirsel.ai` hostname and a new run ID. Keep the staging image and throwaway keys in separate directories. Record the registry commit and the installed Linux toolchain version. Set `HIRSEL_DIRECT` and `HIRSEL_RT_BUILD` as described in the [image build instructions](README.md). Pass the directory containing the installed compiler and its toolchain manifest to the staging image builder.
 
 ```sh
 python3 deploy/qualify.py build "$toolchain" "$image" "$keys" "$client" \

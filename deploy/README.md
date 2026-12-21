@@ -18,8 +18,35 @@ enrollment document authorizes the publisher for `pkg.hirsel.ai`.
 
 Install the signed Linux Hirsel toolchain. Pass the directory containing the installed compiler `hirsel` and its `hirsel-core-toolchain.json` to the build script. Get that directory from the receipt path in `hirsel version`. Use an empty image directory outside the checkout. The host bundle uses the release installation layout and supplies both services' compiler worker at `/opt/hirsel/hirsel`, beside the registration and all bundled packages.
 
+The supervisor has its own frozen Direct package with `std@1`. Use a Linux x86-64
+checkout of `hirsel-lang/hirsel` at the Direct revision in the Registry laws workflow
+as `$direct_source`. Build the runtime object builder from the same checkout.
+The checked supervisor has a 64 MiB root limit, read-only config, seven named
+environment inputs, arguments, clock and standard streams. Its private socketpair
+connects to a Hirsel Linux launcher that owns the mounts, cgroups, credentials
+and process groups. Service processes inherit neither end.
+
 ```sh
+export HIRSEL_MAX_JOBS=2
+HIRSEL_DIRECT=$(cd "$direct_source" && tools/compiler-cycle native)
+export HIRSEL_DIRECT HIRSEL_RT_BUILD="$direct_source/compiler/registry-rt-build"
+(cd "$direct_source/compiler" && "$HIRSEL_DIRECT" build hirsel-runtime-build --frozen -o registry-rt-build)
 deploy/build.sh "$toolchain" "$image_dir"
+```
+
+To verify the supervisor alone, use an empty output directory. The Linux tests
+use passwordless sudo, isolated PID, mount and network namespaces, a chroot,
+synthetic cgroups and a disposable loop device. Allow 4 GiB free disk space.
+
+```sh
+(cd deploy/supervisor && "$HIRSEL_DIRECT" test . --frozen --all --filter projection --rerun --test-timeout 300 -j 2)
+deploy/build.sh supervisor "$out"
+REGISTRY_SUPERVISOR_BIN="$out" python3 deploy/test_qualify.py NativeSupervisorTest -v
+```
+
+Deploy only with separate production approval.
+
+```sh
 (cd "$image_dir" && fly deploy --local-only --no-public-ips)
 tools/ci-dispatch canary.yml main -R hirsel-lang/registry -f mode=post-deploy  # from an hl checkout
 ```
@@ -54,7 +81,7 @@ Stage the connector credential as the Fly secret `REGISTRY_TUNNEL_TOKEN`. The
 launcher passes it to cloudflared's environment. The remotely managed tunnel
 configuration uses the Unix service above and a final `http_status:404` ingress.
 The proxied package CNAME points to the tunnel. Fly's release command
-(`start.py release`) runs on a temporary Machine
+(`/opt/registry/registry-init release`) runs on a temporary Machine
 with the app's secrets and no writer. It sizes and mounts the projection image, then runs
 `prepare_directory` against the still-serving Registry's public signed objects: hydrate the
 current generation's snapshot and replay its tail, or replay from empty when the generation has
@@ -63,8 +90,9 @@ release command stops the deploy before any new Machine boots.
 
 At every boot the supervisor starts the Hirsel front, writer and Tunnel. It
 waits for the writer's loopback port, then runs `prepare_directory` the same way against the writer, so the Machine replays only the
-tail since the last published snapshot. Discovery starts afterwards whether or not preparation
-succeeded, and replays whatever the projection lacks.
+tail since the last published snapshot. Once the volume and runtime config are ready, Discovery can resume a partial
+replay even when preparation exits nonzero. A failed probe, invalid volume or failed
+mount keeps Discovery offline. The writer and ingress continue serving.
 
 Fly checks the front's own `GET /healthz` on the private `:8081` listener, so a slow or failing
 projection never restarts the Machine. Operators read Discovery readiness at
@@ -147,7 +175,7 @@ through the loop device.
 
 The writer's compiler worker keeps the packages it has checked as package images under
 `/var/cache/registry-check-images` (`host.registry.check.images`), bounded by
-`host.registry.check.image_bytes` (1 GiB). `start.py` creates the directory `0700` for the
+`host.registry.check.image_bytes` (1 GiB). The supervisor creates the directory `0700` for the
 writer UID on the root filesystem, and the compiler supervisor stages and promotes images inside
 it, so every rename stays on one filesystem. The root filesystem resets at boot,
 so the cache lasts one Machine
@@ -155,7 +183,7 @@ lifetime: a dependency is checked once per boot. `runner`, `store` and the other
 libraries need no warm-up, because their images ship in `/opt/hirsel/core-packages/images`.
 
 The writer stages each admitted upload's frames in `/var/cache/registry-stage`, which
-`start.py` also creates `0700` for the writer UID. Each stage file loses its name before any
+the supervisor also creates `0700` for the writer UID. Each stage file loses its name before any
 payload is written, and the writer streams the verified expanded bytes from it into the
 compiler's staged input, so expanded package content never sits in writer memory. At startup
 the writer removes any empty `upload-` name an interrupted stage left behind.

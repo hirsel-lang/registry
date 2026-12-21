@@ -2,7 +2,7 @@
 """Tier B: the Registry stack and the real CLI under one 512 MiB memory cap (plan §3.4, O7).
 
 The driver builds the loopback Front and writer (as deploy/local/pack.sh does) and Discovery
-from this checkout with the toolchain on --hirsel, then starts them the way start.py does, inside
+from this checkout with the toolchain on --hirsel, then starts them the way the supervisor does, inside
 one systemd unit with MemoryMax=512M, MemorySwapMax=0 and a delegated cgroup per process. The
 driver and every `hirsel` client run outside the cap. Clients reach the stack only through the
 Front's HTTPS listener, as pkg.hirsel.ai's edge does.
@@ -69,7 +69,7 @@ STORE_BYTES = 512 << 20
 # the next release.
 PROBE_STORE_BYTES = 1 << 20
 VOLUME_BYTES = 2 << 30
-# The writer's and Discovery's compiler designation (start.py's --hirsel-compiler-settings). The
+# The writer's and Discovery's compiler designation (the supervisor's --hirsel-compiler-settings). The
 # grant funds its workers from the 512 MiB envelope and the writer needs two, so two 144 MiB check
 # workers, where the 4 GB Machine's deploy/settings.hcfg funds 384 MiB each.
 COMPILER_SETTINGS = """registry.Settings(host: Host(

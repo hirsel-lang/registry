@@ -1,0 +1,88 @@
+const MAX_BYTES: u64 = 4294967296
+
+const MIN_BYTES: u64 = 2147483648
+
+const ALIGN: u64 = 268435456
+
+const IMAGE: String = "/var/lib/registry/search.ext4"
+
+const TARGET: String = "/data/projection"
+
+// Format 21 measured 1.79 resident bytes per generation byte, 78.6%
+// resident per share and 4-5% ext4 overhead. Round up at each boundary.
+fn required(generation: u64, margin: u64) -> u64 {
+    let resident = ((generation * 9 + 4) / 5) * margin
+    let share = (resident * 100 + 77) / 78
+    (share * 100 + 94) / 95
+}
+
+fn image_bytes(text: String) -> Result[u64, String] {
+    let snapshot = std.int.parse_uint(std.string.trim_ascii(text), 10)
+        ?=> |_| "invalid snapshot length"
+    if snapshot == 0 {
+        return Ok(MAX_BYTES)
+    }
+    // Bound the input before arithmetic. Even 1:1 with no growth must fit.
+    if snapshot > MAX_BYTES || required(snapshot, 1) > MAX_BYTES {
+        return Error("snapshot exceeds root filesystem allowance")
+    }
+    // Compressed pointer length. Allow eightfold expansion and one doubling.
+    let estimate = required(snapshot * 8, 2)
+    let aligned = (estimate + ALIGN - 1) / ALIGN * ALIGN
+    if aligned < MIN_BYTES {
+        return Ok(MIN_BYTES)
+    }
+    if aligned > MAX_BYTES {
+        return Ok(MAX_BYTES)
+    }
+    Ok(aligned)
+}
+
+fn runtime_config(size: u64, public_reads: bool) -> String {
+    // The Store's 512 MiB share is independent of disk headroom.
+    "{\"projection_volume_bytes\":\(size),\"projection_store_bytes\":536870912,\"public_reads\":\(public_reads)}\n"
+}
+
+fn provision(h: Guest, size: u64, public_reads: bool) -> Result[(), String] waits {
+    let _ = call(h, RESERVE, size, 0, ["/var/lib/registry", IMAGE, "/data", TARGET])?
+    run_root(
+        h,
+        [
+            "/usr/sbin/mkfs.ext4",
+            "-q",
+            "-F",
+            "-m",
+            "0",
+            "-E",
+            "nodiscard,lazy_itable_init=0,lazy_journal_init=0",
+            IMAGE,
+        ],
+    )?
+    // Formatting may punch holes. Restore and verify the full reservation.
+    let _ = call(h, VERIFY, size, 0, [IMAGE])?
+    run_root(
+        h,
+        [
+            "/usr/bin/mount",
+            "-t",
+            "ext4",
+            "-o",
+            "loop,nodev,nosuid,noexec,nodiscard,noinit_itable",
+            IMAGE,
+            TARGET,
+        ],
+    )?
+    let fs = call(h, VOLUME, size, DISCOVERY, ["/data", TARGET])?
+    let _ = call(
+        h,
+        INSTALL,
+        0,
+        0,
+        [
+            "/etc/hirsel/registry/discovery-runtime.tmp",
+            "/etc/hirsel/registry/discovery-runtime.json",
+            runtime_config(fs.value, public_reads),
+        ],
+    )?
+    Ok(())
+}

@@ -1,0 +1,49 @@
+// cgroup v1: reject any subgroups, including an unknown directory type.
+@private_kernel
+fn unused(path: u64) -> bool noalloc {
+    let fd = rt.syscall(2, path, 0x30000, 0)
+    let buf = rt.stack_alloc(4096, 8)
+    let mut ok = rt.sys_errno(fd) == 0
+    let mut n = 1
+    while ok && n > 0 {
+        n = rt.syscall(217, fd, buf, 4096)
+        ok = n <= 4096
+        let mut i = 0
+        while ok && i < n {
+            let item = buf + i
+            let kind = rt.load8(item + 18)
+            let name = item + 19
+            ok = kind == 8
+                || (
+                    kind == 4
+                        && (
+                            rt.load16(name) == 46
+                                || (rt.load16(name) == 0x2e2e && rt.load8(name + 2) == 0)
+                        )
+                )
+            i = i + rt.load16(item + 16)
+        }
+    }
+    let closed = rt.syscall(3, fd)
+    ok
+}
+
+@private_kernel
+fn make_group(path: u64) -> bool noalloc {
+    let rc = rt.syscall(83, path, 493)
+    rc == 0 || rc == 0 - 17
+}
+
+@private_kernel
+fn delegate(w: u64, uid: u64) -> bool noalloc {
+    let pool = rt.load64(w)
+    let controllers = rt.load64(w + 8)
+    // Only the child moves into service/cgroup.procs, before dropping UID.
+    make_group(pool)
+        && write_file(controllers, rt.load64(w + 16), 0)
+        && make_group(rt.load64(w + 24))
+        && rt.syscall(92, pool, uid, uid) == 0
+        && rt.syscall(92, rt.load64(w + 32), uid, uid) == 0
+        && rt.syscall(92, rt.load64(w + 40), uid, uid) == 0
+        && rt.syscall(92, controllers, uid, uid) == 0
+}

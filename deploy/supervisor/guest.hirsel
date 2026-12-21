@@ -1,0 +1,228 @@
+// Private socketpair to PID 1. No service inherits either endpoint.
+// Requests are four little-endian words then NUL-terminated arguments.
+// Only SIGNER has a binary tail. Replies carry success, value, detail, size.
+type Guest {
+    input: Stdin,
+    out: Stdout,
+    log: Stderr,
+    clock: Clock,
+    vars: Env,
+    config: Dir,
+}
+
+type Reply {
+    value: u64,
+    detail: u64,
+    text: String
+}
+
+const READ: u64 = 1
+
+const EXISTS: u64 = 2
+
+const PRIVATE: u64 = 3
+
+const SIGNER: u64 = 4
+
+const TUNNEL: u64 = 5
+
+const CONNECT: u64 = 6
+
+const CONTROLLERS: u64 = 7
+
+const HIERARCHY: u64 = 8
+
+const UNIFY: u64 = 9
+
+const POOL: u64 = 10
+
+const RESERVE: u64 = 11
+
+const VERIFY: u64 = 12
+
+const VOLUME: u64 = 13
+
+const INSTALL: u64 = 14
+
+const SPAWN: u64 = 15
+
+const WAIT: u64 = 16
+
+const PROBE: u64 = 17
+
+const RUN: u64 = 18
+
+fn receive(h: Guest, size: u64) -> Result[Bytes, String] waits {
+    let mut data: Bytes = []
+    while list.len(data) < size {
+        let mut part: Bytes = list.with_capacity(size - list.len(data))
+        let count = stdin.read(h.input, mut part, Never) ?=> |_| "cannot read init reply"
+        if count == 0 {
+            return Error("short init reply")
+        }
+        list.append(mut data, part)
+    }
+    Ok(take data)
+}
+
+fn send(
+    h: Guest,
+    op: u64,
+    a: u64,
+    b: u64,
+    words: List[String],
+    tail: Bytes,
+) -> Result[Reply, String] waits {
+    let mut body: Bytes = []
+    for word in words {
+        for byte in string.as_bytes(word) {
+            if byte == 0 {
+                return Error("NUL in argument")
+            }
+        }
+        list.append(mut body, string.as_bytes(word))
+        list.push(mut body, 0)
+    }
+    list.append(mut body, tail)
+    if list.len(body) > 65536 {
+        return Error("init request too large")
+    }
+    let mut head: Bytes = []
+    for field in [op, a, b, list.len(body)] {
+        list.put_word_le(mut head, field)
+    }
+    stdout.write_bytes(h.out, head) ?=> |_| "cannot write init header"
+    if list.len(body) != 0 {
+        stdout.write_bytes(h.out, body) ?=> |_| "cannot write init body"
+    }
+    let reply = receive(h, 32)?
+    let size: u64 = list.word_le(reply, 24)
+    if size > 4096 || list.word_le::[u64](reply, 0) != 1 {
+        if op == RESERVE {
+            return Error("projection image or mount point refused")
+        }
+        if op == VERIFY {
+            return Error("cannot reserve the projection image")
+        }
+        if op == VOLUME {
+            return Error("invalid projection filesystem")
+        }
+        if op == TUNNEL {
+            return Error("refusing unexpected or live tunnel origin")
+        }
+        if op == INSTALL {
+            return Error("cannot install discovery runtime config")
+        }
+        if op == SIGNER {
+            return Error("cannot deliver signer")
+        }
+        if op == PROBE {
+            return Error("snapshot length probe failed")
+        }
+        if op == WAIT {
+            return Error("cannot reap services or deliver signer")
+        }
+        if op == RUN || op == SPAWN {
+            return Error("cannot launch guest process")
+        }
+        return Error("guest operation \(op) refused")
+    }
+    let raw = receive(h, size)?
+    let text = string.from_utf8(take raw) ?=> |_| "invalid guest text"
+    Ok(Reply(value: list.word_le(reply, 8), detail: list.word_le(reply, 16), text: take text))
+}
+
+fn call(h: Guest, op: u64, a: u64, b: u64, words: List[String]) -> Result[Reply, String] waits {
+    send(h, op, a, b, words, [])
+}
+
+fn exists(h: Guest, path: String) -> Result[bool, String] waits {
+    Ok(call(h, EXISTS, 0, 0, [clone(path)])?.value == 1)
+}
+
+fn pause(h: Guest, ms: u64) -> Result[(), String] waits {
+    host.wait_until(h.clock, host.mono_ns(h.clock) + ms * 1000000) ?=> |_| "clock failed"
+    Ok(())
+}
+
+fn run_root(h: Guest, command: List[String]) -> Result[(), String] waits {
+    let mut words: List[String] = ["/", ""]
+    extend(mut words, command)
+    extend(mut words, ["", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C.UTF-8"])
+    if call(h, RUN, 0, 0, words)?.value != 0 {
+        return Error("\(command[0]) failed")
+    }
+    Ok(())
+}
+
+const ROOT: String = "/sys/fs/cgroup"
+
+fn available(h: Guest, name: String) -> Result[bool, String] waits {
+    let reply = call(h, READ, 0, 0, ["\(ROOT)/unified/cgroup.controllers"])?
+    Ok(std.string.contains(" \(std.string.trim_ascii(reply.text)) ", " \(name) "))
+}
+
+fn unlimited(h: Guest, path: String, expected: String) -> Result[(), String] waits {
+    if exists(h, path)? {
+        let reply = call(h, READ, 0, 0, [clone(path)])?
+        if std.string.trim_ascii(reply.text) != expected {
+            return Error("refusing limited guest hierarchy \(path)")
+        }
+    }
+    Ok(())
+}
+
+fn controllers(h: Guest) -> Result[(), String] waits {
+    if !exists(h, "\(ROOT)/cgroup.controllers")? {
+        // Fly may have unused v1 mounts. Validate all before releasing any.
+        let mut missing: List[String] = []
+        for name in ["memory", "pids"] {
+            if !available(h, name)? {
+                let path = "\(ROOT)/\(name)"
+                let _ = call(h, HIERARCHY, 0, 0, [ROOT, clone(path)])?
+                if name == "memory" {
+                    for file in ["memory.limit_in_bytes", "memory.memsw.limit_in_bytes"] {
+                        unlimited(h, "\(path)/\(file)", "9223372036854771712")?
+                    }
+                } else {
+                    unlimited(h, "\(path)/pids.max", "max")?
+                }
+                list.push(mut missing, take path)
+            }
+        }
+        for path in missing {
+            run_root(h, ["/usr/bin/umount", clone(path)])?
+        }
+        let end = host.mono_ns(h.clock) + 10000000000
+        while !available(h, "memory")? || !available(h, "pids")? {
+            if host.mono_ns(h.clock) >= end {
+                return Error("v2 controllers unavailable")
+            }
+            pause(h, 100)?
+        }
+        let _ = call(h, UNIFY, 0, 0, ["/", "\(ROOT)/unified", ROOT])?
+    }
+    let _ = call(h, CONTROLLERS, 0, 0, ["\(ROOT)/cgroup.subtree_control", "+memory +pids"])?
+    Ok(())
+}
+
+fn pool(h: Guest, name: String, uid: u64) -> Result[String, String] waits {
+    let base = "\(ROOT)/registry-\(name)"
+    let _ = call(
+        h,
+        POOL,
+        uid,
+        0,
+        [
+            clone(base), "\(base)/cgroup.subtree_control",
+            "+memory +pids", "\(base)/service", "\(base)/cgroup.procs", "\(base)/cgroup.threads",
+        ],
+    )?
+    Ok("\(base)/service/cgroup.procs")
+}
+
+fn extend(mut words: List[String], more: List[String]) {
+    for word in more {
+        list.push(mut words, clone(word))
+    }
+}

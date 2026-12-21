@@ -17,7 +17,7 @@ class CurlSmoke(fixture.FrontTest):
     def test_curl_unix(self):
         curl = shutil.which('curl')
         self.assertIsNotNone(curl, 'curl is required for the Registry Unix smoke')
-        connector = fixture.start.CLOUDFLARED
+        connector = fixture.CLOUDFLARED
         payload = b'curl fixture upload\n'
         expected = b'upload fixture accepted\n'
         upload_digest = hashlib.sha256(payload).hexdigest()

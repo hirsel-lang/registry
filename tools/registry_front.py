@@ -12,7 +12,9 @@ import json
 import os
 from pathlib import Path
 from queue import Empty, Queue
+import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -24,7 +26,9 @@ ROOT = Path(__file__).resolve().parents[1]
 DEPLOY = ROOT / 'deploy'
 sys.path.insert(0, str(DEPLOY))
 import registry_config
-import start
+
+CLOUDFLARED = 11003
+DISCOVERY = 11002
 
 HOST = 'pkg.hirsel.ai'
 HOME = b'<!doctype html><title>Registry</title>' * 32
@@ -220,7 +224,7 @@ class FrontTest(unittest.TestCase):
         cls.work.chmod(0o711)
         cls.tunnel = cls.work / 'tunnel'
         cls.tunnel.mkdir()
-        subprocess.run(['sudo', '-n', 'chown', f'{os.getuid()}:{start.CLOUDFLARED}', cls.tunnel],
+        subprocess.run(['sudo', '-n', 'chown', f'{os.getuid()}:{CLOUDFLARED}', cls.tunnel],
                        check=True)
         subprocess.run(['sudo', '-n', 'chmod', '2710', cls.tunnel], check=True)
         cls.origin = cls.tunnel / 'origin.sock'
@@ -266,7 +270,7 @@ class FrontTest(unittest.TestCase):
                 if proc.poll() is None:
                     name = Path(f'/proc/{proc.pid}/comm').read_text().strip()
                     self.assertIn(name, ('hirsel', 'registry_front'))
-                    start.terminate(proc)
+                    os.killpg(proc.pid, signal.SIGTERM)
                     proc.wait(timeout=10)
                 deadline = time.monotonic() + 5
                 while True:
@@ -278,10 +282,15 @@ class FrontTest(unittest.TestCase):
                     if time.monotonic() >= deadline:
                         self.fail('the front process group kept its origin listener')
                     time.sleep(.025)
-                start.retire_origin_socket(self.tunnel, os.getuid(), start.CLOUDFLARED)
+                # The fixture has already confirmed that no listener survived.
+                if self.origin.exists():
+                    info = self.origin.lstat()
+                    self.assertTrue(stat.S_ISSOCK(info.st_mode))
+                    self.assertEqual((info.st_uid, info.st_gid), (os.getuid(), CLOUDFLARED))
+                    self.origin.unlink()
 
     def assert_origin_permissions(self):
-        for uid, expected in ((start.CLOUDFLARED, 0), (start.DISCOVERY, 13)):
+        for uid, expected in ((CLOUDFLARED, 0), (DISCOVERY, 13)):
             check = subprocess.run([
                 'sudo', '-n', 'setpriv', f'--reuid={uid}', f'--regid={uid}', '--clear-groups',
                 sys.executable, '-c',

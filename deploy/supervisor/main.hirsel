@@ -1,0 +1,251 @@
+const WRITER: u64 = 11001
+
+const DISCOVERY: u64 = 11002
+
+const CONNECTOR: u64 = 11003
+
+const FRONT: u64 = 11004
+
+const SETTINGS: String = "/etc/hirsel/registry/settings.hcfg"
+
+const HOST: String = "/etc/hirsel/host.hcfg"
+
+fn variable(h: Guest, key: String) -> Result[String, String] {
+    let Some(value) = env.get(h.vars, key) ?=> |_| "cannot read \(key)" else {
+        return Error("missing \(key)")
+    }
+    if value == "" {
+        return Error("empty \(key)")
+    }
+    Ok(clone(value))
+}
+
+fn signer(h: Guest, name: String, key: String) -> Result[(), String] waits {
+    let der = std.base64.decode_to_bytes(variable(h, key)?) ?=> |_| "invalid \(key)"
+    if list.len(der) == 0 {
+        return Error("empty signer")
+    }
+    let _ = send(h, SIGNER, WRITER, 0, ["/run/registry-keys/\(name)"], der)?
+    Ok(())
+}
+
+fn private_dir(h: Guest, path: String, uid: u64) -> Result[(), String] waits {
+    let _ = call(h, PRIVATE, uid, 0, [clone(path)])?
+    Ok(())
+}
+
+// The launcher receives only this explicit environment, never the guest's.
+fn service(h: Guest, name: String, uid: u64, op: u64) -> Result[Reply, String] waits {
+    let work = "/tmp/registry-\(name)"
+    private_dir(h, work, uid)?
+    let mut words: List[String] = [clone(work)]
+    if uid == CONNECTOR {
+        extend(mut words, ["", "/usr/local/bin/cloudflared", "tunnel", "--no-autoupdate", "run"])
+    } else {
+        let leaf = if uid == FRONT {
+            ""
+        } else {
+            pool(h, name, uid)?
+        }
+        extend(
+            mut words,
+            [take leaf, "/opt/hirsel/hirsel", "launcher", "run", "/opt/registry/\(name)"],
+        )
+        if uid != FRONT {
+            list.push(mut words, "--")
+            if name != "snapshot_length" && exists(h, SETTINGS)? {
+                list.push(mut words, "--hirsel-compiler-settings=\(SETTINGS)")
+            }
+            if name == "discovery" && exists(h, HOST)? {
+                list.push(mut words, "--hirsel-registry-host-settings=\(HOST)")
+            }
+        }
+    }
+    extend(mut words, ["", "PATH=/bin:/usr/bin", "LANG=C.UTF-8"])
+    if uid == CONNECTOR {
+        let token = variable(h, "REGISTRY_TUNNEL_TOKEN")?
+        list.push(mut words, "TUNNEL_TOKEN=\(token)")
+    } else {
+        list.push(mut words, "HOME=\(work)")
+    }
+    if uid == WRITER || name == "snapshot_length" || name == "prepare_directory" {
+        let prefix = if uid == WRITER {
+            "AWS"
+        } else {
+            "SNAPSHOT"
+        }
+        for suffix in ["ACCESS_KEY_ID", "SECRET_ACCESS_KEY"] {
+            let key = "\(prefix)_\(suffix)"
+            list.push(mut words, "\(key)=\(variable(h, key)?)")
+        }
+    }
+    call(
+        h,
+        op,
+        uid,
+        if uid == FRONT {
+            7
+        } else {
+            18
+        },
+        words,
+    )
+}
+
+fn writer_port(h: Guest) -> Result[u64, String] waits {
+    let mut raw = string.new()
+    std.file.read_string_bounded(h.config, mut raw, "registry.json", 1048576)
+        ?=> |_| "cannot read registry config"
+    region r {
+        let doc = std.json.parse(r, take raw) ?=> |_| "invalid registry config"
+        let port = std.json.u64_field(doc, "writer_port") ?=> |_| "invalid writer port"
+        if port == 0 || port > 65535 {
+            return Error("invalid writer port")
+        }
+        Ok(port)
+    }
+}
+
+fn prepare(h: Guest, release: bool) -> Result[u64, String] waits {
+    if !release {
+        let port = writer_port(h)?
+        let end = host.mono_ns(h.clock) + 120000000000
+        while call(h, CONNECT, port, 0, [])?.value == 0 {
+            if host.mono_ns(h.clock) >= end {
+                return Error("writer readiness timed out")
+            }
+            pause(h, 200)?
+        }
+    }
+    let probe = service(h, "snapshot_length", DISCOVERY, PROBE)?
+    if probe.value != 0 {
+        return Error("snapshot_length exited with \(probe.value)")
+    }
+    let size = image_bytes(probe.text)?
+    let snapshot = std.string.trim_ascii(probe.text)
+    let _ = stderr.write_line(h.log, "projection volume: snapshot=\(snapshot) B, image=\(size) B")
+    provision(h, size, release)?
+    let start = host.mono_ns(h.clock)
+    let reply = service(h, "prepare_directory", DISCOVERY, RUN)?
+    let elapsed = (host.mono_ns(h.clock) - start) / 1000000
+    let ms = string.from("\(1000 + elapsed % 1000)")
+    let seconds = "\(elapsed / 1000).\(string.slice(ms, 1, 4))"
+    let usage = "child_peak_rss_kib=\(reply.detail) status=\(reply.value)"
+    let _ = stderr.write_line(h.log, "qualification prepare_seconds=\(seconds) \(usage)")
+    if release || reply.value != 0 {
+        let _ = stderr.write_line(h.log, "directory_prepare exited with \(reply.value)")
+    }
+    Ok(reply.value)
+}
+
+fn retry_delay(failures: u64, uptime: u64) -> u64 {
+    if uptime >= 60000000000 || failures == 0 {
+        return 1
+    }
+    if failures == 1 {
+        return 2
+    }
+    if failures == 2 {
+        return 4
+    }
+    0
+}
+
+fn supervise(h: Guest, enabled: bool) -> Result[u64, String] waits {
+    let mut failures = 0u64
+    let mut started = 0u64
+    let mut pending = enabled
+    let mut at = 0u64
+    loop {
+        let exit = call(h, WAIT, 0, 0, [])?
+        let now = host.mono_ns(h.clock)
+        let mut retry = false
+        if exit.value != 0 {
+            if exit.value != DISCOVERY {
+                return Error("critical service \(exit.value) exited with \(exit.detail)")
+            }
+            let _ = stderr.write_line(h.log, "discovery exited with \(exit.detail)")
+            retry = true
+        } else if pending && now >= at {
+            started = now
+            pending = false
+            if let Error(message) = service(h, "discovery", DISCOVERY, SPAWN) {
+                let _ = stderr.write_line(h.log, "cannot start discovery: \(message)")
+                retry = true
+            }
+        } else {
+            pause(h, 200)?
+        }
+        if retry {
+            let delay = retry_delay(failures, now - started)
+            if delay == 0 {
+                return Error("discovery restart budget exhausted")
+            }
+            failures = if delay == 1 {
+                1
+            } else {
+                failures + 1
+            }
+            let _ = stderr.write_line(h.log, "discovery restarting in \(delay)s")
+            pending = true
+            at = now + delay * 1000000000
+        }
+    }
+}
+
+fn run(h: Guest, release: bool) -> Result[u64, String] waits {
+    controllers(h)?
+    if release {
+        return prepare(h, true)
+    }
+    for path in [
+        "/run/registry-keys",
+        "/var/cache/registry-check-images",
+        "/var/cache/registry-stage",
+    ] {
+        private_dir(h, path, WRITER)?
+    }
+    signer(h, "log", "REGISTRY_LOG_DER")?
+    signer(h, "status", "REGISTRY_STATUS_DER")?
+    let _ = call(
+        h,
+        TUNNEL,
+        FRONT,
+        CONNECTOR,
+        ["/run/registry-tunnel", "/run/registry-tunnel/origin.sock"],
+    )?
+    let _ = service(h, "registry_front", FRONT, SPAWN)?
+    let _ = service(h, "writer", WRITER, SPAWN)?
+    let _ = service(h, "cloudflared", CONNECTOR, SPAWN)?
+    // Keep serving signed objects on a refused volume. Never launch discovery
+    // without the mounted projection. A partial replay can resume on it.
+    if let Error(message) = prepare(h, false) {
+        let _ = stderr.write_line(h.log, "discovery unavailable: \(message)")
+        return supervise(h, false)
+    }
+    supervise(h, true)
+}
+
+pub fn main(
+    input: Stdin,
+    out: Stdout,
+    log: Stderr,
+    clock: Clock,
+    vars: Env,
+    config: Dir,
+    arguments: Args,
+) -> Result[(), Exit] waits {
+    let h = Guest(input: input, out: out, log: log, clock: clock, vars: vars, config: config)
+    let release = args.len(arguments) == 1 && args.get(arguments, 0) == Some("release")
+    if !release && args.len(arguments) != 0 {
+        return Error(Exit(status: 64))
+    }
+    match run(h, release) {
+        Ok(0) => Ok(()),
+        Ok(code) => Error(Exit(status: int.truncate(code))),
+        Error(message) => {
+            let _ = stderr.write_line(log, message)
+            Error(Exit(status: 1))
+        },
+    }
+}

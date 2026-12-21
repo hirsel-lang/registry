@@ -136,18 +136,6 @@ def configure(args):
     text = re.sub(r'\n\[\[files\]\]\nguest_path = "[^"\n]+/github-read-token"\n'
                   r'secret_name = "REGISTRY_GITHUB_READ_TOKEN"\n', '\n', text)
     fly.write_text(text)
-    startup = image / 'start.py'
-    instrumented = startup.read_text().replace('import os\n', 'import os\nimport resource\n', 1)
-    wait = '    return launch("prepare_directory", DISCOVERY, compiler, snapshot_env()).wait()'
-    if wait not in instrumented:
-        raise ValueError('the staging RSS instrumentation needs the current prepare path')
-    instrumented = instrumented.replace(wait, '''    prepare_started = time.monotonic()
-    status = launch("prepare_directory", DISCOVERY, compiler, snapshot_env()).wait()
-    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
-    print(f"qualification prepare_seconds={time.monotonic() - prepare_started:.3f} "
-          f"child_peak_rss_kib={usage.ru_maxrss} status={status}", file=sys.stderr, flush=True)
-    return status''')
-    startup.write_text(instrumented)
     proof = base64.b32encode(hashlib.sha256(enrollment).digest()).decode().rstrip('=').lower()
     print(json.dumps({'bucket': BUCKET, 'prefix': prefix, 'enrollment_txt': f'hirsel-enroll={proof}'}))
 

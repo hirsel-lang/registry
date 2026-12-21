@@ -4,24 +4,22 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import shutil
-import signal
+import socket
+import stat
 import subprocess
 import sys
 import tempfile
-from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
 
 
 DEPLOY = Path(__file__).resolve().parent
 QUALIFY = Path(__file__).with_name('qualify.py')
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import projection_volume
 import qualify
 import registry_config
-import start
 
 
 class OffloadTest(unittest.TestCase):
@@ -234,6 +232,23 @@ class OffloadTest(unittest.TestCase):
             if fields and fields[0].upper() == 'FROM' and fields[1] != 'scratch':
                 self.assertRegex(fields[1], r'@sha256:[0-9a-f]{64}$', line)
 
+    def test_native_image_and_release_command(self):
+        import tomllib
+        dockerfile = (DEPLOY / 'Dockerfile').read_text()
+        stages = dockerfile.split('FROM ')[1:]
+        self.assertEqual(stages[-2].split()[0], stages[-1].split()[0])
+        self.assertIn('RUN python3 -I /tmp/glibc_gate.py /opt/hirsel /opt/registry', stages[-2])
+        self.assertNotIn('python', stages[-1])
+        self.assertIn('COPY --from=checked /opt/ /opt/', stages[-1])
+        self.assertIn('CMD ["/opt/registry/registry-init"]', stages[-1])
+        fly = tomllib.loads((DEPLOY / 'fly.toml').read_text())
+        self.assertEqual(fly['deploy']['release_command'], '/opt/registry/registry-init release')
+        allow = (DEPLOY / '.dockerignore').read_text().splitlines()
+        for binary in ('supervisor', 'registry-init', 'registry_front'):
+            self.assertIn('!' + binary, allow)
+            self.assertIn(binary, stages[-2])
+
+
 
 class RegistryConfigTest(unittest.TestCase):
     def test_image_projects_named_host_ports_and_enrollment_keys(self):
@@ -270,8 +285,7 @@ class RegistryConfigTest(unittest.TestCase):
             shutil.copyfile(DEPLOY / 'config/registry.json', config / 'registry.json')
             deploy = registry_config.read(config)
             (config / 'builtin-route.json').write_bytes(qualify.canonical(deploy['trust']))
-            for name in ('fly.toml', 'start.py'):
-                shutil.copyfile(DEPLOY / name, image / name)
+            shutil.copyfile(DEPLOY / 'fly.toml', image / 'fly.toml')
             host = 'pkg-staging-config.hirsel.ai'
             owner = base64.b64encode(bytes(1952)).decode()
             driver = base / 'hirsel'
@@ -308,83 +322,227 @@ class RegistryConfigTest(unittest.TestCase):
                              'hirsel-enroll=' + digest)
 
 
-class ProjectionVolumeTest(unittest.TestCase):
-    def test_prepare_keeps_store_funding_fixed_when_the_volume_grows(self):
-        probe = SimpleNamespace(communicate=lambda: (b"0\n", b""), returncode=0)
-        preparation = SimpleNamespace(wait=lambda: 0)
-        with tempfile.TemporaryDirectory() as directory:
-            runtime = Path(directory) / 'discovery-runtime.json'
-            for size, public_reads in ((2 << 30, False), (4 << 30, True)):
-                with (patch.object(start, 'DISCOVERY_RUNTIME', runtime),
-                      patch.object(start, 'snapshot_env', return_value={}),
-                      patch.object(start, 'launch', side_effect=[probe, preparation]) as launch,
-                      patch.object(projection_volume, 'provision'),
-                      patch.object(start.os, 'statvfs', return_value=SimpleNamespace(
-                          f_blocks=size // 4096, f_frsize=4096))):
-                    self.assertEqual(start.prepare([], public_reads=public_reads), 0)
-                self.assertEqual(launch.call_args.args[0], 'prepare_directory')
-                self.assertEqual(json.loads(runtime.read_text()), {
-                    'projection_volume_bytes': size,
-                    'projection_store_bytes': start.PROJECTION_STORE_BYTES,
-                    'public_reads': public_reads,
-                })
+# The fixture replaces only the service binaries. The image's actual PID 1,
+# policy, privilege changes, signer FIFOs, mkfs and loop mount all run.
+SERVICE = r'''#!/usr/bin/python3 -I
+import json, os, signal, socket, stat, sys, time
+from pathlib import Path
+name = Path(sys.argv[3]).name if len(sys.argv) > 3 and sys.argv[1] == "launcher" else "cloudflared"
+uid = dict(writer=11001, discovery=11002, prepare_directory=11002, snapshot_length=11002,
+           cloudflared=11003, registry_front=11004)[name]
+assert os.getresuid() == os.getresgid() == (uid, uid, uid)
+assert os.getgroups() == [] and os.getsid(0) == os.getpid()
+assert not any(p.is_symlink() and int(p.name) > 2 for p in Path('/proc/self/fd').iterdir() if p.exists())
+assert Path.cwd() == Path('/tmp/registry-' + name)
+assert stat.S_IMODE(Path.cwd().stat().st_mode) == 0o700
+allowed = {'PATH', 'LANG', 'HOME'}
+if name == 'writer':
+    allowed.update(['AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY'])
+elif name in ('snapshot_length', 'prepare_directory'):
+    allowed.update(['SNAPSHOT_ACCESS_KEY_ID', 'SNAPSHOT_SECRET_ACCESS_KEY'])
+elif name == 'cloudflared':
+    allowed = {'PATH', 'LANG', 'TUNNEL_TOKEN'}
+    assert os.getenv('TUNNEL_TOKEN') == 'test-connector'
+assert set(os.environ) == allowed
+if name not in ('cloudflared', 'registry_front'):
+    leaf = Path('/sys/fs/cgroup/registry-' + name + '/service/cgroup.procs')
+    assert leaf.read_text() == '0'
+    assert ('--hirsel-compiler-settings=/etc/hirsel/registry/settings.hcfg' in sys.argv) == (name != 'snapshot_length')
+    assert ('--hirsel-registry-host-settings=/etc/hirsel/host.hcfg' in sys.argv) == (name == 'discovery')
+if name == 'writer':
+    for key in ['log', 'status']:
+        fifo = Path('/run/registry-keys') / key
+        assert fifo.is_fifo() and fifo.read_bytes() == key.encode()
+    sock = socket.socket()
+    sock.bind(('127.0.0.1', 8111))
+    sock.listen()
+if name == 'registry_front':
+    tunnel = Path('/run/registry-tunnel')
+    assert stat.S_IMODE(tunnel.stat().st_mode) == 0o2710 and tunnel.stat().st_gid == 11003
+    sock = socket.socket(socket.AF_UNIX)
+    sock.bind(str(tunnel / 'origin.sock'))
+    assert (tunnel / 'origin.sock').stat().st_gid == 11003
+print('separated', name, uid, file=sys.stderr, flush=True)
+if name == 'snapshot_length':
+    if Path('/critical').exists():
+        with socket.create_connection(('127.0.0.1', 8111)) as notify:
+            notify.sendall(b'exit')
+    print(Path('/length').read_text())
+    sys.exit(0)
+if name == 'prepare_directory':
+    config = json.loads(Path('/etc/hirsel/registry/discovery-runtime.json').read_text())
+    fs = os.statvfs('/data/projection')
+    assert config['projection_volume_bytes'] == fs.f_blocks * fs.f_frsize
+    assert config['projection_store_bytes'] == 512 << 20
+    assert config['public_reads'] == (Path('/length').read_text() == '0')
+    assert stat.S_IMODE(Path('/data/projection').stat().st_mode) == 0o700
+    Path('/data/projection/check').write_text('mounted')
+    print('funded', config['public_reads'], file=sys.stderr)
+    sys.exit(9)
+if name == 'discovery':
+    assert Path('/data/projection/check').read_text() == 'mounted'
+    print('attempt', time.monotonic(), file=sys.stderr)
+    sys.exit(17)
+def shutdown(sig, frame):
+    print('stopped', name, sig, file=sys.stderr, flush=True)
+    sys.exit(0)
+signal.signal(signal.SIGTERM, shutdown)
+if name == 'writer' and Path('/critical').exists():
+    while True:
+        with sock.accept()[0] as notify:
+            if notify.recv(4) == b'exit':
+                sys.exit(23)
+signal.pause()
+'''
 
-    def test_zero_snapshot_uses_full_allowance(self):
-        self.assertEqual(projection_volume.image_bytes(0), projection_volume.MAX_BYTES)
 
-    def test_small_and_medium_zstd_snapshots_provision_headroom(self):
-        # Small compressed snapshots stay at the 2 GiB floor (well above 1 GiB head-36 ceiling).
-        self.assertEqual(projection_volume.image_bytes(10 << 20), 2 << 30)
-        self.assertEqual(projection_volume.image_bytes(50 << 20), 2 << 30)
-        # Head-36/50-range compressed snapshots (~80-150 MiB) get 3.25-4 GiB loop images.
-        size_80m = projection_volume.image_bytes(80 << 20)
-        self.assertEqual(size_80m % projection_volume.ALIGN, 0)
-        self.assertGreaterEqual(size_80m, 3 << 30)
-        self.assertLessEqual(size_80m, projection_volume.MAX_BYTES)
-        # Conservative expansion above MAX_BYTES clamps to MAX_BYTES rather than refusing early
-        # when the compressed snapshot itself still fits easily in 4 GiB.
-        self.assertEqual(projection_volume.image_bytes(150 << 20), projection_volume.MAX_BYTES)
-        self.assertEqual(projection_volume.image_bytes(500 << 20), projection_volume.MAX_BYTES)
+def guest(root, binaries, mode):
+    assert os.getpid() == 1
+    subprocess.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
+    os.chdir(root)
+    root.chmod(0o755)
+    for path in ('opt/registry', 'opt/hirsel', 'etc/hirsel/registry', 'usr/local/bin', 'dev',
+                 'tmp', 'var/cache', 'var/lib/registry', 'run', 'data', 'sys/fs/cgroup'):
+        Path(path).mkdir(parents=True, exist_ok=True)
+    for path in ('usr/lib', 'usr/lib64', 'usr/bin', 'usr/sbin', 'proc'):
+        Path(path).mkdir()
+        subprocess.run(['mount', '--bind', '/' + path, path], check=True)
+        subprocess.run(['mount', '-o', 'remount,bind,ro', path], check=True)
+    for name in ('lib', 'lib64', 'bin', 'sbin'):
+        Path(name).symlink_to('usr/' + name)
+    for name in ('null', 'zero', 'random', 'urandom', 'loop-control'):
+        info = Path('/dev', name).stat()
+        os.mknod('dev/' + name, info.st_mode, info.st_rdev)
+    loop = subprocess.check_output(['losetup', '-f'], text=True).strip()
+    os.mknod(loop[1:], stat.S_IFBLK | 0o600, os.makedev(7, int(loop[9:])))
+    for name in ('registry-init', 'supervisor'):
+        shutil.copy(binaries / name, 'opt/registry')
+    for path in ('opt/hirsel/hirsel', 'usr/local/bin/cloudflared'):
+        Path(path).write_text(SERVICE)
+        Path(path).chmod(0o755)
+    Path('etc/hirsel/registry/registry.json').write_text('{"writer_port":8111}')
+    Path('etc/hirsel/registry/settings.hcfg').touch()
+    Path('etc/hirsel/host.hcfg').touch()
+    Path('length').write_text('0' if mode == 'release' else '10485760')
+    group = Path('sys/fs/cgroup')
+    (group / 'cgroup.controllers').write_text('memory pids')
+    (group / 'cgroup.subtree_control').touch()
+    for name in ('writer', 'discovery', 'snapshot_length', 'prepare_directory'):
+        pool = group / ('registry-' + name)
+        (pool / 'service').mkdir(parents=True)
+        for file in ('cgroup.subtree_control', 'cgroup.threads', 'cgroup.procs', 'service/cgroup.procs'):
+            (pool / file).touch()
+    if mode == 'critical':
+        Path('critical').touch()
+    if mode in ('symlink', 'critical'):
+        Path('data/projection').symlink_to('/tmp')
+    if mode == 'writable':
+        Path('var/lib/registry').chmod(0o777)
+    if mode == 'mounted':
+        Path('data/projection').mkdir()
+        subprocess.run(['mount', '-t', 'tmpfs', 'tmpfs', 'data/projection'], check=True)
+    if mode in ('boot', 'unexpected'):
+        tunnel = Path('run/registry-tunnel')
+        tunnel.mkdir()
+        path = tunnel / 'origin.sock'
+        if mode == 'unexpected':
+            path.touch()
+        else:
+            with socket.socket(socket.AF_UNIX) as sock:
+                sock.bind(str(path))
+            os.chown(path, 11004, 11003)
+    os.chroot(root)
+    os.chdir('/')
+    args = ['/opt/registry/registry-init']
+    if mode not in ('boot', 'unexpected', 'critical'):
+        args.append('release')
+    os.execve(args[0], args, dict(REGISTRY_LOG_DER='bG9n', REGISTRY_STATUS_DER='c3RhdHVz',
+                                 AWS_ACCESS_KEY_ID='test-writer', AWS_SECRET_ACCESS_KEY='test-writer',
+                                 SNAPSHOT_ACCESS_KEY_ID='test-reader', SNAPSHOT_SECRET_ACCESS_KEY='test-reader',
+                                 REGISTRY_TUNNEL_TOKEN='test-connector', EXTRA='must-not-pass'))
 
-    def test_impossible_and_negative_snapshots_refuse(self):
-        with self.assertRaises(ValueError):
-            projection_volume.image_bytes(-1)
-        # A 2 GiB compressed snapshot cannot fit in a 4 GiB image even at 1:1 expansion.
-        with self.assertRaises(OSError):
-            projection_volume.image_bytes(2 << 30)
+
+def isolated(binaries, mode):
+    with tempfile.TemporaryDirectory() as work:
+        result = subprocess.run(['unshare', '--mount', '--net', '--pid', '--fork', '--mount-proc',
+                                 '--propagation', 'private', sys.executable, '-IB', __file__,
+                                 'guest', work, binaries, mode])
+        root = Path(work)
+        image = root / 'var/lib/registry/search.ext4'
+        if mode in ('boot', 'release'):
+            size = (4 if mode == 'release' else 2) << 30
+            info = image.stat()
+            assert info.st_size == size and info.st_blocks * 512 >= size
+            assert info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o600
+            print('reserved', size)
+        else:
+            assert not image.exists()
+            assert not (root / 'etc/hirsel/registry/discovery-runtime.json').exists()
+        return result.returncode
 
 
-class SupervisorTest(unittest.TestCase):
-    def service(self, code):
-        service = subprocess.Popen([sys.executable, '-c', code], start_new_session=True)
-        self.addCleanup(service.wait, timeout=5)
-        self.addCleanup(lambda: service.terminate() if service.poll() is None else None)
-        return service
+class NativeSupervisorTest(unittest.TestCase):
+    def exercise(self, mode, status):
+        binaries = Path(os.environ['REGISTRY_SUPERVISOR_BIN']).resolve()
+        result = subprocess.run(['sudo', '-n', '/usr/bin/python3', '-IB', __file__,
+                                 'isolated', binaries, mode], capture_output=True, text=True)
+        self.assertEqual(result.returncode, status, result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
+        return result.stdout + result.stderr
 
-    def test_repeated_discovery_exit_exhausts_restarts_and_stops_ingress(self):
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            self.addCleanup(signal.signal, sig, signal.getsignal(sig))
-        writer = self.service('import signal; signal.pause()')
-        front = self.service('import signal; signal.pause()')
-        runs = []
-
-        def discovery():
-            service = self.service('raise SystemExit(17)')
-            runs.append(service)
-            return service
-
-        with contextlib.redirect_stderr(io.StringIO()) as notice:
-            self.assertEqual(start.supervise({'writer': writer, 'front': front}, discovery), 1)
-        self.assertEqual([service.returncode for service in runs], [17] * 4)
-        self.assertEqual(notice.getvalue().splitlines(), [
+    def test_restart_backoff_and_privilege_separation(self):
+        log = self.exercise('boot', 1)
+        self.assertIn('reserved 2147483648', log)
+        self.assertIn('funded False', log)
+        for name, uid in [('writer', 11001), ('registry_front', 11004), ('cloudflared', 11003)]:
+            self.assertIn(f'separated {name} {uid}', log)
+            self.assertIn(f'stopped {name} 15', log)
+        self.assertEqual(log.count('separated discovery 11002'), 4)
+        times = [float(line.split()[1]) for line in log.splitlines() if line.startswith('attempt ')]
+        self.assertEqual(len(times), 4)
+        for index, delay in enumerate((1, 2, 4)):
+            self.assertGreaterEqual(times[index+1] - times[index], delay)
+        self.assertEqual([line for line in log.splitlines() if line.startswith('discovery ')], [
             'discovery exited with 17', 'discovery restarting in 1s',
             'discovery exited with 17', 'discovery restarting in 2s',
             'discovery exited with 17', 'discovery restarting in 4s',
             'discovery exited with 17', 'discovery restart budget exhausted',
         ])
-        for service in (writer, front):
-            self.assertEqual(service.wait(timeout=5), -signal.SIGTERM)
+
+    def test_bounded_release_storage_and_public_reads(self):
+        log = self.exercise('release', 9)
+        self.assertIn('reserved 4294967296', log)
+        self.assertIn('funded True', log)
+        self.assertIn('separated prepare_directory 11002', log)
+        self.assertRegex(log, r'qualification prepare_seconds=\d+\.\d{3} child_peak_rss_kib=[1-9]\d* status=9')
+        self.assertNotIn('separated writer', log)
+
+    def test_invalid_volume_refused(self):
+        for mode in ('symlink', 'writable', 'mounted'):
+            with self.subTest(mode=mode):
+                log = self.exercise(mode, 1)
+                self.assertIn('projection image or mount point refused', log)
+                self.assertNotIn('prepare_directory', log)
+                self.assertNotIn('separated discovery', log)
+
+    def test_bad_volume_keeps_discovery_offline_until_critical_exit(self):
+        log = self.exercise('critical', 1)
+        self.assertIn('discovery unavailable: projection image or mount point refused', log)
+        self.assertIn('critical service 11001 exited with 23', log)
+        self.assertIn('stopped registry_front 15', log)
+        self.assertIn('stopped cloudflared 15', log)
+        self.assertNotIn('prepare_directory', log)
+        self.assertNotIn('separated discovery', log)
+
+    def test_refuse_unexpected_origin(self):
+        log = self.exercise('unexpected', 1)
+        self.assertIn('refusing unexpected or live tunnel origin', log)
+        self.assertNotIn('separated', log)
 
 
 if __name__ == '__main__':
+    if sys.argv[1:2] == ['guest']:
+        guest(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
+    if sys.argv[1:2] == ['isolated']:
+        sys.exit(isolated(Path(sys.argv[2]), sys.argv[3]))
     unittest.main()

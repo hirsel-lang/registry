@@ -1,0 +1,168 @@
+// Linux x86-64 statx. Refuse symlinks, including a symlink to a valid mount.
+@private_kernel
+fn inspect(path: u64, stat: u64) -> u64 noalloc {
+    rt.syscall(332, 0 - 100, path, 0x100, 0x17ff, stat)
+}
+
+@private_kernel
+fn directory(path: u64, owner: u64, group: u64, mode: u64) -> bool noalloc {
+    let made = rt.syscall(83, path, 448)
+    let fd = rt.syscall(2, path, 0x30000, 0)
+    if rt.sys_errno(fd) != 0 {
+        false
+    } else {
+        let ok = (made == 0 || made == 0 - 17)
+            && rt.syscall(93, fd, owner, group) == 0
+            && rt.syscall(91, fd, mode) == 0
+        let closed = rt.syscall(3, fd)
+        ok
+    }
+}
+
+@private_kernel
+fn safe_parent(path: u64, mode: u64) -> bool noalloc {
+    let made = rt.syscall(83, path, mode)
+    let s = rt.stack_alloc(256, 8)
+    (made == 0 || made == 0 - 17)
+        && inspect(path, s) == 0
+        && (rt.load16(s + 28) & 0xf012) == 0x4000
+        && rt.load32(s + 20) == 0
+}
+
+@private_kernel
+fn different_mount(parent: u64, path: u64, expected: bool) -> bool noalloc {
+    let a = rt.stack_alloc(256, 8)
+    let b = rt.stack_alloc(256, 8)
+    inspect(parent, a) == 0
+        && inspect(path, b) == 0
+        && (rt.load16(b + 28) & 0xf000) == 0x4000
+        && (rt.load32(a) & rt.load32(b) & 0x1000) != 0
+        && (rt.load64(a + 144) != rt.load64(b + 144)) == expected
+}
+
+@private_kernel
+fn remove_old(path: u64) -> bool noalloc {
+    let rc = rt.syscall(87, path)
+    rc == 0 || rc == 0 - 2
+}
+
+@private_kernel
+fn reserve(image: u64, size: u64, fresh: bool) -> bool noalloc {
+    let flags = if fresh {
+        0x200c2
+    } else {
+        0x20002
+    }
+    let fd = rt.syscall(2, image, flags, 384)
+    if rt.sys_errno(fd) != 0 {
+        false
+    } else {
+        let s = rt.stack_alloc(256, 8)
+        let ok = rt.syscall(285, fd, 0, 0, size) == 0
+            && inspect(image, s) == 0
+            && (rt.load16(s + 28) & 0xffff) == 0x8180
+            && rt.load32(s + 20) == 0
+            && rt.load64(s + 40) == size
+            && rt.load64(s + 48) >= (size >> 9)
+        rt.syscall(3, fd) == 0 && ok
+    }
+}
+
+@private_kernel
+fn fresh_image(parent: u64, image: u64, data: u64, target: u64, size: u64) -> bool noalloc {
+    let mut ok = safe_parent(parent, 448) && safe_parent(data, 493)
+    if ok {
+        let made = rt.syscall(83, target, 448)
+        ok = (made == 0 || made == 0 - 17)
+            && different_mount(data, target, false)
+            && remove_old(image)
+            && reserve(image, size, true)
+    }
+    ok
+}
+
+@private_kernel
+fn mounted(data: u64, target: u64, size: u64, uid: u64, reply: u64) -> bool noalloc {
+    // statfs.f_blocks excludes ext4's bookkeeping. Bound before multiplication.
+    let fs = rt.stack_alloc(128, 8)
+    let mut ok = different_mount(data, target, true)
+        && rt.syscall(137, target, fs) == 0
+        && rt.load64(fs) == 0xef53
+    if ok {
+        let block = rt.load64(fs + 72)
+        let count = rt.load64(fs + 16)
+        ok = count > 0
+            && count <= size
+            && block > 0
+            && block <= 65536
+            && count * block <= size
+            && (rt.load64(fs + 80) & 14) == 14
+            && directory(target, uid, uid, 448)
+        rt.store64(reply + 8, count * block)
+    }
+    ok
+}
+
+@private_kernel
+fn write_file(path: u64, data: u64, flags: u64) -> bool noalloc {
+    let fd = rt.syscall(2, path, flags | 0x20001, 420)
+    if rt.sys_errno(fd) != 0 {
+        false
+    } else {
+        let n = c.strlen(data)
+        let ok = rt.syscall(1, fd, data, n) == n
+        rt.syscall(3, fd) == 0 && ok
+    }
+}
+
+@private_kernel
+fn read_file(path: u64, reply: u64) -> bool noalloc {
+    let fd = rt.syscall(2, path, 0x20000, 0)
+    if rt.sys_errno(fd) != 0 {
+        false
+    } else {
+        let n = rt.syscall(0, fd, reply + 32, 4096)
+        let closed = rt.syscall(3, fd)
+        if n < 4096 {
+            rt.store64(reply + 24, n)
+        }
+        n < 4096
+    }
+}
+
+@private_kernel
+fn retire(path: u64, uid: u64, gid: u64) -> bool noalloc {
+    let s = rt.stack_alloc(256, 8)
+    let rc = inspect(path, s)
+    if rc == 0 - 2 {
+        true
+    } else if rc != 0
+        || (rt.load16(s + 28) & 0xf000) != 0xc000
+        || rt.load32(s + 20) != uid
+        || rt.load32(s + 24) != gid
+        || c.strlen(path) >= 108 {
+        false
+    } else {
+        let addr = rt.stack_alloc(110, 8)
+        rt.zero(addr, 110)
+        rt.store16(addr, 1)
+        rt.copy(addr + 2, path, c.strlen(path))
+        let fd = rt.syscall(41, 1, 0x801, 0)
+        let stopped = rt.sys_errno(fd) == 0 && rt.syscall(42, fd, addr, 110) == 0 - 111
+        let closed = rt.syscall(3, fd)
+        stopped && rt.syscall(87, path) == 0
+    }
+}
+
+@private_kernel
+fn listening(port: u64) -> bool noalloc {
+    let addr = rt.stack_alloc(16, 8)
+    rt.zero(addr, 16)
+    rt.store16(addr, 2)
+    rt.store16(addr + 2, (port << 8) | (port >> 8))
+    rt.store32(addr + 4, 0x0100007f)
+    let fd = rt.syscall(41, 2, 1, 0)
+    let ok = rt.sys_errno(fd) == 0 && rt.syscall(42, fd, addr, 16) == 0
+    let closed = rt.syscall(3, fd)
+    ok
+}

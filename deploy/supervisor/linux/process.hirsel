@@ -1,0 +1,219 @@
+// Service slots 1..4 correspond to UIDs 11001..11004. Slots 5 and 6
+// deliver signers. Slot 7 holds the synchronous helper while it runs.
+const children: Inline[u64, 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+
+const stopping: u64 = 0
+
+// Writing ASCII "0" moves only the calling child to the service leaf.
+const self_pid: u64 = 48
+
+@private_kernel
+fn stop(sig: u64) noalloc {
+    rt.store64(rt.global(stopping), 1)
+}
+
+@private_kernel
+fn stopped() -> bool noalloc {
+    rt.load64(rt.global(stopping)) != 0
+}
+
+@private_kernel
+fn drop(uid: u64) -> bool noalloc {
+    rt.syscall(116, 0, 0) == 0 && rt.syscall(106, uid) == 0 && rt.syscall(105, uid) == 0
+}
+
+@private_kernel
+fn session() -> bool noalloc {
+    let a = c.signal(15, 0)
+    let b = c.signal(2, 0)
+    let d = c.signal(13, 0)
+    rt.sys_errno(rt.syscall(112)) == 0
+}
+
+@private_kernel
+fn track(slot: u64, pid: u64) noalloc {
+    rt.store64(rt.global(children) + slot * 8, pid)
+}
+
+@private_kernel
+fn sender(uid: u64, path: u64, data: u64, n: u64) -> bool noalloc {
+    let slot = if rt.load64(rt.global(children) + 40) == 0 {
+        5
+    } else {
+        6
+    }
+    if n == 0
+        || !remove_old(path)
+        || rt.syscall(133, path, 0x1180, 0) != 0
+        || rt.syscall(94, path, uid, uid) != 0 {
+        false
+    } else {
+        let pid = rt.syscall(57)
+        if pid == 0 {
+            if session() && rt.syscall(436, 3, 0xffffffff, 0) == 0 && drop(uid) {
+                let fd = rt.syscall(2, path, 0x20001, 0)
+                if rt.sys_errno(fd) == 0 && rt.syscall(1, fd, data, n) == n {
+                    let closed = rt.syscall(3, fd)
+                    let removed = rt.syscall(87, path)
+                    let done = rt.syscall(231, 0)
+                }
+            }
+            let fail = rt.syscall(231, 125)
+        }
+        if rt.sys_errno(pid) == 0 {
+            track(slot, pid)
+        }
+        rt.sys_errno(pid) == 0
+    }
+}
+
+@private_kernel
+fn exit_code(status: u64) -> u64 noalloc {
+    if (status & 127) == 0 {
+        (status >> 8) & 255
+    } else {
+        128 + (status & 127)
+    }
+}
+
+@private_kernel
+fn terminate(pid: u64) noalloc {
+    if pid != 0 {
+        let rc = rt.syscall(62, 0 - pid, 15)
+        if rc == 0 - 3 {
+            let early = rt.syscall(62, pid, 15)
+        }
+    }
+}
+
+@private_kernel
+fn cleanup() noalloc {
+    let mut slot = 1
+    while slot <= 7 {
+        terminate(rt.load64(rt.global(children) + slot * 8))
+        slot = slot + 1
+    }
+    // Give services a chance to drain before the PID namespace goes away.
+    let mut rounds = 0
+    let mut done = false
+    while rounds < 100 && !done {
+        let rc = rt.syscall(61, 0 - 1, 0, 1, 0)
+        if rc == 0 {
+            let pause = rt.syscall(7, 0, 0, 20)
+            rounds = rounds + 1
+        } else if rc == 0 - 10 {
+            done = true
+        }
+    }
+}
+
+@private_kernel
+fn reap(reply: u64) -> bool noalloc {
+    let s = rt.stack_alloc(8, 8)
+    let pid = rt.syscall(61, 0 - 1, s, 1, 0)
+    let mut ok = rt.sys_errno(pid) == 0
+    if ok && pid > 0 {
+        let mut i = 1
+        while i <= 6 {
+            if pid == rt.load64(rt.global(children) + i * 8) {
+                track(i, 0)
+                let code = exit_code(rt.load32(s))
+                if i <= 4 {
+                    let signalled = rt.syscall(62, 0 - pid, 15)
+                    rt.store64(reply + 8, 11000 + i)
+                    rt.store64(reply + 16, code)
+                } else if code != 0 {
+                    ok = false
+                }
+            }
+            i = i + 1
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn wait_for(pid: u64, reply: u64) -> bool noalloc {
+    let s = rt.stack_alloc(8, 8)
+    let usage = rt.stack_alloc(144, 8)
+    let mut rc = rt.syscall(61, pid, s, 0, usage)
+    while rc == 0 - 4 && !stopped() {
+        rc = rt.syscall(61, pid, s, 0, usage)
+    }
+    if rc == pid {
+        rt.store64(reply + 8, exit_code(rt.load32(s)))
+        rt.store64(reply + 16, rt.load64(usage + 32))
+        true
+    } else {
+        false
+    }
+}
+
+@private_kernel
+fn invoke(w: u64, count: u64, op: u64, uid: u64, mask: u64, reply: u64) -> bool noalloc {
+    let mut split = 3
+    while split < count && rt.load8(rt.load64(w + split * 8)) != 0 {
+        split = split + 1
+    }
+    let pipes = rt.stack_alloc(8, 8)
+    let capture = op == 17
+    if split >= count || (capture && rt.syscall(293, pipes, 0x80000) != 0) {
+        false
+    } else {
+        rt.store64(w + split * 8, 0)
+        let pid = rt.syscall(57)
+        if pid == 0 {
+            let old = rt.syscall(95, mask)
+            let group = rt.load64(w + 8)
+            if session()
+                && (!capture || rt.syscall(33, rt.load32(pipes + 4), 1) == 1)
+                && rt.syscall(436, 3, 0xffffffff, 0) == 0
+                && (rt.load8(group) == 0 || write_file(group, rt.global(self_pid), 0))
+                && rt.syscall(80, rt.load64(w)) == 0
+                && drop(uid) {
+                let failed = rt.syscall(59, rt.load64(w + 16), w + 16, w + (split + 1) * 8)
+            }
+            let failed = rt.syscall(231, 125)
+        }
+        let mut ok = rt.sys_errno(pid) == 0
+        if ok {
+            track(
+                if op == 15 {
+                    uid - 11000
+                } else {
+                    7
+                },
+                pid,
+            )
+        }
+        if capture {
+            let closed = rt.syscall(3, rt.load32(pipes + 4))
+            let fd = rt.load32(pipes)
+            let mut size = 0
+            let mut done = false
+            while ok && !done && !stopped() {
+                let n = rt.syscall(0, fd, reply + 32 + size, 4096 - size)
+                if n == 0 {
+                    done = true
+                } else if n >= 4096 - size {
+                    ok = false
+                } else {
+                    size = size + n
+                }
+            }
+            let closed_read = rt.syscall(3, fd)
+            if !ok && rt.sys_errno(pid) == 0 {
+                terminate(pid)
+            }
+            rt.store64(reply + 24, size)
+        }
+        if op != 15 && rt.sys_errno(pid) == 0 && !stopped() {
+            if wait_for(pid, reply) {
+                track(7, 0)
+            } else {
+                ok = false
+            }
+        }
+        ok
+    }
+}

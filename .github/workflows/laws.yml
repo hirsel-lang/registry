@@ -10,109 +10,101 @@ permissions:
 
 env:
   HIRSEL_JOBS: "2"
-  HIRSEL_MAX_JOBS: "2"
 
 jobs:
-  toolchain:
-    uses: ./.github/workflows/toolchain.yml
-
-  laws:
-    needs: toolchain
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        backend: [cranelift, llvm]
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: hirsel-toolchain
-          path: ${{ runner.temp }}
-      - name: Install the pinned toolchain
-        run: |
-          mkdir "$RUNNER_TEMP/hirsel"
-          tar --zstd -xf "$RUNNER_TEMP/hirsel.tar.zst" -C "$RUNNER_TEMP/hirsel"
-          printf '%s\n' "$RUNNER_TEMP/hirsel" >> "$GITHUB_PATH"
-      - name: Check formatting
-        run: git ls-files -z '*.hirsel' ':!deploy/supervisor/**' | xargs -0 -n1 hirsel fmt --check
-      - name: Check frozen package closure
-        run: |
-          hirsel lock . --frozen --package-store core/vendor
-          hirsel check . --frozen --package-store core/vendor
-      - name: Run package laws
-        env:
-          HIRSEL_BACKEND: ${{ matrix.backend }}
-        run: |
-          # Compiler workers create bounded sibling cgroups under the service.
-          sudo systemd-run --quiet --wait --pipe --collect --expand-environment=no \
-            --uid "$(id -u)" --gid "$(id -g)" --working-directory "$PWD" \
-            --setenv=HOME="$HOME" --setenv=PATH="$PATH" --setenv=HIRSEL_JOBS="$HIRSEL_JOBS" \
-            -p 'Delegate=memory pids' -p DelegateSubgroup=runner -p CPUQuota=200% \
-            bash -euc '
-              group=$(sed -n "s/^0:://p" /proc/self/cgroup)
-              printf "%s\n" "+memory +pids" > "/sys/fs/cgroup${group%/*}/cgroup.subtree_control"
-              exec hirsel test --workspace . --frozen --package-store core/vendor \
-                --rerun --test-timeout 300 -j 2 --backend "$1"
-            ' -- "$HIRSEL_BACKEND"
-
-  deploy:
-    needs: toolchain
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: hirsel-toolchain
-          path: ${{ runner.temp }}
-      - name: Install the pinned toolchain
-        run: |
-          mkdir "$RUNNER_TEMP/hirsel"
-          tar --zstd -xf "$RUNNER_TEMP/hirsel.tar.zst" -C "$RUNNER_TEMP/hirsel"
-          printf '%s\n' "$RUNNER_TEMP/hirsel" >> "$GITHUB_PATH"
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          repository: hirsel-lang/hirsel
-          ref: 87addda33ce49b206ee8370647e13989b4c21f2b
-          path: direct
-          persist-credentials: false
-      - name: Build and test the native supervisor
-        env:
-          REGISTRY_SUPERVISOR_BIN: ${{ runner.temp }}/supervisor
-        run: |
-          HIRSEL_DIRECT=$(cd direct && tools/compiler-cycle native)
-          export HIRSEL_DIRECT HIRSEL_RT_BUILD="$PWD/direct/compiler/registry-rt-build"
-          (cd direct/compiler && "$HIRSEL_DIRECT" build hirsel-runtime-build --frozen -o registry-rt-build)
-          (cd deploy/supervisor && "$HIRSEL_DIRECT" fmt --check . &&
-            "$HIRSEL_DIRECT" test . --frozen --all --filter projection --rerun --test-timeout 300 -j 2)
-          deploy/build.sh supervisor "$REGISTRY_SUPERVISOR_BIN"
-          python3 -m unittest discover -s deploy -p test_qualify.py -v
-      - run: python3 tools/registry_front.py --hirsel "$(command -v hirsel)" -v
-      - run: python3 tools/registry_front_curl.py --hirsel "$(command -v hirsel)"
-      - run: node --test tools/edge.test.mjs
-      - run: python3 -I deploy/test_canary.py
-
-  e2e:
-    needs: toolchain
+  closure:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@7d85b066bb2c0748cc04f6eebf549bb0210d7cbd
+      - name: Check formatting
+        run: git ls-files -z '*.hirsel' ':!deploy/supervisor/**' | xargs -0 -n1 hirsel fmt --check
+      - name: Check the frozen package closure
+        run: hirsel lock . --frozen --package-store core/vendor
+
+  laws:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [., registry_auth, tlog]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          name: hirsel-toolchain
-          path: ${{ runner.temp }}
-      - name: Install the pinned toolchain
+          persist-credentials: false
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@7d85b066bb2c0748cc04f6eebf549bb0210d7cbd
+      - name: Check
+        run: hirsel check "${{ matrix.package }}" --frozen --package-store core/vendor
+      - name: Run package laws
         run: |
-          mkdir "$RUNNER_TEMP/hirsel"
-          tar --zstd -xf "$RUNNER_TEMP/hirsel.tar.zst" -C "$RUNNER_TEMP/hirsel"
-          printf '%s\n' "$RUNNER_TEMP/hirsel" >> "$GITHUB_PATH"
+          hirsel test "${{ matrix.package }}" --all --frozen --package-store core/vendor \
+            --grant Tasks --grant Clock --grant Net --grant Random \
+            --rerun --test-timeout 300 -j 2
+
+  supervisor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@7d85b066bb2c0748cc04f6eebf549bb0210d7cbd
+        id: hirsel
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: hirsel-lang/hirsel
+          # The source of the pinned bootstrap seed.
+          ref: c77eaba372ebc15d6218c6b3f71118bb6884870e
+          path: direct
+          persist-credentials: false
+      - name: Build and test the native supervisor
+        env:
+          HIRSEL_DIRECT: ${{ steps.hirsel.outputs.root }}/hirsel
+          REGISTRY_SUPERVISOR_BIN: ${{ runner.temp }}/supervisor
+        run: |
+          export HIRSEL_RT_BUILD="$PWD/direct/compiler/registry-rt-build"
+          (cd direct/compiler && "$HIRSEL_DIRECT" build hirsel-runtime-build --frozen -o registry-rt-build)
+          # A package inside a workspace that does not list it is refused.
+          cp -R deploy/supervisor "$RUNNER_TEMP/supervisor-source"
+          (cd "$RUNNER_TEMP/supervisor-source" && "$HIRSEL_DIRECT" fmt --check . &&
+            "$HIRSEL_DIRECT" test . --frozen --all --filter projection --rerun --test-timeout 300 -j 2)
+          deploy/build.sh supervisor "$REGISTRY_SUPERVISOR_BIN"
+          python3 -m unittest discover -s deploy -p test_qualify.py -v
+
+  edge:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: node --test tools/edge.test.mjs
+      - run: python3 -I deploy/test_canary.py
+
+  front:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@7d85b066bb2c0748cc04f6eebf549bb0210d7cbd
+      - run: python3 tools/registry_front.py --hirsel "$(command -v hirsel)" -v
+      - if: ${{ !cancelled() }}
+        run: python3 tools/registry_front_curl.py --hirsel "$(command -v hirsel)"
+
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@7d85b066bb2c0748cc04f6eebf549bb0210d7cbd
       - name: Tier B and O7 under MemoryMax=512M
         # The runner has no user manager, so the capped unit is a system unit run as this user.
         run: |

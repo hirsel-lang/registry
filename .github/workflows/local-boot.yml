@@ -14,11 +14,7 @@ env:
   HIRSEL_JOBS: "2"
 
 jobs:
-  toolchain:
-    uses: ./.github/workflows/toolchain.yml
-
   tarball:
-    needs: toolchain
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -27,25 +23,21 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: hirsel-toolchain
-          path: ${{ runner.temp }}
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@7d85b066bb2c0748cc04f6eebf549bb0210d7cbd
+        id: hirsel
       - name: Pack the local boot
-        run: |
-          mkdir "$RUNNER_TEMP/hirsel"
-          tar --zstd -xf "$RUNNER_TEMP/hirsel.tar.zst" -C "$RUNNER_TEMP/hirsel"
-          rm "$RUNNER_TEMP/hirsel.tar.zst"
-          sh deploy/local/pack.sh "$RUNNER_TEMP/hirsel" "$RUNNER_TEMP/dist"
+        env:
+          TOOLCHAIN: ${{ steps.hirsel.outputs.root }}
+        run: sh deploy/local/pack.sh "$TOOLCHAIN" "$RUNNER_TEMP/dist"
       - name: Publish the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          HIRSEL_REVISION: ${{ needs.toolchain.outputs.revision }}
         run: |
+          compiler=$(hirsel --version | sed -n 2p)
           tag="local-boot-$GITHUB_SHA"
           gh release create "$tag" "$RUNNER_TEMP"/dist/* --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --title "Local boot $GITHUB_SHA" --latest=false \
-            --notes "Loopback registry for registry $GITHUB_SHA and Hirsel $HIRSEL_REVISION. Unpack it and run ./boot; the Local boot section of the registry README covers its output."
+            --notes "Loopback registry for registry $GITHUB_SHA and Hirsel $compiler. Unpack it and run ./boot; the Local boot section of the registry README covers its output."
           {
             echo "## Local boot"
             echo

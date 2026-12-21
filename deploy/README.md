@@ -18,9 +18,9 @@ enrollment document authorizes the publisher for `pkg.hirsel.ai`.
 
 Install the signed Linux Hirsel toolchain. Pass the directory containing the installed compiler `hirsel` and its `hirsel-core-toolchain.json` to the build script. Get that directory from the receipt path in `hirsel version`. Use an empty image directory outside the checkout. The host bundle uses the release installation layout and supplies both services' compiler worker at `/opt/hirsel/hirsel`, beside the registration and all bundled packages.
 
-The supervisor has its own frozen Direct package with `std@1`. Use a Linux x86-64
-checkout of `hirsel-lang/hirsel` at the Direct revision in the Registry laws workflow
-as `$direct_source`. Build the runtime object builder from the same checkout.
+The supervisor has its own frozen Direct package with `std@1`. Unpack the compiler seed
+that the Registry laws workflow uses into `$seed`, and check out `hirsel-lang/hirsel` at
+the revision pinned in that workflow as `$direct_source` for the runtime object builder.
 The checked supervisor has a 64 MiB root limit, read-only config, seven named
 environment inputs, arguments, clock and standard streams. Its private socketpair
 connects to a Hirsel Linux launcher that owns the mounts, cgroups, credentials
@@ -28,8 +28,7 @@ and process groups. Service processes inherit neither end.
 
 ```sh
 export HIRSEL_MAX_JOBS=2
-HIRSEL_DIRECT=$(cd "$direct_source" && tools/compiler-cycle native)
-export HIRSEL_DIRECT HIRSEL_RT_BUILD="$direct_source/compiler/registry-rt-build"
+export HIRSEL_DIRECT="$seed/hirsel" HIRSEL_RT_BUILD="$direct_source/compiler/registry-rt-build"
 (cd "$direct_source/compiler" && "$HIRSEL_DIRECT" build hirsel-runtime-build --frozen -o registry-rt-build)
 deploy/build.sh "$toolchain" "$image_dir"
 ```
@@ -39,7 +38,8 @@ use passwordless sudo, isolated PID, mount and network namespaces, a chroot,
 synthetic cgroups and a disposable loop device. Allow 4 GiB free disk space.
 
 ```sh
-(cd deploy/supervisor && "$HIRSEL_DIRECT" test . --frozen --all --filter projection --rerun --test-timeout 300 -j 2)
+cp -R deploy/supervisor "$scratch/supervisor"  # outside the registry workspace
+(cd "$scratch/supervisor" && "$HIRSEL_DIRECT" test . --frozen --all --filter projection --rerun --test-timeout 300 -j 2)
 deploy/build.sh supervisor "$out"
 REGISTRY_SUPERVISOR_BIN="$out" python3 deploy/test_qualify.py NativeSupervisorTest -v
 ```

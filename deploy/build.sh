@@ -12,7 +12,11 @@ supervisor() {
     : "${HIRSEL_DIRECT:?set HIRSEL_DIRECT to the Direct hirsel executable}"
     : "${HIRSEL_RT_BUILD:?set HIRSEL_RT_BUILD to hirsel-runtime-build}"
     (
-        cd deploy/supervisor
+        # A package inside a workspace that does not list it is refused.
+        source=$(mktemp -d)
+        trap 'rm -rf "$source"' EXIT
+        cp -R deploy/supervisor/. "$source"
+        cd "$source"
         "$HIRSEL_DIRECT" build . --frozen --grant Stdin --grant Stdout --grant Stderr \
             --grant Clock --grant Args --grant ReadOnlyDir=/etc/hirsel/registry \
             --grant Env=REGISTRY_LOG_DER,REGISTRY_STATUS_DER,AWS_ACCESS_KEY_ID,AWS_SECRET_ACCESS_KEY,SNAPSHOT_ACCESS_KEY_ID,SNAPSHOT_SECRET_ACCESS_KEY,REGISTRY_TUNNEL_TOKEN \

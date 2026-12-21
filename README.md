@@ -6,15 +6,17 @@ The workspace keeps the identities `hirsel.ai/registry@1`, `hirsel.ai/registry_a
 
 ## Toolchain
 
-CI builds Hirsel from the single `HIRSEL_REVISION` in [`.github/workflows/toolchain.yml`](.github/workflows/toolchain.yml). The registry reads `registry.Settings` through the `registry_policy@1` package shipped with Hirsel, so a local toolchain must include `core-packages/registry_policy-1.hpkg`.
+CI runs on the `bootstrap-c77eaba3` compiler seed, which the pinned [`setup-hirsel-direct`](https://github.com/hirsel-lang/.github/blob/main/.github/actions/setup-hirsel-direct/action.yml) action downloads and checks. The registry reads `registry.Settings` through the `registry_policy@1` package bundled with Hirsel.
 
-With a toolchain built at that revision on PATH, run:
+With the seed on PATH, run these for each of `.`, `registry_auth` and `tlog`:
 
 ```sh
 hirsel lock . --frozen --package-store core/vendor
-hirsel check . --frozen --package-store core/vendor
-hirsel test --workspace . --frozen --package-store core/vendor --rerun --test-timeout 300 -j 2 --backend cranelift,llvm
+hirsel check registry_auth --frozen --package-store core/vendor
+hirsel test registry_auth --all --frozen --package-store core/vendor --grant Tasks --grant Clock --grant Net --grant Random --rerun --test-timeout 300 -j 2
 ```
+
+The seed cannot build `.` yet because Direct lacks the `core.compiler` library checks, and it cannot run the `tlog` laws because Direct lacks `secret.sign`. Those jobs, the front checks and the end-to-end run stay red until Direct has both.
 
 Run the Unix origin, readiness, and local edge checks with that same compiler.
 

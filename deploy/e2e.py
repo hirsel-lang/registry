@@ -327,7 +327,9 @@ class User:
     def __init__(self, hirsel, work, name, registry):
         self.hirsel = hirsel
         self.dir = work / name
-        self.roots = registry["ca"]
+        # The CLI opens --roots beneath its working directory only.
+        self.roots = "roots.pem"
+        self.ca = registry["ca"]
         self.env = dict(os.environ)
         for variable, sub in (("HOME", "home"), ("XDG_CONFIG_HOME", "config"),
                               ("XDG_CACHE_HOME", "cache"), ("XDG_STATE_HOME", "state"),
@@ -349,8 +351,11 @@ class User:
 
     def run(self, step, *argv, cwd=None):
         deadline = time.monotonic() + STEP_SECONDS
+        cwd = cwd or self.dir
+        if self.roots in argv:
+            shutil.copyfile(self.ca, Path(cwd) / self.roots)
         while True:
-            result = subprocess.run([self.hirsel, *argv], cwd=cwd or self.dir, env=self.env,
+            result = subprocess.run([self.hirsel, *argv], cwd=cwd, env=self.env,
                                     stdin=subprocess.DEVNULL, capture_output=True, timeout=STEP_SECONDS)
             text = result.stdout.decode(errors="replace") + result.stderr.decode(errors="replace")
             # The writer rate-limits a scope's writes (exit 5); such a refusal is retried.
@@ -559,6 +564,8 @@ def identity(release):
 
 def publish(user, source, scope, into):
     name = stage_package(source, scope, into)
+    # The lock names its member, so the renamed manifest needs a fresh one.
+    user.run(f"lock {name}", "lock", cwd=into)
     reply = user.run(f"publish {name}", "publish", "--roots", user.roots, "--json", cwd=into)
     require(reply["exit"] == 0 and reply["outcome"]["kind"] == "Committed"
             and reply["result"]["name"] == name, f"publish {name}: {reply}")

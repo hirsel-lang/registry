@@ -18,7 +18,7 @@ enrollment document authorizes the publisher for `pkg.hirsel.ai`.
 
 Install the signed Linux Hirsel toolchain. Pass the directory containing the installed compiler `hirsel` and its `hirsel-core-toolchain.json` to the build script. Get that directory from the receipt path in `hirsel version`. Use an empty image directory outside the checkout. The host bundle uses the release installation layout and supplies both services' compiler worker at `/opt/hirsel/hirsel`, beside the registration and all bundled packages.
 
-The supervisor has its own frozen Direct package with `std@1`. Unpack the compiler seed
+The supervisor has its own frozen package with `std@1`. Unpack the compiler seed
 that the Registry laws workflow uses into `$seed`, and check out `hirsel-lang/hirsel` at
 the revision pinned in that workflow as `$direct_source` for the runtime object builder.
 The checked supervisor has a 64 MiB root limit, read-only config, seven named

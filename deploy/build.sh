@@ -7,9 +7,9 @@ out=$(realpath "$2")
 repo=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
 cd "$repo"
 # The services and the checked supervisor have independent frozen closures.
-# Build the latter with Direct and its matching Linux runtime object builder.
+# Build the latter with the seed compiler and its matching Linux runtime object builder.
 supervisor() {
-    : "${HIRSEL_DIRECT:?set HIRSEL_DIRECT to the Direct hirsel executable}"
+    : "${HIRSEL_DIRECT:?set HIRSEL_DIRECT to the hirsel executable}"
     : "${HIRSEL_RT_BUILD:?set HIRSEL_RT_BUILD to hirsel-runtime-build}"
     (
         # A package inside a workspace that does not list it is refused.

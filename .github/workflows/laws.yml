@@ -40,7 +40,14 @@ jobs:
       - name: Check
         run: hirsel check "${{ matrix.package }}" --frozen --package-store core/vendor
       - name: Run package laws
+        # A law that compiles runs its worker in a cgroup of its own, so this shell must sit in a
+        # child of a group that hands on memory and pids.
         run: |
+          group=/sys/fs/cgroup/hirsel-workers
+          sudo mkdir -p "$group/run"
+          echo '+memory +pids' | sudo tee "$group/cgroup.subtree_control"
+          sudo chown -R "$(id -u)" "$group"
+          echo $$ | sudo tee "$group/run/cgroup.procs"
           hirsel test "${{ matrix.package }}" --all --frozen --package-store core/vendor \
             --grant Tasks --grant Clock --grant Net --grant Random --grant Compiler --grant Fs --grant Stdout \
             --rerun --test-timeout 300 -j 2
@@ -109,4 +116,9 @@ jobs:
         # The runner has no user manager, so the capped unit is a system unit run as this user.
         run: |
           python3 -I deploy/e2e.py --hirsel "$(command -v hirsel)" \
+            --systemd-run "sudo systemd-run --uid $(id -u) --gid $(id -g)"
+      - name: Signed-package install and its refusals
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -I deploy/e2e.py --install --hirsel "$(command -v hirsel)" \
             --systemd-run "sudo systemd-run --uid $(id -u) --gid $(id -g)"

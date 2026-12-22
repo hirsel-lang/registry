@@ -36,11 +36,22 @@ O7 (verdict I2(b)): 8 open-loop clients, phase-staggered so the three Discovery 
 `--inject-stall SECONDS` freezes the Discovery cgroup for that long right after the mid-run
 publish (a host stall of the projector's process, which no Store metering sees). O7 must then go
 red; the driver exits 0 only when it does, so the same command proves the law catches a stall.
+
+`--install` runs the install leg instead, on its own stack without Discovery or the public corpus:
+two invented packages, one depending on the other, go through `publish`, `add`, `build`, `update`
+and `fetch --locked` in projects with empty caches, then rebuild offline once the stack is gone.
+The writer's public origin is a relay in this driver that forwards to the Front as the edge does,
+so a run can also change what the real registry answered: an archive, a checkpoint signature, a
+connection that ends early. A client that installs what the log did not commit to, or a refused
+install that leaves a changed manifest, lock or cache.
 """
 
 import argparse
+import base64
 import concurrent.futures
+import hashlib
 import http.client
+import http.server
 import json
 import os
 from pathlib import Path
@@ -134,9 +145,10 @@ def await_file(path, processes, seconds=BOOT_SECONDS):
 
 
 class Stack:
-    def __init__(self, work, hirsel):
+    def __init__(self, work, hirsel, origin_port=None):
         self.work = work
         self.hirsel = hirsel
+        self.origin_port = origin_port
         self.cgroup = own_cgroup()
         self.processes = {}
         self.state = work / "state"
@@ -202,6 +214,10 @@ class Stack:
         (self.state / "discovery.port").write_text(str(json_port))
         self.spawn("front", [str(self.work / "bin/front")], self.state)
         await_file(self.state / "front.port", self.processes)
+        front_port = int((self.state / "front.port").read_text())
+        if self.origin_port is not None:
+            # The writer signs for the origin it reads here: the driver's relay.
+            (self.state / "front.port").write_text(str(self.origin_port))
         (self.work / "compiler.hdata").write_text(COMPILER_SETTINGS)
         self.spawn("writer", [self.hirsel, "launcher", "run", str(self.work / "bin/writer"),
                               "--", self.compiler], self.state)
@@ -227,7 +243,7 @@ class Stack:
                           "https://second.resolver.invalid/dns-query"],
             "quota_overrides": [], "release_exempt_scopes": [], "additional_origins": [], "enrollment": {"KeyList": []},
         }))
-        return {"url": trust["origin"], "port": port, "ca": str(self.state / "ca.pem"),
+        return {"url": trust["origin"], "port": front_port, "ca": str(self.state / "ca.pem"),
                 "release_key": trust["release_key"], "status_key": trust["status_key"],
                 "legal_key": trust["legal_key"], "cgroup": str(self.cgroup), "logs": str(self.logs)}
 
@@ -256,7 +272,7 @@ class Stack:
 # ---------------------------------------------------------------------------------------------
 # The driver.
 
-def build(hirsel, out):
+def build(hirsel, out, names=("front", "writer", "discovery")):
     """The loopback Front and writer as deploy/local/pack.sh builds them, and Discovery with the
     grants deploy/build.sh gives it, narrowed to loopback."""
     out.mkdir(parents=True)
@@ -282,7 +298,7 @@ def build(hirsel, out):
         require(result.returncode == 0, f"building {name} failed:\n{result.stdout}{result.stderr}")
 
     with concurrent.futures.ThreadPoolExecutor(3) as pool:
-        list(pool.map(one, jobs))
+        list(pool.map(one, names))
 
 
 def fetch_corpus(work):
@@ -330,7 +346,7 @@ class User:
         # The CLI opens --roots beneath its working directory only.
         self.roots = "roots.pem"
         self.ca = registry["ca"]
-        self.env = dict(os.environ)
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("HIRSEL_")}
         for variable, sub in (("HOME", "home"), ("XDG_CONFIG_HOME", "config"),
                               ("XDG_CACHE_HOME", "cache"), ("XDG_STATE_HOME", "state"),
                               ("XDG_DATA_HOME", "data")):
@@ -465,7 +481,7 @@ QUERIES = [
 class Unit:
     """The capped systemd unit running `e2e.py stack`, driven over its stdin."""
 
-    def __init__(self, prefix, work, hirsel):
+    def __init__(self, prefix, work, hirsel, *stack):
         name = f"registry-e2e-{os.getpid()}"
         argv = [*prefix, "--quiet", "--wait", "--pipe", "--collect", "--unit", name,
                 "-p", f"MemoryMax={MEMORY_MAX}", "-p", "MemorySwapMax=0", "-p", "Delegate=yes",
@@ -473,7 +489,7 @@ class Unit:
                 f"--setenv=TMPDIR={os.environ.get('TMPDIR', '/tmp')}",
                 f"--setenv=PATH={os.environ['PATH']}", f"--setenv=HOME={os.environ['HOME']}",
                 "--", sys.executable, "-I", str(Path(__file__).resolve()), "stack", str(work),
-                hirsel]
+                hirsel, *stack]
         self.process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         text=True)
         self.registry = self.answer("boot")
@@ -843,6 +859,283 @@ def degraded(unit, front, alice, scope, source, work, logs):
             "cleared_s": round(cleared, 1)}
 
 
+# ---------------------------------------------------------------------------------------------
+# The install leg.
+
+class Relay:
+    """The registry's public origin: HTTPS on loopback, forwarded to the Front like the edge.
+
+    `fault` is None or (path pattern, action). "flip" changes one byte of the body, "forge" one bit
+    of a signed note's last signature, "cut" ends the connection halfway through the body and
+    "stop" answers nothing from the first matching request on. `hits` counts the faults served."""
+
+    def __init__(self, work):
+        self.dir = work / "relay"
+        self.dir.mkdir()
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ed25519", "-nodes", "-days", "1",
+                        "-subj", "/CN=relay", "-addext", "subjectAltName=IP:127.0.0.1",
+                        "-addext", "basicConstraints=critical,CA:FALSE",
+                        "-keyout", self.dir / "key.pem", "-out", self.dir / "ca.pem"],
+                       check=True, capture_output=True, timeout=STEP_SECONDS)
+        self.registry = None
+        self.fault = None
+        self.hits = 0
+        self.stopped = False
+        self.paths = []
+        relay = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def answer(self):
+                relay.serve(self)
+
+            do_GET = do_POST = do_HEAD = answer
+
+            def log_message(self, *_):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(self.dir / "ca.pem", self.dir / "key.pem")
+        self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def serve(self, request):
+        request.close_connection = True
+        self.paths.append(request.path)
+        action = None
+        if self.fault and re.search(self.fault[0], request.path):
+            action = self.fault[1]
+            self.hits += 1
+            self.stopped |= action == "stop"
+        if self.stopped:
+            return
+        body = request.rfile.read(int(request.headers.get("Content-Length", 0)))
+        front = http.client.HTTPSConnection(
+            "127.0.0.1", self.registry["port"], timeout=STEP_SECONDS,
+            context=ssl.create_default_context(cafile=self.registry["ca"]))
+        try:
+            kept = {k: v for k, v in request.headers.items() if k.lower() not in
+                    ("host", "connection", "content-length", "transfer-encoding")}
+            front.request(request.command, request.path, body=body or None,
+                          headers={**kept, "Host": f"127.0.0.1:{self.registry['port']}"})
+            reply = front.getresponse()
+            data = reply.read()
+        finally:
+            front.close()
+        if action == "flip":
+            data = data[:len(data) // 2] + bytes([data[len(data) // 2] ^ 1]) + data[len(data) // 2 + 1:]
+        elif action == "forge":
+            head, _, signature = data.rstrip(b"\n").rpartition(b" ")
+            raw = bytearray(base64.b64decode(signature, validate=True))
+            raw[-1] ^= 1
+            data = head + b" " + base64.b64encode(raw) + b"\n"
+        request.send_response_only(reply.status, reply.reason)
+        for name, value in reply.getheaders():
+            if name.lower() not in ("connection", "content-length", "transfer-encoding"):
+                request.send_header(name, value)
+        request.send_header("Content-Length", str(len(data)))
+        request.send_header("Connection", "close")
+        request.end_headers()
+        request.wfile.write(data[:len(data) // 2] if action == "cut" else data)
+
+    def set(self, fault=None):
+        self.fault, self.hits, self.stopped, self.paths = fault, 0, False, []
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def tree(*roots):
+    """Every file under ROOTS with its mode and digest. Bare directories are not state: a client's
+    first use creates its cache's before it asks the registry anything."""
+    found = {}
+    for root in roots:
+        for path in sorted(root.rglob("*")):
+            if path.is_symlink() or not path.is_dir():
+                found[str(path)] = (path.lstat().st_mode, os.readlink(path) if path.is_symlink() else
+                                    hashlib.sha256(path.read_bytes()).hexdigest())
+    return found
+
+
+def package(into, name, version, module, source, program=False):
+    """An invented package; an existing manifest keeps the dependencies the CLI bound."""
+    into.mkdir(exist_ok=True)
+    manifest = into / "hirsel.hdata"
+    if manifest.exists():
+        text, count = re.subn(r'version:\s*"[0-9.]+"', f'version: "{version}"',
+                              manifest.read_text(), count=1)
+        require(count == 1, f"{manifest} names no version")
+        manifest.write_text(text)
+    else:
+        extra = 'program: Some(Program(grants: Some([Stdout]))),' if program else ""
+        manifest.write_text(
+            f'pkg_v1.Package(name: "{name}", version: "{version}", min_hirsel: "0.6.0", '
+            f'charge: ChargeV1, sources: [("{module}.hirsel", "{module}")], dependencies: [], '
+            f'{extra})\n')
+    (into / f"{module}.hirsel").write_text(source)
+
+
+class Project:
+    """An application of one client. Nothing of it or of the client's caches may change when an
+    install is refused."""
+
+    def __init__(self, user, relay):
+        self.user = user
+        self.relay = relay
+        self.dir = user.dir / "app"
+
+    def write(self, greeting="app"):
+        package(self.dir, "local/app", "1.0.0", "main",
+                "pub fn main(out: Stdout) -> Result[(), WriteError] waits {\n"
+                f'    stdout.write(out, "{greeting}: \\(ledger.book.line())\\n")\n}}\n', program=True)
+
+    def runs(self, expected, *flags):
+        self.user.run("build", "build", "--locked", *flags, "-o", "app.bin", cwd=self.dir)
+        result = subprocess.run([self.dir / "app.bin"], capture_output=True, text=True,
+                                timeout=STEP_SECONDS, env=self.user.env)
+        require((result.returncode, result.stdout) == (0, expected + "\n"),
+                f"the application printed {result.stdout!r} {result.stderr!r}, not {expected!r}")
+
+    def refuses(self, what, expected, *argv, fault=None, config=None):
+        state = [self.dir] + [self.user.dir / d for d in ("cache", "state", "data")]
+        path = self.user.dir / "config/hirsel/config.hdata"
+        saved = path.read_text()
+        before = tree(*state)
+        self.relay.set(fault)
+        try:
+            path.write_text(config or saved)
+            result = subprocess.run([self.user.hirsel, *argv], cwd=self.dir, env=self.user.env,
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                    timeout=STEP_SECONDS)
+        finally:
+            path.write_text(saved)
+            hits = self.relay.hits
+            self.relay.set()
+        text = result.stdout + result.stderr
+        log(f"refused {what}: exit {result.returncode}: {text.strip()[:400]}")
+        after = tree(*state)
+        changed = sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
+        problems = []
+        if result.returncode == 0:
+            problems.append("succeeded")
+        if expected not in text:
+            problems.append(f"does not say {expected!r}: {text.strip()[:600]}")
+        if fault and not hits:
+            problems.append("never met its fault")
+        if changed:
+            problems.append(f"changed {changed[:8]}")
+        return [f"{what}: {p}" for p in problems]
+
+
+def install(relay, unit, hirsel, work):
+    registry = {**unit.registry, "ca": str(relay.dir / "ca.pem")}
+    author, app, mirror = (User(hirsel, work, name, registry) for name in ("author", "app", "mirror"))
+    enrolled = author.run("enroll", "registry", "enroll", "--self-certified", "--generate-owner",
+                          "--yes", "--roots", author.roots, "--json")
+    scope = enrolled["result"]["scope"]["name"]
+    tally, ledger = f"{scope}/tally", f"{scope}/ledger"
+
+    def release(version, verb):
+        roots = []
+        for name, module, source in (
+                ("tally", "marks", f'pub fn text() -> String {{ "tally {version}" }}\n'),
+                ("ledger", "book",
+                 f'pub fn line() -> String {{ "ledger {version} on \\(tally.marks.text())" }}\n')):
+            into = work / "pkgs" / name
+            package(into, f"{scope}/{name}", version, module, source)
+            if name == "ledger":
+                author.run(f"{verb} tally", verb, f"{tally}@{version}", cwd=into)
+            reply = author.run(f"publish {name}", "publish", "--roots", author.roots, "--json", cwd=into)
+            require(reply["exit"] == 0 and reply["outcome"]["kind"] == "Committed",
+                    f"publish {name}: {reply}")
+            roots.append(reply["result"]["root"])
+        return roots
+
+    def refusals(project, verb, version, leaf):
+        """Each failure mode against VERB; LEAF is the dependency's archive, fetched last."""
+        bare = leaf.removeprefix("sha256:")
+        wrong = {**registry, "release_key": registry["status_key"]}
+        want = f"{ledger}@{version}"
+        return sum((project.refuses(f"{verb}, {what}", expected, verb, spec, fault=fault, config=config)
+                    for what, expected, spec, fault, config in (
+            ("missing version", "1.9.9 is not published", f"{ledger}@1.9.9", None, None),
+            ("unknown key", "missing checkpoint signatures", want, None, config_text(wrong)),
+            ("wrong signature", "checkpoint signature", want, ("^/log/checkpoint", "forge"), None),
+            ("changed archive", "does not match", want, (bare, "flip"), None),
+            ("archive cut short", "closed the connection early", want, (bare, "cut"), None),
+            ("server stopped halfway", "closed the connection early", want, (bare, "stop"), None),
+        )), [])
+
+    (work / "pkgs").mkdir()
+    old = release("1.0.0", "add")
+    log(f"published {ledger} and {tally} 1.0.0")
+    project = Project(app, relay)
+    project.write()
+    problems = refusals(project, "add", "1.0.0", old[0])
+    problems += project.refuses("add, inside the cooldown", "1.0.0 has not cleared the 72-hour cooldown",
+                                "add", f"{ledger}@1")
+    relay.set()
+    app.run("add", "add", f"{ledger}@1.0.0", cwd=project.dir)
+    log(f"add requested {relay.paths}")
+    lock = (project.dir / "hirsel.lock").read_text()
+    require(all(root in lock for root in old), f"hirsel.lock does not pin {old}:\n{lock}")
+    project.runs("app: ledger 1.0.0 on tally 1.0.0")
+
+    new = release("1.1.0", "update")
+    problems += refusals(project, "update", "1.1.0", new[0])
+    app.run("update", "update", f"{ledger}@1.1.0", cwd=project.dir)
+    lock = (project.dir / "hirsel.lock").read_text()
+    require(all(root in lock for root in new) and not any(root in lock for root in old),
+            f"hirsel.lock does not pin {new} alone:\n{lock}")
+    project.runs("app: ledger 1.1.0 on tally 1.1.0")
+
+    copy = Project(mirror, relay)
+    copy.dir.mkdir()
+    for name in ("hirsel.hdata", "hirsel.lock", "main.hirsel"):
+        shutil.copy(project.dir / name, copy.dir / name)
+    problems += copy.refuses("fetch, changed archive", "does not match", "fetch", "--locked",
+                             fault=(new[0].removeprefix("sha256:"), "flip"))
+    mirror.run("fetch", "fetch", "--locked", cwd=copy.dir)
+    require((copy.dir / "hirsel.lock").read_text() == lock, "fetch --locked changed hirsel.lock")
+
+    unit.close()
+    relay.close()
+    problems += project.refuses("update, no server", "cannot fetch", "update", f"{ledger}@1.0.0")
+    for each in (project, copy):
+        each.write("offline")
+        each.runs("offline: ledger 1.1.0 on tally 1.1.0", "--offline")
+    require(not problems, "\n".join(problems))
+
+
+def install_main(args, hirsel, work):
+    begun = time.monotonic()
+    relay = unit = None
+    try:
+        build(hirsel, work / "bin", ("front", "writer"))
+        log(f"built in {time.monotonic() - begun:.1f} s")
+        relay = Relay(work)
+        unit = Unit(shlex.split(args.systemd_run), work, hirsel, str(relay.port))
+        relay.registry = unit.registry
+        install(relay, unit, hirsel, work)
+    except (Failure, OSError, RuntimeError, subprocess.SubprocessError) as error:
+        log(f"RED: {error}")
+        if unit is not None:
+            for name, text in stack_logs(unit.registry).items():
+                log(f"{name}: {text[-2000:]}")
+        return 1
+    finally:
+        if unit is not None:
+            unit.close()
+    if args.work is None:
+        shutil.rmtree(work, ignore_errors=True)
+    log(f"install leg green in {time.monotonic() - begun:.1f} s")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--hirsel", default=shutil.which("hirsel"),
@@ -854,12 +1147,16 @@ def main():
                              "'sudo systemd-run --uid 1001 --gid 1001' where no user manager runs")
     parser.add_argument("--inject-stall", type=float, default=0, metavar="SECONDS",
                         help="freeze Discovery this long after the mid-run publish; O7 must go red")
+    parser.add_argument("--install", action="store_true",
+                        help="run the install leg alone; it needs no network beyond loopback")
     args = parser.parse_args()
     require(args.hirsel, "no hirsel on PATH; pass --hirsel")
     hirsel = str(Path(args.hirsel).resolve())
     work = args.work or Path(tempfile.mkdtemp(prefix="registry-e2e-"))
     work.mkdir(parents=True, exist_ok=True)
     os.chmod(work, 0o755)
+    if args.install:
+        return install_main(args, hirsel, work)
     begun = time.monotonic()
     summary = {"stall_s": args.inject_stall}
     unit = None
@@ -985,6 +1282,6 @@ def main():
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["stack"]:
-        Stack(Path(sys.argv[2]), sys.argv[3]).serve()
+        Stack(Path(sys.argv[2]), sys.argv[3], *map(int, sys.argv[4:])).serve()
     else:
         sys.exit(main())

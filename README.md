@@ -6,17 +6,17 @@ The workspace keeps the identities `hirsel.ai/registry@1`, `hirsel.ai/registry_a
 
 ## Toolchain
 
-CI runs on the `bootstrap-53d77cb7` compiler seed, which the pinned [`setup-hirsel-direct`](https://github.com/hirsel-lang/.github/blob/main/.github/actions/setup-hirsel-direct/action.yml) action downloads and checks. The registry reads `registry.Settings` through the `registry_policy@1` package bundled with Hirsel.
+CI runs on the `bootstrap-c5906299` compiler seed, which the pinned [`setup-hirsel-direct`](https://github.com/hirsel-lang/.github/blob/main/.github/actions/setup-hirsel-direct/action.yml) action downloads and checks. The registry reads `registry.Settings` through the `registry_policy@1` package bundled with Hirsel.
 
 With the seed on PATH, run these for each of `.`, `registry_auth` and `tlog`:
 
 ```sh
 hirsel lock . --frozen --package-store core/vendor
 hirsel check registry_auth --frozen --package-store core/vendor
-hirsel test registry_auth --all --frozen --package-store core/vendor --grant Tasks --grant Clock --grant Net --grant Random --rerun --test-timeout 300 -j 2
+hirsel test registry_auth --all --frozen --package-store core/vendor --grant Tasks --grant Clock --grant Net --grant Random --grant Compiler --grant Fs --rerun --test-timeout 300 -j 2
 ```
 
-The seed cannot build `.` because it predates `core.compiler`, and it cannot run the `tlog` laws because it lacks `secret.sign`. Those jobs, the front checks and the end-to-end run stay red until CI moves to a seed with both.
+The laws of `.` also need `--grant Stdout`.
 
 Run the Unix origin, readiness, and local edge checks with that same compiler.
 

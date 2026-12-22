@@ -173,14 +173,11 @@ serving and the discovery routes return 503. The image is created with its inode
 and journal initialized, because lazy initialization would punch holes in the reservation
 through the loop device.
 
-The writer's compiler worker keeps the packages it has checked as package images under
-`/var/cache/registry-check-images` (`host.registry.check.images`), bounded by
-`host.registry.check.image_bytes` (1 GiB). The supervisor creates the directory `0700` for the
-writer UID on the root filesystem, and the compiler supervisor stages and promotes images inside
-it, so every rename stays on one filesystem. The root filesystem resets at boot,
-so the cache lasts one Machine
-lifetime: a dependency is checked once per boot. `runner`, `store` and the other toolchain
-libraries need no warm-up, because their images ship in `/opt/hirsel/core-packages/images`.
+The launcher checks each submission in the toolchain's compiler workers
+(`libexec/hirsel/hirsel-read-source` and `hirsel-check-library`), inside a cgroup it makes beside
+its own under the group the supervisor delegates. If the workers or that group are missing the
+writer still starts, and every submission answers 503. The writer keeps no checked package images,
+so each submission checks its dependencies again.
 
 The writer stages each admitted upload's frames in `/var/cache/registry-stage`, which
 the supervisor also creates `0700` for the writer UID. Each stage file loses its name before any

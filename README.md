@@ -49,4 +49,4 @@ registry-local-boot-linux-x86_64-<sha>/boot
 {"url":"https://127.0.0.1:PORT","ca":"STATE/ca.pem","release_key":"...","status_key":"...","legal_key":"...","state":"STATE"}
 ```
 
-Point a client at it with `SSL_CERT_FILE` set to `ca` and a `user_v1.Route(prefix: Global, url, release_key, status_key, legal_key, quorum: Preview)`. It admits self-certifying scopes only (`hirsel registry enroll --self-certified`). SIGTERM or SIGINT stops both processes and removes the state directory.
+Point a client at it with `SSL_CERT_FILE` set to `ca` and a `user_v1.Route(prefix: Global, url, release_key, status_key, legal_key, quorum: Preview)`. It admits self-certifying scopes only (`hirsel registry enroll --self-certified`). Submissions need a toolchain with the compiler workers under `libexec/hirsel` and a cgroup that delegates `memory` and `pids` to the user; without them every submission answers 503. SIGTERM or SIGINT stops both processes and removes the state directory.

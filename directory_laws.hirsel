@@ -1212,22 +1212,6 @@ fn directory_search_latency(
         list.len(lines) == 2 && lines[0] == 5 && lines[1] == 7 && !reply.has_more,
         "exact code query missed or added a source line",
     )?
-    let broad = directory_service.tool_answer(
-        policy.defaults(),
-        reader,
-        snapshot,
-        tables,
-        "code_search",
-        "{\"query\":\"connector)\"}",
-        scoped fn(_r: String) -> Result[Bytes, String] {
-            Error("unexpected frame read")
-        },
-        fixture_extract,
-        no_deny_rows,
-    )
-    if let Error(QueryTooBroad) = broad {} else {
-        return Error("the code query that exhausts its budget must be refused as too broad")
-    }
     let mut samples: List[u64] = list.new()
     for i in 0u64 .. 100 {
         let arguments = cat3(
@@ -3002,6 +2986,112 @@ fn code_band_model(
             }
         }
         require(windows > 0, "no hit fell in the second block or window")
+    }
+    let verdict = checked()
+    result.unwrap(store.close(take db))
+    result.unwrap(std.dir.remove_all(parent, name))
+    verdict
+}
+
+/// Every `connector` is a candidate start for the adjacent pair `connector)`, and each start scans
+/// the whole line, so a line of n costs 2 * n * n comparisons and never matches. The 120 lines cost
+/// 614 million, twelve times LOOK_STEPS at one step each.
+fn repeated_start_content() -> Bytes {
+    let mut line = string.from("//")
+    for _ in 0u64 .. 1600 {
+        string.push(mut line, "connector(")
+    }
+    string.push(mut line, " )\n")
+    let mut files: List[(String, String)] = list.new()
+    for file in 0u64 .. 2 {
+        let mut source = string.from("pub fn row\(file)() -> u64 { \(file) }\n")
+        for _ in 0u64 .. 60 {
+            string.push(mut source, line)
+        }
+        list.push(mut files, ("part\(file).hirsel", take source))
+    }
+    code_slice_content("acme.dev/repeat", files)
+}
+
+@test
+fn code_search_refuses_an_exhausted_budget(
+    worker: Compiler,
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let mut fixture = empty_catchup_fixture()
+    add_catchup_release(
+        mut fixture,
+        discovery_publish(worker, repeated_start_content(), None, true, false)?,
+    )?
+    let mut name = string.from("registry-code-budget-")
+    string.reserve(mut name, host.TEMP_NAME_SPARE_BYTES)
+    let destination = host.mkdtemp(parent, mut name) ?=> |_| "create code budget Store"
+    let mut db = store.open(tasks, destination, clock, random, directory.opening(536870912))
+        ?=> |_| "open code budget Store"
+    let tables = store.bind_declaration(mut db, Migrate, directory.schema)
+        ?=> |_| "bind code budget schema"
+    let mut history = directory_log.empty()
+    let mut head = 0u64
+    replay_catchup(
+        tasks,
+        clock,
+        worker,
+        mut db,
+        tables,
+        mut history,
+        fixture,
+        2,
+        mut head,
+        random,
+        directory.uninterrupted,
+    )?
+    let checked = scoped fn() -> Result[(), String] waits {
+        let held = code_page(db, tables, "connector", 1, 1)?
+        require(list.len(held.hits) == 1 && held.has_more, "the repeated lines are not indexed")?
+        let reader = store.reader(db) ?=> |_| "code budget reader"
+        let snapshot = store.snapshot(db)
+        let query: directory_query.Query = Code(directory_query.CodeArgs(
+            filter: None,
+            identity: None,
+            query: "connector)",
+            page: None,
+            limit: None,
+        ))
+        match store.look(
+            reader,
+            snapshot,
+            Some(directory_service.LOOK_STEPS),
+            (store.copy_env(tables), take query, (list.new() : List[directory_scope.Denial])),
+            directory_query.answer,
+        ) {
+            Ok(
+                Stopped(e, _),
+            ) => require(
+                e.steps == directory_service.LOOK_STEPS,
+                "the code query stopped before its step budget",
+            )?,
+            _ => return Error("the code query did not exhaust its step budget"),
+        }
+        let broad = directory_service.tool_answer(
+            policy.defaults(),
+            reader,
+            snapshot,
+            tables,
+            "code_search",
+            "{\"query\":\"connector)\"}",
+            scoped fn(_r: String) -> Result[Bytes, String] {
+                Error("unexpected frame read")
+            },
+            fixture_extract,
+            no_deny_rows,
+        )
+        if let Error(QueryTooBroad) = broad {
+            return Ok(())
+        }
+        Error("the code query that exhausts its budget must be refused as too broad")
     }
     let verdict = checked()
     result.unwrap(store.close(take db))

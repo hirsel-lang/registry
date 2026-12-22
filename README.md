@@ -16,7 +16,7 @@ hirsel check registry_auth --frozen --package-store core/vendor
 hirsel test registry_auth --all --frozen --package-store core/vendor --grant Tasks --grant Clock --grant Net --grant Random --rerun --test-timeout 300 -j 2
 ```
 
-The seed cannot build `.` yet because Direct lacks the `core.compiler` library checks, and it cannot run the `tlog` laws because Direct lacks `secret.sign`. Those jobs, the front checks and the end-to-end run stay red until Direct has both.
+The seed cannot build `.` because it predates `core.compiler` in Direct, and it cannot run the `tlog` laws because it lacks `secret.sign`. Those jobs, the front checks and the end-to-end run stay red until CI moves to a seed with both.
 
 Run the Unix origin, readiness, and local edge checks with that same compiler.
 

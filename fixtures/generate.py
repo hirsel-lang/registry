@@ -281,6 +281,12 @@ def publish_fixture():
         [("consumer.hirsel", "consumer", "pub fn value() -> u64 { dep.one() }\n")],
     )
     wrong_floor_root = library_root(wrong_floor_c)
+    # Well formed and signed, but its body is a String where the signature says u64.
+    mistyped_c = content(
+        "acme.dev/consumer", 1, MIN_HIRSEL, [],
+        [("consumer.hirsel", "consumer", "pub fn value() -> u64 { \"one\" }\n")],
+    )
+    mistyped_root = library_root(mistyped_c)
     extra_c = content(
         "acme.dev/extra", 1, MIN_HIRSEL, [],
         [("extra.hirsel", "extra", "pub fn two() -> u64 { 2 }\n")],
@@ -503,6 +509,11 @@ def publish_fixture():
                 publish_body("acme.dev/consumer@1", "1.0.0", "consumer", None, [["dep", []]]),
                 publisher, [wrong_floor_root], child_hint,
             )[0]),
+            ("MISTYPED_META", signed(
+                "publish", 1, mistyped_root,
+                publish_body("acme.dev/consumer@1", "1.0.0", "consumer", None, []),
+                publisher, [mistyped_root], [],
+            )[0]),
             # The consumer's intent declaring a minimum its head does not carry.
             ("MISMATCH_META", child([["dep", ["Clock", "Net"]]], "0.4.5")),
             ("WRONG_ALIAS_META", child([["other", []]])),
@@ -510,6 +521,7 @@ def publish_fixture():
             ("FIRST_C", first_c.hex()),
             ("CHILD_C", child_c.hex()),
             ("WRONG_FLOOR_C", wrong_floor_c.hex()),
+            ("MISTYPED_C", mistyped_c.hex()),
             ("FIRST_ROOT", first_root),
             ("CHILD_ROOT", child_root),
             ("LEGAL_PK", legal.public.hex()),

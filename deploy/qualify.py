@@ -121,7 +121,7 @@ def configure(args):
     enrollment = registry_config.write_front(image / 'front_config', registry, qualification=True)
     (keys / 'grants.json').write_bytes(canonical(registry_config.enrollment_grants(
         registry['enrollment'])))
-    config_path = client / 'hirsel' / 'config.hcfg'
+    config_path = client / 'hirsel' / 'config.hdata'
     config_path.parent.mkdir(parents=True, mode=0o700)
     config_path.write_text(
         f'user_v1.Config(routes: [Route(prefix: HostPrefix("{host}"), '
@@ -177,7 +177,7 @@ def intent(args):
 
 def package(path, name, version, expression, dependencies=''):
     path.mkdir(parents=True)
-    (path / 'hirsel.hcfg').write_text(
+    (path / 'hirsel.hdata').write_text(
         f'pkg_v1.Package(name: "{name}", version: "{version}", min_hirsel: "0.6.0", '
         f'charge: ChargeV1, sources: [("lib.hirsel", "lib")], dependencies: [{dependencies}])\n'
     )

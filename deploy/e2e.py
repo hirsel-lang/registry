@@ -71,7 +71,7 @@ PROBE_STORE_BYTES = 1 << 20
 VOLUME_BYTES = 2 << 30
 # The writer's and Discovery's compiler designation (the supervisor's --hirsel-compiler-settings). The
 # grant funds its workers from the 512 MiB envelope and the writer needs two, so two 144 MiB check
-# workers, where the 4 GB Machine's deploy/settings.hcfg funds 384 MiB each.
+# workers, where the 4 GB Machine's deploy/settings.hdata funds 384 MiB each.
 COMPILER_SETTINGS = """registry.Settings(host: Host(
     registry: Some(Registry(check: Some(Check(memory_bytes: Some(150994944),
         output_bytes: Some(16777216), raw_bytes: Some(16777216), total_bytes: Some(67108864),
@@ -141,18 +141,18 @@ class Stack:
         self.processes = {}
         self.state = work / "state"
         self.logs = work / "logs"
-        self.compiler = f"--hirsel-compiler-settings={work / 'compiler.hcfg'}"
+        self.compiler = f"--hirsel-compiler-settings={work / 'compiler.hdata'}"
 
     def leaf(self, name):
         path = self.cgroup / name
         path.mkdir(exist_ok=True)
         return path
 
-    def spawn(self, name, argv, cwd, env=None):
+    def spawn(self, name, argv, cwd):
         procs = self.leaf(name) / "cgroup.procs"
         stderr = (self.logs / f"{name}.log").open("ab")
         self.processes[name] = subprocess.Popen(
-            argv, cwd=cwd, env=env or dict(os.environ), stdin=subprocess.DEVNULL,
+            argv, cwd=cwd, stdin=subprocess.DEVNULL,
             stdout=stderr, stderr=stderr, start_new_session=True,
             preexec_fn=lambda: procs.write_text("0"))
         stderr.close()
@@ -181,9 +181,8 @@ class Stack:
         (home / "config/discovery-runtime.json").write_text(json.dumps({
             "projection_volume_bytes": VOLUME_BYTES, "projection_store_bytes": share,
             "public_reads": False}))
-        env = dict(os.environ, HIRSEL_LAUNCH_COMPILER=self.hirsel)
         self.spawn("discovery", [self.hirsel, "launcher", "run", str(self.work / "bin/discovery"),
-                                 "--", self.compiler], home, env)
+                                 "--", self.compiler], home)
 
     def freeze(self, seconds):
         """Stall Discovery: freeze its cgroup for SECONDS, then thaw it (the injected stall)."""
@@ -203,10 +202,9 @@ class Stack:
         (self.state / "discovery.port").write_text(str(json_port))
         self.spawn("front", [str(self.work / "bin/front")], self.state)
         await_file(self.state / "front.port", self.processes)
-        env = dict(os.environ, HIRSEL_LAUNCH_COMPILER=self.hirsel)
-        (self.work / "compiler.hcfg").write_text(COMPILER_SETTINGS)
+        (self.work / "compiler.hdata").write_text(COMPILER_SETTINGS)
         self.spawn("writer", [self.hirsel, "launcher", "run", str(self.work / "bin/writer"),
-                              "--", self.compiler], self.state, env)
+                              "--", self.compiler], self.state)
         await_file(self.state / "ready", self.processes)
         port = int((self.state / "front.port").read_text())
         writer = int((self.state / "writer.port").read_text())
@@ -329,6 +327,7 @@ class User:
     def __init__(self, hirsel, work, name, registry):
         self.hirsel = hirsel
         self.dir = work / name
+        self.roots = registry["ca"]
         self.env = dict(os.environ)
         for variable, sub in (("HOME", "home"), ("XDG_CONFIG_HOME", "config"),
                               ("XDG_CACHE_HOME", "cache"), ("XDG_STATE_HOME", "state"),
@@ -342,7 +341,7 @@ class User:
                           + Path(registry["ca"]).read_text())
         self.env["SSL_CERT_FILE"] = str(bundle)
         (self.dir / "config/hirsel").mkdir()
-        (self.dir / "config/hirsel/config.hcfg").write_text(config_text(registry))
+        (self.dir / "config/hirsel/config.hdata").write_text(config_text(registry))
         ssh = self.dir / "home/.ssh"
         ssh.mkdir(mode=0o700)
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", ssh / "id_ed25519"],
@@ -367,7 +366,7 @@ class User:
 def stage_package(source, scope, into):
     """SOURCE copied to INTO with its manifest renamed from hirsel.ai/NAME to SCOPE/NAME."""
     shutil.copytree(source, into, ignore=shutil.ignore_patterns(".git"))
-    manifest = into / "hirsel.hcfg"
+    manifest = into / "hirsel.hdata"
     text, count = re.subn(r'name: "hirsel\.ai/([a-z0-9_]+)"', rf'name: "{scope}/\1"',
                           manifest.read_text(), count=1)
     require(count == 1, f"{source} names no hirsel.ai package")
@@ -560,7 +559,7 @@ def identity(release):
 
 def publish(user, source, scope, into):
     name = stage_package(source, scope, into)
-    reply = user.run(f"publish {name}", "publish", "--json", cwd=into)
+    reply = user.run(f"publish {name}", "publish", "--roots", user.roots, "--json", cwd=into)
     require(reply["exit"] == 0 and reply["outcome"]["kind"] == "Committed"
             and reply["result"]["name"] == name, f"publish {name}: {reply}")
     return reply["result"]
@@ -879,7 +878,7 @@ def main():
         # Front admits six at once and then one per 10 s, so they go one after another.
         users = [User(hirsel, work, f"user{i}", registry) for i in range(2)]
         enrolled = users[0].run("enroll", "registry", "enroll", "--self-certified", "--generate-owner",
-                                "--yes", "--json")
+                                "--yes", "--roots", users[0].roots, "--json")
         scopes = [enrolled["result"]["scope"]["name"]]
         started = time.monotonic()
         releases = [publish(users[0], source, scopes[0], work / "pkgs" / f"{n:02d}")

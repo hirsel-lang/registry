@@ -84,6 +84,6 @@ build prepare_directory directory_prepare/main 4294967296 --dir /data/projection
     --grant "Net=$snapshots" \
     --grant 'Env=SNAPSHOT_ACCESS_KEY_ID' --grant 'Secret:snapshot_secret=env:SNAPSHOT_SECRET_ACCESS_KEY kdf' \
     --output "$out/snapshot_length"
-cp deploy/settings.hcfg "$out/config/"
+cp deploy/settings.hdata "$out/config/"
 cp -r deploy/.dockerignore deploy/assets deploy/Dockerfile deploy/fly.toml \
     deploy/glibc_gate.py "$out/"

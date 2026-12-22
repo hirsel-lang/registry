@@ -114,9 +114,9 @@ old Machine after the production path serves the same release catalog.
 
 Fly attaches the bucket's `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` secrets. Supply the release and status signers through `REGISTRY_LOG_DER` and `REGISTRY_STATUS_DER` as base64-encoded Ed25519 PKCS#8 DER. The launcher delivers each signer to the writer through a private FIFO. The legal signer stays in operator custody and Fly secrets. Discovery receives a Compiler grant for the `source` tool and reads the writer on loopback.
 
-Frames carry an edge TTL because `settings.hcfg` sets `host.registry.purge` to
+Frames carry an edge TTL because `settings.hdata` sets `host.registry.purge` to
 the Cloudflare purge-by-URL endpoint of the hirsel.ai zone. Fly writes
-`settings.hcfg` and the `REGISTRY_PURGE_TOKEN` secret (base64 of a Cache Purge
+`settings.hdata` and the `REGISTRY_PURGE_TOKEN` secret (base64 of a Cache Purge
 token scoped to that zone) into `/etc/hirsel/registry` through `[[files]]`.
 Cloudflare evaluates cache rules with method `PURGE` during a single-file purge.
 The rules match `PURGE` on the same canonical frame key as `GET` and `HEAD`.

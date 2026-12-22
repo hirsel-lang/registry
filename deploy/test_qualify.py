@@ -347,8 +347,8 @@ assert set(os.environ) == allowed
 if name not in ('cloudflared', 'registry_front'):
     leaf = Path('/sys/fs/cgroup/registry-' + name + '/service/cgroup.procs')
     assert leaf.read_text() == '0'
-    assert ('--hirsel-compiler-settings=/etc/hirsel/registry/settings.hcfg' in sys.argv) == (name != 'snapshot_length')
-    assert ('--hirsel-registry-host-settings=/etc/hirsel/host.hcfg' in sys.argv) == (name == 'discovery')
+    assert ('--hirsel-compiler-settings=/etc/hirsel/registry/settings.hdata' in sys.argv) == (name != 'snapshot_length')
+    assert ('--hirsel-registry-host-settings=/etc/hirsel/host.hdata' in sys.argv) == (name == 'discovery')
 if name == 'writer':
     for key in ['log', 'status']:
         fifo = Path('/run/registry-keys') / key
@@ -421,8 +421,8 @@ def guest(root, binaries, mode):
         Path(path).write_text(SERVICE)
         Path(path).chmod(0o755)
     Path('etc/hirsel/registry/registry.json').write_text('{"writer_port":8111}')
-    Path('etc/hirsel/registry/settings.hcfg').touch()
-    Path('etc/hirsel/host.hcfg').touch()
+    Path('etc/hirsel/registry/settings.hdata').touch()
+    Path('etc/hirsel/host.hdata').touch()
     Path('length').write_text('0' if mode == 'release' else '10485760')
     group = Path('sys/fs/cgroup')
     (group / 'cgroup.controllers').write_text('memory pids')

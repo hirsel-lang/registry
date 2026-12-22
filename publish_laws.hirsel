@@ -1863,6 +1863,54 @@ fn docs_gets(client: std.http_client.Client) -> Result[(), String] waits {
 }
 
 @test
+fn compiler_availability_refusal(tasks: Tasks) -> Result[(), String] waits {
+    let profile = result.unwrap(policy.resolve(policy.empty()))
+    for (
+        reason,
+        expected,
+    ) in [
+        ("compiler worker is not installed", "compiler worker is not installed"),
+        ("compiler worker cannot be confined", "compiler worker cannot be confined"),
+        ("private worker detail", "compiler worker unavailable"),
+    ] {
+        let Error(
+            e,
+        ) = submit.check_result(
+            profile,
+            "https://pkg.example",
+            Error(Worker(Unavailable(clone(reason)))),
+        ) else {
+            return Error("missing compiler accepted")
+        }
+        let (log, take port) = provide.stderr(bytes 4096, None)
+        let reader = task.spawn(
+            tasks,
+            bytes 65536,
+            take port,
+            fn(take stream: Served[StreamOp]) -> Option[String] waits {
+                let mut capture = take stream
+                flight_line(mut capture)
+            },
+        )
+        let reply = main.check_refusal(log, e)
+        require(
+            reply.status == 503 && reply.body == b"[\"unavailable\"]",
+            "compiler outage must not disclose details or claim queue pressure",
+        )?
+        require(
+            result.unwrap(task.join(take reader)) == Some("registry publish: \(expected)\n"),
+            "writer must log the compiler failure",
+        )?
+    }
+    let Error(
+        busy,
+    ) = submit.check_result(profile, "https://pkg.example", Error(Worker(Busy))) else {
+        return Error("busy compiler accepted")
+    }
+    require(submit.refusal(busy) == (503, b"[\"busy\"]"), "queue pressure must remain busy")
+}
+
+@test
 fn http_first_key(
     c: Compiler,
     tasks: Tasks,

@@ -694,6 +694,7 @@ pub fn staged_worker(
 type CheckWorker[C: send]: send {
     context: C,
     check: CompilerWorker[C],
+    err: Stderr,
     profile: policy.Bound,
     uploads: Receiver[Upload],
     tx: Sender[Call],
@@ -732,10 +733,26 @@ fn read_upload(
     Ok(take s)
 }
 
+pub fn check_refusal(err: Stderr, e: submit.Error) -> static.StaticResponse waits {
+    if let WorkerUnavailable(reason) = e {
+        let detail = match reason {
+            "compiler worker is not installed"
+                | "compiler worker cannot be confined"
+                | "compiler worker did not start"
+                | "compiler library input unavailable"
+                | "the compiler worker closed the call without a reply" => clone(reason),
+            _ => "compiler worker unavailable",
+        }
+        let _ = stderr.write(err, "registry publish: \(detail)\n")
+    }
+    refusal(e)
+}
+
 fn check_uploads[C: send](take worker: CheckWorker[C]) waits {
     let CheckWorker(
         context: take initial,
         check,
+        err,
         profile,
         uploads: take uploads,
         tx: take tx,
@@ -798,7 +815,7 @@ fn check_uploads[C: send](take worker: CheckWorker[C]) waits {
                     take back
                 },
                 Error(e) => {
-                    let _ = channel.try_send(reply, refusal(e))
+                    let _ = channel.try_send(reply, check_refusal(err, e))
                     continue
                 },
             }

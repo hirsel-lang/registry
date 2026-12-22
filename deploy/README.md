@@ -176,7 +176,9 @@ through the loop device.
 The launcher checks each submission in the toolchain's compiler workers
 (`libexec/hirsel/hirsel-read-source` and `hirsel-check-library`), inside a cgroup it makes beside
 its own under the group the supervisor delegates. If the workers or that group are missing the
-writer still starts, and every submission answers 503. The writer keeps no checked package images,
+writer still starts. A publish that needs a compiler check returns HTTP 503
+`["unavailable"]`. Writer stderr distinguishes an absent compiler worker from
+a worker that cannot be confined. The writer keeps no checked package images,
 so each submission checks its dependencies again.
 
 The writer stages each admitted upload's frames in `/var/cache/registry-stage`, which

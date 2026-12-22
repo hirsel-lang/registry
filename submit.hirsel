@@ -25,6 +25,7 @@ pub type Error: send =
     | Quota(quota.Budget, u64)
     | MinHirsel(String, String)
     | Unavailable
+    | WorkerUnavailable(String)
     | Internal
     | Readmit
 
@@ -57,6 +58,7 @@ pub fn authorization_refusal(e: Error) -> Option[AuthorizationRefusal] noalloc {
             | Quota(..)
             | MinHirsel(..)
             | Unavailable
+            | WorkerUnavailable(_)
             | Internal
             | Readmit => None,
     }
@@ -116,7 +118,7 @@ pub fn refusal(e: Error) -> (u16, Bytes) {
             ),
         ),
         Internal => (500, string.into_bytes(string.from("[\"internal\"]"))),
-        _ => (503, string.into_bytes(string.from("[\"unavailable\"]"))),
+        WorkerUnavailable(_) | Unavailable | Readmit => (503, b"[\"unavailable\"]"),
     }
 }
 
@@ -1032,6 +1034,8 @@ fn check_failure(profile: policy.Bound, origin: String, take e: admit.Error) -> 
             Unsupported(_),
         ) => CheckFailed("the compiler does not support the package format or a required feature"),
         Worker(Internal(_)) => Internal,
+        Worker(Unavailable(take reason)) => WorkerUnavailable(take reason),
+        Worker(Busy) => Busy,
         error => admit_error(take error),
     }
 }

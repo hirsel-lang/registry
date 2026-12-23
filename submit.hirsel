@@ -2,8 +2,8 @@
 // assembled from the public evidence returned by registry_auth.authorize.
 // Each refusal the writer answers with `[code,message]` is one variant (registry §3): 403
 // Authority, Role, TokenReused and EnrollmentRefused; 409 LabelConflict, StaleGeneration and
-// Predecessor; 422 Invalid, NoOwner, OwnerMustBeKey and CheckFailed. TooLarge names the setting
-// or protocol limit a submission exceeded and its value. MinHirsel names a head's minimum
+// Predecessor; 422 Invalid, NoOwner, OwnerMustBeKey, EnvironmentRequired and CheckFailed. TooLarge names
+// the setting or protocol limit a submission exceeded and its value. MinHirsel names a head's minimum
 // Hirsel and the registry compiler's version below it. Readmit answers 503; the client may submit again.
 pub type Error: send =
     Authority
@@ -20,6 +20,7 @@ pub type Error: send =
     | Invalid(String)
     | NoOwner
     | OwnerMustBeKey
+    | EnvironmentRequired
     | CheckFailed(String)
     | TooLarge(String, u64)
     | Quota(quota.Budget, u64)
@@ -53,6 +54,7 @@ pub fn authorization_refusal(e: Error) -> Option[AuthorizationRefusal] noalloc {
             | Invalid(_)
             | NoOwner
             | OwnerMustBeKey
+            | EnvironmentRequired
             | CheckFailed(_)
             | TooLarge(..)
             | Quota(..)
@@ -89,6 +91,11 @@ pub fn refusal(e: Error) -> (u16, Bytes) {
         Invalid(message) => coded(422, "invalid", message),
         NoOwner => coded(422, "no-owner", "the grant set holds no owner"),
         OwnerMustBeKey => coded(422, "owner-must-be-key", "the grant set holds no key owner"),
+        EnvironmentRequired => coded(
+            422,
+            "environment-required",
+            "a GitHub workload grant must name a deployment environment",
+        ),
         CheckFailed(message) => coded(422, "check-failed", message),
         Quota(
             budget,
@@ -824,6 +831,33 @@ pub fn forge_of(
         return Error(Authority)
     }
     Ok(Some(index))
+}
+
+fn check_grant_environments(
+    forges: List[registry_auth.Forge],
+    action: registry_auth.Action,
+) -> Result[(), Error] {
+    let grants = match view action {
+        Enroll(set) => set,
+        Rebind(set) => set,
+        Publish(p) => {
+            let Some(set) = view p.enrollment else {
+                return Ok(())
+            }
+            set
+        },
+        ChangeStatus(..) => return Ok(()),
+    }
+    for grant in grants {
+        if let Publisher(Workload(issuer, _, _, None), _, _) = view grant {
+            for forge in forges {
+                if forge.kind == Github && forge.issuer == issuer {
+                    return Error(EnvironmentRequired)
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 // A workload token verifies against the keys its submission carries. The sequencer never
@@ -1699,6 +1733,7 @@ pub fn plan(
     if let Some(_) = repeat(seq, s.intent, s.subject, digest, release.wire, status.wire) {
         return Ok(Plan(repeated: true, state: Unclaimed, room: None, unlogged_frame: None))
     }
+    check_grant_environments(cfg.forges, s.intent.action)?
     token_unspent(seq, registry_auth.fixed_audience_digest(v), digest)?
     let state = scope_state(seq, s.intent)
     let q = scope_quota(seq.profile, cfg.quota_overrides, s.intent.scope)
@@ -1925,6 +1960,7 @@ fn apply_verified(
             }
             return Ok(take receipt)
         }
+        check_grant_environments(cfg.forges, s.intent.action)?
         token_unspent(seq, registry_auth.fixed_audience_digest(v), digest)?
         let state = scope_state(seq, s.intent)
         let q = scope_quota(seq.profile, cfg.quota_overrides, s.intent.scope)

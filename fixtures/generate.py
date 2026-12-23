@@ -39,6 +39,7 @@ PUBLISH_OUT = HERE.parent / "publish_fixture.hirsel"
 AUTH_OUT = HERE.parent / "registry_auth" / "auth_fixture.hirsel"
 
 MIN_HIRSEL = "0.6.0"
+SOURCE_COMMIT = "ab" * 20
 
 
 # hirsel-lang/ssh laws.hirsel: the private seed of its OpenSSH key `ed`.
@@ -76,8 +77,8 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def jwt(key, claims):
-    header = b64url(wire({"alg": "EdDSA", "kid": "ci"}).encode())
+def jwt(key, claims, kid="ci"):
+    header = b64url(wire({"alg": "EdDSA", "kid": kid}).encode())
     payload = b64url(wire(claims).encode())
     signing_input = f"{header}.{payload}".encode()
     return f"{header}.{payload}.{b64url(key.sign(signing_input))}"
@@ -136,10 +137,11 @@ def intent(origin, action, scope, generation, root, body):
 
 
 def publish_body(
-    identity, version, description, enrollment, ceilings, minimum=MIN_HIRSEL, docs=None, license=None
+    identity, version, description, enrollment, ceilings, minimum=MIN_HIRSEL, docs=None, license=None,
+    source_commit=None,
 ):
     return [
-        "publish-v5", identity, version, minimum, description, license, None, enrollment, ceilings, docs,
+        "publish-v5", identity, version, minimum, description, license, source_commit, enrollment, ceilings, docs,
     ]
 
 
@@ -257,8 +259,20 @@ def publish_fixture():
     rebound = Key("publish_laws rebound publisher")
     legal = Key("publish_laws legal")
     ci = Key("publish_laws OIDC issuer")
-    ci_subject = ["oidc", "https://issuer.example", "123", ".github/workflows/p.yml", None]
+    ci_subject = ["oidc", "https://issuer.example", "123", ".github/workflows/p.yml", "release"]
+    unbound = [*ci_subject[:-1], None]
+    unbound_grants = grant_set(owner(ed25519_subject(publisher)), publisher_grant(unbound))
     enrollment = grant_set(owner(ed25519_subject(publisher)), publisher_grant(ci_subject))
+
+    proof = proof_line(wire(["hirsel-enroll-v1", origin, scope, enrollment]))
+    # RFC 1035 response to the _hirsel.acme.dev TXT question, with one answer.
+    txt = proof.encode()
+    dns_answer = (
+        struct.pack("!6H", 0, 0x8180, 1, 1, 0, 0)
+        + b"\x07_hirsel\x04acme\x03dev\x00\x00\x10\x00\x01"
+        + struct.pack("!HHHIHB", 0xC00C, 16, 1, 60, len(txt) + 1, len(txt))
+        + txt
+    )
 
     leaf_files = [("leaf.hirsel", "leaf", "pub fn one() -> u64 { 1 }\n")]
     first_c = content("acme.dev/leaf", 1, MIN_HIRSEL, [], leaf_files)
@@ -299,14 +313,10 @@ def publish_fixture():
         meta = [json.loads(wire_intent), ed25519_subject(key), signature, frames, children]
         return wire(meta), wire_intent, signature
 
-    first_body = publish_body(
-        "acme.dev/leaf@1", "1.0.0", "leaf", enrollment, [], license="MIT OR Apache-2.0"
-    )
-    first_intent = intent(origin, "publish", scope, 0, first_root, first_body)
-    token = jwt(
-        ci,
-        {
-            "aud": f"{origin}/intent/publish/{first_root}/{sha256(first_intent)}",
+    def github_publish(generation, body, subject=ci_subject, **overrides):
+        message = intent(origin, "publish", scope, generation, first_root, body)
+        claims = {
+            "aud": f"{origin}/intent/publish/{first_root}/{sha256(message)}",
             "exp": 1369357200,
             "iat": 1369353500,
             "iss": "https://issuer.example",
@@ -315,9 +325,20 @@ def publish_fixture():
             "repository_owner": "acme",
             "repository_owner_id": "42",
             "workflow_ref": "acme/build/.github/workflows/p.yml@refs/heads/main",
-        },
+            "environment": "release",
+            "event_name": "workflow_dispatch",
+            "sha": SOURCE_COMMIT,
+            **overrides,
+        }
+        token = jwt(ci, {k: v for k, v in claims.items() if v is not None})
+        return wire([json.loads(message), subject, token, [first_root], []])
+
+    first_body = publish_body(
+        "acme.dev/leaf@1", "1.0.0", "leaf", enrollment, [], license="MIT OR Apache-2.0",
+        source_commit=SOURCE_COMMIT,
     )
-    first_meta = wire([json.loads(first_intent), ci_subject, token, [first_root], []])
+    first_meta = github_publish(0, first_body)
+    token = json.loads(first_meta)[2]
     first_key_meta, _, _ = signed(
         "publish", 0, first_root, first_body, publisher, [first_root], []
     )
@@ -387,23 +408,10 @@ def publish_fixture():
     def enroll(grants, key=publisher):
         return signed("enroll", 0, None, grants, key, [], [])[0]
 
-    ci_body = publish_body("acme.dev/leaf@1", "1.0.0", "leaf", None, [])
-    ci_intent = intent(origin, "publish", scope, 1, first_root, ci_body)
-    ci_token = jwt(
-        ci,
-        {
-            "aud": f"{origin}/intent/publish/{first_root}/{sha256(ci_intent)}",
-            "exp": 1369357200,
-            "iat": 1369353500,
-            "iss": "https://issuer.example",
-            "repository": "acme/build",
-            "repository_id": "123",
-            "repository_owner": "acme",
-            "repository_owner_id": "42",
-            "workflow_ref": "acme/build/.github/workflows/p.yml@refs/heads/main",
-        },
+    ci_body = publish_body(
+        "acme.dev/leaf@1", "1.0.0", "leaf", None, [], source_commit=SOURCE_COMMIT
     )
-    ci_publish_meta = wire([json.loads(ci_intent), ci_subject, ci_token, [first_root], []])
+    ci_without_commit = publish_body("acme.dev/leaf@1", "1.0.0", "leaf", None, [])
 
     fixed_token = jwt(
         ci,
@@ -467,7 +475,8 @@ def publish_fixture():
                 ),
             ),
             # The publisher domain's .well-known/hirsel-enroll line (registry.md:226).
-            ("SERVICE_ENROLLMENT", proof_line(wire(["hirsel-enroll-v1", origin, scope, enrollment]))),
+            ("SERVICE_ENROLLMENT", proof),
+            ("SERVICE_DNS_SHA256", sha256(dns_answer)),
             ("SERVICE_TOKEN", token),
             ("FIXED_SERVICE_TOKEN", fixed_token),
             *[
@@ -564,7 +573,27 @@ def publish_fixture():
                 "ENROLL_CI_OWNER_META",
                 enroll(grant_set(owner(ed25519_subject(publisher)), owner(ci_subject))),
             ),
-            ("CI_PUBLISH_META", ci_publish_meta),
+            ("ENROLL_UNBOUND_META", enroll(unbound_grants)),
+            ("PUBLISH_UNBOUND_META", signed(
+                "publish", 0, first_root,
+                publish_body("acme.dev/leaf@1", "1.0.0", "leaf", unbound_grants, []),
+                publisher, [first_root], [],
+            )[0]),
+            ("CI_SUBJECT", wire(ci_subject)),
+            ("CI_UNBOUND", wire(unbound)),
+            ("CI_PUBLISH_META", github_publish(1, ci_body)),
+            ("CI_PUSH", github_publish(1, ci_body, event_name="push")),
+            ("CI_RELEASE", github_publish(1, ci_body, event_name="release")),
+            ("CI_PULL_REQUEST", github_publish(1, ci_body, event_name="pull_request")),
+            ("CI_TARGET", github_publish(1, ci_body, event_name="pull_request_target")),
+            ("CI_WORKFLOW_RUN", github_publish(1, ci_body, event_name="workflow_run")),
+            ("CI_SCHEDULE", github_publish(1, ci_body, event_name="schedule")),
+            ("CI_NO_EVENT", github_publish(1, ci_body, event_name=None)),
+            ("CI_WRONG_SHA", github_publish(1, ci_body, sha="cd" * 20)),
+            ("CI_NO_SHA", github_publish(1, ci_body, sha=None)),
+            ("CI_NO_COMMIT", github_publish(1, ci_without_commit)),
+            ("CI_NO_ENVIRONMENT", github_publish(1, ci_body, subject=unbound)),
+            ("CI_OTHER_ENVIRONMENT", github_publish(1, ci_body, environment="staging")),
             ("ADVISE_DOC", advise_doc),
             ("WITHDRAW_DOC", withdraw_doc),
         ]
@@ -586,6 +615,7 @@ def auth_fixture():
     root_a = "3fa0b782d93c5e3eb44c73c26e2ba180862253051ca63e3f6c003f121e43dee9"
     root_b = "187d1e1208b41f7d6d91e120805544e5fe2fb6ceef85d14949f54e1b2b0b04be"
     ci = Key("auth_laws OIDC issuer")
+    rotated = Key("auth_laws rotated issuer")
     publisher = Key("auth_laws publisher")
     ssh = Key("OpenSSH oracle key ed", OPENSSH_ED_SEED)
     assert ssh.public.hex() == "ae6842f8287a96eb0ab0710b38f7dd3e3c96c36b7571bc2b59055dd965153c6f"
@@ -593,12 +623,13 @@ def auth_fixture():
     mldsa_seed, mldsa_public, _ = mldsa65_sign.acvp_key()
     _, mldsa_secret = mldsa65_sign.key_gen(mldsa_seed)
     workflow = ".github/workflows/publish.yml"
-    ci_subject = ["oidc", issuer, "123", workflow, None]
+    ci_subject = ["oidc", issuer, "123", workflow, "release"]
     grants = grant_set(owner(ed25519_subject(publisher)), publisher_grant(ci_subject))
 
     def release(release_scope, generation, enrollment):
         body = publish_body(
-            f"{release_scope}/pkg@1", "1.0.0", "fixture", enrollment, [], license="MIT OR Apache-2.0"
+            f"{release_scope}/pkg@1", "1.0.0", "fixture", enrollment, [], license="MIT OR Apache-2.0",
+            source_commit=SOURCE_COMMIT if release_scope == scope else None,
         )
         return intent(origin, "publish", release_scope, generation, root_a, body)
 
@@ -610,7 +641,10 @@ def auth_fixture():
         repo_id="123",
         flow="publish",
         ref="refs/heads/main",
-        environment=None,
+        environment="release",
+        event="workflow_dispatch",
+        sha=SOURCE_COMMIT,
+        kid="ci",
     ):
         claims = {
             "iss": iss,
@@ -626,7 +660,11 @@ def auth_fixture():
         }
         if environment is not None:
             claims["environment"] = environment
-        return jwt(key, claims)
+        if event is not None:
+            claims["event_name"] = event
+        if sha is not None:
+            claims["sha"] = sha
+        return jwt(key, claims, kid)
 
     # Registry §1 claim profile `gitlab`: the audience is exactly the origin.
     def gitlab_token(source="push", project_path="acme/build", config_path="acme/build", exp=200):
@@ -676,11 +714,13 @@ def auth_fixture():
     # Registry §1 "Intents": the standalone `enroll` of the same scope and grant set, and the
     # CI job's PerIntent token for it, whose audience names "-" for the null root.
     enroll_intent = intent(origin, "enroll", scope, 0, None, grants)
-    enroll_token = token(ci, f"{origin}/intent/enroll/-/{sha256(enroll_intent)}")
+    enroll_aud = f"{origin}/intent/enroll/-/{sha256(enroll_intent)}"
+    advise = intent(origin, "advise", scope, 1, root_a, [None, ["OSV-1", root_b]])
+    advise_aud = f"{origin}/intent/advise/{root_a}/{sha256(advise)}"
 
-    def jwks(key):
+    def jwks(key, kid="ci"):
         return wire(
-            {"keys": [{"kty": "OKP", "crv": "Ed25519", "kid": "ci", "x": key.jwk_x(), "alg": "EdDSA"}]}
+            {"keys": [{"kty": "OKP", "crv": "Ed25519", "kid": kid, "x": key.jwk_x(), "alg": "EdDSA"}]}
         )
 
     def b64(data):
@@ -775,6 +815,9 @@ def auth_fixture():
             ("ROOT_A", root_a),
             ("ROOT_B", root_b),
             ("JWKS", jwks(ci)),
+            ("ROTATED_JWKS", jwks(rotated, "next")),
+            ("ROTATED_JOB", token(rotated, renamed, kid="next")),
+            ("SOURCE_COMMIT", SOURCE_COMMIT),
             ("PUBLIC_KEY", publisher.b64()),
             ("FIRST", first),
             # The same job after its organization was renamed, run from a tag.
@@ -784,7 +827,7 @@ def auth_fixture():
             ("OTHER_FLOW", token(ci, renamed, flow="other")),
             ("EXTRA_AUD", token(ci, [renamed, "extra"])),
             ("BARE_AUD", token(ci, origin)),
-            ("IN_RELEASE", token(ci, renamed, environment="release")),
+            ("NO_ENVIRONMENT", token(ci, renamed, environment=None)),
             ("IN_STAGING", token(ci, renamed, environment="staging")),
             ("GITLAB_JOB", gitlab_token()),
             ("GITLAB_MERGE_REQUEST", gitlab_token(source="merge_request_event")),
@@ -806,7 +849,10 @@ def auth_fixture():
             ("FIRST_INTENT", first_intent),
             ("FIRST_ROW", wire([ci_subject, sha256(first_intent), sha256(first), None])),
             ("ENROLL_INTENT", enroll_intent),
-            ("ENROLL_TOKEN", enroll_token),
+            ("ENROLL_TOKEN", token(ci, enroll_aud, sha=None)),
+            ("ENROLL_NO_EVENT", token(ci, enroll_aud, event=None, sha=None)),
+            ("ADVISE_TOKEN", token(ci, advise_aud, sha=None)),
+            ("ADVISE_SCHEDULED", token(ci, advise_aud, event="schedule", sha=None)),
         ],
     )
 

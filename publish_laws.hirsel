@@ -619,22 +619,8 @@ fn publish_lifecycle(
     let (network, link, server) = document_network(tasks, bucket.clock)
     let mut lookup = result
         .unwrap(registry_auth.lookup(network, bucket.clock, tasks, resolvers(), list.new()))
-    let mut forges: List[registry_auth.Forge] = list.new()
-    list.push(
-        mut forges,
-        registry_auth.Forge(
-            kind: Github,
-            issuer: "https://issuer.example",
-            jwks_url: "https://issuer.example/jwks",
-            allow: std.jwt.allow(EdDsa),
-            host: "github.com",
-            api_base: "https://api.github.com",
-            credential: None,
-            max_token_s: 3600,
-        ),
-    )
     let cfg = submit.Config(
-        forges: take forges,
+        forges: oidc_forges(),
         namespaces: namespaces(),
         deny: submit.deny_register(),
         quota_overrides: map.new(),
@@ -1057,9 +1043,6 @@ fn publish_lifecycle(
 // Registry §1 "Intents" (registry.md:125, :134): an `enroll` at generation "0" with a null root
 // commits the scope-bind entry alone, signed by a member of the initial grant set (:92, :207).
 // A publisher grant of that set then publishes at generation 1 without ever owning the scope.
-const ENROLLED_CI: String =
-    "[\"oidc\",\"https://issuer.example\",\"123\",\".github/workflows/p.yml\",null]"
-
 @test
 fn enroll_then_ci_publish(
     c: Compiler,
@@ -1072,22 +1055,8 @@ fn enroll_then_ci_publish(
     let (network, link, server) = document_network(tasks, bucket.clock)
     let mut lookup = result
         .unwrap(registry_auth.lookup(network, bucket.clock, tasks, resolvers(), list.new()))
-    let mut forges: List[registry_auth.Forge] = list.new()
-    list.push(
-        mut forges,
-        registry_auth.Forge(
-            kind: Github,
-            issuer: "https://issuer.example",
-            jwks_url: "https://issuer.example/jwks",
-            allow: std.jwt.allow(EdDsa),
-            host: "github.com",
-            api_base: "https://api.github.com",
-            credential: None,
-            max_token_s: 3600,
-        ),
-    )
     let cfg = submit.Config(
-        forges: take forges,
+        forges: oidc_forges(),
         namespaces: namespaces(),
         deny: submit.deny_register(),
         quota_overrides: map.new(),
@@ -1144,6 +1113,16 @@ fn enroll_then_ci_publish(
         mut w,
     ) else {
         return Error("an enroll with an oidc owner was not refused owner-must-be-key")
+    }
+    for data in [
+        packet(ENROLL_UNBOUND_META, list.new()),
+        packet(PUBLISH_UNBOUND_META, blob(FIRST_C)),
+    ] {
+        refuses_with(
+            run_submit(st, mut seq, mut client, cfg, data, mut lookup, bucket.clock, random, mut w),
+            "422 environment-required",
+            "key-signed enrollment granted a GitHub workload without an environment",
+        )?
     }
     let _ = static.serve_get(mut seq, mut client, "/versions/end-refusal", DEADLINE)
     let enrolled = applied(
@@ -1207,29 +1186,20 @@ fn enroll_then_ci_publish(
     }
     require(tlog.size(seq.logs.release.log) == 1, "a refused enroll reached the log")?
     // The set's CI publisher, never an owner, commits a release at the generation the bind made.
-    let ci_release = job_publish(ENROLLED_CI, "leaf", pending.sha256_hex(b"the job's ID token"))
-    let Ok(
-        released,
-    ) = commit.commit_publish(
-        mut seq,
-        mut client,
-        ci_release,
-        random,
-        DEADLINE,
-        scoped fn() -> u64 {
-            1369353600
-        },
-        scoped fn(
-            i: u64,
-            path: String,
-            body: String,
-            by: u64,
-        ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] {
-            post_pair(mut w, Release, i, path, body, random)
-        },
-    ) else {
-        return Error("the enrolled publisher grant did not release")
-    }
+    let released = applied(
+        run_submit(
+            st,
+            mut seq,
+            mut client,
+            cfg,
+            packet(CI_PUBLISH_META, blob(FIRST_C)),
+            mut lookup,
+            bucket.clock,
+            random,
+            mut w,
+        ),
+        "the enrolled publisher grant did not release",
+    )?
     require(
         released.leaf_index == 1 && released.head_size == 2,
         "the publisher's release follows the bind",
@@ -1252,6 +1222,105 @@ fn enroll_then_ci_publish(
         }
         if refusal_window && req.method == "PUT" {
             return Error("a refused enrollment or publish wrote to the bucket")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn github_publish_claims(
+    c: Compiler,
+    tasks: Tasks,
+    random: Random,
+    stage: Dir,
+) -> Result[(), String] waits {
+    let owner = "[\"owner\",\(SUB_A)]"
+    let placed = "[\"publisher\",\(CI_SUBJECT),null,[\"publish\"]]"
+    let unplaced = "[\"publisher\",\(CI_UNBOUND),null,[\"publish\"]]"
+    for (
+        event,
+        accepted,
+    ) in [("workflow_dispatch", CI_PUBLISH_META), ("push", CI_PUSH), ("release", CI_RELEASE)] {
+        let mut scopes: List[(String, String)] = list.new()
+        list.push(mut scopes, ("acme.dev", "[\(owner),\(placed),\(unplaced)]"))
+        let origin = start_abuse_origin(
+            c,
+            tasks,
+            random,
+            start_bucket(tasks, 3410, list.new()),
+            None,
+            oidc_forges(),
+            take scopes,
+            stage,
+        )
+        let client = std.http_client.handle(origin.pool)
+        if event == "workflow_dispatch" {
+            let _ = exchange(client, "GET", "/versions/begin-refusal", list.new())?
+            for (
+                why,
+                meta,
+            ) in [
+                ("pull_request", CI_PULL_REQUEST),
+                ("pull_request_target", CI_TARGET),
+                ("workflow_run", CI_WORKFLOW_RUN),
+                ("schedule", CI_SCHEDULE),
+                ("missing event", CI_NO_EVENT),
+                ("wrong sha", CI_WRONG_SHA),
+                ("missing sha", CI_NO_SHA),
+                ("missing source commit", CI_NO_COMMIT),
+                ("unbound environment", CI_NO_ENVIRONMENT),
+                ("wrong environment", CI_OTHER_ENVIRONMENT),
+            ] {
+                let (
+                    code,
+                    body,
+                ) = exchange(client, "POST", "/v1/submit", packet(meta, blob(FIRST_C)))?
+                require(code == 403 && coded_body(take body) == Some("authority"), why)?
+            }
+            let retained = control_rebind("acme.dev", 1, "[\(owner),\(unplaced)]", random)
+            let (code, body) = exchange(client, "POST", "/v1/submit", take retained)?
+            require(
+                code == 422 && coded_body(take body) == Some("environment-required"),
+                "a rebind cannot retain an unbound GitHub grant",
+            )?
+            let _ = exchange(client, "GET", "/versions/end-refusal", list.new())?
+        }
+        let (
+            status,
+            receipt,
+        ) = exchange(client, "POST", "/v1/submit", packet(accepted, blob(FIRST_C)))?
+        require(
+            status == 200
+                && receipt
+                    == string.as_bytes(
+                        "[\"pkg.example/log\",\"2\",\"3\",\"\(FIRST_ROOT)\"]",
+                    ), "GitHub \(event) must publish at the next leaf, got \(status)",
+        )?
+        if event == "workflow_dispatch" {
+            let revoke = control_rebind("acme.dev", 1, "[\(owner),\(placed)]", random)
+            let (code, body) = exchange(client, "POST", "/v1/submit", take revoke)?
+            require(
+                code == 200 && body == b"[\"pkg.example/log\",\"3\",\"4\",null]",
+                "a key owner can revoke a committed GitHub grant without an environment",
+            )?
+        }
+        let _ = take client
+        let report = finish_abuse_origin(take origin)
+        if event == "workflow_dispatch" {
+            let mut began = false
+            let mut ended = false
+            for req in report.requests {
+                if req.key == "versions/begin-refusal" {
+                    began = true
+                }
+                if req.key == "versions/end-refusal" {
+                    ended = began
+                }
+                if began && !ended && req.method == "PUT" {
+                    return Error("a refused GitHub submission wrote to the bucket")
+                }
+            }
+            require(ended, "missing refusal window")?
         }
     }
     Ok(())
@@ -2702,19 +2771,6 @@ fn oidc_forges() -> List[registry_auth.Forge] {
             max_token_s: 3600,
         ),
     )
-    list.push(
-        mut forges,
-        registry_auth.Forge(
-            kind: Github,
-            issuer: "https://stalled.example",
-            jwks_url: "https://stalled.example/stalled-jwks",
-            allow: std.jwt.allow(EdDsa),
-            host: "github.com",
-            api_base: "https://api.github.com",
-            credential: None,
-            max_token_s: 3600,
-        ),
-    )
     take forges
 }
 
@@ -2889,6 +2945,20 @@ fn oidc_jwks_cache_and_stalled_issuer_get(
         serve_counting_documents,
     )
     let (site, _) = result.unwrap(host.listen(root, std.net.localhost(3392), 8))
+    let mut forges = oidc_forges()
+    list.push(
+        mut forges,
+        registry_auth.Forge(
+            kind: Github,
+            issuer: "https://stalled.example",
+            jwks_url: "https://stalled.example/stalled-jwks",
+            allow: std.jwt.allow(EdDsa),
+            host: "github.com",
+            api_base: "https://api.github.com",
+            credential: None,
+            max_token_s: 3600,
+        ),
+    )
     let mut serving = task.spawn(
         tasks,
         bytes ORIGIN_BYTES,
@@ -2901,7 +2971,7 @@ fn oidc_jwks_cache_and_stalled_issuer_get(
             c: c,
             tasks: tasks,
             random: random,
-            forges: oidc_forges(),
+            forges: take forges,
             seed_scopes: list.new(),
         ),
         serve_forge_origin,

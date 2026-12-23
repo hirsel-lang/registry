@@ -3,7 +3,7 @@ fn ci_subject() -> Subject {
         string.from(ISSUER),
         string.from("123"),
         string.from(".github/workflows/publish.yml"),
-        None,
+        Some(string.from("release")),
     )
 }
 
@@ -154,7 +154,11 @@ fn named(
         min_hirsel: "0.6.0",
         description: clone(description),
         license: Some("MIT OR Apache-2.0"),
-        source_commit: None,
+        source_commit: if scope == SCOPE {
+            Some(string.from(SOURCE_COMMIT))
+        } else {
+            None
+        },
         enrollment: take set,
         ceilings: list.new(),
         docs: None,
@@ -245,7 +249,7 @@ fn bind_org(p: Profile) -> Authority {
 }
 
 // Registry §1 "Claim profiles", profile `github` (registry.md:169-191): the subject pins the
-// repository ID, the workflow path and optionally the environment, and never a ref or a login.
+// repository ID, the workflow path and the environment, and never a ref or a login.
 fn oidc_authority(tasks: Tasks) waits {
     let p = fixture_profile(tasks, Github, ISSUER, JWKS)
     let current = bind_org(p)
@@ -299,22 +303,31 @@ fn oidc_authority(tasks: Tasks) waits {
         denied(verify_workload(intent, ci_subject(), RENAME, p, 89)),
         "iat no later than admission",
     )
-    let gated = Workload(
-        string.from(ISSUER),
-        string.from("123"),
-        string.from(".github/workflows/publish.yml"),
-        Some(string.from("release")),
-    )
-    let _ = result.unwrap(verify_workload(intent, gated, IN_RELEASE, p, 100))
     require(
-        denied(verify_workload(intent, gated, IN_STAGING, p, 100)),
+        denied(verify_workload(intent, ci_subject(), IN_STAGING, p, 100)),
         "an environment subject refuses another environment",
     )
     require(
-        denied(verify_workload(intent, gated, RENAME, p, 100)),
+        denied(verify_workload(intent, ci_subject(), NO_ENVIRONMENT, p, 100)),
         "an environment subject refuses a job outside any environment",
     )
-    let _ = result.unwrap(verify_workload(intent, ci_subject(), IN_RELEASE, p, 100))
+    let Error(Unavailable) = verify_workload(intent, ci_subject(), ROTATED_JOB, p, 100) else {
+        fail("an unknown signing key must wait for refresh")
+    }
+    let refreshed = fixture_profile(tasks, Github, ISSUER, ROTATED_JWKS)
+    let rotated = result.unwrap(verify_workload(intent, ci_subject(), ROTATED_JOB, refreshed, 100))
+    let _ = result.unwrap(authorize(ORIGIN, intent, state, rotated, None, None, 100))
+    let advise = Intent(
+        origin: string.from(ORIGIN),
+        scope: string.from(SCOPE),
+        generation: 1,
+        action: ChangeStatus(string.from(ROOT_A), None, Advise("OSV-1", string.from(ROOT_B))),
+    )
+    let _ = result.unwrap(verify_workload(advise, ci_subject(), ADVISE_TOKEN, p, 100))
+    require(
+        denied(verify_workload(advise, ci_subject(), ADVISE_SCHEDULED, p, 100)),
+        "advisories need an allowed event even without a source commit",
+    )
 }
 
 // Registry §1 audience mode Fixed and claim profile `gitlab` (registry.md:150-159, 180): the
@@ -808,6 +821,10 @@ fn enroll_binds_a_scope_alone(tasks: Tasks) -> Result[(), ()] waits {
     }
     // The CI publisher of the set enrolls with a PerIntent token naming "-" for the null root.
     let v = result.unwrap(verify_workload(enroll, ci_subject(), ENROLL_TOKEN, p, 100))
+    require(
+        denied(verify_workload(enroll, ci_subject(), ENROLL_NO_EVENT, p, 100)),
+        "standalone enrollment needs an allowed event even without a source commit",
+    )
     require(
         denied(verify_workload(enroll, ci_subject(), FIRST, p, 100)),
         "a token for the publish carrying this enrollment does not sign the enroll",

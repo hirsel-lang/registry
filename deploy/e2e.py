@@ -388,11 +388,14 @@ def stage_package(source, scope, into):
     """SOURCE copied to INTO with its manifest renamed from hirsel.ai/NAME to SCOPE/NAME."""
     shutil.copytree(source, into, ignore=shutil.ignore_patterns(".git"))
     manifest = into / "hirsel.hdata"
-    text, count = re.subn(r'name: "hirsel\.ai/([a-z0-9_]+)"', rf'name: "{scope}/\1"',
-                          manifest.read_text(), count=1)
-    require(count == 1, f"{source} names no hirsel.ai package")
-    manifest.write_text(text)
-    return re.search(rf'name: "({re.escape(scope)}/[a-z0-9_]+)"', text)[1]
+    text = manifest.read_text()
+    package = re.search(r'name: "(hirsel\.ai/([a-z0-9_]+))"', text)
+    require(package, f"{source} names no hirsel.ai package")
+    name = f"{scope}/{package[2]}"
+    # Per-test grants are keyed by the fully qualified test name.
+    text = text.replace(package[0], f'name: "{name}"', 1)
+    manifest.write_text(text.replace(f'"{package[1]}@', f'"{name}@'))
+    return name
 
 
 class Front:

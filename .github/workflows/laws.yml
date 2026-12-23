@@ -20,7 +20,7 @@ jobs:
         with:
           persist-credentials: false
       - &seed
-        uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@de81aaf202f6e4f8bf4fd2fd3b3295b92bf8b273
+        uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@0e2553c7193b92b2843c71e347772c3b23c29ae7
         id: hirsel
       - name: Check formatting
         run: git ls-files -z '*.hirsel' ':!deploy/supervisor/**' | xargs -0 -n1 hirsel fmt --check
@@ -39,36 +39,6 @@ jobs:
         with:
           persist-credentials: false
       - *seed
-      - if: matrix.package == '.'
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with: &source
-          repository: hirsel-lang/hirsel
-          # The source of the pinned bootstrap seed.
-          ref: c5906299018e29baa176de01686158906083b6d9
-          path: direct
-          persist-credentials: false
-      - if: matrix.package == '.'
-        name: Install compiler workers from the seed revision
-        working-directory: direct
-        env:
-          HIRSEL_BIN: ${{ steps.hirsel.outputs.root }}/hirsel
-        run: &workers |
-          build() {
-            "$HIRSEL_BIN" build "compiler/$1" --frozen --package-store core/vendor --no-debug-bundle -o "$2" "${@:3}"
-          }
-          streams=(--grant Stdin --grant Stdout --grant Stderr)
-          build hirsel-read-source hirsel-read-source
-          build hirsel-check-library hirsel-check-library "${streams[@]}"
-          build hirsel-check-library bind --entry local/hirsel_check_library@0/main/bind "${streams[@]}"
-          install -Dm500 -t "$(dirname "$HIRSEL_BIN")/libexec/hirsel" hirsel-read-source hirsel-check-library
-          python3 -B - <<'PY'
-          import os, runpy, sys
-          from pathlib import Path
-          sys.path.insert(0, 'tools/toolchain-dist')
-          dist = runpy.run_path('tools/toolchain-dist/build')
-          root = Path(os.environ['HIRSEL_BIN']).parent
-          dist['bind_toolchain'](root, Path('bind').resolve(), os.environ, dist['HOST_TARGET'])
-          PY
       - name: Check
         run: hirsel check "${{ matrix.package }}" --frozen --package-store core/vendor
       - name: Run package laws
@@ -93,7 +63,12 @@ jobs:
           persist-credentials: false
       - *seed
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with: *source
+        with:
+          repository: hirsel-lang/hirsel
+          # The source of the pinned bootstrap seed.
+          ref: f4c046c5ebbc0d4d1d2cf6432189240efed976eb
+          path: direct
+          persist-credentials: false
       - name: Build and test the native supervisor
         env:
           HIRSEL_DIRECT: ${{ steps.hirsel.outputs.root }}/hirsel
@@ -138,13 +113,6 @@ jobs:
         with:
           persist-credentials: false
       - *seed
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with: *source
-      - name: Install compiler workers from the seed revision
-        working-directory: direct
-        env:
-          HIRSEL_BIN: ${{ steps.hirsel.outputs.root }}/hirsel
-        run: *workers
       - name: Tier B and O7 under MemoryMax=512M
         # The runner has no user manager, so the capped unit is a system unit run as this user.
         run: |

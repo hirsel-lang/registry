@@ -916,6 +916,9 @@ class Relay:
         if self.stopped:
             return
         body = request.rfile.read(int(request.headers.get("Content-Length", 0)))
+        # Every install and refusal shares one visitor's 20 reads/s on the Front.
+        if request.command in ("GET", "HEAD"):
+            time.sleep(0.05)
         front = http.client.HTTPSConnection(
             "127.0.0.1", self.registry["port"], timeout=STEP_SECONDS,
             context=ssl.create_default_context(cafile=self.registry["ca"]))

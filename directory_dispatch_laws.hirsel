@@ -1666,7 +1666,7 @@ fn subject_scope_mcp(
     Error("missing scope MCP tool")
 }
 
-fn subject_scope_read_bound(w: WebDb, args: String, reads: u64) -> Result[(), String] waits {
+fn subject_scope_read_bound(w: WebDb, args: String, key: String) -> Result[(), String] waits {
     let query = directory_query.request("scope", args)?
     let reader = result.unwrap(store.reader(w.db))
     let Ok(
@@ -1682,8 +1682,33 @@ fn subject_scope_read_bound(w: WebDb, args: String, reads: u64) -> Result[(), St
     }
     let value: Result[String, String] = clone(seen.value)
     let _ = (take value)?
-    let actual = list.len(seen.reads)
-    require(actual == reads, "subject scopes recorded \(actual) reads, expected \(reads)")
+    // An exhausted prefix scan records one span, including gaps and the empty tail.
+    require(list.len(seen.reads) == 1, "subject scopes did not use one scan")?
+    let store.Span(low, high) = seen.reads[0] else {
+        return Error("subject scopes did not record a range")
+    }
+    let Ok(
+        Span(first, last),
+    ) = store.key_span(
+        w.tables.subject_scopes,
+        Included((clone(key), "a.dev")),
+        Included((clone(key), "z.dev")),
+    ) else {
+        return Error("cannot bound the requested fingerprint")
+    }
+    let Ok(
+        Span(other_first, other_last),
+    ) = store.key_span(
+        w.tables.subject_scopes,
+        Included((OTHER_SCOPE_KEY, "other0.dev")),
+        Included((OTHER_SCOPE_KEY, "z.dev")),
+    ) else {
+        return Error("cannot bound the unrelated grants")
+    }
+    require(
+        low <= first && high >= last && (high <= other_first || low >= other_last),
+        "subject scope scan missed the requested grants or covered unrelated grants",
+    )
 }
 
 fn check_subject_scopes(
@@ -1724,15 +1749,14 @@ fn check_subject_scopes(
         "subject scopes returned the wrong ordered grants or leaf indices",
     )?
     subject_scope_mcp(n, clock, views.mcp_address, args, wire)?
-    // Each cursor step records the candidate and the preceding gap; exhaustion records the tail.
-    subject_scope_read_bound(w, args, 3)?
+    subject_scope_read_bound(w, args, SUBJECT_SCOPE_KEY)?
     let unknown = "{\"fingerprint\":\"\(UNKNOWN_SCOPE_KEY)\"}"
     let empty = subject_scope_http(client, views.http_base, clock, unknown, 200, stamp)?
     require(
         empty == "{\"fingerprint\":\"\(UNKNOWN_SCOPE_KEY)\",\"scopes\":[]}",
         "unknown fingerprint did not return an empty result",
     )?
-    subject_scope_read_bound(w, unknown, 1)?
+    subject_scope_read_bound(w, unknown, UNKNOWN_SCOPE_KEY)?
     let broad = subject_scope_http(
         client,
         views.http_base,
@@ -1775,7 +1799,7 @@ fn check_subject_scopes(
         "rebind kept a revoked grant or failed to update the retained grant's leaf index",
     )?
     subject_scope_mcp(n, clock, views.mcp_address, args, changed)?
-    subject_scope_read_bound(w, args, 2)
+    subject_scope_read_bound(w, args, SUBJECT_SCOPE_KEY)
 }
 
 @test

@@ -81,10 +81,10 @@ STORE_BYTES = 512 << 20
 PROBE_STORE_BYTES = 1 << 20
 VOLUME_BYTES = 2 << 30
 # The writer's and Discovery's compiler designation (the supervisor's --hirsel-compiler-settings). The
-# grant funds its workers from the 512 MiB envelope and the writer needs two, so two 144 MiB check
-# workers, where the 4 GB Machine's deploy/settings.hdata funds 384 MiB each.
+# 512 MiB unit funds two 192 MiB check workers. The largest corpus package, aws_sigv4,
+# peaks at about 169 MiB. Production funds 384 MiB per worker in deploy/settings.hdata.
 COMPILER_SETTINGS = """registry.Settings(host: Host(
-    registry: Some(Registry(check: Some(Check(memory_bytes: Some(150994944),
+    registry: Some(Registry(check: Some(Check(memory_bytes: Some(201326592),
         output_bytes: Some(16777216), raw_bytes: Some(16777216), total_bytes: Some(67108864),
         history_bytes: Some(8388608))))),
     compiler: Some(CompilerPool(workers: Some(2), queue: Some(8))),

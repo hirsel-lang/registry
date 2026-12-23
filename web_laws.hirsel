@@ -2541,6 +2541,20 @@ fn web_scope_feed_log_order(
     Ok(())
 }
 
+fn saw_release_window(reads: List[store.Read], window: store.Read) -> bool {
+    let store.Span(first, end) = window else {
+        return false
+    }
+    for read in reads {
+        if let store.Span(low, high) = read {
+            if low == first && high == end {
+                return true
+            }
+        }
+    }
+    false
+}
+
 /// The same scope has 260 versions of one identity. The two rendered routes
 /// can visit the page window and one lower version per row.
 @test
@@ -2603,6 +2617,13 @@ fn web_scope_bounded_history(
         w,
         ScopeInfo(directory_scope.ScopeArgs(scope: Some("acme.dev"), fingerprint: None)),
     )
+    // The reverse scan records one span for all 100 releases. Each release also reads
+    // its predecessor. The oldest included leaf must be 160, even with 260 rows.
+    let expected = store.key_span(
+        w.tables.scope_releases,
+        Included(("acme.dev", 160u64)),
+        Included(("acme.dev", 18446744073709551615u64)),
+    )
     web_close(parent, take w)
     let (Ok(Seen(page)), Ok(Seen(atom))) = (take html, take feed) else {
         return Error("scope or Atom read did not complete")
@@ -2616,8 +2637,12 @@ fn web_scope_bounded_history(
     let _ = stdout.write(
         out, "260 releases, scope reads \(page_reads), Atom reads \(feed_reads), filtered search reads \(search_reads)\n",
     )
+    let window = expected ?=> |_| "cannot bound the scope release window"
     require(
-        page_reads >= 200 && page_reads <= 205 && feed_reads == page_reads,
+        page_reads == 104
+            && feed_reads == page_reads
+            && saw_release_window(page.reads, window)
+            && saw_release_window(atom.reads, window),
         "reading the 100-release window traversed history",
     )?
     require(search_reads > 0 && search_reads <= 5, "filtered search traversed unrelated releases")?

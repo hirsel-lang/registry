@@ -1,3 +1,6 @@
+from contextlib import redirect_stdout
+import importlib.util
+import io
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -6,6 +9,7 @@ import sys
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from urllib.parse import urlsplit
 
 
@@ -48,10 +52,10 @@ class CanaryTest(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return server.server_address[1]
 
-    def canary(self, port, p99_seconds='30'):
+    def canary(self, port, p99_seconds='30', mode='scheduled'):
         return subprocess.run(
             [sys.executable, CANARY, '--base', f'http://127.0.0.1:{port}',
-             '--mode', 'scheduled', '--window-seconds', '0', '--interval', '0',
+             '--mode', mode, '--window-seconds', '0', '--interval', '0',
              '--slow-seconds', '0.8', '--p99-seconds', p99_seconds, '--timeout', '5',
              '--package', 'hirsel.ai/decimal'],
             capture_output=True, text=True, timeout=60,
@@ -79,7 +83,7 @@ class CanaryTest(unittest.TestCase):
     def test_p99_failure_reports_connection_and_response_timings(self):
         readiness = '/v1/discovery/ready'
         port = self.stub(delays={readiness: 0.4})
-        result = self.canary(port, p99_seconds='0.3')
+        result = self.canary(port, p99_seconds='0.3', mode='post-deploy')
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         records = self.records(result)
         self.assertTrue(any(row.get('reasons') == ['p99'] for row in records))
@@ -100,8 +104,41 @@ class CanaryTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         summary = [row for row in self.records(result) if 'window' in row][-1]
         self.assertEqual(summary['failures'], 0)
-        self.assertEqual(summary['rounds'], 1)
-        self.assertEqual(summary['requests'], 6)
+        self.assertEqual(summary['window'], 5)
+        self.assertEqual(summary['rounds'], 10)
+        self.assertEqual(summary['requests'], 60)
+        self.assertEqual(summary['p99_requests'], 300)
+
+    def test_scheduled_watch_rolls_over_and_logs_each_outlier_once(self):
+        spec = importlib.util.spec_from_file_location('canary', CANARY)
+        canary = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(canary)
+        # Three outliers fit in 300 samples. After the first three expire,
+        # one in window six plus three in window seven must fail.
+        outliers = {1, 2, 3, 301, 361, 362, 363}
+        requests = 0
+
+        def read(scheme, host, port, path, timeout):
+            nonlocal requests
+            requests += 1
+            seconds = 1.25 if requests in outliers else 0.25
+            return dict(path=path, status=200, seconds=seconds, cache_control='no-store',
+                        connect_seconds=0.1, headers_seconds=seconds - 0.1, body_seconds=0)
+
+        output = io.StringIO()
+        argv = ['canary', '--base', 'https://example.test', '--mode', 'scheduled',
+                '--watch', '--window-seconds', '0', '--interval', '0']
+        with (patch.object(sys, 'argv', argv), patch.object(canary, 'read', read),
+              patch.object(canary.time, 'sleep'), patch.object(canary, 'hirsel', return_value=[]) as cli,
+              redirect_stdout(output)):
+            self.assertEqual(canary.main(), 1)
+        rows = [json.loads(line) for line in output.getvalue().splitlines()]
+        windows = [row for row in rows if 'window' in row]
+        self.assertEqual([w['p99'] for w in windows], [None] * 4 + [0.25, 0.25, 1.25])
+        self.assertEqual([w['failures'] for w in windows], [0] * 6 + [1])
+        self.assertEqual(cli.call_count, 6)
+        self.assertEqual([row['headers_seconds'] for row in rows if row.get('probe') == 'p99-outlier'],
+                         [1.15] * 7)
 
 
 if __name__ == '__main__':

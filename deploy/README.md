@@ -58,10 +58,17 @@ answer 200 within 5 s, the window's p99 must stay under 1 s, and readiness and s
 connection setup (including DNS and TLS), time from connection to response headers, and body
 read time. A red canary is a red deploy.
 
-Between deploys the hourly scheduled canary runs a 60-second window (one round every 5 s)
-every 15 minutes for 5 hours and ends red at the first red window. GitHub starts `schedule`
-runs only every few hours under load, so one run keeps watching rather than relying on a
-`*/15` cron. A concurrency group keeps one watch running and the next queued.
+Between deploys the hourly schedule starts a five-hour watch with 20 windows about 15 minutes
+apart. Each window samples all six routes with 5 s between rounds for at least 60 s and at
+least 60 requests, then runs `hirsel new`, `add` and `check`. A non-200 response, a request
+taking 5 s or more, missing `no-store` on readiness or status, or a failed CLI probe ends
+the watch immediately. Starting with the fifth window, the p99 of all requests in the
+latest five windows (at least 300 requests) must stay below 1 s. Every request taking
+1 s or more logs its timing split, even during warmup or a green watch. Dispatching
+`scheduled` manually runs five consecutive windows with the same checks.
+
+GitHub starts `schedule` runs only every few hours under load. A concurrency group keeps
+one watch running and the next queued.
 
 `config/registry.json` holds the deployment's trust pins, listener ports, enrollment keys
 and storage generation. Its `release_exempt_scopes` lists canonical scopes exempt from the

@@ -2,8 +2,8 @@
 """Probe the read-only registry canary host and the live package-manager flow.
 
 A window samples every probe route once per interval for its whole duration.
-Post-deploy runs one 30-minute window (60 s interval). Scheduled runs one
-60-second window (5 s interval). Both limits are flags so tests stay fast.
+Post-deploy runs one 30-minute window (60 s interval). Scheduled runs five
+60-second windows (5 s interval), or twenty spaced windows with --watch.
 
 Live routes were checked read-only on 2026-12-05: /p/<identity>@1,
 /versions/<identity> and /status/checkpoint are the served shapes, and
@@ -12,7 +12,7 @@ Live routes were checked read-only on 2026-12-05: /p/<identity>@1,
 """
 
 import argparse
-from collections import defaultdict
+from collections import defaultdict, deque
 import http.client
 import json
 import math
@@ -31,6 +31,8 @@ DEFAULT_PACKAGE = 'hirsel.ai/bitpack@1.0.1'
 PACKAGE = re.compile(r'[a-z0-9][a-z0-9.-]*\.[a-z]{2,}/[a-z0-9][a-z0-9_]*(?:@[0-9]+\.[0-9]+\.[0-9]+)?')
 SLOW_SECONDS = 5.0
 P99_SECONDS = 1.0
+P99_WINDOWS = 5
+WINDOW_REQUESTS = 60
 NO_STORE = ('/v1/discovery/ready', '/status/checkpoint')
 LOOPBACK = ('127.0.0.1', '::1', 'localhost')
 
@@ -105,14 +107,21 @@ def window(args, scheme, host, port, paths):
     deadline = time.monotonic() + duration
     rounds = 0
     samples = []
+    scheduled = args.mode == 'scheduled'
     while True:
-        for path in paths:
-            samples.append(read(scheme, host, port, path, args.timeout))
         rounds += 1
+        for path in paths:
+            sample = read(scheme, host, port, path, args.timeout)
+            samples.append(sample)
+            if scheduled and request_failures(args, sample):
+                return rounds, samples
         remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        if scheduled and len(samples) < WINDOW_REQUESTS:
+            time.sleep(args.interval)
+        elif remaining > 0:
+            time.sleep(min(args.interval, remaining))
+        else:
             break
-        time.sleep(min(args.interval, remaining))
     return rounds, samples
 
 
@@ -123,42 +132,50 @@ def percentile(values, quantile):
     return ordered[max(0, math.ceil(quantile * len(ordered)) - 1)]
 
 
-def failures(args, samples):
-    """Return one record per failing request, plus the window p99 gate."""
-    failed = []
-    for sample in samples:
-        reasons = []
-        if sample['status'] != 200:
-            reasons.append('status')
-        if sample['seconds'] >= args.slow_seconds:
-            reasons.append('slow')
-        if sample['path'] in NO_STORE:
-            control = (sample['cache_control'] or '').lower()
-            if 'no-store' not in control:
-                reasons.append('cache-control')
-        if reasons:
-            failed.append(dict(sample, reasons=reasons))
-    window_p99 = percentile([sample['seconds'] for sample in samples], 0.99)
-    if window_p99 >= args.p99_seconds:
-        failed.append({'path': 'window', 'status': None, 'seconds': window_p99,
+def request_failures(args, sample):
+    reasons = []
+    if sample['status'] != 200:
+        reasons.append('status')
+    if sample['seconds'] >= args.slow_seconds:
+        reasons.append('slow')
+    if sample['path'] in NO_STORE and 'no-store' not in (sample['cache_control'] or '').lower():
+        reasons.append('cache-control')
+    return reasons
+
+
+def failures(args, samples, history):
+    failed = [dict(sample, reasons=reasons) for sample in samples
+              if (reasons := request_failures(args, sample))]
+    timings = [sample['seconds'] for sample in samples]
+    if history is not None:
+        history.append(timings)
+        timings = [seconds for group in history for seconds in group]
+        if len(history) < P99_WINDOWS or len(timings) < P99_WINDOWS * WINDOW_REQUESTS:
+            return failed, None
+    p99 = percentile(timings, 0.99)
+    if p99 >= args.p99_seconds:
+        failed.append({'path': 'window', 'status': None, 'seconds': p99,
                        'cache_control': None, 'error': None, 'reasons': ['p99'],
                        'limit': args.p99_seconds})
-    return failed, window_p99
+    return failed, p99
 
 
-def summarize(number, rounds, samples, failed, window_p99):
+def summarize(number, rounds, samples, failed, p99, history):
     routes = defaultdict(list)
     for sample in samples:
         routes[sample['path']].append(sample['seconds'])
     summary = {
         'window': number, 'rounds': rounds, 'requests': len(samples),
-        'p99': round(window_p99, 4), 'slowest': round(max(
+        'p99': round(p99, 4) if p99 is not None else None,
+        'slowest': round(max(
             (sample['seconds'] for sample in samples), default=0.0), 4),
         'routes': {path: {'max': round(max(seconds), 4),
                           'p99': round(percentile(seconds, 0.99), 4)}
                    for path, seconds in sorted(routes.items())},
         'failures': len(failed),
     }
+    if history is not None:
+        summary['p99_requests'] = sum(map(len, history))
     print(json.dumps(summary, separators=(',', ':')), flush=True)
 
 
@@ -212,6 +229,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--base', help='canary base URL, e.g. https://<CANARY_HOST>')
     parser.add_argument('--mode', choices=('post-deploy', 'scheduled'), default='scheduled')
+    parser.add_argument('--watch', action='store_true',
+                        help='run 20 scheduled windows with 14 minutes between windows')
     parser.add_argument('--window-seconds', type=float,
                         help='sampling window length (default: 1800 post-deploy, 60 scheduled)')
     parser.add_argument('--interval', type=float,
@@ -219,7 +238,7 @@ def main():
     parser.add_argument('--slow-seconds', type=float, default=SLOW_SECONDS,
                         help='per-request ceiling (default 5)')
     parser.add_argument('--p99-seconds', type=float, default=P99_SECONDS,
-                        help='per-window p99 ceiling (default 1)')
+                        help='p99 ceiling (default 1)')
     parser.add_argument('--timeout', type=float, default=15.0,
                         help='socket timeout per request (default 15)')
     parser.add_argument('--package', default=DEFAULT_PACKAGE,
@@ -228,6 +247,8 @@ def main():
                         help='released toolchain binary for the 5309 flow')
     args = parser.parse_args()
 
+    if args.watch and args.mode != 'scheduled':
+        parser.error('--watch requires scheduled mode')
     if args.window_seconds is None:
         args.window_seconds = 1800.0 if args.mode == 'post-deploy' else 60.0
     if args.interval is None:
@@ -255,23 +276,30 @@ def main():
                       'slow_seconds': args.slow_seconds, 'p99_seconds': args.p99_seconds,
                       'package': args.package}, separators=(',', ':')), flush=True)
 
-    rounds, samples = window(args, scheme, host, port, probes(package))
-    failed, window_p99 = failures(args, samples)
-    for failure in failed:
-        print(json.dumps(failure, separators=(',', ':')), flush=True)
-    if window_p99 >= args.p99_seconds:
-        for sample in samples:
-            if sample['seconds'] >= args.p99_seconds:
-                timing = dict(sample, probe='p99-outlier')
-                print(json.dumps(timing, separators=(',', ':')), flush=True)
-    summarize(1, rounds, samples, failed, window_p99)
-
-    if failed:
-        return 1
-    failed = hirsel(args)
-    for failure in failed:
-        print(json.dumps(failure, separators=(',', ':')), flush=True)
-    return 1 if failed else 0
+    scheduled = args.mode == 'scheduled'
+    windows = 20 if args.watch else P99_WINDOWS if scheduled else 1
+    history = deque(maxlen=P99_WINDOWS) if scheduled else None
+    for number in range(1, windows + 1):
+        if number > 1 and args.watch:
+            time.sleep(840)
+        rounds, samples = window(args, scheme, host, port, probes(package))
+        failed, p99 = failures(args, samples, history)
+        for failure in failed:
+            print(json.dumps(failure, separators=(',', ':')), flush=True)
+        if scheduled or p99 >= args.p99_seconds:
+            for sample in samples:
+                if sample['seconds'] >= args.p99_seconds:
+                    timing = dict(sample, probe='p99-outlier')
+                    print(json.dumps(timing, separators=(',', ':')), flush=True)
+        summarize(number, rounds, samples, failed, p99, history)
+        if failed:
+            return 1
+        failed = hirsel(args)
+        for failure in failed:
+            print(json.dumps(failure, separators=(',', ':')), flush=True)
+        if failed:
+            return 1
+    return 0
 
 
 if __name__ == '__main__':

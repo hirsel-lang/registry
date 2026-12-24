@@ -1478,6 +1478,39 @@ fn fixed_packet(scope: String, root: String) -> Bytes {
     packet(meta, blob(content))
 }
 
+/// bug: the compiler's refusal of unreadable content reaches the publisher as the general
+/// sentence, which names no content.
+/// oracle: registry.md §1 names it by its root. LONG_ROOT is §2's root of the bytes sent.
+fn unreadable_head(
+    client: std.http_client.Client,
+    scope: String,
+    random: Random,
+) -> Result[(), String] waits {
+    let intent = fixed_intent(scope, LONG_ROOT)
+    let mut raw: Bytes = list.with_capacity(64)
+    result
+        .unwrap(secret.sign(
+        ed25519_secret(RELEASE_PKCS8),
+        Ed25519,
+        random,
+        string.as_bytes(intent),
+        mut raw,
+    ))
+    let mut signature = string.new()
+    std.base64.encode(mut signature, raw)
+    let meta = "[\(intent),\(SUB_A),\(pending.quoted(signature)),[\"\(LONG_ROOT)\"],[]]"
+    let (code, body) = exchange(client, "POST", "/v1/submit", packet(meta, blob("\(FIRST_C)00")))?
+    let mut failures: List[String] = list.new()
+    refusal_detail(
+        mut failures,
+        code,
+        take body, "[\"check-failed\",\"package content at sha256:\(LONG_ROOT) fails the archive encoding or header rules\"]",
+    )
+    let mut message = string.new()
+    std.string.join(mut message, failures, "\n")
+    require(list.len(failures) == 0, message)
+}
+
 @test
 fn g14_fixed_audience_race(
     c: Compiler,
@@ -1547,6 +1580,7 @@ fn g14_fixed_audience_race(
             )?
         }
     }
+    unreadable_head(client, scopes[(won + 1) % 4], random)?
     let _ = take client
     let _ = finish_abuse_origin(take origin)
     Ok(())

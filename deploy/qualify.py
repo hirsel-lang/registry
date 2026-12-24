@@ -68,7 +68,8 @@ def grant_set(keys):
 def build(args):
     validate_staging(args)
     script = Path(__file__).with_name('build.sh')
-    subprocess.run(['sh', script, args.toolchain, args.image, args.host],
+    approve = ['--approve', args.approve] if args.approve else []
+    subprocess.run(['sh', script, args.toolchain, args.image, '--host', args.host, *approve],
                    stdout=sys.stderr, check=True)
     configure(args)
 
@@ -561,6 +562,7 @@ def main():
         stage = commands.add_parser(action.__name__)
         if action == build:
             stage.add_argument('toolchain', type=Path)
+            stage.add_argument('--approve', help='the digest of the grants you reviewed')
         else:
             stage.add_argument('hirsel', type=Path)
         for name in ('image', 'keys', 'client'):

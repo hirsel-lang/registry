@@ -55,5 +55,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--hirsel', type=Path, required=True)
     fixture.HIRSEL = parser.parse_args().hirsel.resolve()
+    fixture.isolate()
     suite = unittest.TestSuite([CurlSmoke('test_curl_unix')])
     raise SystemExit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())

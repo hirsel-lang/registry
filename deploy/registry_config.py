@@ -4,11 +4,16 @@ import argparse
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import tempfile
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
-GIB = 1 << 30
+# The programs that read the public origin. The build refuses a missing or an unused host.
+HOST_READERS = ('discovery', 'discovery_cli', 'prepare_directory', 'snapshot_length')
+DEPLOYED = ('supervisor', 'registry_front', 'writer', *HOST_READERS)
+
 
 def read(config):
     deploy = json.loads((config / 'registry.json').read_text())
@@ -80,90 +85,27 @@ def write_front(config, deploy, *, qualification=False):
     return write_enrollment(config, deploy)
 
 
-def program(entry, root_limit, grants, dirs=()):
-    """The build arguments of one program. Directories bind to its parameters in order."""
-    return ['--entry', f'hirsel.ai/registry@1/{entry}', '--set', f'build.root_limit={root_limit}',
-            *(word for grant in grants for word in ('--grant', grant)),
-            *(word for path in dirs for word in ('--dir', path))]
+def build(hirsel, programs, output, *options, approve=None, review=True):
+    """Build these programs of app.hirsel into `output`. An App build writes only below the
+    checkout, so each executable moves from there. No program ships a helper beside it.
 
-
-def at(address, port):
-    return f'{address} {port}-{port}'
-
-
-def front(ports, config, assets, tunnel, accepts):
-    """The deployed Front. Its public listener is a Unix socket in the tunnel directory."""
-    connects = [f'Connect {at("127.0.0.1/32", port)}' for port in ports]
-    net = ';'.join([f'UnixRoot tunnel {tunnel}', 'UnixListen tunnel origin.sock',
-                    *accepts, *connects])
-    return program('front/main', 2 * GIB, ['Stderr', 'Clock', 'Tasks', f'ReadOnlyDir={config}',
-                                           f'ReadOnlyDir={assets}', f'Net={net}'])
-
-
-def deployed(deploy, host):
-    """Every service program of the image. The supervisor's grants are in its own manifest."""
-    writer, mcp, discovery = ports(deploy)
-    snapshot_host = hostname(deploy['storage']['endpoint'])
-    writer_addr = at('127.0.0.1/32', writer)
-    listens = f'Listen {at("127.0.0.1/32", mcp)};Listen {at("127.0.0.1/32", discovery)}'
-    public_reads = ('Connect 0.0.0.0/0 443-443 public;Connect ::/0 443-443 public;'
-                    f'Resolve {host};Tls {host} 443-443 System')
-    # The writer's loopback port serves the guest; a release Machine reads the public origin.
-    snapshots = (f'Net=Connect {writer_addr};{public_reads};'
-                 f'Resolve *.{snapshot_host};Tls *.{snapshot_host} 443-443 System')
-    snapshot_keys = ['Env=SNAPSHOT_ACCESS_KEY_ID',
-                     'Secret:snapshot_secret=env:SNAPSHOT_SECRET_ACCESS_KEY kdf']
-    service = ['Stderr', 'Clock', 'Tasks']
-    config, projection = '/etc/hirsel/registry', '/data/projection'
-    return {
-        'registry_front': front(
-            (writer, mcp, discovery), '/etc/hirsel/registry-front', '/opt/registry/assets',
-            '/run/registry-tunnel',
-            [f'Listen {at("0.0.0.0/0", 8081)}', f'Listen {at("::/0", 8081)}']),
-        # The writer stages each admitted upload in its own private directory before the check.
-        'writer': program('main/static_main', 4 * GIB, [
-            *service, 'Compiler', 'Random',
-            f'Net=Listen {writer_addr};Connect 0.0.0.0/0 1-65535 public;'
-            'Connect ::/0 1-65535 public;Resolve *;Tls * 1-65535 System',
-            'Env=AWS_ACCESS_KEY_ID',
-            'Secret:bucket_secret=env:AWS_SECRET_ACCESS_KEY kdf',
-            'Secret:release_signer=file:/run/registry-keys/log sign(ed25519)',
-            'Secret:status_signer=file:/run/registry-keys/status sign(ed25519)',
-        ], [config, '/var/cache/registry-stage']),
-        # Discovery funds the projection writer and its replay work independently of the loop image.
-        'discovery': program('discovery/main', 8 * GIB, [
-            *service, 'Compiler', 'Random', f'Net={listens};Connect {writer_addr};{public_reads}',
-        ], [config, projection]),
-        'discovery_cli': program('discovery_cli/main', 4 * GIB, [
-            *service, 'Compiler', 'Stdout', f'Net=Connect {writer_addr};{public_reads}',
-        ], [config, projection]),
-        'prepare_directory': program('directory_prepare/main', 4 * GIB, [
-            *service, 'Compiler', 'Random', snapshots, *snapshot_keys,
-        ], [config, projection]),
-        'snapshot_length': program('directory_prepare/length', 4 * GIB, [
-            *service, 'Random', 'Stdout', snapshots, *snapshot_keys,
-        ], [config]),
-    }
-
-
-# The loopback Registry reaches 127.0.0.1 only and signs with throwaway keys in its state
-# directory. Its relative directories name files there.
-LOOPBACK = 'Net=Listen 127.0.0.1/32 0-65535;Connect 127.0.0.1/32 1-65535'
-LOCAL = {
-    'front': program('front/local_main', 2 * GIB, ['Stderr', 'Clock', 'Tasks', 'Random', LOOPBACK],
-                     ['.', 'assets']),
-    'writer': program('main/local_main', 8 * GIB, [
-        'Stderr', 'Clock', 'Tasks', 'Compiler', 'Random', f'{LOOPBACK};Resolve 127.0.0.1',
-    ], ['.', 'stage']),
-    'discovery': program('discovery/main', 8 * GIB, [
-        'Stderr', 'Clock', 'Tasks', 'Compiler', 'Random', LOOPBACK,
-    ], ['config', 'projection']),
-}
-
-
-def build(hirsel, arguments, output, **options):
-    return subprocess.run([hirsel, 'build', '.', '--frozen', '--package-store', 'core/vendor',
-                           *arguments, '--output', output], cwd=ROOT, **options)
+    The operator approves the grants of a deployed image, at a terminal or by the digest that the
+    refused build prints. A check on this machine passes `review=False`.
+    """
+    (ROOT / '.hirsel-core').mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=ROOT / '.hirsel-core') as stage:
+        command = [hirsel, 'build', 'app.hirsel', '--frozen', '--package-store', 'core/vendor',
+                   *(word for name in programs for word in ('--member', name)), *options,
+                   '-o', Path(stage).relative_to(ROOT)]
+        if not review:
+            asked = subprocess.run([*command, '--json'], cwd=ROOT, stdout=subprocess.PIPE)
+            result = json.loads(asked.stdout)['result'] or {}
+            approve = result.get('review', {}).get('digest')
+        if approve:
+            command += ['--approve', approve]
+        subprocess.run(command, cwd=ROOT, check=True)
+        for name in programs:
+            shutil.move(Path(stage) / name / name, output / name.removeprefix('local_'))
 
 
 def main():
@@ -172,27 +114,30 @@ def main():
     parser.add_argument('image', type=Path)
     parser.add_argument('--host')
     parser.add_argument('--hirsel', type=Path, help='also build the programs into the image')
-    parser.add_argument('--local', nargs='+', choices=LOCAL, metavar='PROGRAM',
+    parser.add_argument('--approve', help='the digest of the grants you reviewed')
+    parser.add_argument('--local', nargs='+', choices=('front', 'writer', 'discovery'),
                         help='build only these loopback programs')
     args = parser.parse_args()
     if args.local:
         if not args.hirsel:
             parser.error('--local needs --hirsel')
-        for name in args.local:
-            build(args.hirsel, LOCAL[name], args.image.resolve() / name, check=True)
+        build(args.hirsel, [f'local_{name}' for name in args.local], args.image, review=False)
         return
     deploy = read(args.source / 'config')
     host = hostname('https://' + args.host) if args.host else hostname(deploy['trust']['origin'])
-    programs = deployed(deploy, host)
     config = args.image / 'config'
     config.mkdir(exist_ok=True)
     (config / 'registry.json').write_bytes((args.source / 'config/registry.json').read_bytes())
     (config / 'builtin-route.json').write_bytes(compact(deploy['trust']))
     write_front(args.image / 'front_config', deploy)
     if args.hirsel:
-        for name, arguments in programs.items():
-            build(args.hirsel, arguments, args.image.resolve() / name, check=True)
+        build(args.hirsel, DEPLOYED, args.image, *(
+            word for name in HOST_READERS for word in ('--set', f'program.{name}.host={host}')
+        ), approve=args.approve)
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        raise SystemExit(error.returncode)

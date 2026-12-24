@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tier B: the Registry stack and the real CLI under one 512 MiB memory cap (plan §3.4, O7).
 
-The driver builds the loopback Front, writer and Discovery (registry_config.LOCAL) from this
+The driver builds the loopback Front, writer and Discovery (app.hirsel's `local_` programs) from this
 checkout with the toolchain on --hirsel, then starts them the way the supervisor does, inside
 one systemd unit with MemoryMax=512M, MemorySwapMax=0 and a delegated cgroup per process. The
 driver and every `hirsel` client run outside the cap. Clients reach the stack only through the
@@ -276,16 +276,9 @@ class Stack:
 # ---------------------------------------------------------------------------------------------
 # The driver.
 
-def build(hirsel, out, names=tuple(registry_config.LOCAL)):
+def build(hirsel, out, names=("front", "writer", "discovery")):
     out.mkdir(parents=True)
-
-    def one(name):
-        result = registry_config.build(hirsel, registry_config.LOCAL[name], out / name,
-                                       capture_output=True, text=True, timeout=1800)
-        require(result.returncode == 0, f"building {name} failed:\n{result.stdout}{result.stderr}")
-
-    with concurrent.futures.ThreadPoolExecutor(3) as pool:
-        list(pool.map(one, names))
+    registry_config.build(hirsel, [f"local_{name}" for name in names], out, review=False)
 
 
 def fetch_corpus(work):

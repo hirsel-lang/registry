@@ -74,10 +74,16 @@ def raw_status(*args, **kwargs):
     return raw_response(*args, **kwargs)[0]
 
 
-def free_port():
-    with socket.socket() as sock:
-        sock.bind(('127.0.0.1', 0))
-        return sock.getsockname()[1]
+def isolate():
+    """Restart in private network and mount namespaces. The front's ports and tunnel are fixed."""
+    if os.environ.get('REGISTRY_FRONT_ISOLATED'):
+        return
+    script = ('ip link set lo up && mount -t tmpfs tmpfs /run && mkdir /run/registry-tunnel && '
+              f'exec setpriv --reuid={os.getuid()} --regid={os.getgid()} --init-groups '
+              'env REGISTRY_FRONT_ISOLATED=1 "$@"')
+    os.execvp('sudo', ['sudo', '-nE', 'unshare', '--net', '--mount', 'sh', '-c', script, 'sh',
+                       f'HOME={os.environ["HOME"]}', f'PATH={os.environ["PATH"]}',
+                       sys.executable, *sys.argv])
 
 
 class Upstream(BaseHTTPRequestHandler):
@@ -222,27 +228,21 @@ class FrontTest(unittest.TestCase):
         cls.addClassCleanup(scratch.cleanup)
         cls.work = Path(scratch.name)
         cls.work.chmod(0o711)
-        cls.tunnel = cls.work / 'tunnel'
-        cls.tunnel.mkdir()
+        cls.tunnel = Path('/run/registry-tunnel')
         subprocess.run(['sudo', '-n', 'chown', f'{os.getuid()}:{CLOUDFLARED}', cls.tunnel],
                        check=True)
         subprocess.run(['sudo', '-n', 'chmod', '2710', cls.tunnel], check=True)
         cls.origin = cls.tunnel / 'origin.sock'
-        cls.health = ('127.0.0.1', free_port())
+        cls.health = ('127.0.0.1', 8081)
         controls = registry_config.read(DEPLOY / 'config')
-        ports = {role: free_port() for role in ('writer', 'mcp', 'discovery')}
-        controls['writer_port'], controls['mcp_port'], controls['json_port'] = ports.values()
-        cls.ports = ports
+        cls.ports = dict(zip(('writer', 'mcp', 'discovery'), registry_config.ports(controls)))
         cls.config = cls.work / 'config'
         registry_config.write_front(cls.config, controls)
-        conf = cls.config / 'front.json'
-        conf.write_text(json.dumps({**json.loads(conf.read_text()), 'ready_port': cls.health[1]}))
+        registry_config.build(HIRSEL, ['registry_front'], cls.work,
+                              '--rebind-dir', f'registry_front.conf={cls.config}',
+                              '--rebind-dir', f'registry_front.files={DEPLOY / "assets"}',
+                              review=False)
         cls.executable = cls.work / 'registry_front'
-        accepts = [f'Listen {registry_config.at(address, cls.health[1])}'
-                   for address in ('127.0.0.1/32', '::/0', '0.0.0.0/0')]
-        registry_config.build(HIRSEL, registry_config.front(
-            ports.values(), cls.config, DEPLOY / 'assets', cls.tunnel, accepts,
-        ), cls.executable, check=True)
 
     @contextlib.contextmanager
     def front(self):
@@ -571,4 +571,5 @@ if __name__ == '__main__':
     parser.add_argument('--hirsel', required=True, type=lambda s: Path(s).resolve())
     args, unittest_args = parser.parse_known_args()
     HIRSEL = args.hirsel
+    isolate()
     unittest.main(argv=[sys.argv[0], *unittest_args])

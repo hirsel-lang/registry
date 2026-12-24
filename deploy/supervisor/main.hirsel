@@ -34,6 +34,21 @@ fn private_dir(h: Guest, path: String, uid: u64) -> Result[(), String] waits {
     Ok(())
 }
 
+// The source of each secret a service takes. Its policy is in the Registry's manifest.
+fn secrets(name: String) -> List[String] {
+    if name == "writer" {
+        return [
+            "bucket_secret=env:AWS_SECRET_ACCESS_KEY",
+            "release_signer=file:/run/registry-keys/log",
+            "status_signer=file:/run/registry-keys/status",
+        ]
+    }
+    if name == "snapshot_length" || name == "prepare_directory" {
+        return ["snapshot_secret=env:SNAPSHOT_SECRET_ACCESS_KEY"]
+    }
+    []
+}
+
 // The launcher receives only this explicit environment, never the guest's.
 fn service(h: Guest, name: String, uid: u64, op: u64) -> Result[Reply, String] waits {
     let work = "/tmp/registry-\(name)"
@@ -53,6 +68,9 @@ fn service(h: Guest, name: String, uid: u64, op: u64) -> Result[Reply, String] w
         )
         if uid != FRONT {
             list.push(mut words, "--")
+            for secret in secrets(name) {
+                list.push(mut words, "--hirsel-secret=\(secret)")
+            }
             if name != "snapshot_length" && exists(h, SETTINGS)? {
                 list.push(mut words, "--hirsel-compiler-settings=\(SETTINGS)")
             }

@@ -20,7 +20,10 @@ Install the signed Linux Hirsel toolchain. Pass the directory containing the ins
 
 The supervisor is a workspace member that depends only on `std@1`. Its manifest holds its
 grants and root limit. The grants and root limits of the services, and of the loopback programs
-that the local boot and the checks run, are in `registry_config.py`. Unpack the compiler seed
+that the local boot and the checks run, are in `app.hirsel`. The root `hirsel.hdata` declares
+every grant that one of them takes and each secret's policy and source; the supervisor names
+the source again when it starts a program. The loopback ports and the snapshot bucket's host in
+`app.hirsel` must match `config/registry.json`; a service is denied any other. Unpack the compiler seed
 that the Registry laws workflow uses into `$seed`, and check out `hirsel-lang/hirsel` at
 the revision pinned in that workflow as `$direct_source` for the runtime object builder.
 The checked supervisor has a 64 MiB root limit, read-only config, seven named
@@ -34,6 +37,10 @@ export HIRSEL_DIRECT="$seed/hirsel" HIRSEL_RT_BUILD="$direct_source/compiler/reg
 (cd "$direct_source/compiler" && "$HIRSEL_DIRECT" build hirsel-runtime-build --frozen -o registry-rt-build)
 deploy/build.sh "$toolchain" "$image_dir"
 ```
+
+The build asks you to approve the grants that reach beyond the checkout. Without a terminal it
+prints them and stops. Review them, then repeat the command with `--approve` and the printed
+digest.
 
 To verify the supervisor alone, use an empty output directory. The Linux tests
 use passwordless sudo, isolated PID, mount and network namespaces, a chroot,
@@ -77,7 +84,7 @@ and storage generation. Its `release_exempt_scopes` lists canonical scopes exemp
 rolling release count. Frame, byte and abuse limits still apply. The writer and Directory
 tools read the config directly. The image build uses `registry_config.py` to write the front's host and loopback ports,
 the built-in route for the Directory's install instructions, and the static
-enrollment document. The two buckets
+enrollment document, and to give the public host to the App build. The two buckets
 share `storage.prefix`. If both use
 the same physical bucket, the writer and snapshot tool append `registry/` and `snapshots/`
 respectively.

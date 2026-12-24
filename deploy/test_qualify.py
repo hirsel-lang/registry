@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import stat
@@ -276,6 +277,17 @@ class RegistryConfigTest(unittest.TestCase):
                 'discovery': 9203, 'qualification': False, 'ready_port': 8081,
             })
 
+    def test_app_grants_the_ports_and_snapshot_host_of_the_config(self):
+        """A service is denied any other port or bucket host, and no build compares the two files."""
+        app = (DEPLOY.parent / 'app.hirsel').read_text()
+        deploy = registry_config.read(DEPLOY / 'config')
+        granted = dict(re.findall(r'^    let (writer|mcp|json): u64 = (\d+)$', app, re.M))
+        self.assertEqual({f'{name}_port': int(port) for name, port in granted.items()},
+                         {key: deploy[key] for key in ('writer_port', 'mcp_port', 'json_port')})
+        # Requests name the bucket as a subdomain of the endpoint.
+        self.assertEqual(re.findall(r'\breads\("([^"{]+)"\)', app),
+                         ['*.' + registry_config.hostname(deploy['storage']['endpoint'])])
+
     def test_configure_projects_a_staging_enrollment(self):
         with tempfile.TemporaryDirectory() as work:
             base = Path(work)
@@ -349,6 +361,15 @@ if name not in ('cloudflared', 'registry_front'):
     assert leaf.read_text() == '0'
     assert ('--hirsel-compiler-settings=/etc/hirsel/registry/settings.hdata' in sys.argv) == (name != 'snapshot_length')
     assert ('--hirsel-registry-host-settings=/etc/hirsel/host.hdata' in sys.argv) == (name == 'discovery')
+    options = sys.argv[sys.argv.index('--') + 1:]
+    snapshot = ['--hirsel-secret=snapshot_secret=env:SNAPSHOT_SECRET_ACCESS_KEY']
+    secrets = dict(prepare_directory=snapshot, snapshot_length=snapshot, writer=[
+        '--hirsel-secret=bucket_secret=env:AWS_SECRET_ACCESS_KEY',
+        '--hirsel-secret=release_signer=file:/run/registry-keys/log',
+        '--hirsel-secret=status_signer=file:/run/registry-keys/status',
+    ]).get(name, [])
+    assert options[:len(secrets)] == secrets and 'secret' not in ''.join(options[len(secrets):])
+assert not any(value in ' '.join(sys.argv) for value in ('test-writer', 'test-reader', 'test-connector'))
 if name == 'writer':
     for key in ['log', 'status']:
         fifo = Path('/run/registry-keys') / key

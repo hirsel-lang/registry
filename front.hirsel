@@ -345,33 +345,26 @@ fn public_route(
 fn routes(health: bool) -> std.router.Router[Front] {
     let mut builder: std.router.Builder[Front] = std.router.builder()
     if health {
+        let mut ready = std.router.raw(health_route)
+        ready.body_max = Some(DIRECTORY_BODY)
+        ready.stream_bytes = Some(front_proxy.STREAM_BYTES)
         result
             .unwrap(std.router.add_tagged(
             mut builder,
             "GET",
             "/v1/discovery/ready",
             encode_route(InternalReadyRoute),
-            std.router.Route(
-                handler: health_route,
-                body_max: Some(DIRECTORY_BODY),
-                upgrade_bytes: None,
-                stream_bytes: Some(front_proxy.STREAM_BYTES),
-                steps: None,
-            ),
+            take ready,
         ))
+        let mut liveness = std.router.raw(liveness_route)
+        liveness.body_max = Some(DIRECTORY_BODY)
         result
             .unwrap(std.router.add_tagged(
             mut builder,
             "GET",
             "/healthz",
             encode_route(LivenessRoute),
-            std.router.Route(
-                handler: liveness_route,
-                body_max: Some(DIRECTORY_BODY),
-                upgrade_bytes: None,
-                stream_bytes: None,
-                steps: None,
-            ),
+            take liveness,
         ))
         return result.unwrap(std.router.build(take builder))
     }
@@ -401,19 +394,16 @@ fn routes(health: bool) -> std.router.Router[Front] {
         // Register these together so a GET cannot fall through to a broader
         // read-only route where the same path has a narrower POST endpoint.
         for method in ["GET", "POST", "DELETE"] {
+            let mut public = std.router.raw(public_route)
+            public.body_max = Some(body_max)
+            public.stream_bytes = Some(front_proxy.STREAM_BYTES)
             result
                 .unwrap(std.router.add_tagged(
                 mut builder,
                 method,
                 pattern,
                 encode_route(route),
-                std.router.Route(
-                    handler: public_route,
-                    body_max: Some(body_max),
-                    upgrade_bytes: None,
-                    stream_bytes: Some(front_proxy.STREAM_BYTES),
-                    steps: None,
-                ),
+                take public,
             ))
         }
     }

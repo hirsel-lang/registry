@@ -1,0 +1,163 @@
+// The programs of the deployed image, and the loopback programs of the local boot and the checks.
+// The root manifest declares every grant that one of them takes, and each program keeps only its own.
+fn at(kind: String, cidr: String, first: u64, last: u64) -> String {
+    "Net(\(kind)(cidr: \"\(cidr)\", first_port: \(first), last_port: \(last)))"
+}
+
+fn public(cidr: String, first: u64, last: u64) -> String {
+    "Net(Connect(cidr: \"\(cidr)\", first_port: \(first), last_port: \(last), public_only: true))"
+}
+
+fn listen(port: u64) -> String {
+    at("Listen", "127.0.0.1/32", port, port)
+}
+
+fn connect(port: u64) -> String {
+    at("Connect", "127.0.0.1/32", port, port)
+}
+
+fn reads(host: String) -> List[String] {
+    ["Net(Resolve(\"\(host)\"))", "Net(Tls(\"\(host) 443-443 System\"))"]
+}
+
+fn plus(base: List[String], more: List[String]) -> List[String] {
+    let mut out = clone(base)
+    for row in more {
+        list.push(mut out, clone(row))
+    }
+    take out
+}
+
+fn member(p: app.ProgramRef, gib: u64, allow: List[String]) -> app.Decl {
+    app
+        .group([
+        app.entry(p),
+        app.program_root_limit(p, gib * 1073741824),
+        app.program_grants(p, allow),
+    ])
+}
+
+// A program that reaches 127.0.0.1 only and signs with throwaway keys in its state directory.
+fn loopback(p: app.ProgramRef, gib: u64, allow: List[String]) -> app.Decl {
+    let local: List[
+        String,
+    ] = [at("Listen", "127.0.0.1/32", 0, 65535), at("Connect", "127.0.0.1/32", 1, 65535)]
+    member(p, gib, plus(local, allow))
+}
+
+pub fn compose() -> app.App {
+    let writer: u64 = 8111
+    let mcp: u64 = 8112
+    let json: u64 = 8113
+    let service: List[String] = ["Stderr", "Clock", "Tasks"]
+    let checked = plus(service, ["Args", "Compiler"])
+    let config = "Dir(\"/etc/hirsel/registry\")"
+    let projection = "Dir(\"/data/projection\")"
+    let public_reads = plus(
+        [public("0.0.0.0/0", 443, 443), public("::/0", 443, 443)],
+        reads("{host}"),
+    )
+    let upstream = plus([connect(writer)], public_reads)
+    let snapshots = plus(
+        plus(upstream, reads("*.fly.storage.tigris.dev")),
+        [
+            "Env([\"SNAPSHOT_ACCESS_KEY_ID\"])",
+            "Secret(parameter: \"snapshot_secret\", policy: \"kdf\")",
+        ],
+    )
+    app.new(
+        "registry",
+        [
+            member(
+                app.program_entry("registry_front", ".", "front.main"),
+                2,
+                plus(
+                    service,
+                    [
+                        "ReadOnlyDir(\"/etc/hirsel/registry-front\")",
+                        "ReadOnlyDir(\"/opt/registry/assets\")",
+                        "Net(UnixRoot(label: \"tunnel\", path: \"/run/registry-tunnel\"))",
+                        "Net(UnixListen(label: \"tunnel\", path: \"origin.sock\"))",
+                        at("Listen", "0.0.0.0/0", 8081, 8081),
+                        at("Listen", "::/0", 8081, 8081),
+                        connect(writer),
+                        connect(mcp),
+                        connect(json),
+                    ],
+                ),
+            ),
+            member(
+                app.program_entry("writer", ".", "main.static_main"),
+                4,
+                plus(
+                    checked,
+                    [
+                        "Random",
+                        clone(config),
+                        "Dir(\"/var/cache/registry-stage\")",
+                        listen(writer),
+                        public("0.0.0.0/0", 1, 65535),
+                        public("::/0", 1, 65535),
+                        "Net(Resolve(\"*\"))",
+                        "Net(Tls(\"* 1-65535 System\"))",
+                        "Env([\"AWS_ACCESS_KEY_ID\"])",
+                        "Secret(parameter: \"bucket_secret\", policy: \"kdf\")",
+                        "Secret(parameter: \"release_signer\", policy: \"sign(ed25519)\")",
+                        "Secret(parameter: \"status_signer\", policy: \"sign(ed25519)\")",
+                    ],
+                ),
+            ),
+            member(
+                app.program_entry("discovery", ".", "discovery.main"),
+                8,
+                plus(
+                    plus(
+                        checked,
+                        ["Random", clone(config), clone(projection), listen(mcp), listen(json)],
+                    ),
+                    upstream,
+                ),
+            ),
+            member(
+                app.program_entry("discovery_cli", ".", "discovery_cli.main"),
+                4,
+                plus(plus(checked, ["Stdout", clone(config), clone(projection)]), upstream),
+            ),
+            member(
+                app.program_entry("prepare_directory", ".", "directory_prepare.main"),
+                4,
+                plus(plus(checked, ["Random", clone(config), clone(projection)]), snapshots),
+            ),
+            member(
+                app.program_entry("snapshot_length", ".", "directory_prepare.length"),
+                4,
+                plus(plus(service, ["Args", "Random", "Stdout", clone(config)]), snapshots),
+            ),
+            app.entry(app.program("supervisor", "deploy/supervisor")),
+            loopback(
+                app.program_entry("local_front", ".", "front.local_main"),
+                2,
+                plus(service, ["Random", "Dir(\".\")", "Dir(\"assets\")"]),
+            ),
+            loopback(
+                app.program_entry("local_writer", ".", "main.local_main"),
+                8,
+                plus(
+                    service,
+                    [
+                        "Compiler",
+                        "Random",
+                        "Dir(\".\")",
+                        "Dir(\"stage\")",
+                        "Net(Resolve(\"127.0.0.1\"))",
+                    ],
+                ),
+            ),
+            loopback(
+                app.program_entry("local_discovery", ".", "discovery.main"),
+                8,
+                plus(checked, ["Random", "Dir(\"config\")", "Dir(\"projection\")"]),
+            ),
+        ],
+    )
+}

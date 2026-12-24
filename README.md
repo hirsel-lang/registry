@@ -6,7 +6,7 @@ The workspace keeps the identities `hirsel.ai/registry@1`, `hirsel.ai/registry_a
 
 ## Toolchain
 
-CI runs on the `bootstrap-4fc037ac` compiler seed, which the pinned [`setup-hirsel-direct`](https://github.com/hirsel-lang/.github/blob/main/.github/actions/setup-hirsel-direct/action.yml) action downloads and checks. The registry reads `registry.Settings` through the `registry_policy@1` package bundled with Hirsel.
+CI runs on the `bootstrap-09acc7dd` compiler seed, which the pinned [`setup-hirsel-direct`](https://github.com/hirsel-lang/.github/blob/main/.github/actions/setup-hirsel-direct/action.yml) action downloads and checks. The registry reads `registry.Settings` through the `registry_policy@1` package bundled with Hirsel.
 
 With the seed on PATH, run these for each of `.`, `registry_auth` and `tlog`:
 

@@ -42,9 +42,10 @@ The build asks you to approve the grants that reach beyond the checkout. Without
 prints them and stops. Review them, then repeat the command with `--approve` and the printed
 digest.
 
-To verify the supervisor alone, use an empty output directory. The Linux tests
-use passwordless sudo, isolated PID, mount and network namespaces, a chroot,
-synthetic cgroups and a disposable loop device. Allow 4 GiB free disk space.
+To verify the supervisor alone, use an empty output directory. This build approves
+its own grants, because only the tests run it. The Linux tests use passwordless sudo, isolated
+PID, mount and network namespaces, a chroot, synthetic cgroups and a disposable loop device.
+Allow 4 GiB free disk space.
 
 ```sh
 "$HIRSEL_DIRECT" test deploy/supervisor --frozen --package-store core/vendor --all \

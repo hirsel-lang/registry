@@ -121,7 +121,7 @@ When changing ingress, verify a candidate Machine and tunnel while the serving
 Machine continues to take traffic. Promote the verified connector and retire the
 old Machine after the production path serves the same release catalog.
 
-Fly attaches the bucket's `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` secrets. Supply the release and status signers through `REGISTRY_LOG_DER` and `REGISTRY_STATUS_DER` as base64-encoded Ed25519 PKCS#8 DER. The launcher delivers each signer to the writer through a private FIFO. The legal signer stays in operator custody and Fly secrets. Discovery receives a Compiler grant for the `source` tool and reads the writer on loopback.
+Fly attaches the bucket's `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` secrets. Supply the release and status signers through `REGISTRY_LOG_DER` and `REGISTRY_STATUS_DER` as base64-encoded Ed25519 PKCS#8 DER. The launcher delivers each signer to the writer through a private FIFO. The writer first signs a test line with each and exits, naming the signer, if one doesn't match its public key in `trust`. The legal signer stays in operator custody and Fly secrets. Discovery receives a Compiler grant for the `source` tool and reads the writer on loopback.
 
 Frames carry an edge TTL because `settings.hdata` sets `host.registry.purge` to
 the Cloudflare purge-by-URL endpoint of the hirsel.ai zone. Fly writes

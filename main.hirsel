@@ -300,6 +300,34 @@ pub fn restart(
     version_hints.rebuild(mut seq, mut client, deadline)
 }
 
+/// The signer secrets that don't match the public keys in `RegistryDeploy.trust`, by name.
+pub fn wrong_signers(logs: commit.Logs[commit.LogState], random: Random) -> List[String] {
+    let mut wrong: List[String] = list.new()
+    if !tlog.note.signer_matches(logs.release.cfg.log_key, logs.release.cfg.signing_key, random) {
+        list.push(mut wrong, string.from("release_signer"))
+    }
+    if !tlog.note.signer_matches(logs.status.cfg.log_key, logs.status.cfg.signing_key, random) {
+        list.push(mut wrong, string.from("status_signer"))
+    }
+    wrong
+}
+
+fn failure(e: commit.Error) -> String {
+    match e {
+        Storage(cause) => "object storage: \(s3.error_text(cause))",
+        Uncertain => string.from("object storage: outcome unknown"),
+        IntegrityFailure => string.from("stored data failed verification"),
+        WitnessFork => string.from("a witness holds a different log"),
+        WitnessFailed => string.from("a witness did not cosign"),
+        Interrupted => string.from("interrupted"),
+        Checkpoint(InvalidConfig) => string.from("invalid log configuration"),
+        Checkpoint(NoteFailed) => string.from("a checkpoint signature failed"),
+        Checkpoint(Malformed) => string.from("malformed checkpoint"),
+        Checkpoint(WitnessAhead(_)) => string.from("a witness is ahead of the log"),
+        _ => string.from("the stored log was refused"),
+    }
+}
+
 type Settings {
     admission: submit.Config,
     bucket: s3.Bucket,
@@ -636,6 +664,13 @@ fn start(
     deadline: u64,
 ) -> Result[(), Exit] waits {
     let down = Exit(status: 1)
+    let wrong = wrong_signers(configured.seq.logs, random)
+    for name in wrong {
+        let _ = policy.report(err, "\(name) does not match its public key in RegistryDeploy.trust")
+    }
+    if list.len(wrong) != 0 {
+        return Error(Exit(status: 2))
+    }
     stage.sweep(stage_dir) ?=> |_| policy.report(err, "cannot clear the writer stage directory")
     let Settings(
         admission: take cfg,
@@ -647,9 +682,7 @@ fn start(
         resolvers: take resolvers,
     ) = take configured
     let mut seq = take empty
-    let Ok(
-        started,
-    ) = s3.start(
+    let mut client = match s3.start(
         n,
         tasks,
         take bucket,
@@ -660,10 +693,15 @@ fn start(
         random,
         s3.LaneConfig(requested_lanes: 2, lane_bytes: 83886080),
         deadline,
-    ) else {
-        return Error(down)
+    ) {
+        Ok(take started) => take started,
+        Error(e) => {
+            let _ = stderr.write(
+                err, "registry writer: cannot reach object storage: \(s3.error_text(e))\n",
+            )
+            return Error(down)
+        },
     }
-    let mut client = take started
     let Ok(take lookup) = registry_auth.lookup(n, clock, tasks, resolvers, cfg.forges) else {
         return Error(down)
     }
@@ -696,7 +734,7 @@ fn start(
     ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits {
         witness(std.http_client.handle(pool), urls[i], p, b, by)
     }
-    if let Error(_) = restart(
+    if let Error(e) = restart(
         mut seq,
         mut client,
         random,
@@ -706,6 +744,7 @@ fn start(
         },
         post,
     ) {
+        let _ = stderr.write(err, "registry writer: cannot start: \(failure(e))\n")
         return Error(down)
     }
     let Ok((site, bound)) = host.listen(n, std.net.localhost(port), 32) else {
@@ -953,8 +992,12 @@ pub fn serve[C: send](
                         post(kind, i, p, b, by)
                     },
                 )
-                if let Error(_) = result {
+                if let Error(e) = result {
                     refreshed = false
+                    let log = checkpoint.log_prefix(kind)
+                    let _ = stderr.write(
+                        err, "registry writer: \(log) heartbeat failed, next try in 60 s: \(failure(e))\n",
+                    )
                 }
             }
             next_refresh = std.clock.deadline_after_ms(

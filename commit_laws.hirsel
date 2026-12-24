@@ -69,6 +69,38 @@ fn make_log_config(kind: checkpoint.LogKind) -> checkpoint.LogConfig {
     )
 }
 
+/// bug: the writer opens its port with a signer that can't extend its log, or blames the other one.
+/// oracle: RFC 8410 key pairs fixed above, paired by hand with the logs that name them.
+@test
+fn writer_names_wrong_signers(random: Random) -> Result[(), String] {
+    let cases: List[
+        (Secret[Bytes], Secret[Bytes], List[String]),
+    ] = [
+        (ed25519_secret(RELEASE_PKCS8), ed25519_secret(STATUS_PKCS8), []),
+        (ed25519_secret(WITNESS_A_PKCS8), ed25519_secret(STATUS_PKCS8), ["release_signer"]),
+        (ed25519_secret(RELEASE_PKCS8), ed25519_secret(RELEASE_PKCS8), ["status_signer"]),
+        (
+            ed25519_secret(STATUS_PKCS8),
+            ed25519_secret(RELEASE_PKCS8),
+            ["release_signer", "status_signer"],
+        ),
+        (
+            result.unwrap(secret.seal(string.into_bytes("not a private key"), "sign(ed25519)")),
+            ed25519_secret(STATUS_PKCS8),
+            ["release_signer"],
+        ),
+    ]
+    for (release, status, expected) in cases {
+        let mut seq = new_sequencer()
+        seq.logs.release.cfg.signing_key = secret.share(release)
+        seq.logs.status.cfg.signing_key = secret.share(status)
+        if main.wrong_signers(seq.logs, random) != expected {
+            return Error("a signer is missing, or named without cause")
+        }
+    }
+    Ok(())
+}
+
 fn new_sequencer() -> commit.Sequencer {
     commit.new(
         policy.defaults(),

@@ -40,6 +40,8 @@ red; the driver exits 0 only when it does, so the same command proves the law ca
 `--install` runs the install leg instead, on its own stack without Discovery or the public corpus:
 two invented packages, one depending on the other, go through `publish`, `add`, `build`, `update`
 and `fetch --locked` in projects with empty caches, then rebuild offline once the stack is gone.
+A third carries a native archive, built here from the header the CLI prints for it, and an
+application links and calls it. A checker or client that refuses, drops or changes an archive row.
 The writer's public origin is a relay in this driver that forwards to the Front as the edge does,
 so a run can also change what the real registry answered: an archive, a checkpoint signature, a
 connection that ends early. A client that installs what the log did not commit to, or a refused
@@ -952,7 +954,7 @@ def tree(*roots):
     return found
 
 
-def package(into, name, version, module, source, program=False):
+def package(into, name, version, module, source, grants=None):
     """An invented package; an existing manifest keeps the dependencies the CLI bound."""
     into.mkdir(exist_ok=True)
     manifest = into / "hirsel.hdata"
@@ -962,7 +964,7 @@ def package(into, name, version, module, source, program=False):
         require(count == 1, f"{manifest} names no version")
         manifest.write_text(text)
     else:
-        extra = 'program: Some(Program(grants: Some([Stdout]))),' if program else ""
+        extra = f"program: Some(Program(grants: Some([{grants}])))," if grants else ""
         manifest.write_text(
             f'pkg_v1.Package(name: "{name}", version: "{version}", min_hirsel: "0.6.0", '
             f'charge: ChargeV1, sources: [("{module}.hirsel", "{module}")], dependencies: [], '
@@ -982,7 +984,7 @@ class Project:
     def write(self, greeting="app"):
         package(self.dir, "local/app", "1.0.0", "main",
                 "pub fn main(out: Stdout) -> Result[(), WriteError] waits {\n"
-                f'    stdout.write(out, "{greeting}: \\(ledger.book.line())\\n")\n}}\n', program=True)
+                f'    stdout.write(out, "{greeting}: \\(ledger.book.line())\\n")\n}}\n', grants="Stdout")
 
     def runs(self, expected, *flags):
         self.user.run("build", "build", "--locked", *flags, "-o", "app.bin", cwd=self.dir)
@@ -1020,6 +1022,55 @@ class Project:
         if changed:
             problems.append(f"changed {changed[:8]}")
         return [f"{what}: {p}" for p in problems]
+
+
+def native_archive(author, app, relay, scope, work):
+    """A release with a native archive, added, linked and run by another client."""
+    name = f"{scope}/seven"
+    into = work / "pkgs/seven"
+    into.mkdir()
+    (into / "box.hirsel").write_text(
+        "pub opaque type Box {}\n\npub fn seven(f: Foreign[Box]) -> u64 { host.seven(f) }\n")
+    (into / "host.hirsel").write_text("pub fn seven(f: Foreign[box.Box]) -> u64\n")
+    archive = into / "seven.a"
+
+    def pin(contents):
+        archive.write_bytes(contents)
+        (into / "hirsel.hdata").write_text(
+            f'pkg_v1.Package(name: "{name}", version: "1.0.0", min_hirsel: "0.6.0", '
+            f'charge: ChargeV1, sources: [("box.hirsel", "box"), ("host.hirsel", "host")], '
+            f'dependencies: [], foreign: Some([("host", Native(symbols: "fx_", archives: ['
+            f'ArchiveFile(target: "x86_64-unknown-linux-gnu", file: "seven.a", '
+            f'sha256: "{hashlib.sha256(contents).hexdigest()}")]))]))\n')
+
+    # The header, and so the ABI text in the archive, comes from the package under its own scope.
+    pin(b"")
+    header = subprocess.run([author.hirsel, "inspect", ".", "--foreign-header", f"{name}@1/host"],
+                            cwd=into, env=author.env, stdin=subprocess.DEVNULL, capture_output=True,
+                            text=True, timeout=STEP_SECONDS)
+    require(header.returncode == 0, f"foreign header: {header.stderr[-2000:]}")
+    build_dir = work / "seven-build"
+    build_dir.mkdir()
+    (build_dir / "seven.h").write_text(header.stdout)
+    (build_dir / "seven.c").write_text(
+        '#include "seven.h"\nHIRSEL_ABI_TEXT\nuint64_t fx_seven(void) { return 7; }\n')
+    for argv in (["cc", "-O2", "-fPIC", "-c", "seven.c", "-o", "seven.o"],
+                 ["ar", "rcsD", "seven.a", "seven.o"]):
+        subprocess.run(argv, cwd=build_dir, check=True, timeout=STEP_SECONDS,
+                       stdin=subprocess.DEVNULL)
+    pin((build_dir / "seven.a").read_bytes())
+    reply = author.run("publish seven", "publish", "--roots", author.roots, "--json", cwd=into)
+    require(reply["exit"] == 0 and reply["outcome"]["kind"] == "Committed", f"publish seven: {reply}")
+
+    project = Project(app, relay)
+    project.dir = app.dir / "native"
+    package(project.dir, "local/native", "1.0.0", "main",
+            "pub fn main(out: Stdout, f: Foreign[seven.box.Box]) "
+            "-> Result[(), WriteError] waits {\n"
+            '    stdout.write(out, "native: \\(seven.box.seven(f))\\n")\n}\n',
+            grants=f'Stdout, Foreign("{name}@1/box/Box")')
+    app.run("add seven", "add", f"{name}@1.0.0", "--allow", "Foreign", cwd=project.dir)
+    project.runs("native: 7")
 
 
 def install(relay, unit, hirsel, work):
@@ -1092,6 +1143,8 @@ def install(relay, unit, hirsel, work):
                              fault=(new[0].removeprefix("sha256:"), "flip"))
     mirror.run("fetch", "fetch", "--locked", cwd=copy.dir)
     require((copy.dir / "hirsel.lock").read_text() == lock, "fetch --locked changed hirsel.lock")
+
+    native_archive(author, app, relay, scope, work)
 
     unit.close()
     relay.close()

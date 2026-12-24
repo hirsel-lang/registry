@@ -995,7 +995,7 @@ fn case_step_deaths_and_helpers(tasks: Tasks, random: Random) -> Result[(), Stri
     )?
     let mut missing: commit.PublishRequest = clone(req0)
     missing.frames = list.new()
-    if err_tag(do_pub(mut seq, mut c, mut w, take missing, Some(AfterAdmit), random)) != 9 {
+    if err_tag(do_pub(mut seq, mut c, mut w, missing, Some(AfterAdmit), random)) != 9 {
         return Error("the submitted frames must contain the release root")
     }
     let mut wrong: commit.PublishRequest = clone(req0)
@@ -1011,9 +1011,7 @@ fn case_step_deaths_and_helpers(tasks: Tasks, random: Random) -> Result[(), Stri
         SUB_A,
         wrong.intent_digest,
     )
-    if let Error(
-        InvalidInput,
-    ) = do_pub(mut seq, mut c, mut w, take wrong, Some(AfterAdmit), random) {
+    if let Error(InvalidInput) = do_pub(mut seq, mut c, mut w, wrong, Some(AfterAdmit), random) {
         ()
     } else {
         return Error("admission requires the post-bind release generation")
@@ -1178,7 +1176,7 @@ fn case_step_deaths_and_helpers(tasks: Tasks, random: Random) -> Result[(), Stri
         let mut retry_seq = new_sequencer()
         list.push(
             mut acked_rel,
-            result.unwrap(do_pub(mut retry_seq, mut c, mut w, take dead_req, None, random)),
+            result.unwrap(do_pub(mut retry_seq, mut c, mut w, dead_req, None, random)),
         )
     }
     require(
@@ -1207,7 +1205,7 @@ fn case_step_deaths_and_helpers(tasks: Tasks, random: Random) -> Result[(), Stri
             == 8,
         "step 6b death",
     )?
-    let rec_e = result.unwrap(do_pub(mut seq, mut c, mut w, take req_6b, None, random))
+    let rec_e = result.unwrap(do_pub(mut seq, mut c, mut w, req_6b, None, random))
     let root_e: String = option.unwrap(clone(rec_e.root))
     list.push(mut acked_rel, take rec_e)
     let st_cp0 = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut c, DEADLINE)))
@@ -1257,12 +1255,11 @@ fn case_step_deaths_and_helpers(tasks: Tasks, random: Random) -> Result[(), Stri
         1730000101,
         random,
     )
-    let rein_rec = result.unwrap(do_status(mut seq, mut c, mut w, take rein_req, None, random))
+    let rein_rec = result.unwrap(do_status(mut seq, mut c, mut w, rein_req, None, random))
     require(rein_rec.leaf_index == 1, "reinstate at leaf 1")?
     list.push(mut acked_st, take rein_rec)
     let mut restarted = new_sequencer()
-    let ret_replay = result
-        .unwrap(do_status(mut restarted, mut c, mut w, take ret_req, None, random))
+    let ret_replay = result.unwrap(do_status(mut restarted, mut c, mut w, ret_req, None, random))
     require(
         ret_replay.leaf_index == 0 && ret_replay.head_size == 1,
         "status idempotence after intervening transition",
@@ -1344,7 +1341,7 @@ fn run_uncertain_put_case(
         SUB_A,
         false,
     )
-    let rec = result.unwrap(do_pub(mut seq, mut c, mut w, take req, None, random))
+    let rec = result.unwrap(do_pub(mut seq, mut c, mut w, req, None, random))
     let mut acked: List[commit.Receipt] = list.new()
     list.push(mut acked, take rec)
     let _ = take c
@@ -1396,7 +1393,7 @@ fn frame_readback_checks_the_whole_object(
     )?
     let (repaired, _) = s3.store(mut client, key, clone(req.frames[0u64].compressed), DEADLINE)
     let _ = result.unwrap(take repaired)
-    let receipt = result.unwrap(do_pub(mut seq, mut client, mut witnesses, take req, None, random))
+    let receipt = result.unwrap(do_pub(mut seq, mut client, mut witnesses, req, None, random))
     let _ = take client
     let report = finish_bucket(take bucket)
     let mut acked: List[commit.Receipt] = list.new()
@@ -1470,7 +1467,7 @@ fn case_uncertain_puts(tasks: Tasks, random: Random) -> Result[(), String] waits
     let mut seq = new_sequencer()
     do_init_pair(mut seq, mut c, mut w, random)
     require(
-        err_tag(do_pub(mut seq, mut c, mut w, take sample, None, random)) == 3,
+        err_tag(do_pub(mut seq, mut c, mut w, sample, None, random)) == 3,
         "readback unavailability must return Uncertain",
     )?
     let _ = take c
@@ -1558,7 +1555,7 @@ fn run_publish_task(take arg: PublishTaskArg) -> Result[commit.Receipt, commit.E
     let res = commit.commit_publish(
         mut seq,
         mut c,
-        take req,
+        req,
         provide.random(seed + 1000),
         DEADLINE,
         scoped fn() -> u64 {
@@ -1959,7 +1956,7 @@ fn case_100_contenders_and_rebind(tasks: Tasks, random: Random) -> Result[(), St
             .unwrap(commit.commit_rebind(
             mut seq,
             mut c,
-            take rb_req,
+            rb_req,
             random,
             DEADLINE,
             scoped fn() -> u64 {
@@ -1975,15 +1972,7 @@ fn case_100_contenders_and_rebind(tasks: Tasks, random: Random) -> Result[(), St
             },
         )),
     )
-    let late_tag = err_tag(do_pub_rpc(
-        mut seq,
-        mut c,
-        w_tx,
-        take sub_b_req,
-        1730003010,
-        None,
-        random,
-    ))
+    let late_tag = err_tag(do_pub_rpc(mut seq, mut c, w_tx, sub_b_req, 1730003010, None, random))
     require(late_tag == 4 || late_tag == 5, "removed subject cannot win at later parent")?
     require(
         err_tag(do_pub_rpc(
@@ -2227,10 +2216,7 @@ fn takedown_and_static_plane(tasks: Tasks, random: Random) -> Result[(), String]
     )?
     require(withheld && stale.body == before_td.body, "failed purge must withhold completion")?
     require(result.unwrap(take recovered) == 1, "restart retries purge to confirmation")?
-    list.push(
-        mut acked_st,
-        result.unwrap(do_status(mut seq, mut c, mut w, take td_req, None, random)),
-    )
+    list.push(mut acked_st, result.unwrap(do_status(mut seq, mut c, mut w, td_req, None, random)))
     require(
         err_tag(do_pub(
             mut seq,
@@ -2279,7 +2265,7 @@ fn takedown_and_static_plane(tasks: Tasks, random: Random) -> Result[(), String]
         return Error("replay allowed a transition after terminal takedown")
     }
     require(
-        err_tag(do_status(mut seq, mut c, mut w, take aft_req, None, random)) == 7,
+        err_tag(do_status(mut seq, mut c, mut w, aft_req, None, random)) == 7,
         "takedown terminal",
     )?
     let absent_root = pending.sha256_hex(string.into_bytes(string.from("never-uploaded")))
@@ -2394,7 +2380,7 @@ fn serve_conditional_origin(take job: ConditionalOrigin) waits {
     let root = string.from(req.root)
     let ev_digest = string.from(req.evidence[0].digest)
     let frame_digest = pending.sha256_hex(req.frames[0u64].compressed)
-    let _ = result.unwrap(do_pub(mut seq, mut client, mut w, take req, None, random))
+    let _ = result.unwrap(do_pub(mut seq, mut client, mut w, req, None, random))
     result.unwrap(version_hints.rebuild(mut seq, mut client, DEADLINE))
     let mut full_hashes: Bytes = list.with_capacity(8192)
     for i in 0u64 .. 8192 {

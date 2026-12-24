@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Tier B: the Registry stack and the real CLI under one 512 MiB memory cap (plan §3.4, O7).
 
-The driver builds the loopback Front and writer (as deploy/local/pack.sh does) and Discovery
-from this checkout with the toolchain on --hirsel, then starts them the way the supervisor does, inside
+The driver builds the loopback Front, writer and Discovery (registry_config.LOCAL) from this
+checkout with the toolchain on --hirsel, then starts them the way the supervisor does, inside
 one systemd unit with MemoryMax=512M, MemorySwapMax=0 and a delegated cgroup per process. The
 driver and every `hirsel` client run outside the cap. Clients reach the stack only through the
 Front's HTTPS listener, as pkg.hirsel.ai's edge does.
@@ -69,6 +69,9 @@ import threading
 import time
 from urllib.parse import quote
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import registry_config
+
 ROOT = Path(__file__).resolve().parents[1]
 CORPUS = Path(__file__).with_name("e2e_corpus.json")
 MEMORY_MAX = 512 << 20
@@ -90,7 +93,6 @@ COMPILER_SETTINGS = """registry.Settings(host: Host(
     compiler: Some(CompilerPool(workers: Some(2), queue: Some(8))),
 ))
 """
-LOOPBACK = "Listen 127.0.0.1/32 0-65535;Connect 127.0.0.1/32 1-65535"
 BOOT_SECONDS = 120
 STEP_SECONDS = 300
 CONVERGE_SECONDS = 300
@@ -272,29 +274,12 @@ class Stack:
 # ---------------------------------------------------------------------------------------------
 # The driver.
 
-def build(hirsel, out, names=("front", "writer", "discovery")):
-    """The loopback Front and writer as deploy/local/pack.sh builds them, and Discovery with the
-    grants deploy/build.sh gives it, narrowed to loopback."""
+def build(hirsel, out, names=tuple(registry_config.LOCAL)):
     out.mkdir(parents=True)
-    common = [hirsel, "build", ".", "--frozen", "--package-store", "core/vendor"]
-    jobs = {
-        "front": ["--entry", "hirsel.ai/registry@1/front/local_main",
-                  "--set", "build.root_limit=2147483648", "--grant", "Stderr", "--grant", "Clock",
-                  "--grant", "Tasks", "--grant", "Random", "--grant", f"Net={LOOPBACK}",
-                  "--dir", ".", "--dir", "assets"],
-        "writer": ["--entry", "hirsel.ai/registry@1/main/local_main",
-                   "--set", "build.root_limit=8589934592", "--grant", "Stderr", "--grant", "Compiler",
-                   "--grant", "Clock", "--grant", "Tasks", "--grant", "Random",
-                   "--grant", f"Net={LOOPBACK};Resolve 127.0.0.1", "--dir", ".", "--dir", "stage"],
-        "discovery": ["--entry", "hirsel.ai/registry@1/discovery/main",
-                      "--set", "build.root_limit=8589934592", "--grant", "Compiler",
-                      "--grant", "Stderr", "--grant", "Clock", "--grant", "Tasks", "--grant", "Random",
-                      "--grant", f"Net={LOOPBACK}", "--dir", "config", "--dir", "projection"],
-    }
 
     def one(name):
-        result = subprocess.run([*common, *jobs[name], "--output", str(out / name)], cwd=ROOT,
-                                capture_output=True, text=True, timeout=1800)
+        result = registry_config.build(hirsel, registry_config.LOCAL[name], out / name,
+                                       capture_output=True, text=True, timeout=1800)
         require(result.returncode == 0, f"building {name} failed:\n{result.stdout}{result.stderr}")
 
     with concurrent.futures.ThreadPoolExecutor(3) as pool:

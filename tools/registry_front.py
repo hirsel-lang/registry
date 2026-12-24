@@ -237,17 +237,12 @@ class FrontTest(unittest.TestCase):
         registry_config.write_front(cls.config, controls)
         conf = cls.config / 'front.json'
         conf.write_text(json.dumps({**json.loads(conf.read_text()), 'ready_port': cls.health[1]}))
-        accepts = f'Listen 127.0.0.1/32 {cls.health[1]}-{cls.health[1]};Listen ::/0 {cls.health[1]}-{cls.health[1]};Listen 0.0.0.0/0 {cls.health[1]}-{cls.health[1]}'
-        connects = ';'.join(f'Connect 127.0.0.1/32 {p}-{p}' for p in ports.values())
         cls.executable = cls.work / 'registry_front'
-        subprocess.run([
-            HIRSEL, 'build', '.', '--frozen', '--package-store', 'core/vendor',
-            '--entry', 'hirsel.ai/registry@1/front/main', '--set', 'build.root_limit=2147483648',
-            '--grant', 'Stderr', '--grant', 'Clock', '--grant', 'Tasks',
-            '--grant', f'ReadOnlyDir={cls.config}', '--grant', f'ReadOnlyDir={DEPLOY / "assets"}',
-            '--grant', f'Net=UnixRoot tunnel {cls.tunnel};UnixListen tunnel origin.sock;{accepts};{connects}',
-            '--output', cls.executable,
-        ], cwd=ROOT, check=True)
+        accepts = [f'Listen {registry_config.at(address, cls.health[1])}'
+                   for address in ('127.0.0.1/32', '::/0', '0.0.0.0/0')]
+        registry_config.build(HIRSEL, registry_config.front(
+            ports.values(), cls.config, DEPLOY / 'assets', cls.tunnel, accepts,
+        ), cls.executable, check=True)
 
     @contextlib.contextmanager
     def front(self):

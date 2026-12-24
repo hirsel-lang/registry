@@ -18,7 +18,9 @@ enrollment document authorizes the publisher for `pkg.hirsel.ai`.
 
 Install the signed Linux Hirsel toolchain. Pass the directory containing the installed compiler `hirsel` and its `hirsel-core-toolchain.json` to the build script. Get that directory from the receipt path in `hirsel version`. Use an empty image directory outside the checkout. The host bundle uses the release installation layout and supplies both services' compiler worker at `/opt/hirsel/hirsel`, beside the registration and all bundled packages.
 
-The supervisor has its own frozen package with `std@1`. Unpack the compiler seed
+The supervisor is a workspace member that depends only on `std@1`. Its manifest holds its
+grants and root limit. The grants and root limits of the services, and of the loopback programs
+that the local boot and the checks run, are in `registry_config.py`. Unpack the compiler seed
 that the Registry laws workflow uses into `$seed`, and check out `hirsel-lang/hirsel` at
 the revision pinned in that workflow as `$direct_source` for the runtime object builder.
 The checked supervisor has a 64 MiB root limit, read-only config, seven named
@@ -38,8 +40,8 @@ use passwordless sudo, isolated PID, mount and network namespaces, a chroot,
 synthetic cgroups and a disposable loop device. Allow 4 GiB free disk space.
 
 ```sh
-cp -R deploy/supervisor "$scratch/supervisor"  # outside the registry workspace
-(cd "$scratch/supervisor" && "$HIRSEL_DIRECT" test . --frozen --all --filter projection --rerun --test-timeout 300 -j 2)
+"$HIRSEL_DIRECT" test deploy/supervisor --frozen --package-store core/vendor --all \
+    --filter projection --rerun --test-timeout 300 -j 2
 deploy/build.sh supervisor "$out"
 REGISTRY_SUPERVISOR_BIN="$out" python3 deploy/test_qualify.py NativeSupervisorTest -v
 ```

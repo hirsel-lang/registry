@@ -20,16 +20,7 @@ stage=$(mktemp -d "$out/.pack.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 root=$stage/$name
 mkdir -p "$root/bin"
-# Both processes run in the boot's state directory, so relative grants name its files.
-loopback="Listen 127.0.0.1/32 0-65535;Connect 127.0.0.1/32 1-65535"
-"$toolchain/hirsel" build . --frozen --package-store core/vendor \
-    --entry hirsel.ai/registry@1/front/local_main --set build.root_limit=2147483648 \
-    --grant Stderr --grant Clock --grant Tasks --grant Random --grant "Net=$loopback" \
-    --dir . --dir assets --output "$root/bin/front"
-"$toolchain/hirsel" build . --frozen --package-store core/vendor \
-    --entry hirsel.ai/registry@1/main/local_main --set build.root_limit=8589934592 \
-    --grant Stderr --grant Compiler --grant Clock --grant Tasks --grant Random \
-    --grant "Net=$loopback;Resolve 127.0.0.1" --dir . --dir stage --output "$root/bin/writer"
+python3 deploy/registry_config.py deploy "$root/bin" --hirsel "$toolchain/hirsel" --local front writer
 rm -rf "$root/bin/.hirsel-debug" "$root"/bin/*.hirsel-debug
 cp -R deploy/assets "$root/assets"
 cp deploy/local/boot "$root/boot"

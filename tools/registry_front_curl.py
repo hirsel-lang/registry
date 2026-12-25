@@ -32,7 +32,10 @@ class CurlSmoke(fixture.FrontTest):
                 f'http://{fixture.HOST}/v1/submit',
             ], input=payload, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
-            version, status, size = result.stderr.decode().split()
+            stderr = result.stderr.decode(errors='replace')
+            lines = [line for line in stderr.splitlines() if not line.startswith('sudo: ')]
+            self.assertEqual(len(lines), 1, stderr)
+            version, status, size = lines[0].split()
             self.assertEqual((version, int(status), int(size)), ('1.1', 200, len(expected)))
             self.assertEqual(result.stdout, expected)
             self.assertEqual(reports.get(timeout=5), ('dispatch', 'writer', 'POST', '/v1/submit'))

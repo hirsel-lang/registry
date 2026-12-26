@@ -320,6 +320,35 @@ pub fn parse_intent(raw: String) -> Result[registry_auth.Intent, Error] {
     Ok(take i)
 }
 
+// A recorded v3 or v4 publication precedes publish-v5 (which added docs in v4 and
+// license at index 5 in v5). Check the canonical arrays before inserting those absent
+// null fields. The caller authenticates the original bytes, and new submissions still
+// require publish-v5 via parse_intent.
+fn recorded_intent(raw: String) -> Result[registry_auth.Intent, Error] {
+    let mut row = array_field(raw, "intent")?
+    if list.len(row) == 7 && row[2] == "\"publish\"" {
+        let body = array_field(row[6], "intent.publish")?
+        if (list.len(body) == 9 && body[0] == "\"publish-v4\"")
+            || (list.len(body) == 8 && body[0] == "\"publish-v3\"") {
+            let mut upgraded: List[String] = list.with_capacity(10)
+            list.push(mut upgraded, string.from("\"publish-v5\""))
+            for i in 1u64 .. 5u64 {
+                list.push(mut upgraded, clone(body[i]))
+            }
+            list.push(mut upgraded, string.from("null"))
+            for i in 5u64 .. list.len(body) {
+                list.push(mut upgraded, clone(body[i]))
+            }
+            if list.len(body) == 8 {
+                list.push(mut upgraded, string.from("null"))
+            }
+            row[6] = admit.array(upgraded)
+            return parse_intent(admit.array(row))
+        }
+    }
+    parse_intent(raw)
+}
+
 // A verified release leaf commits the exact bytes of its original intent.
 pub fn release_publication(
     data: Bytes,
@@ -332,7 +361,7 @@ pub fn release_publication(
     let Some(raw) = string.view_utf8(data) else {
         return Error("invalid publish intent")
     }
-    let intent = parse_intent(raw) ?=> |_| "invalid publish intent"
+    let intent = recorded_intent(raw) ?=> |_| "invalid publish intent"
     let Publish(publication) = view intent.action else {
         return Error("expected a publish intent")
     }

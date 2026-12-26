@@ -634,7 +634,8 @@ pub fn decode_release_entry(raw: Bytes) -> Result[ReleaseEntry, PendingError] {
         return Ok(ScopeRebind(take scope, old_gen, take grants, time, take auth))
     }
     if tag == "release" {
-        if list.len(items) != 14 {
+        let len = list.len(items)
+        if len != 13 && len != 14 {
             return Error(Malformed)
         }
         let identity = decode_json_string(items[1])?
@@ -642,14 +643,24 @@ pub fn decode_release_entry(raw: Bytes) -> Result[ReleaseEntry, PendingError] {
         let min_hirsel = decode_json_string(items[3])?
         let root = decode_json_string(items[4])?
         let description = decode_json_string(items[5])?
-        let license = decode_json_opt_string(items[6])?
-        let source_commit = decode_json_opt_string(items[7])?
-        let time = decode_json_u64_string(items[8])?
-        let generation = decode_json_u64_string(items[9])?
-        let compiler_id = decode_json_string(items[10])?
-        let facts_digest = decode_json_string(items[11])?
-        let compressed_bytes = decode_json_u64_string(items[12])?
-        let auth = decode_auth(items[13])?
+        let (license, offset): (Option[String], u64) = if len == 14 {
+            let decoded = decode_json_opt_string(items[6])?
+            if let Some(lic) = view decoded {
+                if !registry_auth.valid_license(lic) {
+                    return Error(Malformed)
+                }
+            }
+            (take decoded, 1u64)
+        } else {
+            (None, 0u64)
+        }
+        let source_commit = decode_json_opt_string(items[6 + offset])?
+        let time = decode_json_u64_string(items[7 + offset])?
+        let generation = decode_json_u64_string(items[8 + offset])?
+        let compiler_id = decode_json_string(items[9 + offset])?
+        let facts_digest = decode_json_string(items[10 + offset])?
+        let compressed_bytes = decode_json_u64_string(items[11 + offset])?
+        let auth = decode_auth(items[12 + offset])?
         if compressed_bytes == 0 {
             return Error(Malformed)
         }

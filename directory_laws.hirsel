@@ -69,9 +69,50 @@ fn licenses_bind_admission_replay_and_the_directory() -> Result[(), String] {
             == "422 [\"invalid\",\"intent.publish must have ten fields and the publish-v5 tag\"]",
         "a signed publish-v4 intent",
     )?
+    let Ok(Release(v4_row)) = pending.decode_release_entry(string.as_bytes(V4_ENTRY)) else {
+        return Error("a historical 13-field release entry must decode")
+    }
     require(
-        result.is_err(pending.decode_release_entry(string.as_bytes(V4_ENTRY))),
-        "a publish-v4 release entry",
+        v4_row.identity == "acme.dev/leaf@1"
+            && v4_row.license == None
+            && v4_row.source_commit == None
+            && v4_row.time == 1369353600
+            && v4_row.generation == 1
+            && v4_row.compressed_bytes == 5045,
+        "a historical 13-field release entry fields",
+    )?
+    let v4_intent = result.unwrap(submit.parts(V4_META))
+    let (
+        v4_doc,
+        _,
+    ) = directory_facts.decode(
+        v4_row,
+        1,
+        string.as_bytes(LICENSE_FACTS),
+        string.as_bytes(v4_intent[0]),
+        LICENSE_LAW_ORIGIN,
+    )?
+    require(
+        directory_facts.license_text(v4_doc) == "unknown",
+        "a historical 13-field release entry replays with unknown license",
+    )?
+    let mut bad_spdx = string.new()
+    std.string.push_replaced(mut bad_spdx, LICENSED_ENTRY, "MIT OR Apache-2.0", "MIT OR")
+    require(
+        result.is_err(pending.decode_release_entry(string.as_bytes(bad_spdx))),
+        "a 14-field release entry with invalid SPDX",
+    )?
+    let mut short_fields = result.unwrap(submit.parts(V4_ENTRY))
+    let _ = list.pop(mut short_fields)
+    require(
+        result.is_err(pending.decode_release_entry(string.as_bytes(admit.array(short_fields)))),
+        "a 12-field release entry",
+    )?
+    let mut long_fields = result.unwrap(submit.parts(LICENSED_ENTRY))
+    list.push(mut long_fields, string.from("null"))
+    require(
+        result.is_err(pending.decode_release_entry(string.as_bytes(admit.array(long_fields)))),
+        "a 15-field release entry",
     )?
     let mut tampered = string.new()
     std.string.push_replaced(mut tampered, LICENSED_ENTRY, "MIT OR Apache-2.0", "MIT")

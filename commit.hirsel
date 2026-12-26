@@ -111,10 +111,28 @@ pub type Receipt: send {
 
 pub type ReleaseRecheck = scoped fn(mut s3.Client, mut quota.State) -> Result[(), Error] waits
 
+pub type CachedCheckpoint: shareable + send {
+    size: u64,
+    etag: String,
+    body: Bytes,
+}
+
+pub type CheckpointCache: shareable + send {
+    release: Option[CachedCheckpoint],
+    status: Option[CachedCheckpoint],
+}
+
+pub fn empty_checkpoint_cache() -> CheckpointCache {
+    CheckpointCache(release: None, status: None)
+}
+
+const FRAME_ETAGS_MAX: u64 = 65536
+
 pub type LogState: send {
     cfg: checkpoint.LogConfig,
     log: tlog.Log,
     witness_sizes: List[u64],
+    cached: Option[CachedCheckpoint],
 }
 
 pub type Logs[T]: send {
@@ -138,6 +156,11 @@ pub type Sequencer: send {
     purge: Option[cdn.Target],
     withdrawals: Map[String, ()],
     deny_dirty: Map[String, ()],
+    frame_etags: Map[String, String],
+    release_synced: bool,
+    release_sync_ns: u64,
+    status_synced: bool,
+    status_sync_ns: u64,
 }
 
 pub fn new(
@@ -148,8 +171,18 @@ pub fn new(
     take legal_key: Bytes,
 ) -> Sequencer {
     let logs = Logs(
-        release: LogState(cfg: take release_cfg, log: tlog.empty(), witness_sizes: list.new()),
-        status: LogState(cfg: take status_cfg, log: tlog.empty(), witness_sizes: list.new()),
+        release: LogState(
+            cfg: take release_cfg,
+            log: tlog.empty(),
+            witness_sizes: list.new(),
+            cached: None,
+        ),
+        status: LogState(
+            cfg: take status_cfg,
+            log: tlog.empty(),
+            witness_sizes: list.new(),
+            cached: None,
+        ),
     )
     Sequencer(
         profile,
@@ -160,7 +193,131 @@ pub fn new(
         purge: None,
         withdrawals: map.new(),
         deny_dirty: map.new(),
+        frame_etags: map.new(),
+        release_synced: false,
+        release_sync_ns: 0,
+        status_synced: false,
+        status_sync_ns: 0,
     )
+}
+
+fn etag_string(tag: s3.ETag) -> Option[String] {
+    if tag.len == 0 {
+        return None
+    }
+    let mut value: Bytes = list.new()
+    s3.push_tag(mut value, tag)
+    match string.from_utf8(take value) {
+        Ok(take s) => Some(take s),
+        Error(_) => None,
+    }
+}
+
+fn record_checkpoint_raw(mut state: LogState, size: u64, take etag: String, take body: Bytes) {
+    if let Some(prev) = view state.cached {
+        if size < prev.size {
+            return
+        }
+    }
+    state.cached = Some(CachedCheckpoint(size, etag: take etag, body: take body))
+}
+
+fn record_checkpoint(mut state: LogState, current: checkpoint.CurrentCheckpoint) {
+    let Some(etag) = etag_string(current.etag) else {
+        return
+    }
+    let size = tlog.note.tree_size(current.head)
+    record_checkpoint_raw(mut state, size, take etag, string.into_bytes(clone(current.wire)))
+}
+
+fn invalidate_checkpoint(mut state: LogState) {
+    state.cached = None
+}
+
+pub fn cached_checkpoint(seq: Sequencer, kind: checkpoint.LogKind) -> Option[CachedCheckpoint] {
+    match selected(seq.logs, kind).cached {
+        Some(entry) => Some(clone(entry)),
+        None => None,
+    }
+}
+
+pub fn checkpoint_cache(seq: Sequencer) -> CheckpointCache {
+    CheckpointCache(
+        release: cached_checkpoint(seq, Release),
+        status: cached_checkpoint(seq, Status),
+    )
+}
+
+pub fn cache_checkpoint_from_fetch(
+    mut seq: Sequencer,
+    kind: checkpoint.LogKind,
+    etag: s3.ETag,
+    body: Bytes,
+) {
+    let Some(tag) = etag_string(etag) else {
+        return
+    }
+    let Ok(wire) = string.from_utf8(clone(body)) else {
+        return
+    }
+    let store = scoped fn(mut state: LogState) {
+        if let Ok(head) = checkpoint.verify_envelope(state.cfg, wire, None) {
+            let size = tlog.note.tree_size(head)
+            if size >= tlog.size(state.log) {
+                record_checkpoint_raw(mut state, size, clone(tag), clone(body))
+            }
+        }
+    }
+    match kind {
+        Release => store(mut seq.logs.release),
+        Status => store(mut seq.logs.status),
+    }
+}
+
+pub fn frame_etag(seq: Sequencer, root: String) -> Option[String] {
+    match map.get(seq.frame_etags, root) {
+        Some(tag) => Some(string.from(tag)),
+        None => None,
+    }
+}
+
+pub fn remember_frame_etag(mut seq: Sequencer, root: String, tag: String) {
+    if map.contains(seq.frame_etags, root) || map.len(seq.frame_etags) < FRAME_ETAGS_MAX {
+        map.insert(mut seq.frame_etags, clone(root), clone(tag))
+    }
+}
+
+pub fn forget_frame_etag(mut seq: Sequencer, root: String) {
+    let _ = map.remove(mut seq.frame_etags, root)
+}
+
+pub fn note_synced(mut seq: Sequencer, kind: checkpoint.LogKind, now_ns: u64) {
+    match kind {
+        Release => {
+            seq.release_synced = true
+            seq.release_sync_ns = now_ns
+        },
+        Status => {
+            seq.status_synced = true
+            seq.status_sync_ns = now_ns
+        },
+    }
+}
+
+pub fn is_fresh(
+    seq: Sequencer,
+    kind: checkpoint.LogKind,
+    now_ns: Option[u64],
+    ttl_ns: u64,
+) -> bool noalloc {
+    let Some(now) = now_ns else {
+        return false
+    }
+    let (synced, at) = match kind {
+        Release => (seq.release_synced, seq.release_sync_ns),
+        Status => (seq.status_synced, seq.status_sync_ns),
+    }
+    synced && now >= at && now - at < ttl_ns
 }
 
 pub fn scope_state(seq: Sequencer, scope: String) -> Option[pending.ScopeRecord] {
@@ -296,6 +453,7 @@ fn sync_one_log(
             mut seq.folded,
             mut seq.withdrawals,
             mut seq.deny_dirty,
+            mut seq.frame_etags,
             mut client,
             deadline_ns,
         ),
@@ -313,6 +471,7 @@ fn sync_one_log(
                     mut seq.folded,
                     mut seq.withdrawals,
                     mut seq.deny_dirty,
+                    mut seq.frame_etags,
                     mut client,
                     deadline_ns,
                 )?
@@ -322,6 +481,7 @@ fn sync_one_log(
                 mut seq.folded,
                 mut seq.withdrawals,
                 mut seq.deny_dirty,
+                mut seq.frame_etags,
                 mut client,
                 take cp,
                 deadline_ns,
@@ -334,6 +494,7 @@ fn apply_committed_fold(
     mut folded: pending.Fold,
     mut withdrawals: Map[String, ()],
     mut deny_dirty: Map[String, ()],
+    mut frame_etags: Map[String, String],
     take delta: pending.Fold,
 ) {
     for (scope, _) in delta.scopes {
@@ -342,6 +503,7 @@ fn apply_committed_fold(
     for (root, status) in delta.statuses {
         if let TakenDown(_, _) = view status.state {
             map.insert(mut withdrawals, clone(root), ())
+            let _ = map.remove(mut frame_etags, root)
         }
     }
     pending.apply_fold(mut folded, take delta)
@@ -352,6 +514,7 @@ fn sync_log(
     mut folded: pending.Fold,
     mut withdrawals: Map[String, ()],
     mut deny_dirty: Map[String, ()],
+    mut frame_etags: Map[String, String],
     mut client: s3.Client,
     deadline_ns: u64,
 ) -> Result[Option[checkpoint.CurrentCheckpoint], Error] waits {
@@ -366,6 +529,7 @@ fn sync_log(
         mut folded,
         mut withdrawals,
         mut deny_dirty,
+        mut frame_etags,
         mut client,
         take current,
         deadline_ns,
@@ -377,6 +541,7 @@ fn sync_current(
     mut folded: pending.Fold,
     mut withdrawals: Map[String, ()],
     mut deny_dirty: Map[String, ()],
+    mut frame_etags: Map[String, String],
     mut client: s3.Client,
     take current: checkpoint.CurrentCheckpoint,
     deadline_ns: u64,
@@ -393,6 +558,7 @@ fn sync_current(
         if local_root != target_root {
             return Error(IntegrityFailure)
         }
+        record_checkpoint(mut state, current)
         return Ok(Some(take current))
     }
     let added = match checkpoint.fetch_missing_entries(
@@ -406,12 +572,21 @@ fn sync_current(
         Error(take e) => return Error(map_cp_err(take e)),
     }
     match stage_replay(folded, kind, mut state.log, added, target_size, target_root) {
-        Ok(delta) => apply_committed_fold(mut folded, mut withdrawals, mut deny_dirty, take delta),
+        Ok(
+            delta,
+        ) => apply_committed_fold(
+            mut folded,
+            mut withdrawals,
+            mut deny_dirty,
+            mut frame_etags,
+            take delta,
+        ),
         Error(e) => {
             tlog.truncate(mut state.log, local_size)
             return Error(take e)
         },
     }
+    record_checkpoint(mut state, current)
     Ok(Some(take current))
 }
 
@@ -710,7 +885,13 @@ fn finish_staged_batch(
         Status => publish(mut seq.logs.status, take parent_in),
     }
     if let Ok(CommittedBatch(_)) = view published {
-        apply_committed_fold(mut seq.folded, mut seq.withdrawals, mut seq.deny_dirty, take delta)
+        apply_committed_fold(
+            mut seq.folded,
+            mut seq.withdrawals,
+            mut seq.deny_dirty,
+            mut seq.frame_etags,
+            take delta,
+        )
         on_step(AfterCheckpointCasBeforeReply)?
     }
     if let Ok(AdvancedElsewhere) = view published {
@@ -886,14 +1067,20 @@ fn publish_staged(
         )
         let need_reconcile = match take res {
             Ok(Applied(meta)) => {
-                return Ok(CommittedBatch(checkpoint.CurrentCheckpoint(
+                let committed = checkpoint.CurrentCheckpoint(
                     head: take witnessed,
                     etag: meta.etag,
                     wire: take wire,
-                )))
+                )
+                record_checkpoint(mut state, committed)
+                return Ok(CommittedBatch(take committed))
             },
-            Ok(Mismatch) => true,
+            Ok(Mismatch) => {
+                invalidate_checkpoint(mut state)
+                true
+            },
             Error(e) => {
+                invalidate_checkpoint(mut state)
                 if checkpoint.is_uncertain_object_err(e) {
                     true
                 } else {
@@ -916,6 +1103,7 @@ fn publish_staged(
                 if cur_root != tlog.note.tree_root(parent.head) {
                     return Error(IntegrityFailure)
                 }
+                record_checkpoint(mut state, cur)
                 if !checkpoint.cosignatures_fresh(state.cfg, witnessed, now_seconds()) {
                     witnessed = match witnessed_batch(
                         mut client,
@@ -1230,13 +1418,13 @@ fn put_frame(
     profile: policy.Bound,
     frame: FrameInput,
     deadline_ns: u64,
-) -> Result[(), Error] waits {
+) -> Result[Option[String], Error] waits {
     let key = frame_bucket_key(frame.root)
     let objects = s3.opener(client)
     for _ in 0u64 .. 8u64 {
         let (res, _) = s3.store_no_clobber(mut client, key, clone(frame.compressed), deadline_ns)
         let retry_absent = match take res {
-            Ok(Created(_)) => return Ok(()),
+            Ok(Created(meta)) => return Ok(etag_string(meta.etag)),
             Ok(Exists) => false,
             Error(take e) => {
                 if !checkpoint.is_uncertain_object_err(e) {
@@ -1253,6 +1441,7 @@ fn put_frame(
         if part.size > policy.upload_frame_bytes(profile) {
             return Error(Uncertain)
         }
+        let tag = etag_string(part.etag)
         let mut conn = box.unbox(take upstream)
         return match pending.verify_stream(
             profile,
@@ -1263,7 +1452,7 @@ fn put_frame(
                 Ok(std.http_client.read(mut conn, mut buf) ?=> |_| FrameRead)
             },
         ) {
-            Ok(_) => Ok(()),
+            Ok(_) => Ok(take tag),
             Error(DeletionMarker) => Error(TakenDown),
             Error(FrameRead) => Error(Uncertain),
             Error(_) => Error(IntegrityFailure),
@@ -1346,7 +1535,9 @@ pub fn commit_verified_publish(
         if let Some(_) = lookup_takedown(seq, f.root) {
             return Error(TakenDown)
         }
-        put_frame(mut client, seq.profile, f, deadline_ns)?
+        if let Some(tag) = put_frame(mut client, seq.profile, f, deadline_ns)? {
+            remember_frame_etag(mut seq, f.root, tag)
+        }
     }
     on_step(AfterBlobPut)?
     let mut rounds: u64 = 0
@@ -1683,6 +1874,7 @@ pub fn finish_takedown(
     if !map.contains(seq.withdrawals, root) {
         return Ok(())
     }
+    forget_frame_etag(mut seq, root)
     checkpoint.install_deletion_marker(mut client, root, deadline_ns) ?=> |e| map_cp_err(take e)
     if let Some(target) = view seq.purge {
         cdn.evict(target, seq.registry_origin, root, deadline_ns)?
@@ -2036,15 +2228,30 @@ pub fn heartbeat(
             deadline_ns,
         )
         let need_reconcile = match take res {
-            Ok(
-                Applied(meta),
-            ) => return Ok(checkpoint.CurrentCheckpoint(
-                head: take witnessed,
-                etag: meta.etag,
-                wire: take wire,
-            )),
-            Ok(Mismatch) => true,
+            Ok(Applied(meta)) => {
+                let updated = checkpoint.CurrentCheckpoint(
+                    head: take witnessed,
+                    etag: meta.etag,
+                    wire: take wire,
+                )
+                match kind {
+                    Release => record_checkpoint(mut seq.logs.release, updated),
+                    Status => record_checkpoint(mut seq.logs.status, updated),
+                }
+                return Ok(take updated)
+            },
+            Ok(Mismatch) => {
+                match kind {
+                    Release => invalidate_checkpoint(mut seq.logs.release),
+                    Status => invalidate_checkpoint(mut seq.logs.status),
+                }
+                true
+            },
             Error(e) => {
+                match kind {
+                    Release => invalidate_checkpoint(mut seq.logs.release),
+                    Status => invalidate_checkpoint(mut seq.logs.status),
+                }
                 if checkpoint.is_uncertain_object_err(e) {
                     true
                 } else {

@@ -176,6 +176,12 @@ pub fn empty() -> registry_policy.Registry {
     )
 }
 
+pub const DEFAULT_HTTP_SLOTS: u64 = 32
+
+// Buffered static responses cap at EntryBundle / VersionHint (16 MiB); frames
+// stream through std.http.response_relayed in FRAME_STREAM_BYTES slabs.
+const BUFFERED_STATIC_MAX_BYTES: u64 = 16777216
+
 pub fn defaults() -> Bound {
     Bound(
         zstd_window_bytes: registry_policy.DEFAULT_ZSTD_WINDOW_BYTES,
@@ -183,7 +189,7 @@ pub fn defaults() -> Bound {
         cache_immutable_s: registry_policy.DEFAULT_CACHE_IMMUTABLE_S,
         checkpoint_cache_s: registry_policy.DEFAULT_CHECKPOINT_CACHE_S,
         mcp_source_bytes: registry_policy.DEFAULT_MCP_SOURCE_BYTES,
-        http_slots: registry_policy.DEFAULT_HTTP_SLOTS,
+        http_slots: DEFAULT_HTTP_SLOTS,
         max_body: registry_policy.DEFAULT_MAX_BODY,
         pending_bytes: 2 * registry_policy.DEFAULT_MAX_BODY,
         attempts_per_subject: registry_policy.DEFAULT_ATTEMPTS_PER_SUBJECT,
@@ -352,14 +358,19 @@ pub fn resolve(s: registry_policy.Registry) -> Result[Bound, String] {
 }
 
 // The decoder owns one body and the chunk currently arriving on its input.
-// Reader slots share a separate allowance and may each return a full frame.
+// Reader slots share a separate allowance; frames stream in fixed slabs while
+// buffered responses (bundles, version hints, checkpoints) stay within
+// BUFFERED_STATIC_MAX_BYTES (or upload_frame_bytes in smaller test profiles).
 pub fn fund_http(p: Bound, handler_bytes: u64) -> Result[(), String] {
     if handler_bytes < 65536 || p.max_body > handler_bytes - 65536 {
         return Error("host.registry.max_body and the 65536-byte upload chunk exceed decoder bytes")
     }
     let slot = handler_bytes / p.http_slots
-    if slot < 65536 || p.upload_frame_bytes > slot - 65536 {
-        return Error("host.registry.http_slots cannot fund a frame and 65536 bytes per reader")
+    let reader_floor = order.min(p.upload_frame_bytes, BUFFERED_STATIC_MAX_BYTES)
+    if slot < 65536 || reader_floor > slot - 65536 {
+        return Error(
+            "host.registry.http_slots cannot fund a reader response and 65536 bytes per reader",
+        )
     }
     Ok(())
 }

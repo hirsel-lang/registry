@@ -155,6 +155,31 @@ fn read_route(
     } else {
         static.request_if_none_match(req)
     }
+    if path == "/log/checkpoint" {
+        let cached = latest.read(front.checkpoints)
+        if let Some(entry) = view cached.release {
+            let reply = static.serve_cached_checkpoint(
+                front.profile,
+                Release,
+                clone(entry),
+                front.response_bytes,
+                if_none_match,
+            )
+            return static.read_response(req, Buffered(take reply), authenticated)
+        }
+    } else if path == "/status/checkpoint" {
+        let cached = latest.read(front.checkpoints)
+        if let Some(entry) = view cached.status {
+            let reply = static.serve_cached_checkpoint(
+                front.profile,
+                Status,
+                clone(entry),
+                front.response_bytes,
+                if_none_match,
+            )
+            return static.read_response(req, Buffered(take reply), authenticated)
+        }
+    }
     let reply = dispatch(front, std.http.handler_deadline(req), take path, take if_none_match)
     static.read_response(req, take reply, authenticated)
 }
@@ -234,6 +259,8 @@ fn http_server(take job: Server) -> Result[(), std.http.ServeError] waits {
                 origin: arc.share(front.origin),
                 namespaces: arc.share(front.namespaces),
                 deny: latest.handle(front.deny),
+                checkpoints: latest.handle(front.checkpoints),
+                response_bytes: front.response_bytes,
                 refusals: channel.sender(front.refusals),
             )
         },
@@ -855,6 +882,22 @@ pub fn serve[C: send](
     submit.refresh_denials(mut client, cfg.deny, true, startup_deadline) ?=> |_| down
     let mut settled_policy = latest.read(cfg.deny).version
     seq.deny_dirty = map.new()
+    if option.is_none(commit.cached_checkpoint(seq, Release)) {
+        if let Ok(Some(_)) = commit.sync_release(mut seq, mut client, startup_deadline) {
+            commit.note_synced(mut seq, Release, host.mono_ns(clock))
+        }
+    } else {
+        commit.note_synced(mut seq, Release, host.mono_ns(clock))
+    }
+    if option.is_none(commit.cached_checkpoint(seq, Status)) {
+        if let Ok(Some(_)) = commit.sync_status(mut seq, mut client, startup_deadline) {
+            commit.note_synced(mut seq, Status, host.mono_ns(clock))
+        }
+    } else {
+        commit.note_synced(mut seq, Status, host.mono_ns(clock))
+    }
+    let checkpoints = latest.new(arc.new(commit.checkpoint_cache(seq)))
+    let response_bytes = handler_bytes / slots - 65536
     let (take lookup_owner, take lookup_lane) = registry_auth.split_lookup(take initial_lookup)
     let proof_worker = task.spawn(
         tasks,
@@ -947,6 +990,8 @@ pub fn serve[C: send](
                 origin: arc.new(clone(seq.registry_origin)),
                 namespaces: arc.new(clone(cfg.namespaces)),
                 deny: latest.handle(cfg.deny),
+                checkpoints: latest.handle(checkpoints),
+                response_bytes: response_bytes,
                 refusals: channel.sender(refusals),
             ),
             handler_bytes: handler_bytes,
@@ -998,8 +1043,11 @@ pub fn serve[C: send](
                     let _ = stderr.write(
                         err, "registry writer: \(log) heartbeat failed, next try in 60 s: \(failure(e))\n",
                     )
+                } else {
+                    commit.note_synced(mut seq, kind, host.mono_ns(clock))
                 }
             }
+            latest.publish(checkpoints, arc.new(commit.checkpoint_cache(seq)))
             next_refresh = std.clock.deadline_after_ms(
                 host.mono_ns(clock),
                 if refreshed {
@@ -1013,18 +1061,21 @@ pub fn serve[C: send](
         if commit.withdrawals_pending(seq) && now >= next_purge {
             let until = std.clock.deadline_after_ms(now, 30000)
             let _ = commit.reconcile_takedowns(mut seq, mut client, until)
+            latest.publish(checkpoints, arc.new(commit.checkpoint_cache(seq)))
             next_purge = std.clock.deadline_after_ms(host.mono_ns(clock), 1000)
         }
         if now >= next_denials {
             let until = std.clock.deadline_after_ms(now, 1000)
             let _ = submit.refresh_denials(mut client, cfg.deny, false, until)
-            if commit.purge_enabled(seq) {
-                // Pick up a committed withdrawal even if its writer died before cleanup.
-                let _ = commit.sync_status(
-                    mut seq,
-                    mut client,
-                    std.clock.deadline_after_ms(host.mono_ns(clock), 1000),
-                )
+            // Keep the status checkpoint and withdrawal fold fresh even when CDN purge is off.
+            if let Ok(
+                Some(_),
+            ) = commit.sync_status(
+                mut seq,
+                mut client,
+                std.clock.deadline_after_ms(host.mono_ns(clock), 1000),
+            ) {
+                commit.note_synced(mut seq, Status, host.mono_ns(clock))
             }
             let snapshot = latest.read(cfg.deny)
             if settled_policy != snapshot.version {
@@ -1063,8 +1114,11 @@ pub fn serve[C: send](
                 }
             }
             let projection_deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 1000)
-            let _ = commit.sync_release(mut seq, mut client, projection_deadline)
+            if let Ok(Some(_)) = commit.sync_release(mut seq, mut client, projection_deadline) {
+                commit.note_synced(mut seq, Release, host.mono_ns(clock))
+            }
             deny_snapshot.purge_changed(mut seq, projection_deadline)
+            latest.publish(checkpoints, arc.new(commit.checkpoint_cache(seq)))
             next_denials = std.clock.deadline_after_ms(host.mono_ns(clock), 5000)
         }
         let next_maintenance = order.min(next_refresh, next_denials)
@@ -1085,7 +1139,8 @@ pub fn serve[C: send](
         match take query {
             Stop => break,
             Get(path, if_none_match, take reply) => {
-                let response: static.Read = if host.mono_ns(clock) >= end {
+                let get_now = host.mono_ns(clock)
+                let response: static.Read = if get_now >= end {
                     Buffered(json(504, list.new()))
                 } else {
                     match std.string.strip_prefix(path, "/v1/deny-version/") {
@@ -1099,28 +1154,31 @@ pub fn serve[C: send](
                         None => {
                             if let Some(scope) = deny_snapshot.scope_from_path(path) {
                                 if let Ok(Some(_)) = commit.sync_release(mut seq, mut client, end) {
+                                    commit.note_synced(mut seq, Release, host.mono_ns(clock))
                                     Buffered(static.serve_denials(
                                         seq,
                                         latest.read(cfg.deny).rules,
                                         scope,
-                                        handler_bytes / slots - 65536,
+                                        response_bytes,
                                     ))
                                 } else {
                                     Buffered(refusal(Unavailable))
                                 }
                             } else {
-                                static.serve_get_conditional(
+                                static.serve_get_conditional_at(
                                     mut seq,
                                     mut client,
                                     path,
                                     end,
-                                    handler_bytes / slots - 65536,
+                                    response_bytes,
                                     if_none_match,
+                                    Some(get_now),
                                 )
                             }
                         },
                     }
                 }
+                latest.publish(checkpoints, arc.new(commit.checkpoint_cache(seq)))
                 let _ = channel.try_send(reply, take response)
             },
             Inspect(take s, take roots, take verified, take reply) => {
@@ -1130,6 +1188,7 @@ pub fn serve[C: send](
                 } else {
                     inspect(mut seq, mut client, cfg, s, roots, verified, mut attempts, clock, end)
                 }
+                latest.publish(checkpoints, arc.new(commit.checkpoint_cache(seq)))
                 let _ = channel.try_send(reply, take planned)
             },
             Claim(scope, bytes_reserved, take reply) => {
@@ -1163,7 +1222,12 @@ pub fn serve[C: send](
                         end,
                         post,
                     ) {
-                        Ok(r) => json(200, submit.locator(r)),
+                        Ok(r) => {
+                            let synced_at = host.mono_ns(clock)
+                            commit.note_synced(mut seq, Release, synced_at)
+                            commit.note_synced(mut seq, Status, synced_at)
+                            json(200, submit.locator(r))
+                        },
                         Error(e) => {
                             count_submission_refusal(refusals, e)
                             refusal(e)
@@ -1171,6 +1235,7 @@ pub fn serve[C: send](
                     }
                 }
                 deny_snapshot.purge_changed(mut seq, end)
+                latest.publish(checkpoints, arc.new(commit.checkpoint_cache(seq)))
                 let _ = take permit
                 let _ = channel.try_send(reply, take response)
             },

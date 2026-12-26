@@ -88,11 +88,30 @@ pub fn local_main(
         sitemap: arc.new(take map),
         qualification: false,
     ))
+    let limits = {
+        let mut raw = string.new()
+        match std.file.read_string_bounded(state, mut raw, "admission.json", DIRECTORY_BODY) {
+            Ok(()) => {
+                let format: std.json.Format[
+                    front_admission.LimitsInput,
+                ] = result.unwrap(std.json.typed())
+                let input = std.json.from_string(format, raw, DIRECTORY_BODY)
+                    ?=> |_| "invalid local admission.json"
+                front_admission.resolve(input)?
+            },
+            Error(_) => front_admission.defaults(),
+        }
+    }
     let (
         take gate,
         take requests,
     ): (Sender[front_admission.Event], Receiver[front_admission.Event]) = channel.new(256)
-    let _admit = task.spawn(tasks, bytes 67108864, (take requests, clock), front_admission.serve)
+    let _admit = task.spawn(
+        tasks,
+        bytes 67108864,
+        (take requests, clock, limits),
+        front_admission.serve_with,
+    )
     std.file.replace(state, "ready", list.new()) ?=> |_| "cannot record readiness"
     let mut listeners: List[Listener] = list.with_capacity(1)
     list.push(mut listeners, take listener)

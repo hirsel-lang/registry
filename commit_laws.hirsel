@@ -2394,6 +2394,7 @@ fn serve_conditional_origin(take job: ConditionalOrigin) waits {
     let mut input = policy.empty()
     input.upload = Some(test_upload_limits())
     input.max_body = Some(3145728)
+    input.http_slots = Some(12)
     seq.profile = result.unwrap(policy.resolve(input))
     let mut w = new_witness_pair(1730005000)
     do_init_pair(mut seq, mut client, mut w, random)
@@ -2873,4 +2874,740 @@ fn seed_bind_windows(
 
 fn test_upload_limits() -> registry_policy.Upload {
     registry_policy.Upload(frame_bytes: Some(262144), total_bytes: Some(2097152))
+}
+
+fn count_s3_requests(report: s3.sim.Report, method: String, key: String) -> u64 {
+    let mut n = 0u64
+    for r in report.requests {
+        if r.method == method && r.key == key {
+            n += 1
+        }
+    }
+    n
+}
+
+fn read_response_head(take read: static.Read) -> static.StaticResponse {
+    match take read {
+        Buffered(take resp) => take resp,
+        Object(take head, _, take _src) => take head,
+    }
+}
+
+/// bug: /log/checkpoint or /status/checkpoint hits S3 on every read, returns stale or
+/// non-monotonic checkpoints after commit/heartbeat, or returns 304 for /status/checkpoint.
+/// oracle: in-memory cache serves 200/304 (RFC 9110 strong/weak/multi-value/wildcard)
+/// with zero S3 GETs after genesis/cold-populate, /status/checkpoint stays 200 no-store,
+/// and release commits, status commits, and heartbeats atomically advance the cache.
+@test
+fn checkpoint_cache_coherence_and_zero_s3_reads(
+    tasks: Tasks,
+    random: Random,
+) -> Result[(), String] waits {
+    let bucket = start_bucket(tasks, 3601, list.new())
+    let mut c = connect_client(bucket.endpoint, tasks, bucket.clock, 3601)
+    let mut seq = new_sequencer()
+    let mut w = new_witness_pair(1730010000)
+    do_init_pair(mut seq, mut c, mut w, random)
+
+    // 1. Hot cache hit right after init_genesis (should make zero S3 GETs).
+    let rel1 = static.serve_get(mut seq, mut c, "/log/checkpoint", DEADLINE)
+    let Some(etag1) = clone(rel1.etag) else {
+        return Error("release checkpoint missing ETag")
+    }
+    require(rel1.status == 200 && list.len(rel1.body) > 0, "cached release 200")?
+    let mut inm_strong: List[String] = list.new()
+    list.push(mut inm_strong, clone(etag1))
+    let r304_strong = read_response_head(static.serve_get_conditional(
+        mut seq,
+        mut c,
+        "/log/checkpoint",
+        DEADLINE,
+        65536,
+        inm_strong,
+    ))
+    require(
+        r304_strong.status == 304
+            && list.len(r304_strong.body) == 0
+            && r304_strong.etag == Some(clone(etag1)),
+        "strong ETag 304 from cache",
+    )?
+    let mut inm_weak: List[String] = list.new()
+    list.push(mut inm_weak, cat2("W/", etag1))
+    let r304_weak = read_response_head(static.serve_get_conditional(
+        mut seq,
+        mut c,
+        "/log/checkpoint",
+        DEADLINE,
+        65536,
+        inm_weak,
+    ))
+    require(
+        r304_weak.status == 304 && list.len(r304_weak.body) == 0,
+        "weak W/ ETag 304 from cache",
+    )?
+    let mut inm_multi: List[String] = list.new()
+    list.push(mut inm_multi, cat3("\"other\", W/", etag1, ", \"more\""))
+    let r304_multi = read_response_head(static.serve_get_conditional(
+        mut seq,
+        mut c,
+        "/log/checkpoint",
+        DEADLINE,
+        65536,
+        inm_multi,
+    ))
+    require(r304_multi.status == 304, "multi-value If-None-Match 304 from cache")?
+    let mut inm_star: List[String] = list.new()
+    list.push(mut inm_star, string.from("*"))
+    let r304_star = read_response_head(static.serve_get_conditional(
+        mut seq,
+        mut c,
+        "/log/checkpoint",
+        DEADLINE,
+        65536,
+        inm_star,
+    ))
+    require(r304_star.status == 304, "wildcard * 304 from cache")?
+    let mut inm_miss: List[String] = list.new()
+    list.push(mut inm_miss, string.from("\"mismatched\""))
+    let r200_miss = read_response_head(static.serve_get_conditional(
+        mut seq,
+        mut c,
+        "/log/checkpoint",
+        DEADLINE,
+        65536,
+        inm_miss,
+    ))
+    require(
+        r200_miss.status == 200 && r200_miss.body == rel1.body,
+        "mismatched ETag 200 from cache",
+    )?
+
+    // 2. /status/checkpoint must ALWAYS return 200 no-store and NEVER 304 even on match or *.
+    let st1 = static.serve_get(mut seq, mut c, "/status/checkpoint", DEADLINE)
+    let Some(st_etag1) = clone(st1.etag) else {
+        return Error("status checkpoint missing ETag")
+    }
+    require(
+        st1.status == 200 && st1.cache_control == static.CC_NO_STORE && list.len(st1.body) > 0,
+        "cached status 200 no-store",
+    )?
+    let mut st_inm: List[String] = list.new()
+    list.push(mut st_inm, clone(st_etag1))
+    let st_cond = read_response_head(static.serve_get_conditional(
+        mut seq,
+        mut c,
+        "/status/checkpoint",
+        DEADLINE,
+        65536,
+        st_inm,
+    ))
+    require(
+        st_cond.status == 200
+            && st_cond.cache_control == static.CC_NO_STORE
+            && st_cond.body == st1.body,
+        "status checkpoint must never return 304 on strong match",
+    )?
+    let st_star = read_response_head(static.serve_get_conditional(
+        mut seq,
+        mut c,
+        "/status/checkpoint",
+        DEADLINE,
+        65536,
+        inm_star,
+    ))
+    require(
+        st_star.status == 200 && st_star.cache_control == static.CC_NO_STORE,
+        "status checkpoint must never return 304 on wildcard",
+    )?
+
+    // 3. Cold reader populates cache on first read and serves subsequent reads from memory.
+    let mut cold = new_sequencer()
+    let cold1 = static.serve_get(mut cold, mut c, "/log/checkpoint", DEADLINE)
+    require(cold1.status == 200 && cold1.body == rel1.body, "cold reader fetches release")?
+    for _ in 0u64 .. 20u64 {
+        let hit = read_response_head(static.serve_get_conditional(
+            mut cold,
+            mut c,
+            "/log/checkpoint",
+            DEADLINE,
+            65536,
+            inm_strong,
+        ))
+        require(hit.status == 304, "warmed cold reader returns 304")?
+        let st_hit = static.serve_get(mut seq, mut c, "/status/checkpoint", DEADLINE)
+        require(st_hit.status == 200, "cached status checkpoint returns 200")?
+    }
+
+    // 4. Release publish advances cached checkpoint monotonically; old ETag is no longer 304.
+    let pub_req = build_publish_req(
+        "acme.dev",
+        "acme.dev/cache@1",
+        "1.0.0",
+        "cache-payload-1",
+        0,
+        Some(subjects_one(SUB_A)),
+        SUB_A,
+        false,
+    )
+    let _ = result.unwrap(do_pub(mut seq, mut c, mut w, clone(pub_req), None, random))
+    let rel2 = read_response_head(static.serve_get_conditional(
+        mut seq,
+        mut c,
+        "/log/checkpoint",
+        DEADLINE,
+        65536,
+        inm_strong,
+    ))
+    let Some(etag2) = clone(rel2.etag) else {
+        return Error("advanced release checkpoint missing ETag")
+    }
+    require(
+        rel2.status == 200 && rel2.body != rel1.body && etag2 != etag1,
+        "old ETag must return 200 with advanced checkpoint after publish",
+    )?
+    let head1 = result
+        .unwrap(checkpoint.verify_envelope(
+        seq.logs.release.cfg,
+        result.unwrap(string.from_utf8(clone(rel1.body))),
+        None,
+    ))
+    let head2 = result
+        .unwrap(checkpoint.verify_envelope(
+        seq.logs.release.cfg,
+        result.unwrap(string.from_utf8(clone(rel2.body))),
+        None,
+    ))
+    require(
+        tlog.note.tree_size(head2) > tlog.note.tree_size(head1),
+        "cached release checkpoint tree size must advance monotonically",
+    )?
+    let mut inm2: List[String] = list.new()
+    list.push(mut inm2, clone(etag2))
+    let rel2_304 = read_response_head(static.serve_get_conditional(
+        mut seq,
+        mut c,
+        "/log/checkpoint",
+        DEADLINE,
+        65536,
+        inm2,
+    ))
+    require(rel2_304.status == 304, "new ETag matches updated release cache")?
+
+    // 5. Status commit advances cached status checkpoint immediately.
+    let st_parent = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut c, DEADLINE)))
+    let retire_req = signed_status(
+        pub_req.root,
+        None,
+        Retire("deprecated", "cache test"),
+        st_parent,
+        1730010010,
+        random,
+    )
+    let _ = result.unwrap(do_status(mut seq, mut c, mut w, retire_req, None, random))
+    let st2 = static.serve_get(mut seq, mut c, "/status/checkpoint", DEADLINE)
+    require(
+        st2.status == 200 && st2.body != st1.body && st2.etag != st1.etag,
+        "status commit must advance cached status checkpoint",
+    )?
+
+    // 6. Heartbeat updates cached checkpoint with fresh cosignatures.
+    w.a.clock_s += 3600
+    w.b.clock_s += 3600
+    let hb_now = w.a.clock_s
+    let _ = result.unwrap(commit.heartbeat(
+        mut seq,
+        mut c,
+        Release,
+        random,
+        DEADLINE,
+        fn() -> u64 {
+            hb_now
+        },
+        scoped fn(
+            i: u64,
+            p: String,
+            b: String,
+            _by: u64,
+        ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] {
+            post_pair(mut w, Release, i, p, b, random)
+        },
+    ))
+    let rel3 = static.serve_get(mut seq, mut c, "/log/checkpoint", DEADLINE)
+    require(
+        rel3.status == 200 && rel3.body != rel2.body && rel3.etag != rel2.etag,
+        "heartbeat must refresh cached checkpoint body and ETag",
+    )?
+
+    // Verify S3 GET count: only init/sync/cold-read(1) touched log/checkpoint, NOT the 10+ cached reads.
+    let _ = take c
+    let report = finish_bucket(take bucket)
+    let rel_gets = count_s3_requests(report, "GET", "log/checkpoint")
+    // Expected GETs: init_genesis (1) + cold first read (1) + do_pub (2) + do_status (2) + heartbeat (1) = 7.
+    // Crucially none of the 25+ cached reads issued an S3 GET.
+    require(
+        rel_gets == 7, "cached release checkpoint reads hit S3 unexpectedly (got \(rel_gets) GETs)",
+    )?
+    let st_gets = count_s3_requests(report, "GET", "status/checkpoint")
+    // Expected GETs: init_genesis (2) + do_pub (2) + explicit sync_status (1) + do_status (2) = 7.
+    // Crucially none of the 23+ cached status reads issued an S3 GET.
+    require(
+        st_gets == 7, "cached status checkpoint reads hit S3 unexpectedly (got \(st_gets) GETs)",
+    )?
+    Ok(())
+}
+
+/// bug: archive conditional GET opens and discards S3 body on 304, returns 304 for a forged
+/// If-None-Match on a missing or unlogged orphan root, or runs serial status+release syncs
+/// on every 404 miss.
+/// oracle: hot 304 makes 0 S3 calls; cold 304 uses HEAD only (0 S3 GETs); missing and unlogged
+/// roots return 404 even with forged If-None-Match (* or tag); fresh 404 makes 0 sync S3 calls;
+/// fresh publish is immediately 200 and takedown is immediately 410 even with matching old ETag.
+@test
+fn archive_conditional_304_and_missing_404_short_circuit(
+    tasks: Tasks,
+    random: Random,
+) -> Result[(), String] waits {
+    let bucket = start_bucket(tasks, 3602, list.new())
+    let mut c = connect_client(bucket.endpoint, tasks, bucket.clock, 3602)
+    let mut seq = new_sequencer()
+    let mut w = new_witness_pair(1730020000)
+    do_init_pair(mut seq, mut c, mut w, random)
+
+    // Publish archive 1 through seq (populates folded.roots and frame_etags).
+    let pub1 = build_publish_req(
+        "acme.dev",
+        "acme.dev/arch@1",
+        "1.0.0",
+        "archive-payload-1",
+        0,
+        Some(subjects_one(SUB_A)),
+        SUB_A,
+        false,
+    )
+    let _ = result.unwrap(do_pub(mut seq, mut c, mut w, clone(pub1), None, random))
+    let root1 = clone(pub1.root)
+    let path1 = cat3("/c/", root1, ".zst")
+
+    // Plant an unlogged orphan object directly in S3 (never committed in release log).
+    let orphan_root = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let orphan_key = cat3("c/", orphan_root, ".zst")
+    let orphan_path = cat3("/c/", orphan_root, ".zst")
+    let (orphan_put, _) = s3.store_no_clobber(mut c, orphan_key, b"orphan-bytes", DEADLINE)
+    let _ = result.unwrap(take orphan_put)
+
+    let missing_root = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let missing_path = cat3("/c/", missing_root, ".zst")
+
+    let now = 10000000000u64
+    commit.note_synced(mut seq, Release, now)
+    commit.note_synced(mut seq, Status, now)
+
+    // 1. Hot 304 on published root1 using ETag captured at put_frame -> 0 S3 calls!
+    let Some(etag1) = commit.frame_etag(seq, root1) else {
+        return Error("put_frame did not cache archive ETag")
+    }
+    let mut inm1: List[String] = list.new()
+    list.push(mut inm1, clone(etag1))
+    let mut inm_star: List[String] = list.new()
+    list.push(mut inm_star, string.from("*"))
+    for _ in 0u64 .. 5u64 {
+        let r304 = read_response_head(static.serve_get_conditional_at(
+            mut seq,
+            mut c,
+            path1,
+            DEADLINE,
+            65536,
+            inm1,
+            Some(now),
+        ))
+        require(
+            r304.status == 304 && r304.etag == Some(clone(etag1)) && list.len(r304.body) == 0,
+            "hot archive 304 must succeed from cache",
+        )?
+    }
+    let r304_star = read_response_head(static.serve_get_conditional_at(
+        mut seq,
+        mut c,
+        path1,
+        DEADLINE,
+        65536,
+        inm_star,
+        Some(now),
+    ))
+    require(r304_star.status == 304, "hot archive wildcard 304")?
+
+    // 2. Cold reader (synced log, empty frame_etags): 304 must use HEAD only, NEVER GET c/<root>.zst.
+    let mut cold = new_sequencer()
+    let _ = result.unwrap(commit.sync_release(mut cold, mut c, DEADLINE))
+    let _ = result.unwrap(commit.sync_status(mut cold, mut c, DEADLINE))
+    commit.note_synced(mut cold, Release, now)
+    commit.note_synced(mut cold, Status, now)
+    require(commit.frame_etag(cold, root1) == None, "cold reader starts with empty frame_etags")?
+    let cold_304 = read_response_head(static.serve_get_conditional_at(
+        mut cold,
+        mut c,
+        path1,
+        DEADLINE,
+        65536,
+        inm1,
+        Some(now),
+    ))
+    require(
+        cold_304.status == 304 && cold_304.etag == Some(clone(etag1)),
+        "cold reader archive 304 must succeed via HEAD",
+    )?
+    require(commit.frame_etag(cold, root1) == Some(clone(etag1)), "HEAD must populate frame_etags")?
+    let cold_304_again = read_response_head(static.serve_get_conditional_at(
+        mut cold,
+        mut c,
+        path1,
+        DEADLINE,
+        65536,
+        inm1,
+        Some(now),
+    ))
+    require(cold_304_again.status == 304, "warmed cold reader archive 304")?
+
+    // 3. Missing root and unlogged orphan root with forged If-None-Match (* and tag) MUST return 404.
+    let mut forged: List[String] = list.new()
+    list.push(mut forged, string.from("\"forged\""))
+    for _ in 0u64 .. 8u64 {
+        let miss1 = read_response_head(static.serve_get_conditional_at(
+            mut seq,
+            mut c,
+            missing_path,
+            DEADLINE,
+            65536,
+            forged,
+            Some(now),
+        ))
+        require(miss1.status == 404, "missing root with forged ETag must return 404")?
+        let miss_star = read_response_head(static.serve_get_conditional_at(
+            mut seq,
+            mut c,
+            missing_path,
+            DEADLINE,
+            65536,
+            inm_star,
+            Some(now),
+        ))
+        require(
+            miss_star.status == 404,
+            "missing root with wildcard If-None-Match must return 404",
+        )?
+        let orph_star = read_response_head(static.serve_get_conditional_at(
+            mut seq,
+            mut c,
+            orphan_path,
+            DEADLINE,
+            65536,
+            inm_star,
+            Some(now),
+        ))
+        require(orph_star.status == 404, "unlogged orphan root with * must return 404, never 304")?
+    }
+
+    // 4. Freshly published archive is immediately visible (200 and 304) without waiting for TTL.
+    let pub2 = build_publish_req(
+        "acme.dev",
+        "acme.dev/arch@1",
+        "1.0.1",
+        "archive-payload-2",
+        1,
+        None,
+        SUB_A,
+        false,
+    )
+    let _ = result.unwrap(do_pub(mut seq, mut c, mut w, clone(pub2), None, random))
+    let root2 = clone(pub2.root)
+    let path2 = cat3("/c/", root2, ".zst")
+    let fresh_200 = read_response_head(static.serve_get_conditional_at(
+        mut seq,
+        mut c,
+        path2,
+        DEADLINE,
+        65536,
+        list.new(),
+        Some(now),
+    ))
+    require(fresh_200.status == 200, "freshly published archive must be immediately 200")?
+
+    // 5. Takedown is immediately 410 even when passing matching old ETag or *.
+    let st_cp = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut c, DEADLINE)))
+    let td_req = signed_status(
+        root1,
+        None,
+        Takedown("legal", "archive short-circuit law"),
+        st_cp,
+        1730020010,
+        random,
+    )
+    let _ = result.unwrap(do_status(mut seq, mut c, mut w, td_req, None, random))
+    let td_inm = read_response_head(static.serve_get_conditional_at(
+        mut seq,
+        mut c,
+        path1,
+        DEADLINE,
+        65536,
+        inm1,
+        Some(now),
+    ))
+    require(td_inm.status == 410, "takedown must return 410 even with matching old ETag")?
+    let td_star = read_response_head(static.serve_get_conditional_at(
+        mut seq,
+        mut c,
+        path1,
+        DEADLINE,
+        65536,
+        inm_star,
+        Some(now),
+    ))
+    require(td_star.status == 410, "takedown must return 410 even with wildcard If-None-Match")?
+    require(commit.frame_etag(seq, root1) == None, "takedown must evict frame_etags entry")?
+
+    let _ = take c
+    let report = finish_bucket(take bucket)
+    // Verify ZERO S3 GETs on root1 (all 304s avoided s3.open!), only 1 HEAD (cold reader) + 1 HEAD (takedown marker).
+    let root1_gets = count_s3_requests(report, "GET", cat3("c/", root1, ".zst"))
+    require(root1_gets == 0, "archive 304 opened S3 GET stream (got \(root1_gets) GETs)")?
+    let orphan_gets = count_s3_requests(report, "GET", orphan_key)
+    let orphan_heads = count_s3_requests(report, "HEAD", orphan_key)
+    require(orphan_gets == 0 && orphan_heads == 0, "unlogged orphan root touched S3 on 404")?
+    // Verify the 24 fresh 404s did NOT trigger serial status+release syncs.
+    let rel_gets = count_s3_requests(report, "GET", "log/checkpoint")
+    let st_gets = count_s3_requests(report, "GET", "status/checkpoint")
+    require(
+        rel_gets <= 10
+            && st_gets
+                <= 10, "fresh 404s triggered excessive S3 syncs (rel=\(rel_gets), st=\(st_gets))",
+    )?
+    Ok(())
+}
+
+type ConcurrentOrigin: send {
+    site: Listener,
+    stage: Dir,
+    endpoint: s3.sim.Endpoint,
+    net: Net,
+    clock: Clock,
+    c: Compiler,
+    tasks: Tasks,
+    random: Random,
+    ready: Sender[(String, String)],
+}
+
+fn serve_concurrent_origin(take job: ConcurrentOrigin) waits {
+    let (budget_log, _) = provide.stderr(bytes 0, None)
+    let ConcurrentOrigin(
+        site: take site,
+        stage: stage,
+        endpoint: take endpoint,
+        net: network,
+        clock,
+        c,
+        tasks,
+        random,
+        ready: take ready,
+    ) = take job
+    let mut client = connect_client(endpoint, tasks, clock, 3603)
+    let mut seq = new_sequencer()
+    let mut input = policy.empty()
+    input.upload = Some(test_upload_limits())
+    input.max_body = Some(3145728)
+    // Keep default http_slots (32) and fund with 16 MiB handler_bytes (16 MiB / 32 = 512 KiB/slot).
+    seq.profile = result.unwrap(policy.resolve(input))
+    let mut w = new_witness_pair(1730030000)
+    do_init_pair(mut seq, mut client, mut w, random)
+    let pub_req = build_publish_req(
+        "acme.dev",
+        "acme.dev/conc@1",
+        "1.0.0",
+        "concurrent-w16-payload",
+        0,
+        Some(subjects_one(SUB_A)),
+        SUB_A,
+        false,
+    )
+    let _ = result.unwrap(do_pub(mut seq, mut client, mut w, clone(pub_req), None, random))
+    let root = clone(pub_req.root)
+    let etag = option.unwrap(commit.frame_etag(seq, root))
+    let _ = channel.send(ready, (take root, take etag))
+    let lookup = result.unwrap(registry_auth.lookup(network, clock, tasks, resolvers(), list.new()))
+    let cfg = submit.Config(
+        forges: list.new(),
+        namespaces: namespaces(),
+        deny: submit.deny_register(),
+        quota_overrides: map.new(),
+        release_exempt_scopes: list.new(),
+    )
+    let _ = main.serve(
+        take site,
+        mut seq,
+        mut client,
+        cfg,
+        take lookup,
+        c,
+        c,
+        compiler_worker,
+        stage,
+        clock,
+        random,
+        tasks,
+        budget_log,
+        16777216,
+        4194304,
+        scoped fn(
+            k: checkpoint.LogKind,
+            i: u64,
+            p: String,
+            b: String,
+            _by: u64,
+        ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] {
+            post_pair(mut w, k, i, p, b, random)
+        },
+    )
+}
+
+type ReadWorkerJob: send {
+    client: std.http_client.Client,
+    base: String,
+    target: String,
+    headers: List[(String, String)],
+    expected: u16,
+    iters: u64,
+    done: Sender[Result[(), String]],
+}
+
+fn run_read_worker(take job: ReadWorkerJob) waits {
+    let ReadWorkerJob(
+        client: take cl,
+        base,
+        target,
+        headers,
+        expected,
+        iters,
+        done: take done,
+    ) = take job
+    let mut outcome: Result[(), String] = Ok(())
+    for _ in 0u64 .. iters {
+        match http_get_headers(cl, base, target, clone(headers), DEADLINE) {
+            Ok((status, _, _, _, _)) => {
+                if status != expected {
+                    outcome = Error("worker on \(target) got HTTP \(status), expected \(expected)")
+                    break
+                }
+            },
+            Error(msg) => {
+                outcome = Error(msg)
+                break
+            },
+        }
+    }
+    let _ = channel.send(done, take outcome)
+}
+
+/// bug: default http_slots (12) rejects concurrent w=16 readers with HTTP 503.
+/// oracle: with default http_slots (32), 16 concurrent readers across /log/checkpoint,
+/// /status/checkpoint, archive 304, and archive 404 complete with zero 503s.
+@test
+fn concurrent_w16_reads_zero_503(
+    c: Compiler,
+    tasks: Tasks,
+    random: Random,
+    stage: Dir,
+) -> Result[(), String] waits {
+    let bucket = start_bucket(tasks, 3603, list.new())
+    let (network, link, docs) = document_network(tasks, bucket.clock)
+    let (site, _) = result.unwrap(host.listen(network, std.net.localhost(3603), 32))
+    let (
+        ready_tx,
+        ready_rx,
+    ): (Sender[(String, String)], Receiver[(String, String)]) = channel.new(1)
+    let mut serving = task.spawn(
+        tasks,
+        bytes ORIGIN_BYTES,
+        ConcurrentOrigin(
+            site: take site,
+            stage: stage,
+            endpoint: clone(bucket.endpoint),
+            net: network,
+            clock: bucket.clock,
+            c,
+            tasks,
+            random,
+            ready: take ready_tx,
+        ),
+        serve_concurrent_origin,
+    )
+    let (root, etag) = result.unwrap(channel.receive(ready_rx))
+    let pool = result
+        .unwrap(std.http_client.pool(
+        network,
+        bucket.clock,
+        tasks,
+        System,
+        PublicWeb1,
+        std.http_client.limits(1048576),
+    ))
+    let base = "http://127.0.0.1:3603"
+    let frame_path = cat3("/c/", root, ".zst")
+    let missing_path = "/c/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.zst"
+    let (
+        done_tx,
+        done_rx,
+    ): (Sender[Result[(), String]], Receiver[Result[(), String]]) = channel.new(16)
+    let mut workers: List[Task[()]] = list.new()
+    for i in 0u64 .. 16u64 {
+        let mut hdrs: List[(String, String)] = list.new()
+        let (target, expected) = match i % 4 {
+            0u64 => (string.from("/log/checkpoint"), 200u16),
+            1u64 => (string.from("/status/checkpoint"), 200u16),
+            2u64 => {
+                list.push(mut hdrs, ("If-None-Match", clone(etag)))
+                (clone(frame_path), 304u16)
+            },
+            _ => (clone(missing_path), 404u16),
+        }
+        list.push(
+            mut workers,
+            task.spawn(
+                tasks,
+                bytes 2097152,
+                ReadWorkerJob(
+                    client: std.http_client.handle(pool),
+                    base: string.from(base),
+                    target: take target,
+                    headers: take hdrs,
+                    expected,
+                    iters: 4,
+                    done: channel.sender(done_tx),
+                ),
+                run_read_worker,
+            ),
+        )
+    }
+    let mut first_err: Option[String] = None
+    for _ in 0u64 .. 16u64 {
+        if let Error(msg) = result.unwrap(channel.receive(done_rx)) {
+            if first_err == None {
+                first_err = Some(msg)
+            }
+        }
+    }
+    for take w in take workers {
+        let _ = task.join(take w)
+    }
+    task.cancel(mut serving)
+    let _ = task.join(take serving)
+    let _ = take pool
+    let mut documents = take docs
+    task.cancel(mut documents)
+    let _ = task.join(take documents)
+    let _ = take network
+    let _ = task.join(take link)
+    let _ = finish_bucket(take bucket)
+    match take first_err {
+        Some(msg) => Error(msg),
+        None => Ok(()),
+    }
 }

@@ -37,6 +37,7 @@ type FrontSettings: codec {
     discovery: u16,
     qualification: bool,
     ready_port: u16,
+    admission: Option[front_admission.LimitsInput],
 }
 
 type Config: shareable + send {
@@ -582,7 +583,12 @@ pub fn main(
         mcp,
         qualification,
         ready_port,
+        admission: take admission_input,
     ) = take settings
+    let limits = match take admission_input {
+        Some(input) => front_admission.resolve(input)?,
+        None => front_admission.defaults(),
+    }
     let cfg = arc
         .new(Config(
         host: take name,
@@ -614,7 +620,12 @@ pub fn main(
         take gate,
         take requests,
     ): (Sender[front_admission.Event], Receiver[front_admission.Event]) = channel.new(256)
-    let _admit = task.spawn(tasks, bytes 67108864, (take requests, clock), front_admission.serve)
+    let _admit = task.spawn(
+        tasks,
+        bytes 67108864,
+        (take requests, clock, limits),
+        front_admission.serve_with,
+    )
     let _health = task.spawn(
         tasks,
         bytes 8388608,

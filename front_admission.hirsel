@@ -41,41 +41,139 @@ fn release_completed(mut queues: List[LeaseQueue]) {
     }
 }
 
-type Rate {
+pub type Rate: codec + key + shareable + send {
     interval: u64,
     burst: u64,
+}
+
+pub type Limits: codec + key + shareable + send {
+    submit: Rate,
+    writer: Rate,
+    submit_concurrency: u64,
+    writer_concurrency: u64,
+}
+
+pub type LimitsInput: codec + shareable + send {
+    submit_interval_us: Option[u32],
+    submit_burst: Option[u32],
+    writer_interval_us: Option[u32],
+    writer_burst: Option[u32],
+    submit_concurrency: Option[u32],
+    writer_concurrency: Option[u32],
+}
+
+pub const DEFAULT_SUBMIT_INTERVAL_NS: u64 = 10000000000
+
+pub const DEFAULT_SUBMIT_BURST: u64 = 6
+
+pub const DEFAULT_WRITER_INTERVAL_NS: u64 = 50000000
+
+pub const DEFAULT_WRITER_BURST: u64 = 40
+
+pub const DEFAULT_SUBMIT_CONCURRENCY: u64 = 4
+
+pub const DEFAULT_WRITER_CONCURRENCY: u64 = 10
+
+pub fn defaults() -> Limits noalloc {
+    Limits(
+        submit: Rate(interval: DEFAULT_SUBMIT_INTERVAL_NS, burst: DEFAULT_SUBMIT_BURST),
+        writer: Rate(interval: DEFAULT_WRITER_INTERVAL_NS, burst: DEFAULT_WRITER_BURST),
+        submit_concurrency: DEFAULT_SUBMIT_CONCURRENCY,
+        writer_concurrency: DEFAULT_WRITER_CONCURRENCY,
+    )
+}
+
+pub fn resolve(input: LimitsInput) -> Result[Limits, String] {
+    let base = defaults()
+    let submit_interval = match input.submit_interval_us {
+        Some(us) => int.widen(us) * 1000u64,
+        None => base.submit.interval,
+    }
+    let submit_burst = match input.submit_burst {
+        Some(b) => int.widen(b),
+        None => base.submit.burst,
+    }
+    let writer_interval = match input.writer_interval_us {
+        Some(us) => int.widen(us) * 1000u64,
+        None => base.writer.interval,
+    }
+    let writer_burst = match input.writer_burst {
+        Some(b) => int.widen(b),
+        None => base.writer.burst,
+    }
+    let submit_concurrency = match input.submit_concurrency {
+        Some(c) => int.widen(c),
+        None => base.submit_concurrency,
+    }
+    let writer_concurrency = match input.writer_concurrency {
+        Some(c) => int.widen(c),
+        None => base.writer_concurrency,
+    }
+    if submit_interval == 0 || submit_burst == 0 {
+        return Error("front admission submit rate limit must be positive")
+    }
+    if writer_interval == 0 || writer_burst == 0 {
+        return Error("front admission writer rate limit must be positive")
+    }
+    if submit_concurrency == 0 || writer_concurrency == 0 {
+        return Error("front admission concurrency limit must be positive")
+    }
+    if submit_interval > 18446744073709551615u64 / (submit_burst + 1) {
+        return Error("front admission submit rate limit overflows nanoseconds")
+    }
+    if writer_interval > 18446744073709551615u64 / (writer_burst + 1) {
+        return Error("front admission writer rate limit overflows nanoseconds")
+    }
+    Ok(Limits(
+        submit: Rate(interval: submit_interval, burst: submit_burst),
+        writer: Rate(interval: writer_interval, burst: writer_burst),
+        submit_concurrency: submit_concurrency,
+        writer_concurrency: writer_concurrency,
+    ))
 }
 
 fn rate(interval: u64, burst: u64) -> Rate noalloc {
     Rate(interval, burst)
 }
 
-fn client(route: Route) -> (u64, Rate) noalloc {
+fn client(route: Route, limits: Limits) -> (u64, Rate) noalloc {
     match route {
         Directory | DirectoryMiss | Mcp => (0, rate(50000000, 40)),
-        Submit => (1, rate(10000000000, 6)),
-        Writer | Asset => (2, rate(50000000, 40)),
+        Submit => (1, limits.submit),
+        Writer | Asset => (2, limits.writer),
         Status => (3, rate(50000000, 40)),
         Ready => (4, rate(50000000, 40)),
     }
 }
 
-fn global(route: Route) -> Option[(u64, Rate)] noalloc {
+fn global(route: Route, limits: Limits) -> Option[(u64, Rate)] noalloc {
     match route {
         Directory => Some((0, rate(8333333, 120))),
         Mcp => Some((1, rate(16666667, 60))),
-        Submit => Some((2, rate(1000000000, 20))),
-        Writer => Some((3, rate(5000000, 100))),
+        Submit => Some((
+            2,
+            rate(
+                order.min(1000000000u64, limits.submit.interval),
+                order.max(20u64, limits.submit.burst),
+            ),
+        )),
+        Writer => Some((
+            3,
+            rate(
+                order.min(5000000u64, limits.writer.interval),
+                order.max(100u64, limits.writer.burst),
+            ),
+        )),
         _ => None,
     }
 }
 
-fn concurrency(route: Route) -> u64 noalloc {
+fn concurrency(route: Route, limits: Limits) -> u64 noalloc {
     match route {
         Directory => 14,
         Mcp => 12,
-        Submit => 4,
-        Writer => 10,
+        Submit => limits.submit_concurrency,
+        Writer => limits.writer_concurrency,
         Status => 12,
         _ => 0,
     }
@@ -128,8 +226,8 @@ type Ledger {
     active: List[InFlight],
 }
 
-fn admit(mut state: Ledger, work: Admission, at: u64) -> Option[Sender[()]] {
-    let (zone, per_client) = client(work.route)
+fn admit(mut state: Ledger, work: Admission, at: u64, limits: Limits) -> Option[Sender[()]] {
+    let (zone, per_client) = client(work.route, limits)
     expire(mut state.clients[zone], at)
     let prior = option.copied(map.get(state.clients[zone].paid, work.peer))
     if prior == None && list.len(state.clients[zone].keys) >= CLIENTS_MAX {
@@ -144,10 +242,10 @@ fn admit(mut state: Ledger, work: Admission, at: u64) -> Option[Sender[()]] {
         per_client,
     )?
     let mut shared: Option[(u64, u64)] = None
-    if let Some((index, budget)) = global(work.route) {
+    if let Some((index, budget)) = global(work.route, limits) {
         shared = Some((index, charge(state.shared[index], at, budget)?))
     }
-    let max = concurrency(work.route)
+    let max = concurrency(work.route, limits)
     let mut active = 0u64
     let mut from_peer = 0u64
     let mut i = 0u64
@@ -166,7 +264,8 @@ fn admit(mut state: Ledger, work: Admission, at: u64) -> Option[Sender[()]] {
             i += 1
         }
     }
-    if (max != 0 && active >= max) || (work.route == Submit && from_peer >= 2) {
+    let per_peer_submit = order.max(1u64, limits.submit_concurrency / 2)
+    if (max != 0 && active >= max) || (work.route == Submit && from_peer >= per_peer_submit) {
         return None
     }
     if let Some((index, until)) = shared {
@@ -185,6 +284,11 @@ fn admit(mut state: Ledger, work: Admission, at: u64) -> Option[Sender[()]] {
 
 pub fn serve(take input: (Receiver[Event], Clock)) waits {
     let (take queue, clock) = take input
+    serve_with((take queue, clock, defaults()))
+}
+
+pub fn serve_with(take input: (Receiver[Event], Clock, Limits)) waits {
+    let (take queue, clock, limits) = take input
     let mut clients: List[Clients] = list.with_capacity(5)
     for _ in 0u64 .. 5u64 {
         list.push(mut clients, Clients(paid: map.new(), keys: list.new(), swept: 0))
@@ -200,7 +304,7 @@ pub fn serve(take input: (Receiver[Event], Clock)) waits {
                 take requests,
             ) => list.push(mut tracked, LeaseQueue(events: take requests, lease: None)),
             Admit(take work) => {
-                let allowed = admit(mut ledger, work, host.mono_ns(clock))
+                let allowed = admit(mut ledger, work, host.mono_ns(clock), limits)
                 let _ = channel.try_send(work.reply, take allowed)
             },
         }

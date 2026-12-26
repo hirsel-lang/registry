@@ -582,6 +582,12 @@ fn frame_reservation() -> Result[(), String] {
     }
     input = policy.empty()
     input.http_slots = Some(16)
+    policy.fund_http(policy.resolve(input)?, 1073741824)?
+    input = policy.empty()
+    input.http_slots = Some(32)
+    policy.fund_http(policy.resolve(input)?, 1073741824)?
+    input = policy.empty()
+    input.http_slots = Some(64)
     if let Error(_) = policy.fund_http(policy.resolve(input)?, 1073741824) {} else {
         return Error("reader slots exceeded their aggregate allowance")
     }
@@ -813,4 +819,133 @@ fn upload_pair_binds_file_values_then_effective_values() -> Result[(), String] {
         ),
         "assigned twice",
     )
+}
+
+/// bug: default http_slots stays below 16 causing 503 cliffs at w=16, or front_admission
+/// hard-codes rate/concurrency limits instead of honoring resolved configuration.
+/// oracle: policy.defaults() funds >= 16 slots in 1 GiB (32 by default); front_admission
+/// defaults preserve safe production limits while resolve() + serve_with() enforce custom
+/// Submit/Writer bursts, intervals, and concurrency limits.
+@test
+fn http_slots_and_configurable_front_admission(tasks: Tasks) -> Result[(), String] waits {
+    let default_profile = policy.defaults()
+    require(
+        policy.http_slots(default_profile) == policy.DEFAULT_HTTP_SLOTS
+            && policy.http_slots(default_profile) >= 16,
+        "default http_slots must be at least 16 (32)",
+    )?
+    policy.fund_http(default_profile, 1073741824)?
+
+    // Omitted JSON fields decode cleanly to production defaults.
+    let fmt: std.json.Format[front_admission.LimitsInput] = result.unwrap(std.json.typed())
+    let empty_input = std.json.from_string(fmt, "{}", 4096) ?=> |_| "failed to decode empty limits"
+    let resolved_defaults = front_admission.resolve(empty_input)?
+    require(
+        resolved_defaults == front_admission.defaults()
+            && resolved_defaults.submit.interval == front_admission.DEFAULT_SUBMIT_INTERVAL_NS
+            && resolved_defaults.submit.burst == front_admission.DEFAULT_SUBMIT_BURST
+            && resolved_defaults.writer.interval == front_admission.DEFAULT_WRITER_INTERVAL_NS
+            && resolved_defaults.writer.burst == front_admission.DEFAULT_WRITER_BURST
+            && resolved_defaults.submit_concurrency == front_admission.DEFAULT_SUBMIT_CONCURRENCY
+            && resolved_defaults.writer_concurrency == front_admission.DEFAULT_WRITER_CONCURRENCY,
+        "omitted admission fields must resolve to production defaults",
+    )?
+
+    // Invalid zero or overflowing values are rejected.
+    let zero_burst = front_admission.LimitsInput(
+        submit_interval_us: None,
+        submit_burst: Some(0),
+        writer_interval_us: None,
+        writer_burst: None,
+        submit_concurrency: None,
+        writer_concurrency: None,
+    )
+    if let Error(_) = front_admission.resolve(zero_burst) {} else {
+        return Error("accepted zero submit_burst")
+    }
+    let zero_writer_interval = front_admission.LimitsInput(
+        submit_interval_us: None,
+        submit_burst: None,
+        writer_interval_us: Some(0),
+        writer_burst: None,
+        submit_concurrency: None,
+        writer_concurrency: None,
+    )
+    if let Error(_) = front_admission.resolve(zero_writer_interval) {} else {
+        return Error("accepted zero writer_interval_us")
+    }
+    let zero_conc = front_admission.LimitsInput(
+        submit_interval_us: None,
+        submit_burst: None,
+        writer_interval_us: None,
+        writer_burst: None,
+        submit_concurrency: None,
+        writer_concurrency: Some(0),
+    )
+    if let Error(_) = front_admission.resolve(zero_conc) {} else {
+        return Error("accepted zero writer_concurrency")
+    }
+    let overflow_input = front_admission.LimitsInput(
+        submit_interval_us: Some(4000000000u32),
+        submit_burst: Some(10000000u32),
+        writer_interval_us: None,
+        writer_burst: None,
+        submit_concurrency: None,
+        writer_concurrency: None,
+    )
+    if let Error(_) = front_admission.resolve(overflow_input) {} else {
+        return Error("accepted overflowing submit rate limit")
+    }
+
+    // Custom limits are enforced live by front_admission.serve_with.
+    let custom_json =
+        "{\"submit_interval_us\":5000000,\"submit_burst\":2,\"writer_interval_us\":1000,\"writer_burst\":15,\"submit_concurrency\":6,\"writer_concurrency\":16}"
+    let custom_input = std.json.from_string(fmt, custom_json, 4096)
+        ?=> |_| "failed to decode custom admission limits"
+    let custom = front_admission.resolve(custom_input)?
+    let (clock, _control) = provide.clock(0, 1000000000000)
+    let (
+        take gate,
+        take requests,
+    ): (Sender[front_admission.Event], Receiver[front_admission.Event]) = channel.new(64)
+    let mut service = task.spawn(
+        tasks,
+        bytes 4194304,
+        (take requests, clock, custom),
+        front_admission.serve_with,
+    )
+    let peer = V4(192, 0, 2, 77)
+    // Writer burst = 15 allows burst + 1 = 16 concurrent leases, then rejects the 17th.
+    let mut held: List[Sender[()]] = list.new()
+    for _ in 0u64 .. 16u64 {
+        let Some(take lease) = front_admission.request(gate, Writer, peer) else {
+            task.cancel(mut service)
+            let _ = task.join(take service)
+            return Error("custom writer burst/concurrency rejected an in-budget request")
+        }
+        list.push(mut held, take lease)
+    }
+    if let Some(_) = front_admission.request(gate, Writer, peer) {
+        task.cancel(mut service)
+        let _ = task.join(take service)
+        return Error("custom writer burst allowed a 17th request past burst=15")
+    }
+    let _ = take held
+    // Submit burst = 2 allows burst + 1 = 3 immediate requests (sequentially released), then rejects 4th.
+    for _ in 0u64 .. 3u64 {
+        let Some(take lease) = front_admission.request(gate, Submit, peer) else {
+            task.cancel(mut service)
+            let _ = task.join(take service)
+            return Error("custom submit burst rejected an in-budget request")
+        }
+        let _ = take lease
+    }
+    if let Some(_) = front_admission.request(gate, Submit, peer) {
+        task.cancel(mut service)
+        let _ = task.join(take service)
+        return Error("custom submit burst allowed a 4th request past burst=2")
+    }
+    let _ = take gate
+    let _ = task.join(take service)
+    Ok(())
 }

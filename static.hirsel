@@ -582,37 +582,153 @@ pub fn serve_get(
     }
 }
 
+pub const FRAME_SYNC_TTL_NS: u64 = 1000000000
+
+/// Serves a verified cached checkpoint directly from memory without touching S3.
+/// Status checkpoints always answer 200 no-store and never 304.
+pub fn serve_cached_checkpoint(
+    profile: policy.Bound,
+    kind: checkpoint.LogKind,
+    entry: commit.CachedCheckpoint,
+    response_bytes: u64,
+    if_none_match: List[String],
+) -> StaticResponse {
+    if list.len(entry.body) > order.min(tlog.note.MAX_NOTE_BYTES, response_bytes) {
+        return empty_status(502)
+    }
+    if kind == Status {
+        return StaticResponse(
+            status: 200,
+            content_type: string.from(CT_CHECKPOINT),
+            cache_control: string.from(CC_NO_STORE),
+            edge_cache_control: None,
+            etag: Some(clone(entry.etag)),
+            body: clone(entry.body),
+        )
+    }
+    let cc = mutable_cache_control(profile)
+    if if_none_match_matches(if_none_match, entry.etag) {
+        return StaticResponse(
+            status: 304,
+            content_type: string.from(CT_CHECKPOINT),
+            cache_control: take cc,
+            edge_cache_control: None,
+            etag: Some(clone(entry.etag)),
+            body: list.new(),
+        )
+    }
+    StaticResponse(
+        status: 200,
+        content_type: string.from(CT_CHECKPOINT),
+        cache_control: take cc,
+        edge_cache_control: None,
+        etag: Some(clone(entry.etag)),
+        body: clone(entry.body),
+    )
+}
+
 fn open_frame(
     mut seq: commit.Sequencer,
     mut client: s3.Client,
     root: String,
     deadline_ns: u64,
     if_none_match: List[String],
+    now_ns: Option[u64],
 ) -> Read waits {
-    if let Error(_) = commit.sync_status(mut seq, mut client, deadline_ns) {
-        return Buffered(empty_status(503))
-    }
     if let Some((reason, message)) = commit.lookup_takedown(seq, root) {
+        commit.forget_frame_etag(mut seq, root)
         return Buffered(takedown_response(reason, message))
     }
-    if !map.contains(seq.folded.roots, root) {
-        if let Error(_) = commit.sync_release(mut seq, mut client, deadline_ns) {
+    if !commit.is_fresh(seq, Status, now_ns, FRAME_SYNC_TTL_NS) {
+        if let Error(_) = commit.sync_status(mut seq, mut client, deadline_ns) {
             return Buffered(empty_status(503))
+        }
+        if let Some(now) = now_ns {
+            commit.note_synced(mut seq, Status, now)
+        }
+        if let Some((reason, message)) = commit.lookup_takedown(seq, root) {
+            commit.forget_frame_etag(mut seq, root)
+            return Buffered(takedown_response(reason, message))
+        }
+    }
+    if !map.contains(seq.folded.roots, root) {
+        if !commit.is_fresh(seq, Release, now_ns, FRAME_SYNC_TTL_NS) {
+            if let Error(_) = commit.sync_release(mut seq, mut client, deadline_ns) {
+                return Buffered(empty_status(503))
+            }
+            if let Some(now) = now_ns {
+                commit.note_synced(mut seq, Release, now)
+            }
         }
         if !map.contains(seq.folded.roots, root) {
             return Buffered(empty_status(404))
         }
     }
-    let (
-        part,
-        take source,
-    ) = match s3.open(s3.opener(client), "c/\(root).zst", Whole, Latest, deadline_ns) {
+    let edge = if let Some(_) = view seq.purge {
+        Some(string.from("public, max-age=31536000, must-revalidate"))
+    } else {
+        None
+    }
+    let key = "c/\(root).zst"
+    if list.len(if_none_match) > 0 {
+        if let Some(cached_etag) = commit.frame_etag(seq, root) {
+            if if_none_match_matches(if_none_match, cached_etag) {
+                return Buffered(StaticResponse(
+                    status: 304,
+                    content_type: string.from(CT_FRAME),
+                    cache_control: string.from("public, max-age=0, must-revalidate"),
+                    edge_cache_control: take edge,
+                    etag: Some(take cached_etag),
+                    body: list.new(),
+                ))
+            }
+        } else {
+            let meta = match s3.stat(s3.opener(client), key, Latest, deadline_ns) {
+                Ok(m) => m,
+                Error(e) => return Buffered(storage_error_status(e)),
+            }
+            if meta.size == 0 {
+                commit.forget_frame_etag(mut seq, root)
+                if let Ok(_) = commit.sync_status(mut seq, mut client, deadline_ns) {
+                    if let Some(now) = now_ns {
+                        commit.note_synced(mut seq, Status, now)
+                    }
+                    if let Some((reason, message)) = commit.lookup_takedown(seq, root) {
+                        return Buffered(takedown_response(reason, message))
+                    }
+                }
+                return Buffered(takedown_response("removed", "content removed"))
+            }
+            if meta.size > policy.upload_frame_bytes(seq.profile) {
+                return Buffered(empty_status(502))
+            }
+            let tag = etag_option(meta.etag)
+            if let Some(t) = view tag {
+                commit.remember_frame_etag(mut seq, root, clone(t))
+                if if_none_match_matches(if_none_match, t) {
+                    return Buffered(StaticResponse(
+                        status: 304,
+                        content_type: string.from(CT_FRAME),
+                        cache_control: string.from("public, max-age=0, must-revalidate"),
+                        edge_cache_control: take edge,
+                        etag: take tag,
+                        body: list.new(),
+                    ))
+                }
+            }
+        }
+    }
+    let (part, take source) = match s3.open(s3.opener(client), key, Whole, Latest, deadline_ns) {
         Ok(Ready(part, take source)) => (part, take source),
         Error(e) => return Buffered(storage_error_status(e)),
         _ => return Buffered(empty_status(502)),
     }
     if part.size == 0 {
+        commit.forget_frame_etag(mut seq, root)
         if let Ok(_) = commit.sync_status(mut seq, mut client, deadline_ns) {
+            if let Some(now) = now_ns {
+                commit.note_synced(mut seq, Status, now)
+            }
             if let Some((reason, message)) = commit.lookup_takedown(seq, root) {
                 return Buffered(takedown_response(reason, message))
             }
@@ -622,10 +738,9 @@ fn open_frame(
     if part.size > policy.upload_frame_bytes(seq.profile) {
         return Buffered(empty_status(502))
     }
-    let edge = if let Some(_) = view seq.purge {
-        Some(string.from("public, max-age=31536000, must-revalidate"))
-    } else {
-        None
+    let tag = etag_option(part.etag)
+    if let Some(t) = view tag {
+        commit.remember_frame_etag(mut seq, root, clone(t))
     }
     let head = apply_conditional(
         if_none_match,
@@ -634,7 +749,7 @@ fn open_frame(
             content_type: string.from(CT_FRAME),
             cache_control: string.from("public, max-age=0, must-revalidate"),
             edge_cache_control: take edge,
-            etag: etag_option(part.etag),
+            etag: take tag,
             body: list.new(),
         ),
     )
@@ -652,9 +767,29 @@ pub fn serve_get_conditional(
     response_bytes: u64,
     if_none_match: List[String],
 ) -> Read waits {
+    serve_get_conditional_at(
+        mut seq,
+        mut client,
+        path,
+        deadline_ns,
+        response_bytes,
+        if_none_match,
+        None,
+    )
+}
+
+pub fn serve_get_conditional_at(
+    mut seq: commit.Sequencer,
+    mut client: s3.Client,
+    path: String,
+    deadline_ns: u64,
+    response_bytes: u64,
+    if_none_match: List[String],
+    now_ns: Option[u64],
+) -> Read waits {
     let target = parse_path(path)
     if let Frame(root) = view target {
-        return open_frame(mut seq, mut client, root, deadline_ns, if_none_match)
+        return open_frame(mut seq, mut client, root, deadline_ns, if_none_match, now_ns)
     }
     Buffered(serve_inline(mut seq, mut client, target, deadline_ns, response_bytes, if_none_match))
 }
@@ -747,38 +882,50 @@ fn serve_inline(
             route,
         ) => document(mut seq, mut client, route, deadline_ns, response_bytes),
         Checkpoint(kind) => {
-            let key = checkpoint.checkpoint_key(kind)
-            if kind == Status {
-                return match checkpoint.fetch_object(
-                    mut client,
-                    key,
-                    4096,
-                    order.min(tlog.note.MAX_NOTE_BYTES, response_bytes),
-                    deadline_ns,
-                ) {
-                    Ok(
-                        (meta, take body),
-                    ) => StaticResponse(
-                        status: 200,
-                        content_type: string.from(CT_CHECKPOINT),
-                        cache_control: string.from(CC_NO_STORE),
-                        edge_cache_control: None,
-                        etag: etag_option(meta.etag),
-                        body: take body,
-                    ),
-                    Error(e) => storage_error_status(e),
-                }
+            if let Some(entry) = commit.cached_checkpoint(seq, kind) {
+                return serve_cached_checkpoint(
+                    seq.profile,
+                    kind,
+                    entry,
+                    response_bytes,
+                    if_none_match,
+                )
             }
-            fetch_maybe_conditional(
+            let key = checkpoint.checkpoint_key(kind)
+            match checkpoint.fetch_object(
                 mut client,
                 key,
                 4096,
                 order.min(tlog.note.MAX_NOTE_BYTES, response_bytes),
                 deadline_ns,
-                CT_CHECKPOINT,
-                mutable_cache_control(seq.profile),
-                if_none_match,
-            )
+            ) {
+                Ok((meta, take body)) => {
+                    commit.cache_checkpoint_from_fetch(mut seq, kind, meta.etag, body)
+                    if kind == Status {
+                        StaticResponse(
+                            status: 200,
+                            content_type: string.from(CT_CHECKPOINT),
+                            cache_control: string.from(CC_NO_STORE),
+                            edge_cache_control: None,
+                            etag: etag_option(meta.etag),
+                            body: take body,
+                        )
+                    } else {
+                        apply_conditional(
+                            if_none_match,
+                            StaticResponse(
+                                status: 200,
+                                content_type: string.from(CT_CHECKPOINT),
+                                cache_control: mutable_cache_control(seq.profile),
+                                edge_cache_control: None,
+                                etag: etag_option(meta.etag),
+                                body: take body,
+                            ),
+                        )
+                    }
+                },
+                Error(e) => storage_error_status(e),
+            }
         },
         HistoricalHead(kind, size) => {
             let key = checkpoint.head_key(kind, size)

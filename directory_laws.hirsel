@@ -519,7 +519,7 @@ fn directory_bucket_rebuild(
     require(list.contains(metadata, over_root), "exclusion hid release metadata")?
     match read_query(db, tables, "search", cat3("{\"query\":", pending.quoted(long_doc), "}")) {
         Error(e) if e == "query exceeds 200 bytes" => {},
-        _ => return Error("oversized query did not return an argument refusal"),
+        Ok(..) | Error(..) => return Error("oversized query did not return an argument refusal"),
     }
     let skipped = read_query(db, tables, "code_search", "{\"query\":\"monitor\"}")?
     require(
@@ -655,7 +655,7 @@ fn directory_bucket_rebuild(
     )?
     match read_query(db, tables, "dependents", cursor_args) {
         Error(reason) if reason == "directory heads changed; restart pagination" => {},
-        _ => return Error("reused a continuation after a status change"),
+        Ok(..) | Error(..) => return Error("reused a continuation after a status change"),
     }
     let parent_head = option.unwrap(result.unwrap(commit.sync_status(mut seq, mut c, DEADLINE)))
     let promoted = signed_status(
@@ -1050,7 +1050,10 @@ fn directory_bucket_rebuild(
         None,
     ) {
         Error(e) if e == "invalid publish intent" => {},
-        _ => return Error(
+        Ok(..)
+            | Error(
+                ..,
+            ) => return Error(
             "directory replay accepted a five-field publish body or failed elsewhere",
         ),
     }
@@ -1085,7 +1088,7 @@ fn directory_bucket_rebuild(
     let gone = cat3("{\"path\":\"leaf.hirsel\",\"root\":", pending.quoted(roots.reader), "}")
     match read_query(rebuilt, rebound, "source", gone) {
         Error(msg) if msg == "release taken down" => {},
-        _ => return Error("source must refuse takedown before reading the frame"),
+        Ok(..) | Error(..) => return Error("source must refuse takedown before reading the frame"),
     }
     let dispatch_result = dispatch_law(
         source_compiler,
@@ -1318,7 +1321,7 @@ fn reached_authority_kinds() -> Result[(), String] {
     let unknown = directory_facts.object("{\"reached\":{\"a/b\":{\"kinds\":[\"Teleport\"]}}}")?
     match directory_facts.reached_kinds(unknown) {
         Error(e) if e == "unknown reached authority" => Ok(()),
-        _ => Error("an unknown grant kind was accepted"),
+        Ok(..) | Error(..) => Error("an unknown grant kind was accepted"),
     }
 }
 
@@ -1505,11 +1508,16 @@ fn source_checks_frame_before_extraction() -> Result[(), String] waits {
     )?
     match discovery.source_error(Busy) {
         Temporary(busy) if busy == "compiler busy" => {},
-        _ => return Error("busy worker did not return the temporary compiler-busy refusal"),
+        mcp_hub.Request(..)
+            | mcp_hub.QueryTooBroad
+            | mcp_hub.Temporary(..)
+            | mcp_hub.Internal
+            | mcp_hub.Machine(
+                ..,
+            ) => return Error("busy worker did not return the temporary compiler-busy refusal"),
     }
-    match discovery.source_error(Internal("worker panic")) {
-        Internal => {},
-        _ => return Error("internal worker error did not return the internal refusal"),
+    let Internal = discovery.source_error(Internal("worker panic")) else {
+        return Error("internal worker error did not return the internal refusal")
     }
     Ok(())
 }
@@ -1845,7 +1853,9 @@ fn directory_projection_catchup(
                     return Error("maintenance went idle before a requested boundary")
                 },
                 Ok(_) => {},
-                Error(_) => return Error("maintenance failed before a requested boundary"),
+                Error(
+                    directory.Database(..) | directory.Input(..) | directory.Incomplete,
+                ) => return Error("maintenance failed before a requested boundary"),
             }
         }
         let _ = store.close(take db)
@@ -2567,7 +2577,8 @@ fn symbol_gram_band_step_bound(
             ) => Error(
                 "the gram band over \(STEP_BOUND_SYMBOLS) symbols passed 1/\(STEP_BOUND_SCALE) of the serving step bound",
             ),
-            _ => Error("the step bound read failed"),
+            Ok(Seen(..) | store.Failed(..) | store.Refused(..) | store.Stopped(..))
+                | Error(..) => Error("the step bound read failed"),
         }
     }
     result.unwrap(store.close(take db))
@@ -3111,7 +3122,8 @@ fn code_search_refuses_an_exhausted_budget(
                 e.steps == directory_service.LOOK_STEPS,
                 "the code query stopped before its step budget",
             )?,
-            _ => return Error("the code query did not exhaust its step budget"),
+            Ok(Seen(..) | store.Failed(..) | store.Refused(..) | store.Stopped(..))
+                | Error(..) => return Error("the code query did not exhaust its step budget"),
         }
         let broad = directory_service.tool_answer(
             policy.defaults(),
@@ -3585,10 +3597,19 @@ fn code_text_bytes(
                 // cut moves no projection row, so only projector work counts.
                 match debt.did {
                     Projected(_, Idle) => {},
-                    Projected(_, _) => {
+                    Projected(
+                        _,
+                        store.Folded(..)
+                            | store.Paged(..)
+                            | store.Published(..)
+                            | store.Merging
+                            | store.Merged(..)
+                            | store.Dropped(..)
+                            | store.Reloaded,
+                    ) => {
                         worked = true
                     },
-                    _ => {},
+                    Cut(..) | store.Removed(..) | store.Idle => {},
                 }
                 if store.idle(debt) {
                     break

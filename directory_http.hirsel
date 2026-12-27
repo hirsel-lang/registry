@@ -182,7 +182,16 @@ fn readiness(
             std.http.header(mut reply, b"cache-control", b"no-store")?
             Ok(Reply(take reply))
         },
-        _ => response(503, "false"),
+        Ok(
+            Response(
+                answer: directory_service.Data(Ok(..) | Error(..))
+                    | directory_service.Entity(..)
+                    | directory_service.View(..),
+                head: _,
+                release_freshness: _,
+            ),
+        )
+            | Error(..) => response(503, "false"),
     }
 }
 
@@ -393,8 +402,14 @@ fn feed(
         deadline,
     ) {
         Ok(xml) => (200u16, take xml, "application/atom+xml; charset=utf-8"),
-        Error(Request(e)) => (404u16, take e, "text/plain; charset=utf-8"),
-        Error(e) => (503u16, mcp_hub.message(take e), "text/plain; charset=utf-8"),
+        Error(take e) => (
+            match e {
+                Request(..) => 404u16,
+                QueryTooBroad | Temporary(..) | Internal | Machine(..) => 503u16,
+            },
+            mcp_hub.message(take e),
+            "text/plain; charset=utf-8",
+        ),
     }
     let mut reply = std.http.response(status, string.into_bytes(take body), false)?
     std.http.header(mut reply, b"content-type", string.into_bytes(string.from(kind)))?
@@ -451,7 +466,7 @@ fn machine_reply(
     let content_type = match media {
         Json => "application/json",
         Markdown => "text/markdown; charset=utf-8",
-        _ => "text/plain; charset=utf-8",
+        directory_web.Html | directory_web.Plain => "text/plain; charset=utf-8",
     }
     send_conditional(
         req,
@@ -511,7 +526,25 @@ fn machine_get(
         Ok(
             directory_service.Response(answer: Data(Error(QueryTooBroad)), ..),
         ) => machine_error(TooLarge),
-        _ => machine_error(Unavailable),
+        Ok(
+            Response(
+                answer: directory_service.Data(
+                    Ok(..)
+                        | Error(
+                            mcp_hub.Request(..)
+                                | mcp_hub.QueryTooBroad
+                                | mcp_hub.Temporary(..)
+                                | mcp_hub.Internal
+                                | mcp_hub.Machine(..),
+                        ),
+                )
+                    | directory_service.Entity(..)
+                    | directory_service.View(..),
+                head: _,
+                release_freshness: _,
+            ),
+        )
+            | Error(..) => machine_error(Unavailable),
     }
 }
 

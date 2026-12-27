@@ -295,7 +295,16 @@ pub fn load(
         )),
         Error(Limit(Output)) => Ok(Refused("inventory bytes")),
         Error(MalformedArchive) => Ok(Refused("invalid archive")),
-        Error(_) => Error("source inventory unavailable"),
+        Error(
+            IndexLimit(..)
+                | InvalidPath
+                | MissingPath
+                | MalformedArchive
+                | Limit(Input | Cpu | Wall | Memory | Output)
+                | Busy
+                | Unavailable(..)
+                | Internal(..),
+        ) => Error("source inventory unavailable"),
     }
 }
 
@@ -335,6 +344,14 @@ fn store_rows(
     store.put(mut tx, tables.graph.dirty_identities, clone(identity), next)
 }
 
+fn outgrown(e: store.Error) -> bool noalloc {
+    if let Full(Allocation(_)) = e {
+        true
+    } else {
+        false
+    }
+}
+
 fn flush(
     mut db: store.Db,
     tables: directory.Tables,
@@ -370,10 +387,10 @@ fn flush(
         // single row that still does not fit degrades the release with the named refusal.
         let pressured = match view result {
             Ok(Refused(Allocation(_))) => true,
-            Ok(Aborted(store.Undone(value: Full(Allocation(_)), ..))) => true,
-            Error(Full(Allocation(_))) => true,
+            Ok(Refused(..) | Committed(..) | Failed(..)) => false,
+            Ok(Aborted(undone)) => outgrown(undone.value),
+            Error(e) => outgrown(e),
             Ok(Stopped(_)) => true,
-            _ => false,
         }
         if pressured && end - first > 1 {
             width = (end - first) / 2
@@ -802,7 +819,8 @@ pub fn reconcile(
                 Refused(c, _),
             ) => return Error(directory.store_error(Full(take c), "cannot select index winner")),
             Error(e) => return Error(directory.store_error(take e, "cannot select index winner")),
-            _ => return Error("cannot select index winner"),
+            Ok(Seen(..) | store.Failed(..) | store.Refused(..) | store.Stopped(..))
+                | Error(..) => return Error("cannot select index winner"),
         }
         let store.Seen(value: take value, ..) = take answer
         let Some(

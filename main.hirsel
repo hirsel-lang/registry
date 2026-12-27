@@ -321,8 +321,11 @@ pub fn restart(
     // An unconfirmed purge leaves its takedown incomplete. The serving loop repeats it.
     match commit.reconcile_takedowns(mut seq, mut client, deadline) {
         Ok(_) => (),
-        Error(PurgeUnconfirmed) => (),
-        Error(take e) => return Error(take e),
+        Error(take e) => {
+            let PurgeUnconfirmed = e else {
+                return Error(take e)
+            }
+        },
     }
     version_hints.rebuild(mut seq, mut client, deadline)
 }
@@ -351,7 +354,24 @@ fn failure(e: commit.Error) -> String {
         Checkpoint(NoteFailed) => string.from("a checkpoint signature failed"),
         Checkpoint(Malformed) => string.from("malformed checkpoint"),
         Checkpoint(WitnessAhead(_)) => string.from("a witness is ahead of the log"),
-        _ => string.from("the stored log was refused"),
+        Checkpoint(
+            IntegrityFailure | WitnessFailed | Interrupted | Uncertain | Storage(..),
+        ) => string.from("the stored log was refused"),
+        commit.InvalidInput
+            | commit.LabelConflict
+            | commit.EnrollmentConflict
+            | commit.StaleGeneration
+            | commit.Unauthorized
+            | commit.Role
+            | commit.TokenReused
+            | commit.UnknownRoot
+            | commit.PredecessorConflict
+            | commit.TerminalStatus
+            | commit.TakenDown
+            | commit.PurgeUnconfirmed
+            | commit.Denied(..)
+            | commit.Quota(..)
+            | commit.NeedsReadmission => string.from("the stored log was refused"),
     }
 }
 
@@ -616,7 +636,13 @@ pub fn main(
         Error(
             ReadError(Io(NotFound)),
         ) => std.cred.RefreshSettings(refresh_lead_s: None, retry_initial_ms: None),
-        Error(_) => return Error(invalid),
+        Error(
+            std.file.ReadError(
+                std.file.Io(NotFound | Denied | Exists | Closed | Other(..) | NoSpace)
+                    | std.file.NotUtf8,
+            )
+                | std.file.TooLarge(..),
+        ) => return Error(invalid),
     }
     let source = std.cred.refresh_source(aws, refresh) ?=> |_| invalid
     let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 30000)
@@ -1249,6 +1275,6 @@ pub fn serve[C: send](
     let _ = take lookup_owner
     match task.join(take http) {
         Ok(Ok(())) => Ok(()),
-        _ => Error(down),
+        Ok(Ok(..) | Error(..)) | Error(..) => Error(down),
     }
 }

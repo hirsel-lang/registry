@@ -65,9 +65,45 @@ fn read_calls(take job: DiscoveryReader) waits {
             Tool(Source(q)) => q.path == None,
             JsonTool("source", arguments) => match directory_query.request("source", arguments) {
                 Ok(Source(q)) => q.path == None,
-                _ => false,
+                Ok(
+                    directory_query.Search(..)
+                        | directory_query.Releases(..)
+                        | directory_query.Interface(..)
+                        | directory_query.Info(..)
+                        | directory_query.Diff(..)
+                        | directory_query.Advisories(..)
+                        | directory_query.Source(..)
+                        | directory_query.Code(..)
+                        | directory_query.Symbols(..)
+                        | directory_query.Dependencies(..)
+                        | directory_query.Dependents(..)
+                        | directory_query.ScopeInfo(..)
+                        | directory_query.Feed(..),
+                )
+                    | Error(..) => false,
             },
-            _ => false,
+            directory_service.Readiness
+                | directory_service.Tool(
+                    directory_query.Search(..)
+                        | directory_query.Releases(..)
+                        | directory_query.Interface(..)
+                        | directory_query.Info(..)
+                        | directory_query.Diff(..)
+                        | directory_query.Advisories(..)
+                        | directory_query.Source(..)
+                        | directory_query.Code(..)
+                        | directory_query.Symbols(..)
+                        | directory_query.Dependencies(..)
+                        | directory_query.Dependents(..)
+                        | directory_query.ScopeInfo(..)
+                        | directory_query.Feed(..),
+                )
+                | directory_service.JsonTool(..)
+                | directory_service.Page(..)
+                | directory_service.Fragment(..)
+                | directory_service.MachineIndex(..)
+                | directory_service.MachineLlms(..)
+                | directory_service.MachineMetadata(..) => false,
         }
         let stamped = result
             .unwrap(directory_service.release_head(job.reader, job.snapshot, job.tables))
@@ -483,7 +519,8 @@ fn check_tools(
         }
         match dispatched(n, clock, peer, session, tool, args) {
             Error(reason) if reason == "status checkpoint unavailable or changed" => {},
-            _ => return Error("MCP session returned content from a revoked snapshot"),
+            Ok(..)
+                | Error(..) => return Error("MCP session returned content from a revoked snapshot"),
         }
     }
     require(map.len(remaining) == 0, "missing discovery tools")
@@ -867,9 +904,8 @@ fn web_route_partition() -> Result[(), String] {
             Some((path, query)) => (string.from(path), string.from(query)),
             None => (string.from(target), string.from("")),
         }
-        match static.parse_path(path) {
-            NotFound => {},
-            _ => return Error(cat2("the bucket plane serves ", target)),
+        let NotFound = static.parse_path(path) else {
+            return Error(cat2("the bucket plane serves ", target))
         }
         if !std.string.starts_with(path, "/assets/") {
             if let Error(_) = directory_web.parse(string.as_bytes(path), string.as_bytes(query)) {
@@ -889,7 +925,7 @@ fn web_route_partition() -> Result[(), String] {
     for path in protocol {
         match directory_web.parse(string.as_bytes(path), b"") {
             Error(page) if directory_html.status(page) == 404 => {},
-            _ => return Error(cat2("the web view serves ", path)),
+            Ok(..) | Error(..) => return Error(cat2("the web view serves ", path)),
         }
     }
     Ok(())
@@ -1299,7 +1335,16 @@ fn dispatch_skips_expired_calls(
     }
     match live_result {
         Ok(directory_service.Response(answer: Data(Ok(body)), ..)) if body == "true" => Ok(()),
-        _ => Error("live call after expired call did not succeed"),
+        Ok(
+            Response(
+                answer: directory_service.Data(Ok(..) | Error(..))
+                    | directory_service.Entity(..)
+                    | directory_service.View(..),
+                head: _,
+                release_freshness: _,
+            ),
+        )
+            | Error(..) => Error("live call after expired call did not succeed"),
     }
 }
 
@@ -1962,13 +2007,42 @@ fn readiness_has_its_own_reader(
     }
     match ready {
         Ok(directory_service.Response(answer: Data(Ok(body)), ..)) if body == "true" => {},
-        _ => return Error("readiness was refused while a query held the query reader"),
+        Ok(
+            Response(
+                answer: directory_service.Data(Ok(..) | Error(..))
+                    | directory_service.Entity(..)
+                    | directory_service.View(..),
+                head: _,
+                release_freshness: _,
+            ),
+        )
+            | Error(
+                ..,
+            ) => return Error("readiness was refused while a query held the query reader"),
     }
     match busy {
         Ok(
             directory_service.Response(answer: Data(Error(Temporary(reason))), ..),
         ) if reason == "directory busy" => {},
-        _ => return Error("a query was not refused while the query reader was held"),
+        Ok(
+            Response(
+                answer: directory_service.Data(
+                    Ok(..)
+                        | Error(
+                            mcp_hub.Request(..)
+                                | mcp_hub.QueryTooBroad
+                                | mcp_hub.Temporary(..)
+                                | mcp_hub.Internal
+                                | mcp_hub.Machine(..),
+                        ),
+                )
+                    | directory_service.Entity(..)
+                    | directory_service.View(..),
+                head: _,
+                release_freshness: _,
+            ),
+        )
+            | Error(..) => return Error("a query was not refused while the query reader was held"),
     }
     if let Ok(_) = still_held {
         return Error("the held query finished before readiness was checked")

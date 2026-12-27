@@ -543,7 +543,7 @@ fn checkpoint_concurrency(
     for take probe in take probes {
         match task.join(take probe) {
             Ok(Ok((code, body))) if code == want.0 && body == want.1 => {},
-            _ => {
+            Ok(Ok(..) | Error(..)) | Error(..) => {
                 ready = false
             },
         }
@@ -696,9 +696,8 @@ fn discovery_open_retry_recovers_and_cancels(
             }
             require(result.unwrap(task.join(take worker))? == true, "refresh did not reopen")?
         } else if arm == 1 {
-            match std.task.cancel_join(take worker) {
-                Error(Cancelled(_)) => {},
-                _ => return Error("refresh worker did not cancel during its backoff"),
+            let Error(Cancelled(_)) = std.task.cancel_join(take worker) else {
+                return Error("refresh worker did not cancel during its backoff")
             }
             result.unwrap(store.close(take held))
         } else {
@@ -1087,7 +1086,10 @@ fn discovery_readiness_surfaces_release_lag(
         )
         match directory_service.release_freshness(served_obj, take older_obj) {
             Diverged(..) => Ok(()),
-            _ => Error("smaller upstream release head was not classified as diverged"),
+            directory_service.Current(..)
+                | directory_service.Behind(
+                    ..,
+                ) => Error("smaller upstream release head was not classified as diverged"),
         }
     }
     let checked = run()

@@ -343,7 +343,7 @@ fn number(query: Bytes, name: String, fallback: u64, floor: u64) -> Result[u64, 
     }
     match tlog.note.parse_size(v) {
         Some(n) if n >= floor && pending.decimal(n) == v => Ok(n),
-        _ => Error(()),
+        None | Some(..) => Error(()),
     }
 }
 
@@ -461,7 +461,7 @@ fn search_page(query: Bytes, sse: bool) -> Result[Page, directory_html.Html] {
     let pure = match view pure_param {
         None => false,
         Some(v) if v == "1" => true,
-        _ => return Error(search_refused("The pure filter takes the value 1.", back, sse)),
+        Some(..) => return Error(search_refused("The pure filter takes the value 1.", back, sse)),
     }
     let Ok(authority) = filter(query, "authority") else {
         return Error(search_refused("The authority filter is malformed or repeated.", back, sse))
@@ -506,7 +506,9 @@ fn search_page(query: Bytes, sse: bool) -> Result[Page, directory_html.Html] {
         None => Alphabetical,
         Some(v) if v == "name" => Alphabetical,
         Some(v) if v == "recent" => Newest,
-        _ => return Error(search_refused("The package list sorts by name or recent.", back, sse)),
+        Some(
+            ..,
+        ) => return Error(search_refused("The package list sorts by name or recent.", back, sse)),
     }
     let filtered = pure || authority != None || depends_on != None
     let catalogue = tab_key(tab) == "packages" && q == "" && depends_on == None
@@ -546,7 +548,7 @@ fn search_page(query: Bytes, sse: bool) -> Result[Page, directory_html.Html] {
     }
     let lexical = match view tab {
         Packages => false,
-        _ => true,
+        Symbols | Code => true,
     }
     if lexical && !blank(q) {
         if let Error(why) = directory_code.query(q) {
@@ -728,7 +730,7 @@ pub fn parse_for(path: Bytes, query: Bytes, sse: bool) -> Result[Page, directory
             Ok(p) => Ok(take p),
             Error(_) => Error(bad_request_view("This page takes no query parameters.", sse)),
         },
-        _ => Error(missing_view(sse)),
+        None | Some(..) => Error(missing_view(sse)),
     }
 }
 
@@ -1436,7 +1438,12 @@ pub fn query_too_broad_for(wanted: Page, sse: bool) -> directory_html.Html {
     let why = mcp_hub.message(QueryTooBroad)
     let page = match wanted {
         Search(f) => search_refused(why, f, sse),
-        _ => bad_request_view(why, sse),
+        Home
+            | Package(..)
+            | Source(..)
+            | Dependents(..)
+            | Scope(..)
+            | Guide(..) => bad_request_view(why, sse),
     }
     directory_html.as_request_only(take page)
 }

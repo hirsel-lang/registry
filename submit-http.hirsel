@@ -252,7 +252,7 @@ fn publish_or_enroll(action: registry_auth.Action) -> bool {
     match action {
         Publish(_) => true,
         Enroll(_) => true,
-        _ => false,
+        registry_auth.Rebind(..) | registry_auth.ChangeStatus(..) => false,
     }
 }
 
@@ -689,7 +689,8 @@ pub fn staged_worker(
     let checked = compiler.check_library_input(c, manifest, take input)?
     match task.join(take feeding) {
         Ok(Some(take permit)) => Ok((take checked, take permit)),
-        _ => Error(compiler.Internal("the staged producer ended without its charge")),
+        Ok(None | Some(..))
+            | Error(..) => Error(compiler.Internal("the staged producer ended without its charge")),
     }
 }
 
@@ -798,7 +799,9 @@ fn check_uploads[C: send](take worker: CheckWorker[C]) waits {
         }
         let compile = match s.intent.action {
             Publish(_) => !submit.planned_repeat(prepared.plan),
-            _ => false,
+            registry_auth.Enroll(..)
+                | registry_auth.Rebind(..)
+                | registry_auth.ChangeStatus(..) => false,
         }
         let held = if compile {
             match submit.compile(

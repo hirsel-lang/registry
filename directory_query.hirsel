@@ -264,7 +264,10 @@ pub fn validate(query: Query) -> Result[(), String] {
             match (view q.scope, view q.fingerprint) {
                 (Some(scope), None) if registry_auth.valid_scope(scope) => {},
                 (None, Some(key)) if directory_scope.valid_fingerprint(key) => {},
-                _ => return Error("expected a valid scope or subject fingerprint"),
+                (
+                    None | Some(..),
+                    None | Some(..)
+                ) => return Error("expected a valid scope or subject fingerprint"),
             }
         },
         Info(q) => {
@@ -288,7 +291,7 @@ pub fn validate(query: Query) -> Result[(), String] {
                 }
             }
         },
-        _ => {},
+        Releases(..) | Advisories(..) | Feed(..) => {},
     }
     Ok(())
 }
@@ -493,7 +496,7 @@ pub fn catalogue(
                 incumbent,
             ) if incumbent.identity
                 == doc.identity => Some(directory_selection.preferred(doc, incumbent)),
-            _ => None,
+            None | Some(..) => None,
         }
         let row: (String, u64, String) = (clone(doc.identity), doc.leaf_index, clone(root))
         match replaces {
@@ -725,7 +728,7 @@ fn facts_for(
 ) -> Result[directory_facts.Facts, String] {
     match store.fetch(tx, tables.facts, root) {
         Ok(Some(facts)) => Ok(take facts),
-        _ => Error("checked facts unavailable"),
+        Ok(None | Some(..)) | Error(..) => Error("checked facts unavailable"),
     }
 }
 
@@ -871,7 +874,13 @@ pub fn bounded(query: Query) -> bool noalloc {
         Dependents(_) => true,
         ScopeInfo(q) => q.fingerprint != None,
         Source(q) => q.path == None,
-        _ => false
+        Search(..)
+            | Releases(..)
+            | Interface(..)
+            | Info(..)
+            | Diff(..)
+            | Advisories(..)
+            | Feed(..) => false
     }
 }
 

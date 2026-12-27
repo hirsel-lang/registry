@@ -1233,8 +1233,11 @@ fn proves(mut client: Lookup, scope: String, head: String, why: String) waits {
 fn refuses(mut client: Lookup, scope: String, why: String) waits {
     match enroll_scope(mut client, scope) {
         Ok(got) => fail("\(why): accepted \(got)"),
-        Error(EnrollmentRefused) => (),
-        Error(e) => fail("\(why): refused \(refusal_name(e))"),
+        Error(e) => if let EnrollmentRefused = e {
+            ()
+        } else {
+            fail("\(why): refused \(refusal_name(e))")
+        },
     }
 }
 
@@ -1243,7 +1246,16 @@ fn refusal_name(e: Refusal) -> String {
         EnrollmentRefused => string.from("enrollment-refused"),
         Unavailable => string.from("unavailable"),
         RateLimited => string.from("rate-limited"),
-        _ => string.from("other"),
+        registry_auth.InvalidIntent
+            | registry_auth.InvalidIntentField(..)
+            | registry_auth.InvalidGrants
+            | registry_auth.NoOwner
+            | registry_auth.OwnerMustBeKey
+            | registry_auth.Role
+            | registry_auth.TokenReused
+            | registry_auth.Unauthorized
+            | registry_auth.StaleGeneration
+            | registry_auth.DohDisagreement(..) => string.from("other"),
     }
 }
 
@@ -1492,9 +1504,10 @@ fn gitlab_genesis_username_lookup(tasks: Tasks) -> Result[(), ()] waits {
         ),
     )
     let mut c = result.unwrap(lookup(fixture.root, fixture.clock, tasks, resolver_urls(), rows))
-    match signed_enroll(mut c, "gitlab.com/ambiguous", GITLAB_AMBIGUOUS_SIG) {
-        Error(EnrollmentRefused) => (),
-        _ => fail("GitLab must refuse two records matching the same username"),
+    let Error(
+        EnrollmentRefused,
+    ) = signed_enroll(mut c, "gitlab.com/ambiguous", GITLAB_AMBIGUOUS_SIG) else {
+        fail("GitLab must refuse two records matching the same username")
     }
     match signed_enroll(mut c, "gitlab.com/alice", GITLAB_ENROLL_SIG) {
         Ok(
@@ -1543,9 +1556,8 @@ fn genesis_negative_cache_ttl(tasks: Tasks) -> Result[(), ()] waits {
     let fixture = genesis_fixture(tasks, take pages, list.new(), list.new())
     let clock = fixture.clock
     let mut c = result.unwrap(lookup(fixture.root, clock, tasks, resolver_urls(), list.new()))
-    match signed_enroll(mut c, scope, CACHE_ENROLL_SIG) {
-        Error(EnrollmentRefused) => (),
-        _ => fail("the first document has no proof line"),
+    let Error(EnrollmentRefused) = signed_enroll(mut c, scope, CACHE_ENROLL_SIG) else {
+        fail("the first document has no proof line")
     }
     let missed_at = host.mono_ns(clock)
     require(missed_at >= 1000000000, "the first miss included the simulated response delay")
@@ -1557,9 +1569,8 @@ fn genesis_negative_cache_ttl(tasks: Tasks) -> Result[(), ()] waits {
         "the simulated server already serves the HTTPS proof",
     )
     let _ = take fresh
-    match signed_enroll(mut c, scope, CACHE_ENROLL_SIG) {
-        Error(EnrollmentRefused) => (),
-        _ => fail("a miss must stay cached until ten minutes after the response"),
+    let Error(EnrollmentRefused) = signed_enroll(mut c, scope, CACHE_ENROLL_SIG) else {
+        fail("a miss must stay cached until ten minutes after the response")
     }
     host.sleep_until(clock, missed_at + 600000000000)
     let accepted = result.unwrap(signed_enroll(mut c, scope, CACHE_ENROLL_SIG))
@@ -1638,9 +1649,8 @@ fn genesis_retry_cache_bounded(tasks: Tasks) -> Result[(), ()] waits {
         .unwrap(lookup(fixture.root, fixture.clock, tasks, resolver_urls(), list.new()))
     for i in 0u64 .. 260 {
         let scope = "h\(i).limit.example"
-        match enroll_scope(mut c, scope) {
-            Error(RateLimited) => (),
-            _ => fail("429 peer must return RateLimited"),
+        let Error(RateLimited) = enroll_scope(mut c, scope) else {
+            fail("429 peer must return RateLimited")
         }
         require(
             map.len(c.lane.retry_at) <= RETRY_CACHE_SIZE,

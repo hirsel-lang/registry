@@ -199,8 +199,11 @@ fn binary(s: String) -> Result[Bytes, Error] {
 fn subject(raw: String) -> Result[registry_auth.Subject, Error] {
     match registry_auth.parse_subject(raw) {
         Ok(s) => Ok(take s),
-        Error(InvalidGrants) => Error(Invalid("subject must be a canonical signer subject")),
-        Error(take e) => Error(auth_error(take e)),
+        Error(take e) => if let InvalidGrants = e {
+            Error(Invalid("subject must be a canonical signer subject"))
+        } else {
+            Error(auth_error(take e))
+        },
     }
 }
 
@@ -711,13 +714,22 @@ pub fn refresh_denials(
             Ok(None) => return Ok(()),
             Ok(Some(meta)) => return install_denials(live, current, meta.etag, take data),
             Error(TooLarge) => (),
-            Error(_) => return Error(Unavailable),
+            Error(
+                s3.Fatal(..) | s3.Retriable(..) | s3.Uncertain(..) | s3.NotFound | s3.Precondition,
+            ) => return Error(Unavailable),
         }
     }
     match checkpoint.fetch_object(mut client, DENY_KEY, 4096, DENY_MAX_BYTES, deadline) {
         Ok((meta, take data)) => install_denials(live, current, meta.etag, take data),
         Error(NotFound) if startup && current.version == 0 => Ok(()),
-        Error(_) => Error(Unavailable),
+        Error(
+            s3.Fatal(..)
+                | s3.Retriable(..)
+                | s3.Uncertain(..)
+                | s3.TooLarge
+                | s3.NotFound
+                | s3.Precondition,
+        ) => Error(Unavailable),
     }
 }
 
@@ -784,7 +796,17 @@ pub fn check_namespace(
 pub fn legal_action(i: registry_auth.Intent) -> bool {
     match i.action {
         ChangeStatus(_, _, Takedown(_, _)) => true,
-        _ => false,
+        registry_auth.Publish(..)
+            | registry_auth.Enroll(..)
+            | registry_auth.Rebind(..)
+            | registry_auth.ChangeStatus(
+                _,
+                _,
+                registry_auth.Retire(..)
+                    | registry_auth.Reinstate(..)
+                    | registry_auth.Advise(..)
+                    | registry_auth.Takedown(..),
+            ) => false,
     }
 }
 
@@ -813,7 +835,30 @@ fn recheck_denials(
     let _ = refresh_denials(mut client, deny, false, until)
     match check_denials(deny, s) {
         Error(Denied(reason)) => Error(Denied(take reason)),
-        Error(_) => Error(IntegrityFailure),
+        Error(
+            Authority
+                | Role
+                | TokenReused
+                | EnrollmentRefused
+                | DohDisagreement(..)
+                | RateLimited
+                | Busy
+                | LabelConflict
+                | StaleGeneration
+                | Predecessor
+                | Invalid(..)
+                | NoOwner
+                | OwnerMustBeKey
+                | EnvironmentRequired
+                | CheckFailed(..)
+                | TooLarge(..)
+                | Quota(..)
+                | MinHirsel(..)
+                | Unavailable
+                | WorkerUnavailable(..)
+                | Internal
+                | Readmit,
+        ) => Error(IntegrityFailure),
         Ok(()) => Ok(()),
     }
 }
@@ -910,7 +955,11 @@ pub fn verify(
             }
             registry_auth.verify_workload(s.intent, s.subject, s.proof, profile, now)
         },
-        _ => registry_auth.verify_key(s.intent, s.subject, binary(s.proof)?),
+        registry_auth.MlDsaKey(..)
+            | registry_auth.Ed25519Key(..)
+            | registry_auth.SkEd25519Key(
+                ..,
+            ) => registry_auth.verify_key(s.intent, s.subject, binary(s.proof)?),
     }
     match take checked {
         Ok(v) => Ok(take v),
@@ -1068,7 +1117,7 @@ fn admit_error(take e: admit.Error) -> Error noalloc {
     match take e {
         TooLarge(take key, limit) => TooLarge(take key, limit),
         Invalid(take message) => Invalid(take message),
-        _ => Unavailable,
+        admit.NotReady | admit.Worker(..) => Unavailable,
     }
 }
 
@@ -1099,7 +1148,9 @@ fn check_failure(profile: policy.Bound, origin: String, take e: admit.Error) -> 
         Worker(Internal(_)) => Internal,
         Worker(Unavailable(take reason)) => WorkerUnavailable(take reason),
         Worker(Busy) => Busy,
-        error => admit_error(take error),
+        Invalid(take message) => admit_error(Invalid(take message)),
+        TooLarge(take key, limit) => admit_error(TooLarge(take key, limit)),
+        NotReady => admit_error(NotReady),
     }
 }
 
@@ -1303,7 +1354,14 @@ pub fn commit_error(take e: commit.Error) -> Error noalloc {
             "the submission does not match the release or status entry it would commit",
         ),
         UnknownRoot => Invalid("intent.root does not name a published release"),
-        _ => Unavailable,
+        commit.PurgeUnconfirmed
+            | commit.IntegrityFailure
+            | commit.WitnessFork
+            | commit.WitnessFailed
+            | commit.Uncertain
+            | commit.Interrupted
+            | commit.Storage(..)
+            | commit.Checkpoint(..) => Unavailable,
     }
 }
 
@@ -1487,7 +1545,7 @@ fn repeat(
                 clone(entry),
             )
         },
-        _ => {
+        registry_auth.Publish(..) | registry_auth.Enroll(..) | registry_auth.Rebind(..) => {
             let Some((idx, size, r)) = map.get(seq.folded.release_intents, digest) else {
                 return None
             }
@@ -1657,7 +1715,11 @@ fn check_quotas(
             return Ok(None)
         },
         ChangeStatus(_, _, Takedown(_, _)) => return Ok(None),
-        ChangeStatus(_, _, _) => {
+        ChangeStatus(
+            _,
+            _,
+            registry_auth.Retire(..) | registry_auth.Reinstate(..) | registry_auth.Advise(..),
+        ) => {
             check_control_quota(mut usage, s, Status, q.releases, subject_limit, now)?
             return Ok(None)
         },
@@ -1692,7 +1754,7 @@ pub fn needs_enrollment(p: Plan) -> bool {
     }
     match p.state {
         Unclaimed => true,
-        _ => false,
+        registry_auth.Committed(..) => false,
     }
 }
 
@@ -2067,7 +2129,30 @@ fn apply_verified(
             match check_quotas(mut usage, s, q, release_count_exempt, subject_limit, now) {
                 Ok(_) => Ok(()),
                 Error(Quota(take budget, limit)) => Error(Quota(take budget, limit)),
-                Error(_) => Error(IntegrityFailure),
+                Error(
+                    Authority
+                        | Denied(..)
+                        | Role
+                        | TokenReused
+                        | EnrollmentRefused
+                        | DohDisagreement(..)
+                        | RateLimited
+                        | Busy
+                        | LabelConflict
+                        | StaleGeneration
+                        | Predecessor
+                        | Invalid(..)
+                        | NoOwner
+                        | OwnerMustBeKey
+                        | EnvironmentRequired
+                        | CheckFailed(..)
+                        | TooLarge(..)
+                        | MinHirsel(..)
+                        | Unavailable
+                        | WorkerUnavailable(..)
+                        | Internal
+                        | Readmit,
+                ) => Error(IntegrityFailure),
             }
         }
         let result = match s.intent.action {
@@ -2151,12 +2236,14 @@ fn apply_verified(
                 }
                 return Ok(take receipt)
             },
-            Error(Readmit) => {
+            Error(take e) => {
+                let Readmit = e else {
+                    return Error(take e)
+                }
                 if let Some(_) = prepared {
                     return Error(Readmit)
                 }
             },
-            Error(e) => return Error(e),
         }
     }
 }

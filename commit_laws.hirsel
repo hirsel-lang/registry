@@ -887,7 +887,7 @@ fn do_status(
 fn is_exists(r: Result[s3.Created, s3.Error]) -> bool {
     match r {
         Ok(Exists) => true,
-        _ => false,
+        Ok(s3.Created(..) | s3.Exists) | Error(..) => false,
     }
 }
 
@@ -903,7 +903,21 @@ fn err_tag(r: Result[commit.Receipt, commit.Error]) -> u64 {
         Error(TerminalStatus) => 7,
         Error(Interrupted) => 8,
         Error(InvalidInput) => 9,
-        Error(_) => 99,
+        Error(
+            commit.Role
+                | commit.TokenReused
+                | commit.UnknownRoot
+                | commit.PredecessorConflict
+                | commit.PurgeUnconfirmed
+                | commit.Denied(..)
+                | commit.Quota(..)
+                | commit.NeedsReadmission
+                | commit.IntegrityFailure
+                | commit.WitnessFork
+                | commit.WitnessFailed
+                | commit.Storage(..)
+                | commit.Checkpoint(..),
+        ) => 99,
     }
 }
 
@@ -1558,7 +1572,7 @@ fn rpc_witness(
     let _ = channel.send(tx, Call(kind, idx, string.from(path), string.from(body), take rtx))
     match channel.receive(rrx) {
         Ok(Some(take res)) => Ok(take res),
-        _ => Error(Transport),
+        Ok(None | Some(..)) | Error(..) => Error(Transport),
     }
 }
 
@@ -1938,7 +1952,7 @@ fn case_100_contenders_and_rebind(tasks: Tasks, random: Random) -> Result[(), St
                 Error(LabelConflict) => {
                     conflicts += 1
                 },
-                Error(_) => return Error("contender unexpected error"),
+                Error(..) => return Error("contender unexpected error"),
             }
         }
     }
@@ -2237,7 +2251,7 @@ fn takedown_and_static_plane(tasks: Tasks, random: Random) -> Result[(), String]
     let failed = commit.reconcile_takedowns(mut cleanup_seq, mut c, DEADLINE)
     let withheld = match view failed {
         Error(PurgeUnconfirmed) => true,
-        _ => false
+        Ok(..) | Error(..) => false
     }
     let stale = edge_get(events, mut reader, mut c, frame_url, 102)
     let recovered = commit.reconcile_takedowns(mut cleanup_seq, mut c, DEADLINE)

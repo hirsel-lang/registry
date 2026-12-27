@@ -409,7 +409,10 @@ fn map_cp_err(take e: checkpoint.CheckpointError) -> Error {
         WitnessFailed => WitnessFailed,
         Interrupted => Interrupted,
         Storage(se) => Storage(se),
-        other => Checkpoint(other),
+        InvalidConfig => Checkpoint(InvalidConfig),
+        Malformed => Checkpoint(Malformed),
+        WitnessAhead(size) => Checkpoint(WitnessAhead(size)),
+        NoteFailed => Checkpoint(NoteFailed),
     }
 }
 
@@ -425,7 +428,19 @@ fn stage_entry(
         Release => match pending.fold_release(mut delta, folded, index, head_size, raw) {
             Ok(()) => Ok(()),
             Error(TokenReused) => Error(TokenReused),
-            Error(_) => Error(IntegrityFailure),
+            Error(
+                pending.Malformed
+                    | pending.NonCanonical
+                    | pending.EmptyBatch
+                    | pending.EntryTooLong
+                    | pending.InvalidHash
+                    | pending.InvalidBase64
+                    | pending.FrameInvalid
+                    | pending.FrameTooLarge
+                    | pending.FrameRead
+                    | pending.RootMismatch(..)
+                    | pending.DeletionMarker,
+            ) => Error(IntegrityFailure),
         },
         Status => {
             let charge = pending.fold_status(mut delta, folded.statuses, index, head_size, raw)
@@ -960,7 +975,10 @@ fn witnessed_batch(
         reply,
     ) {
         Ok(take h) => Ok(Some(take h)),
-        Error(WitnessAhead(_)) => {
+        Error(take e) => {
+            let WitnessAhead(_) = e else {
+                return Error(map_cp_err(take e))
+            }
             let Some(
                 cur,
             ) = result.map_err(
@@ -975,7 +993,6 @@ fn witnessed_batch(
             // This caller is already helping the immutable winner at old_size.
             Error(WitnessFork)
         },
-        Error(take e) => Error(map_cp_err(take e)),
     }
 }
 
@@ -1092,7 +1109,7 @@ fn publish_staged(
             let cur_opt = checkpoint.read_checkpoint(mut client, state.cfg, deadline_ns)
             let cur = match take cur_opt {
                 Ok(Some(take c)) => take c,
-                _ => return Error(Uncertain),
+                Ok(None | Some(..)) | Error(..) => return Error(Uncertain),
             }
             let cur_size = tlog.note.tree_size(cur.head)
             let cur_root = tlog.note.tree_root(cur.head)
@@ -1436,7 +1453,15 @@ fn put_frame(
         let (part, take upstream) = match s3.open(objects, key, Whole, Latest, deadline_ns) {
             Ok(Ready(part, take upstream)) => (part, take upstream),
             Error(NotFound) if retry_absent => continue,
-            _ => return Error(Uncertain),
+            Ok(s3.Ready(..) | s3.Unsatisfiable)
+                | Error(
+                    s3.Fatal(..)
+                        | s3.Retriable(..)
+                        | s3.Uncertain(..)
+                        | s3.TooLarge
+                        | s3.NotFound
+                        | s3.Precondition,
+                ) => return Error(Uncertain),
         }
         if part.size > policy.upload_frame_bytes(profile) {
             return Error(Uncertain)
@@ -1455,7 +1480,18 @@ fn put_frame(
             Ok(_) => Ok(take tag),
             Error(DeletionMarker) => Error(TakenDown),
             Error(FrameRead) => Error(Uncertain),
-            Error(_) => Error(IntegrityFailure),
+            Error(
+                pending.Malformed
+                    | pending.NonCanonical
+                    | pending.EmptyBatch
+                    | pending.EntryTooLong
+                    | pending.InvalidHash
+                    | pending.InvalidBase64
+                    | pending.FrameInvalid
+                    | pending.FrameTooLarge
+                    | pending.RootMismatch(..)
+                    | pending.TokenReused,
+            ) => Error(IntegrityFailure),
         }
     }
     Error(Uncertain)
@@ -1841,7 +1877,7 @@ fn validate_status_transition(
         Retire(_, _, _, _, _, _) if current_state != Active => Error(PredecessorConflict),
         Reinstate(_, _, _, _, _) => match current_state {
             Retired(_, _) => Ok(()),
-            _ => Error(PredecessorConflict),
+            pending.Active | pending.TakenDown(..) => Error(PredecessorConflict),
         },
         Advise(_, _, id, digest, _, _) => {
             for ev in req.evidence {
@@ -1860,7 +1896,7 @@ fn validate_status_transition(
             }
             Error(InvalidInput)
         },
-        _ => Ok(()),
+        pending.Retire(..) | pending.Takedown(..) => Ok(()),
     }
 }
 
@@ -1998,7 +2034,7 @@ pub fn commit_status_with_hook(
     }
     let takedown = match view parsed {
         Takedown(_, _, _, _, _, _) => true,
-        _ => false,
+        pending.Retire(..) | pending.Reinstate(..) | pending.Advise(..) => false,
     }
     let _ = sync_release(mut seq, mut client, deadline_ns)?
     let initial_parent = sync_status(mut seq, mut client, deadline_ns)? ?=> |_| IntegrityFailure
@@ -2193,7 +2229,10 @@ pub fn heartbeat(
         }
         let witnessed = match take observed {
             Ok(take h) => take h,
-            Error(WitnessAhead(_)) => {
+            Error(take e) => {
+                let WitnessAhead(_) = e else {
+                    return Error(map_cp_err(take e))
+                }
                 let latest = sync_one_log(mut seq, mut client, kind, deadline_ns)?
                     ?=> |_| WitnessFork
                 if tlog.note.tree_size(latest.head) > size {
@@ -2213,7 +2252,6 @@ pub fn heartbeat(
                 }
                 return Error(WitnessFork)
             },
-            Error(take e) => return Error(map_cp_err(take e)),
         }
         let wire = string.from(tlog.note.envelope(witnessed))
         let cp_key = checkpoint.checkpoint_key(kind)

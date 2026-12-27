@@ -527,7 +527,11 @@ fn doh_strings(
     match reply.rcode {
         NoError => (),
         NxDomain => (),
-        _ => return Error(Unavailable),
+        std.dns.FormErr
+            | std.dns.ServFail
+            | std.dns.NotImp
+            | std.dns.Refused
+            | std.dns.Other(..) => return Error(Unavailable),
     }
     archive(client, mut fetches, url, body)
     let mut strings: List[Bytes] = list.new()
@@ -641,11 +645,15 @@ fn key_matches(signer: Subject, k: ssh.Key) -> bool {
     match k {
         Ed25519(pk) => match signer {
             Ed25519Key(key) => pk == key,
-            _ => false,
+            registry_auth.MlDsaKey(..)
+                | registry_auth.SkEd25519Key(..)
+                | registry_auth.Workload(..) => false,
         },
         SkEd25519(key: pk, application: app) => match signer {
             SkEd25519Key(key, application) => pk == key && app == application,
-            _ => false,
+            registry_auth.MlDsaKey(..)
+                | registry_auth.Ed25519Key(..)
+                | registry_auth.Workload(..) => false,
         },
         Unsupported(kind: _) => false,
     }
@@ -690,7 +698,7 @@ fn key_subject(s: Subject) -> bool {
     match s {
         Ed25519Key(_) => true,
         SkEd25519Key(_, _) => true,
-        _ => false,
+        registry_auth.MlDsaKey(..) | registry_auth.Workload(..) => false,
     }
 }
 
@@ -754,7 +762,7 @@ fn forge_proof(
             }
             take row
         },
-        _ => {
+        registry_auth.Github | registry_auth.Forgejo => {
             let Ok(rec) = std.json.decode(body, read_account) else {
                 return Error(EnrollmentRefused)
             }
@@ -810,7 +818,7 @@ fn forge_proof(
     }
     let profile: String = match site.kind {
         Forgejo => clone(user.description),
-        _ => clone(user.bio),
+        registry_auth.Github | registry_auth.Gitlab => clone(user.bio),
     }
     if has_line(profile, line) {
         return proved("forge-bio", None, account)

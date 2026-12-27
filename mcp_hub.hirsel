@@ -53,8 +53,25 @@ pub fn source(
         Ok(
             Ok(Error(FrameTooLarge)),
         ) => return Error(Request("package frame exceeds the byte limit")),
-        Ok(Ok(Error(_))) => return Error(Request("invalid package frame")),
-        _ => return Error(Temporary("package frame exceeds the reader budget")),
+        Ok(
+            Ok(
+                Error(
+                    pending.Malformed
+                        | pending.NonCanonical
+                        | pending.EmptyBatch
+                        | pending.EntryTooLong
+                        | pending.InvalidHash
+                        | pending.InvalidBase64
+                        | pending.FrameInvalid
+                        | pending.FrameRead
+                        | pending.RootMismatch(..)
+                        | pending.DeletionMarker
+                        | pending.TokenReused,
+                ),
+            ),
+        ) => return Error(Request("invalid package frame")),
+        Ok(Ok(..) | Error(..))
+            | Error(..) => return Error(Temporary("package frame exceeds the reader budget")),
     }
     let _ = take data
     let file = extract(content, path, policy.mcp_source_bytes(profile))?
@@ -79,8 +96,10 @@ fn invoke(
     let ctx = mcp.server.context(caller)
     match directory_service.tool(ctx.directory, take query, ctx.clock) {
         Ok(data) => Value(take data),
-        Error(QueryTooBroad) => Refused(message(QueryTooBroad)),
-        Error(e) => Failed(message(take e)),
+        Error(take e) => match e {
+            QueryTooBroad => Refused(message(take e)),
+            Request(..) | Temporary(..) | Internal | Machine(..) => Failed(message(take e)),
+        },
     }
 }
 

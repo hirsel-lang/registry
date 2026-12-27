@@ -391,13 +391,15 @@ fn web_db_scoped(
     let options = store.writer_opening(Directory, 1073741824u64, store.default_settings())
     let mut db = result.unwrap(store.open(tasks, destination, clock, random, options))
     let tables = result.unwrap(store.bind_declaration(mut db, Migrate, directory.schema))
-    match store.run(mut db, None, (store.copy_env(tables), take rows), put_web_rows) {
-        Ok(Committed(_)) => {},
-        _ => fail("web fixture rows did not commit"),
+    let Ok(
+        Committed(_),
+    ) = store.run(mut db, None, (store.copy_env(tables), take rows), put_web_rows) else {
+        fail("web fixture rows did not commit")
     }
-    match store.run(mut db, None, (store.copy_env(tables), take scopes), put_web_scopes) {
-        Ok(Committed(_)) => {},
-        _ => fail("web fixture scopes did not commit"),
+    let Ok(
+        Committed(_),
+    ) = store.run(mut db, None, (store.copy_env(tables), take scopes), put_web_scopes) else {
+        fail("web fixture scopes did not commit")
     }
     loop {
         match store.tend(mut db, directory.projection_limits()) {
@@ -443,7 +445,8 @@ fn page_get(
                 no_deny_rows,
             ) {
                 View(h) => take h,
-                _ => fail("a page request answered data"),
+                directory_service.Data(..)
+                    | directory_service.Entity(..) => fail("a page request answered data"),
             }
         },
         Error(refused) => take refused,
@@ -2212,7 +2215,9 @@ fn tool_get(w: WebDb, take query: directory_query.Query) -> Result[String, Strin
     ) {
         Data(Ok(text)) => Ok(take text),
         Data(Error(e)) => Error(mcp_hub.message(take e)),
-        _ => Error("a tool request answered a page"),
+        directory_service.Data(..)
+            | directory_service.Entity(..)
+            | directory_service.View(..) => Error("a tool request answered a page"),
     }
 }
 
@@ -2838,7 +2843,8 @@ fn web_flags_exactly_when_conditions_hold(
             flags_at,
         ) {
             Ok(Seen(seen)) => clone(seen.value),
-            _ => Error("flag lookup was not observed"),
+            Ok(Seen(..) | store.Failed(..) | store.Refused(..) | store.Stopped(..))
+                | Error(..) => Error("flag lookup was not observed"),
         }
         list.push(mut seen, (take json, string.from(web_get(w, url, "").body)))
     }

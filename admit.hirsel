@@ -70,7 +70,16 @@ fn expand(
             "frame expects root sha256:\(frame.root), but expands to sha256:\(actual)",
         )),
         Error(
-            _,
+            pending.Malformed
+                | pending.NonCanonical
+                | pending.EmptyBatch
+                | pending.EntryTooLong
+                | pending.InvalidHash
+                | pending.InvalidBase64
+                | pending.FrameInvalid
+                | pending.FrameRead
+                | pending.DeletionMarker
+                | pending.TokenReused,
         ) => return Error(Invalid(
             "frame for sha256:\(frame.root) must be one valid Zstandard frame",
         )),
@@ -358,7 +367,15 @@ pub fn fetch_frame(
         ) => return Error(Invalid(
             "the frame for published dependency \(hint.identity) (sha256:\(hint.root)) is missing on \(origin)",
         )),
-        _ => return Error(NotReady),
+        Ok(s3.Ready(..) | s3.Unsatisfiable)
+            | Error(
+                s3.Fatal(..)
+                    | s3.Retriable(..)
+                    | s3.Uncertain(..)
+                    | s3.TooLarge
+                    | s3.NotFound
+                    | s3.Precondition,
+            ) => return Error(NotReady),
     }
     if part.size == 0 {
         return Error(Invalid(
@@ -516,12 +533,13 @@ fn stage_error(take e: stage.Error) -> Error {
 }
 
 fn frame_error(root: String, take e: stage.Error) -> Error {
-    match take e {
-        Invalid(
-            RootMismatch(actual),
-        ) => Invalid("frame expects root sha256:\(root), but expands to sha256:\(actual)"),
-        Invalid(_) => Invalid("frame for sha256:\(root) must be one valid Zstandard frame"),
-        other => stage_error(take other),
+    match e {
+        Invalid(cause) => if let RootMismatch(actual) = cause {
+            Invalid("frame expects root sha256:\(root), but expands to sha256:\(actual)")
+        } else {
+            Invalid("frame for sha256:\(root) must be one valid Zstandard frame")
+        },
+        Limit(..) | Storage(..) | State => stage_error(take e),
     }
 }
 

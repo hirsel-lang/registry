@@ -139,7 +139,8 @@ fn read_snapshot[E: inert, R](
         Ok(Ok(Stopped(_, _))) => Error(QueryTooBroad),
         Ok(Ok(Refused(_, _))) => Error(QueryTooBroad),
         Error(_) => Error(QueryTooBroad),
-        _ => Error(Temporary("directory snapshot unavailable")),
+        Ok(Ok(Seen(..) | store.Failed(..) | store.Refused(..) | store.Stopped(..)) | Error(..))
+            | Error(..) => Error(Temporary("directory snapshot unavailable")),
     }
 }
 
@@ -206,7 +207,9 @@ fn page_answer(
     match take rendered {
         Ok(take page) => take page,
         Error(QueryTooBroad) => directory_web.query_too_broad_for(wanted, sse),
-        Error(_) => if sse {
+        Error(
+            mcp_hub.Request(..) | mcp_hub.Temporary(..) | mcp_hub.Internal | mcp_hub.Machine(..),
+        ) => if sse {
             directory_web.unavailable_fragment()
         } else {
             directory_web.unavailable()
@@ -300,7 +303,28 @@ pub fn info_request(request: Request) -> Option[directory_query.InfoArgs] {
                 None
             }
         },
-        _ => None,
+        Readiness
+            | Tool(
+                directory_query.Search(..)
+                    | directory_query.Releases(..)
+                    | directory_query.Interface(..)
+                    | directory_query.Info(..)
+                    | directory_query.Diff(..)
+                    | directory_query.Advisories(..)
+                    | directory_query.Source(..)
+                    | directory_query.Code(..)
+                    | directory_query.Symbols(..)
+                    | directory_query.Dependencies(..)
+                    | directory_query.Dependents(..)
+                    | directory_query.ScopeInfo(..)
+                    | directory_query.Feed(..),
+            )
+            | JsonTool(..)
+            | Page(..)
+            | Fragment(..)
+            | MachineIndex(..)
+            | MachineLlms(..)
+            | MachineMetadata(..) => None,
     }
 }
 
@@ -405,7 +429,22 @@ pub fn requires_head(value: Answer) -> bool {
             | Data(Ok(_))
             | Data(Error(Machine(MissingRelease)))
             | Data(Error(Machine(TakenDown))) => true,
-        Data(Error(_)) => false,
+        Data(
+            Error(
+                mcp_hub.Request(..)
+                    | mcp_hub.QueryTooBroad
+                    | mcp_hub.Temporary(..)
+                    | mcp_hub.Internal
+                    | mcp_hub.Machine(
+                        directory_machine.InvalidQuery
+                            | directory_machine.StaleCursor
+                            | directory_machine.TooLarge
+                            | directory_machine.Unavailable
+                            | directory_machine.MissingRelease
+                            | directory_machine.TakenDown,
+                    ),
+            ),
+        ) => false,
         View(page) => !directory_html.request_only(page),
     }
 }
@@ -474,7 +513,7 @@ pub fn check_release_freshness(
     let freshness = release_freshness(served, take upstream)
     match view freshness {
         Current(_) => {},
-        _ => refresh(),
+        Behind(..) | Diverged(..) => refresh(),
     }
     Some(take freshness)
 }
@@ -510,15 +549,13 @@ pub fn call_until(
 /// A ready answer from a pin whose refresh keeps failing. The pin still serves; the body names
 /// the failure in place of "true".
 pub fn degraded_readiness(take ready: Answer, reason: String) -> Answer {
-    match take ready {
-        Data(Ok(_)) => {
-            let mut body = string.from("{\"degraded\":")
-            string.push(mut body, pending.quoted(reason))
-            string.push(mut body, "}")
-            Data(Ok(take body))
-        },
-        other => take other,
+    let Data(Ok(_)) = ready else {
+        return take ready
     }
+    let mut body = string.from("{\"degraded\":")
+    string.push(mut body, pending.quoted(reason))
+    string.push(mut body, "}")
+    Data(Ok(take body))
 }
 
 pub fn readiness_until(
@@ -589,7 +626,11 @@ pub fn tool_call(
     let response = call(ctx, take query, clock)?
     match take response {
         Response(answer: Data(data), head: take head, ..) => Ok(((take data)?, take head)),
-        _ => Error(Internal),
+        Response(
+            answer: Data(..) | Entity(..) | View(..),
+            head: _,
+            release_freshness: _,
+        ) => Error(Internal),
     }
 }
 
@@ -602,7 +643,11 @@ pub fn tool_call_until(
     let response = call_until(ctx, take query, clock, deadline)?
     match take response {
         Response(answer: Data(data), head: take head, ..) => Ok(((take data)?, take head)),
-        _ => Error(Internal),
+        Response(
+            answer: Data(..) | Entity(..) | View(..),
+            head: _,
+            release_freshness: _,
+        ) => Error(Internal),
     }
 }
 
@@ -614,7 +659,8 @@ pub fn render(
 ) -> (directory_html.Html, Option[directory_graph.Head]) waits {
     match call(ctx, Page(take wanted, clone(site)), clock) {
         Ok(Response(answer: View(take html), head: take head, ..)) => (take html, take head),
-        _ => (directory_web.unavailable(), None),
+        Ok(Response(answer: Data(..) | Entity(..) | View(..), head: _, release_freshness: _))
+            | Error(..) => (directory_web.unavailable(), None),
     }
 }
 
@@ -627,7 +673,8 @@ pub fn render_until(
 ) -> (directory_html.Html, Option[directory_graph.Head]) waits {
     match call_until(ctx, Page(take wanted, clone(site)), clock, deadline) {
         Ok(Response(answer: View(take html), head: take head, ..)) => (take html, take head),
-        _ => (directory_web.unavailable(), None),
+        Ok(Response(answer: Data(..) | Entity(..) | View(..), head: _, release_freshness: _))
+            | Error(..) => (directory_web.unavailable(), None),
     }
 }
 
@@ -640,6 +687,7 @@ pub fn render_fragment_until(
 ) -> (directory_html.Html, Option[directory_graph.Head]) waits {
     match call_until(ctx, Fragment(take wanted, clone(site)), clock, deadline) {
         Ok(Response(answer: View(take html), head: take head, ..)) => (take html, take head),
-        _ => (directory_web.unavailable_fragment(), None),
+        Ok(Response(answer: Data(..) | Entity(..) | View(..), head: _, release_freshness: _))
+            | Error(..) => (directory_web.unavailable_fragment(), None),
     }
 }

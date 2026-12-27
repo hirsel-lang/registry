@@ -253,15 +253,13 @@ pub fn uninterrupted(_phase: ReplayPhase) -> Result[(), String] {
 pub type Error = Database(store.Error) | Input(String) | Incomplete
 
 pub fn store_error(take error: store.Error, reason: String) -> String {
-    match take error {
-        Full(cause) => {
-            let mut message = string.from(reason)
-            string.push(mut message, " ")
-            string.push(mut message, store.full_refusal(cause))
-            take message
-        },
-        _ => clone(reason),
+    if let Full(cause) = error {
+        let mut message = string.from(reason)
+        string.push(mut message, " ")
+        string.push(mut message, store.full_refusal(cause))
+        return take message
     }
+    clone(reason)
 }
 
 pub fn commit_value[R](
@@ -773,7 +771,14 @@ fn replay_stages(
             Ok(Refused(c)) => return Error(Database(Full(take c))),
             Ok(Aborted(store.Undone(value: take e, ..))) => return Error(Database(take e)),
             Error(e) => return Error(Database(take e)),
-            _ => return Error(Incomplete),
+            Ok(
+                store.Committed(..)
+                    | store.Aborted(..)
+                    | store.Failed(..)
+                    | store.Refused(..)
+                    | store.Stopped(..),
+            )
+                | Error(..) => return Error(Incomplete),
         }
     }
     stage = Swap
@@ -826,7 +831,10 @@ pub fn tended_phase(did: store.Tended) -> Option[ReplayPhase] {
         Projected(_, Dropped(_)) => Some(Drop),
         Projected(_, Merging) => Some(Merge),
         Projected(_, Merged(_)) => Some(Merge),
-        Projected(_, _) => Some(Fold),
+        Projected(
+            _,
+            store.Folded(..) | store.Paged(..) | store.Published(..) | store.Reloaded,
+        ) => Some(Fold),
         Cut(_) => Some(Checkpoint),
         Removed(_) => Some(Checkpoint),
     }
@@ -860,8 +868,11 @@ pub fn generation(parent: Dir, writer: bool) -> Result[Dir, IoError] waits {
     if writer {
         match std.dir.create_dir(parent, name) {
             Ok(()) => {},
-            Error(Exists) => {},
-            Error(e) => return Error(take e),
+            Error(e) => {
+                let Exists = e else {
+                    return Error(take e)
+                }
+            },
         }
     }
     std.dir.narrow(parent, name)

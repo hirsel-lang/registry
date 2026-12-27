@@ -114,6 +114,14 @@ fn fetch_optional(
     )
 }
 
+fn fetch_error(e: std.http_client.FetchError, unavailable: String) -> String {
+    if let Http(TooLarge) = e {
+        "registry object exceeds byte limit"
+    } else {
+        clone(unavailable)
+    }
+}
+
 fn fetch_optional_until(
     cl: std.http_client.Client,
     origin: String,
@@ -132,8 +140,7 @@ fn fetch_optional_until(
     )
     let mut r = match std.http_client.fetch(cl, req, deadline) {
         Ok(take response) => take response,
-        Error(Http(TooLarge)) => return Error("registry object exceeds byte limit"),
-        Error(_) => return Error("registry read unavailable"),
+        Error(e) => return Error(fetch_error(e, "registry read unavailable")),
     }
     match std.http_client.status(std.http_client.fetch_head(r)) {
         404 => return Ok(None),
@@ -148,8 +155,7 @@ fn fetch_optional_until(
         }
         let n = match std.http_client.fetch_read(mut r, mut data) {
             Ok(count) => count,
-            Error(Http(TooLarge)) => return Error("registry object exceeds byte limit"),
-            Error(_) => return Error("registry body unavailable"),
+            Error(e) => return Error(fetch_error(e, "registry body unavailable")),
         }
         if list.len(data) > limit {
             return Error("registry object exceeds byte limit")
@@ -486,24 +492,30 @@ fn project(
 pub fn replay_failure(take failure: directory.Failure) -> String {
     let directory.Failure(phase, error: take error) = take failure
     // Input reasons already name their source; only Store refusals need the stage.
-    match take error {
-        Input(reason) => take reason,
-        other => {
-            let mut line = replay_error(take other)
-            string.push(mut line, " during ")
-            string.push(mut line, directory.phase_name(phase))
-            take line
-        },
+    let stored = match error {
+        Input(..) => false,
+        Database(..) | Incomplete => true,
     }
+    let mut line = replay_error(take error)
+    if stored {
+        string.push(mut line, " during ")
+        string.push(mut line, directory.phase_name(phase))
+    }
+    take line
 }
 
 pub fn replay_error(take error: directory.Error) -> String {
     match take error {
         Input(e) => take e,
-        Database(MigrationFault) => "directory schema or index invariant failed",
-        Database(Limit(_)) => "directory Store limit exceeded",
-        Database(Full(c)) => directory.store_error(Full(take c), "directory Store"),
-        Database(_) => "directory Store operation failed",
+        Database(cause) => if let MigrationFault = cause {
+            "directory schema or index invariant failed"
+        } else if let Limit(_) = cause {
+            "directory Store limit exceeded"
+        } else if let Full(_) = cause {
+            directory.store_error(take cause, "directory Store")
+        } else {
+            "directory Store operation failed"
+        },
         Incomplete => "directory replay incomplete",
     }
 }
@@ -515,7 +527,9 @@ pub fn source_error(take error: compiler.SourceReadError) -> mcp_hub.Error {
         IndexLimit(_) => Request("source exceeds inventory limits"),
         MalformedArchive => Request("invalid package archive"),
         Limit(Output) => Request("source file exceeds the byte limit"),
-        Limit(_) => Request("compiler source read exceeded its resource limit"),
+        Limit(
+            Input | Cpu | Wall | Memory,
+        ) => Request("compiler source read exceeded its resource limit"),
         Busy => Temporary("compiler busy"),
         Unavailable(_) => Temporary("compiler source read unavailable"),
         Internal(_) => Internal,
@@ -710,7 +724,7 @@ fn wait_for_refresh(job: RefreshJob, mut db: store.Db, maintain: bool, due: u64)
     }
     match channel.receive_until(job.urgent, At(job.clock, due)) {
         Error(Closed) => false,
-        _ => true,
+        Ok(..) | Error(Empty | Closed) => true,
     }
 }
 
@@ -1338,12 +1352,22 @@ pub fn answers(
         let pin = view job.pin
         let is_readiness = match view job.request {
             Readiness => true,
-            _ => false,
+            directory_service.Tool(..)
+                | directory_service.JsonTool(..)
+                | directory_service.Page(..)
+                | directory_service.Fragment(..)
+                | directory_service.MachineIndex(..)
+                | directory_service.MachineLlms(..)
+                | directory_service.MachineMetadata(..) => false,
         }
         let info = directory_service.info_request(job.request)
         let machine = match view job.request {
             MachineIndex(_) | MachineLlms(_) | MachineMetadata(_) => true,
-            _ => option.is_some(info),
+            directory_service.Readiness
+                | directory_service.Tool(..)
+                | directory_service.JsonTool(..)
+                | directory_service.Page(..)
+                | directory_service.Fragment(..) => option.is_some(info),
         }
         let covering_age = scoped fn(
             covering: directory_graph.Head,
@@ -1391,7 +1415,7 @@ pub fn answers(
         let served = if machine && directory_service.requires_head(guarded) {
             match release_check(job.deadline) {
                 Ok(head) if head == pin.head => take guarded,
-                _ => {
+                Ok(..) | Error(..) => {
                     refresh_needed()
                     Data(Error(Temporary("release checkpoint unavailable or changed")))
                 },
@@ -1403,7 +1427,7 @@ pub fn answers(
             Some(
                 reason,
             ) if is_readiness => directory_service.degraded_readiness(take served, reason),
-            _ => take served,
+            None | Some(..) => take served,
         }
         if let Some(mut trace) = stamps {
             trace.checkpoint = Some(host.mono_ns(lane.clock))
@@ -1537,7 +1561,13 @@ pub fn dispatch(
                             Ok(index) => Ok(index),
                             Error(_) => channel.try_receive(idle),
                         },
-                        _ => channel.try_receive(idle),
+                        directory_service.Tool(..)
+                            | directory_service.JsonTool(..)
+                            | directory_service.Page(..)
+                            | directory_service.Fragment(..)
+                            | directory_service.MachineIndex(..)
+                            | directory_service.MachineLlms(..)
+                            | directory_service.MachineMetadata(..) => channel.try_receive(idle),
                     }
                     if let Ok(index) = lane {
                         let reason = match request {
@@ -1545,7 +1575,13 @@ pub fn dispatch(
                                 let reason: Option[String] = clone(degraded)
                                 take reason
                             },
-                            _ => None,
+                            directory_service.Tool(..)
+                                | directory_service.JsonTool(..)
+                                | directory_service.Page(..)
+                                | directory_service.Fragment(..)
+                                | directory_service.MachineIndex(..)
+                                | directory_service.MachineLlms(..)
+                                | directory_service.MachineMetadata(..) => None,
                         }
                         let _ = channel.try_send(
                             queues[index],
@@ -1571,7 +1607,14 @@ pub fn dispatch(
                         },
                     ),
                     Fragment(..) => View(directory_web.unavailable_fragment()),
-                    _ => Data(Error(Temporary(
+                    directory_service.Readiness
+                        | directory_service.Tool(..)
+                        | directory_service.JsonTool(..)
+                        | directory_service.MachineIndex(..)
+                        | directory_service.MachineLlms(..)
+                        | directory_service.MachineMetadata(
+                            ..,
+                        ) => Data(Error(Temporary(
                         if let Some(_) = view active {
                             "directory busy"
                         } else {

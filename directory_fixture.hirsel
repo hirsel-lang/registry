@@ -864,7 +864,12 @@ fn typed_fixture(
     std.zstd.encode(mut corrupt_frame, corrupt_raw, option.unwrap(std.zstd.checked_level(1)))
     match directory_project.load(worker, policy.defaults(), corrupt_root, take corrupt_frame) {
         Ok(Refused(reason)) if reason == "invalid archive" => {},
-        _ => return Error("corrupt worker frame was not a deterministic invalid-archive exclusion"),
+        Ok(directory_project.Members(..) | directory_project.Refused(..))
+            | Error(
+                ..,
+            ) => return Error(
+            "corrupt worker frame was not a deterministic invalid-archive exclusion",
+        ),
     }
     require(
         list.len(inventory) == 3
@@ -909,7 +914,17 @@ fn typed_fixture(
             Error(IndexLimit(LineBytes)) => 4u64,
             Error(IndexLimit(Exports)) => 5u64,
             Error(Limit(Output)) => 6u64,
-            _ => return Error("inventory boundary accepted or failed internally"),
+            Ok(..)
+                | Error(
+                    IndexLimit(..)
+                        | InvalidPath
+                        | MissingPath
+                        | MalformedArchive
+                        | Limit(Input | Cpu | Wall | Memory | Output)
+                        | Busy
+                        | Unavailable(..)
+                        | Internal(..),
+                ) => return Error("inventory boundary accepted or failed internally"),
         }
         require(refusal == i, "wrong inventory refusal")?
     }
@@ -987,7 +1002,10 @@ fn typed_fixture(
             e.steps == 1000 && list.len(reads) > 0,
             "Store step exhaustion produced partial or unstarted search results",
         )?,
-        _ => return Error("Store step exhaustion during a query was not a typed stop"),
+        Ok(Seen(..) | store.Failed(..) | store.Refused(..) | store.Stopped(..))
+            | Error(
+                ..,
+            ) => return Error("Store step exhaustion during a query was not a typed stop"),
     }
     Ok(())
 }

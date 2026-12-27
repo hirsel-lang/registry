@@ -73,7 +73,15 @@ pub fn is_uncertain_object_err(e: s3.Error) -> bool {
     match e {
         Uncertain(_) => true,
         Retriable(_) => true,
-        _ => false,
+        s3.Fatal(..) | s3.TooLarge | s3.NotFound | s3.Precondition => false,
+    }
+}
+
+/// Is this error the store's answer that the object is absent?
+pub fn is_missing_object_err(e: s3.Error) -> bool {
+    match e {
+        NotFound => true,
+        Fatal(..) | Retriable(..) | Uncertain(..) | TooLarge | Precondition => false,
     }
 }
 
@@ -89,7 +97,7 @@ pub fn fetch_object(
     let (res, take data) = s3.fetch(mut client, key, list.with_capacity(cap), deadline_ns)
     match take res {
         Ok(meta) => Ok((meta, take data)),
-        Error(TooLarge) => {
+        Error(e) => if let TooLarge = e {
             let meta = s3.stat(s3.opener(client), key, Latest, deadline_ns)?
             if meta.size > max_cap {
                 return Error(TooLarge)
@@ -102,8 +110,9 @@ pub fn fetch_object(
                 Ok(m2) => Ok((m2, take data2)),
                 Error(e) => Error(e),
             }
+        } else {
+            Error(e)
         },
-        Error(e) => Error(e),
     }
 }
 
@@ -124,7 +133,7 @@ pub fn fetch_object_if_changed(
     match take res {
         Ok(Some(meta)) => Ok(Some((meta, take data))),
         Ok(None) => Ok(None),
-        Error(TooLarge) => {
+        Error(e) => if let TooLarge = e {
             let meta = s3.stat(s3.opener(client), key, Latest, deadline_ns)?
             if meta.size > max_cap {
                 return Error(TooLarge)
@@ -144,8 +153,9 @@ pub fn fetch_object_if_changed(
                 Ok(None) => Ok(None),
                 Error(e) => Error(e),
             }
+        } else {
+            Error(e)
         },
-        Error(e) => Error(e),
     }
 }
 
@@ -186,7 +196,13 @@ pub fn put_no_clobber_readback(
                     ) {
                         Ok((_, take existing)) => return Ok(ExistedBytes(take existing)),
                         Error(NotFound) => (),
-                        Error(_) => return Error(Uncertain),
+                        Error(
+                            s3.Fatal(..)
+                                | s3.Retriable(..)
+                                | s3.Uncertain(..)
+                                | s3.TooLarge
+                                | s3.Precondition,
+                        ) => return Error(Uncertain),
                     }
                 } else {
                     return Error(Storage(e))
@@ -208,8 +224,11 @@ pub fn read_pending(
     let key = pending_key(cfg.kind, n)
     let raw = match fetch_object(mut client, key, 65536, 1048576, deadline_ns) {
         Ok((_, take data)) => take data,
-        Error(NotFound) => return Ok(None),
-        Error(e) => return Error(Storage(e)),
+        Error(e) => return if let NotFound = e {
+            Ok(None)
+        } else {
+            Error(Storage(e))
+        },
     }
     let Ok(take proposal) = pending.decode_proposal(raw) else {
         return Error(IntegrityFailure)
@@ -238,7 +257,7 @@ pub fn fetch_missing_entries(
         let key = tile_key(kind, option.unwrap(tlog.tiles.path(Entries, b, width)))
         let bundle_bytes = match fetch_object(mut client, key, 65536, 16777728, deadline_ns) {
             Ok((_, take data)) => take data,
-            Error(NotFound) if width < 256 => {
+            Error(e) if width < 256 && is_missing_object_err(e) => {
                 let full_key = tile_key(kind, option.unwrap(tlog.tiles.path(Entries, b, 256)))
                 let Ok(
                     (_, take full_data),
@@ -398,8 +417,11 @@ pub fn read_checkpoint(
             }
             Ok(Some(CurrentCheckpoint(head: take head, etag: meta.etag, wire: take wire)))
         },
-        Error(NotFound) => Ok(None),
-        Error(e) => Error(Storage(e)),
+        Error(e) => if let NotFound = e {
+            Ok(None)
+        } else {
+            Error(Storage(e))
+        },
     }
 }
 
@@ -495,7 +517,15 @@ pub fn witness_candidate(
                     known_sizes[i] = disclosed
                     attempt += 1
                 },
-                Error(_) => return Error(WitnessFailed),
+                Error(
+                    tlog.witness.Transport
+                        | tlog.witness.Http(..)
+                        | tlog.witness.MalformedDisclosure
+                        | tlog.witness.MalformedResponse
+                        | tlog.witness.CandidateMismatch
+                        | tlog.witness.ProofTooLong
+                        | tlog.witness.Signature(..),
+                ) => return Error(WitnessFailed),
             }
         }
         let Some(take cosig) = take cosig_opt else {
@@ -609,13 +639,15 @@ pub fn init_genesis(
         },
     ) {
         Ok(take h) => take h,
-        Error(WitnessAhead(_)) => {
-            if let Some(take existing) = read_checkpoint(mut client, cfg, deadline_ns)? {
-                return Ok(take existing)
+        Error(e) => {
+            if let WitnessAhead(_) = e {
+                if let Some(take existing) = read_checkpoint(mut client, cfg, deadline_ns)? {
+                    return Ok(take existing)
+                }
+                return Error(IntegrityFailure)
             }
-            return Error(IntegrityFailure)
+            return Error(e)
         },
-        Error(e) => return Error(e),
     }
     write_historical_head(mut client, cfg, witnessed, deadline_ns)?
     let wire = string.from(tlog.note.envelope(witnessed))
@@ -688,22 +720,19 @@ pub fn install_deletion_marker(
                     },
                 }
             },
-            Error(NotFound) => {
+            Error(e) => if let NotFound = e {
                 let (res, _) = s3.store_if(mut client, key, Absent, list.new(), deadline_ns)
                 match take res {
                     Ok(Applied(_)) => return Ok(()),
                     Ok(Mismatch) => (),
-                    Error(e) => {
-                        if !is_uncertain_object_err(e) {
-                            return Error(Storage(e))
+                    Error(cause) => {
+                        if !is_uncertain_object_err(cause) {
+                            return Error(Storage(cause))
                         }
                     },
                 }
-            },
-            Error(e) => {
-                if !is_uncertain_object_err(e) {
-                    return Error(Storage(e))
-                }
+            } else if !is_uncertain_object_err(e) {
+                return Error(Storage(e))
             },
         }
     }

@@ -542,10 +542,12 @@ fn fetch_maybe_conditional(
 fn storage_error_status(e: s3.Error) -> StaticResponse noalloc {
     match e {
         NotFound => empty_status(404),
-        Fatal(Deadline) => empty_status(504),
-        Retriable(Deadline) => empty_status(504),
-        Uncertain(Deadline) => empty_status(504),
-        _ => empty_status(502),
+        Fatal(cause) | Retriable(cause) | Uncertain(cause) => if let Deadline = cause {
+            empty_status(504)
+        } else {
+            empty_status(502)
+        },
+        TooLarge | Precondition => empty_status(502),
     }
 }
 
@@ -573,7 +575,7 @@ pub fn serve_get(
                 match std.http_client.read(mut conn, mut body) {
                     Ok(0) if list.len(body) == size => break,
                     Ok(n) if n != 0 && list.len(body) <= size => (),
-                    _ => return empty_status(502),
+                    Ok(..) | Error(..) => return empty_status(502),
                 }
             }
             response.body = take body
@@ -703,7 +705,7 @@ fn open_frame(
                 return Buffered(empty_status(502))
             }
             let tag = etag_option(meta.etag)
-            if let Some(t) = view tag {
+            if let Some(take t) = take tag {
                 commit.remember_frame_etag(mut seq, root, clone(t))
                 if if_none_match_matches(if_none_match, t) {
                     return Buffered(StaticResponse(
@@ -711,7 +713,7 @@ fn open_frame(
                         content_type: string.from(CT_FRAME),
                         cache_control: string.from("public, max-age=0, must-revalidate"),
                         edge_cache_control: take edge,
-                        etag: take tag,
+                        etag: Some(take t),
                         body: list.new(),
                     ))
                 }
@@ -720,8 +722,8 @@ fn open_frame(
     }
     let (part, take source) = match s3.open(s3.opener(client), key, Whole, Latest, deadline_ns) {
         Ok(Ready(part, take source)) => (part, take source),
+        Ok(Unsatisfiable) => return Buffered(empty_status(502)),
         Error(e) => return Buffered(storage_error_status(e)),
-        _ => return Buffered(empty_status(502)),
     }
     if part.size == 0 {
         commit.forget_frame_etag(mut seq, root)
@@ -989,7 +991,7 @@ fn serve_inline(
                         body: take body,
                     ),
                 ),
-                Error(NotFound) if width < 256 => {
+                Error(e) if width < 256 && checkpoint.is_missing_object_err(e) => {
                     let full_rel = option.unwrap(tlog.tiles.path(Hashes(level), index, 256))
                     let full_key = checkpoint.tile_key(kind, full_rel)
                     match checkpoint.fetch_object(
@@ -1073,7 +1075,7 @@ fn serve_inline(
                         body: take body,
                     ),
                 ),
-                Error(NotFound) if width < 256 => {
+                Error(e) if width < 256 && checkpoint.is_missing_object_err(e) => {
                     let full_rel = option.unwrap(tlog.tiles.path(Entries, index, 256))
                     let full_key = checkpoint.tile_key(kind, full_rel)
                     match checkpoint.fetch_object(

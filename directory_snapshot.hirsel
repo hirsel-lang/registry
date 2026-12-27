@@ -112,7 +112,8 @@ fn pack_file(
     let mut f = std.file.open(root, path, Read) ?=> |_| "cannot open Directory file"
     let size = match std.file.stat(mut f) {
         Ok(Stat(kind: File, size, ..)) => size,
-        _ => return Error("Directory entry is not a regular file"),
+        Ok(Stat(kind: File | Directory | Symlink | Other, size: _, modified_ns: _, inode: _))
+            | Error(..) => return Error("Directory entry is not a regular file"),
     }
     put_path(mut archive, TAG_FILE, path)?
     list.put_word_le(mut archive, size)
@@ -167,7 +168,8 @@ pub fn pack(root: Dir) -> Result[Bytes, String] waits {
         match entry.kind {
             Directory => put_path(mut archive, TAG_DIR, entry.name)?,
             File => pack_file(root, entry.name, mut archive, mut out)?,
-            _ => return Error("Directory holds an entry that is not a file or directory"),
+            Symlink
+                | Other => return Error("Directory holds an entry that is not a file or directory"),
         }
         flush(mut archive, mut out, false)
     }
@@ -356,7 +358,9 @@ pub fn read_pointer(
     let (meta, raw) = match take fetched {
         Ok(take found) => take found,
         Error(NotFound) => return Ok(None),
-        Error(_) => return Error("snapshot pointer unavailable"),
+        Error(
+            s3.Fatal(..) | s3.Retriable(..) | s3.Uncertain(..) | s3.TooLarge | s3.Precondition,
+        ) => return Error("snapshot pointer unavailable"),
     }
     let format: std.json.Format[Pointer] = result.unwrap(std.json.interop(std.json.IgnoreUnknown))
     let text = string.from_utf8(take raw) ?=> |_| "snapshot pointer is not UTF-8"
@@ -514,7 +518,9 @@ pub fn hydrate(mut client: s3.Client, parent: Dir, generation: String, limit: u6
             Ok((_, take d)) => take d,
             Error(NotFound) => continue,
             Error(TooLarge) => return Cold("snapshot is larger than its pointer"),
-            Error(_) => return Cold("snapshot unavailable"),
+            Error(
+                s3.Fatal(..) | s3.Retriable(..) | s3.Uncertain(..) | s3.Precondition,
+            ) => return Cold("snapshot unavailable"),
         }
         if list.len(data) != pointer.length {
             return Cold("snapshot is truncated")

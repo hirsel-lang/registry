@@ -79,12 +79,7 @@ fn https_url(url: String) -> bool {
 }
 
 fn asymmetric(a: std.jwt.Alg) -> bool {
-    match a {
-        Rs256 => true,
-        Es256 => true,
-        EdDsa => true,
-        _ => false,
-    }
+    a == Rs256 || a == Es256 || a == EdDsa
 }
 
 fn shared_credential(credential: Option[Secret[Bytes]]) -> Option[Secret[Bytes]] {
@@ -319,7 +314,7 @@ pub fn verify_workload(
         match i.action {
             Publish(_) => (),
             Enroll(_) => (),
-            _ => return Error(Unauthorized),
+            registry_auth.Rebind(..) | registry_auth.ChangeStatus(..) => return Error(Unauthorized),
         }
         clone(i.origin)
     } else {
@@ -336,7 +331,22 @@ pub fn verify_workload(
     let jwt = match std.jwt.verify_jwt_public(token, rules, p.keys) {
         Ok(take verified) => take verified,
         Error(NoKey) => return Error(Unavailable),
-        Error(_) => return Error(Unauthorized),
+        Error(
+            std.jwt.Malformed(..)
+                | std.jwt.UnsupportedAlg
+                | std.jwt.UnsupportedCrit
+                | std.jwt.WrongKey
+                | std.jwt.BadSignature
+                | std.jwt.Expired
+                | std.jwt.NotYetValid
+                | std.jwt.Mismatch(..)
+                | std.jwt.AmbiguousKey
+                | std.jwt.BadKey
+                | std.jwt.UnsupportedKey
+                | std.jwt.PrivateKey
+                | std.jwt.Denied
+                | std.jwt.Sign(..),
+        ) => return Error(Unauthorized),
     }
     let Some(iat) = jwt.claims.iat else {
         return Error(Unauthorized)
@@ -410,11 +420,15 @@ fn sshsig_proves(subject: Subject, msg: Bytes, proof: Bytes) -> bool {
     match view v.key {
         Ed25519(pk) => match subject {
             Ed25519Key(key) => pk == key,
-            _ => false,
+            registry_auth.MlDsaKey(..)
+                | registry_auth.SkEd25519Key(..)
+                | registry_auth.Workload(..) => false,
         },
         SkEd25519(key: pk, application: signed_application) => match subject {
             SkEd25519Key(key, application) => pk == key && signed_application == application,
-            _ => false,
+            registry_auth.MlDsaKey(..)
+                | registry_auth.Ed25519Key(..)
+                | registry_auth.Workload(..) => false,
         },
         Unsupported(kind: _) => false,
     }

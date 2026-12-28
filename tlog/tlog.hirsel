@@ -50,15 +50,23 @@ pub fn leaf_hash(entry: Bytes) -> Hash {
     std.sha256.finish(hash)
 }
 
+// Hashes the byte 1, the left hash and the right hash. All but the last byte
+// fill one block, passed as little-endian words.
 fn branch(left: Hash, right: Hash) -> Hash {
-    let mut hash = std.sha256.start()
-    std.sha256.add_byte(mut hash, 1)
-    for i in 0u64 .. 32 {
-        std.sha256.add_byte(mut hash, left[i])
+    let mut block: Inline[u64, 8] = [0; 8]
+    let mut carry = 1u64
+    for i in 0u64 .. 4 {
+        let word: u64 = inline.word_le(left, i * 8)
+        block[i] = carry | word << 8
+        carry = word >> 56
     }
-    for i in 0u64 .. 32 {
-        std.sha256.add_byte(mut hash, right[i])
+    for i in 0u64 .. 4 {
+        let word: u64 = inline.word_le(right, i * 8)
+        block[i + 4] = carry | word << 8
+        carry = word >> 56
     }
+    let mut hash = std.sha256.start_block(block)
+    std.sha256.add_byte(mut hash, right[31])
     std.sha256.finish(hash)
 }
 

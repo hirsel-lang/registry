@@ -374,7 +374,8 @@ def stage_package(source, scope, into):
     name = f"{scope}/{package[2]}"
     # Per-test grants are keyed by the fully qualified test name.
     text = text.replace(package[0], f'name: "{name}"', 1)
-    manifest.write_text(text.replace(f'"{package[1]}@', f'"{name}@'))
+    text = text.replace(f'"{package[1]}@', f'"{name}@')
+    manifest.write_text(text.replace(f'"{package[1]}"', f'"{name}"'))
     return name
 
 

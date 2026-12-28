@@ -373,9 +373,12 @@ def stage_package(source, scope, into):
     require(package, f"{source} names no hirsel.ai package")
     name = f"{scope}/{package[2]}"
     # Per-test grants are keyed by the fully qualified test name.
-    text = text.replace(package[0], f'name: "{name}"', 1)
-    text = text.replace(f'"{package[1]}@', f'"{name}@')
-    manifest.write_text(text.replace(f'"{package[1]}"', f'"{name}"'))
+    for path in into.rglob("*.hdata"):
+        text = path.read_text()
+        if path == manifest:
+            text = text.replace(package[0], f'name: "{name}"', 1)
+        text = text.replace(f'"{package[1]}@', f'"{name}@')
+        path.write_text(text.replace(f'"{package[1]}"', f'"{name}"'))
     return name
 
 

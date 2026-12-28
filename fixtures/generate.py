@@ -390,7 +390,6 @@ def publish_fixture():
 
     licensed = replayed(leaf_body("MIT OR Apache-2.0"))
     unlicensed = replayed(leaf_body(None))
-    malformed_license = replayed(leaf_body("MIT OR"))
     v4 = replayed(["publish-v4", *leaf_body(None)[1:5], *leaf_body(None)[6:]])
 
     child_hint = [["acme.dev/leaf@1", "1.0.0", first_root, "1"]]
@@ -490,7 +489,6 @@ def publish_fixture():
             ("LICENSED_ENTRY", licensed[1]),
             ("UNLICENSED_META", unlicensed[0]),
             ("UNLICENSED_ENTRY", unlicensed[1]),
-            ("MALFORMED_LICENSE_META", malformed_license[0]),
             ("V4_META", v4[0]),
             ("V4_ENTRY", v4[1]),
             ("DOCS_META", docs_meta(both)),

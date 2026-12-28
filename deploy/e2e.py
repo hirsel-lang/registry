@@ -278,7 +278,7 @@ class Stack:
 
 def build(hirsel, out, names=("front", "writer", "discovery")):
     out.mkdir(parents=True)
-    registry_config.build(hirsel, [f"local_{name}" for name in names], out, review=False)
+    registry_config.build(hirsel, [f"local_{name}" for name in names], out)
 
 
 def fetch_corpus(work):
@@ -1063,14 +1063,7 @@ def native_archive(author, app, relay, scope, work):
             '    stdout.write(out, "native: \\(seven.box.seven(f))\\n")\n}\n',
             grants=f'Stdout, Foreign("{name}@1/box/Box")')
     app.run("add seven", "add", f"{name}@1.0.0", "--allow", "Foreign", cwd=project.dir)
-    asked = subprocess.run([app.hirsel, "build", "--locked", "-o", "app.bin"], cwd=project.dir,
-                           env=app.env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                           timeout=STEP_SECONDS)
-    text = asked.stdout + asked.stderr
-    digest = re.search(r"--approve (sha256:[0-9a-f]{64})", text)
-    require(asked.returncode == 1 and digest and hashlib.sha256(archive.read_bytes()).hexdigest() in text,
-            f"build did not ask for the published archive: exit {asked.returncode}\n{text}")
-    project.runs("native: 7", "--approve", digest[1])
+    project.runs("native: 7")
 
 
 def install(relay, unit, hirsel, work):

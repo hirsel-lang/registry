@@ -38,12 +38,11 @@ export HIRSEL_DIRECT="$seed/hirsel" HIRSEL_RT_BUILD="$direct_source/compiler/reg
 deploy/build.sh "$toolchain" "$image_dir"
 ```
 
-The build asks you to approve the grants that reach beyond the checkout. Without a terminal it
-prints them and stops. Review them, then repeat the command with `--approve` and the printed
-digest.
+The build runs with the grants declared by each program and writes the resulting executables into
+the image directory.
 
-To verify the supervisor alone, use an empty output directory. This build approves
-its own grants, because only the tests run it. The Linux tests use passwordless sudo, isolated
+To verify the supervisor alone, use an empty output directory. Its declared grants are sufficient
+for the test-only supervisor. The Linux tests use passwordless sudo, isolated
 PID, mount and network namespaces, a chroot, synthetic cgroups and a disposable loop device.
 Allow 4 GiB free disk space.
 

@@ -240,8 +240,7 @@ class FrontTest(unittest.TestCase):
         registry_config.write_front(cls.config, controls)
         registry_config.build(HIRSEL, ['registry_front'], cls.work,
                               '--rebind-dir', f'registry_front.conf={cls.config}',
-                              '--rebind-dir', f'registry_front.files={DEPLOY / "assets"}',
-                              review=False)
+                              '--rebind-dir', f'registry_front.files={DEPLOY / "assets"}')
         cls.executable = cls.work / 'registry_front'
 
     @contextlib.contextmanager

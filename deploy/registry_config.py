@@ -85,24 +85,16 @@ def write_front(config, deploy, *, qualification=False):
     return write_enrollment(config, deploy)
 
 
-def build(hirsel, programs, output, *options, approve=None, review=True):
+def build(hirsel, programs, output, *options):
     """Build these programs of app.hirsel into `output`. An App build writes only below the
     checkout, so each executable moves from there. No program ships a helper beside it.
 
-    The operator approves the grants of a deployed image, at a terminal or by the digest that the
-    refused build prints. A check on this machine passes `review=False`.
     """
     (ROOT / '.hirsel-core').mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT / '.hirsel-core') as stage:
         command = [hirsel, 'build', 'app.hirsel', '--frozen', '--package-store', 'core/vendor',
                    *(word for name in programs for word in ('--member', name)), *options,
                    '-o', Path(stage).relative_to(ROOT)]
-        if not review:
-            asked = subprocess.run([*command, '--json'], cwd=ROOT, stdout=subprocess.PIPE)
-            result = json.loads(asked.stdout)['result'] or {}
-            approve = result.get('review', {}).get('digest')
-        if approve:
-            command += ['--approve', approve]
         subprocess.run(command, cwd=ROOT, check=True)
         for name in programs:
             shutil.move(Path(stage) / name / name, output / name.removeprefix('local_'))
@@ -114,14 +106,13 @@ def main():
     parser.add_argument('image', type=Path)
     parser.add_argument('--host')
     parser.add_argument('--hirsel', type=Path, help='also build the programs into the image')
-    parser.add_argument('--approve', help='the digest of the grants you reviewed')
     parser.add_argument('--local', nargs='+', choices=('front', 'writer', 'discovery'),
                         help='build only these loopback programs')
     args = parser.parse_args()
     if args.local:
         if not args.hirsel:
             parser.error('--local needs --hirsel')
-        build(args.hirsel, [f'local_{name}' for name in args.local], args.image, review=False)
+        build(args.hirsel, [f'local_{name}' for name in args.local], args.image)
         return
     deploy = read(args.source / 'config')
     host = hostname('https://' + args.host) if args.host else hostname(deploy['trust']['origin'])
@@ -133,7 +124,7 @@ def main():
     if args.hirsel:
         build(args.hirsel, DEPLOYED, args.image, *(
             word for name in HOST_READERS for word in ('--set', f'program.{name}.host={host}')
-        ), approve=args.approve)
+        ))
 
 
 if __name__ == '__main__':

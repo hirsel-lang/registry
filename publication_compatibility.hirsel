@@ -1,0 +1,142 @@
+// Registry-owned checked API compatibility and SemVer publication gate.
+// The sidecar is the historical contract. Publication never recompiles an old source tree.
+
+pub type Change: key + send = Unchanged | Additive | Breaking
+
+fn validate_authority(raw: String) -> Result[(), String] {
+    let card = directory_facts.object(raw)?
+    for (_, reached) in directory_facts.object(directory_facts.member(card, "reached")?)? {
+        for kind in directory_facts.strings(directory_facts.member(
+            directory_facts.object(reached)?, "kinds")?)? {
+            if !registry_auth.authority_kind(kind) {
+                return Error("unknown reached authority")
+            }
+        }
+    }
+    let verdict = directory_facts.member(card, "verdict")?
+    match mcp.rpc.text(verdict) {
+        Some(value) => {
+            if value != "pure" && value != "conditional" && value != "unknown" {
+                return Error("invalid authority verdict")
+            }
+        },
+        None => {
+            for kind in directory_facts.strings(verdict)? {
+                if !registry_auth.authority_kind(kind) {
+                    return Error("unknown authority kind")
+                }
+            }
+        },
+    }
+    Ok(())
+}
+
+/// Decodes the API-bearing portion of a checked sidecar and validates its shape.
+/// `directory_facts.decode` adds release and intent authentication. This function is for
+/// historical comparison after those records have already been authenticated and stored.
+pub fn surface(data: Bytes) -> Result[directory_facts.Facts, String] {
+    let Ok(wire) = string.from_utf8(clone(data)) else {
+        return Error("checked API sidecar is not UTF-8")
+    }
+    let fields = directory_facts.object(wire)?
+    let bindings = directory_facts.member(fields, "bindings")?
+    let _ = directory_graph.bindings(bindings)?
+    let authority = directory_facts.member(fields, "authority")?
+    validate_authority(authority)?
+    let api = directory_facts.object(directory_facts.member(fields, "interface")?)?
+    let mut exports: List[directory_facts.Export] = list.new()
+    for raw in directory_facts.array(directory_facts.member(api, "modules")?)? {
+        let module_fields = directory_facts.object(raw)?
+        let mut path = string.new()
+        std.string.join(mut path, directory_facts.strings(
+            directory_facts.member(module_fields, "path")?)?, "/")
+        for item in directory_facts.array(directory_facts.member(module_fields, "items")?)? {
+            let export = directory_facts.object(item)?
+            list.push(mut exports, directory_facts.Export(module_path: clone(path),
+                name: directory_facts.text(export, "name")?,
+                definition: directory_facts.text(export, "definition")?,
+                signature: directory_facts.text(export, "signature")?, item: take item))
+        }
+    }
+    Ok(directory_facts.Facts(ceilings: map.new(), authority: take authority,
+        bindings: take bindings, exports: take exports))
+}
+
+fn export_signatures(facts: directory_facts.Facts) -> Map[String, String] {
+    let mut result: Map[String, String] = map.new()
+    for export in facts.exports {
+        map.insert(mut result, clone(export.definition), clone(export.signature))
+    }
+    take result
+}
+
+pub fn classify(before: directory_facts.Facts, after: directory_facts.Facts) -> Change {
+    if before.bindings != after.bindings || before.authority != after.authority {
+        return Breaking
+    }
+    let mut old = export_signatures(before)
+    let mut added = false
+    let mut breaking = false
+    for export in after.exports {
+        match map.remove(mut old, export.definition) {
+            Some(signature) => {
+                if signature != export.signature {
+                    breaking = true
+                }
+            },
+            None => {
+                added = true
+            },
+        }
+    }
+    if map.len(old) != 0 {
+        breaking = true
+    }
+    if breaking {
+        Breaking
+    } else if added {
+        Additive
+    } else {
+        Unchanged
+    }
+}
+
+fn required(change: Change, before: (String, String, String), after: (String, String, String)) ->
+    Result[(), String] {
+    let (before_major, before_minor, _) = before
+    let (after_major, after_minor, _) = after
+    match change {
+        Unchanged => Ok(()),
+        Additive => {
+            if before_major == "0" {
+                if after_major == "0" && after_minor == before_minor {
+                    return Error("API additions require a new 0.y compatibility line")
+                }
+            } else if after_major == before_major && after_minor == before_minor {
+                return Error("API additions require a minor SemVer bump")
+            }
+            Ok(())
+        },
+        Breaking => {
+            if before_major == "0" {
+                if after_major == "0" && after_minor == before_minor {
+                    return Error("API changes require a new 0.y compatibility line")
+                }
+            } else if after_major == before_major {
+                return Error("breaking API changes require a major SemVer bump")
+            }
+            Ok(())
+        },
+    }
+}
+
+pub fn check(previous_version: String, previous: directory_facts.Facts, current_version: String,
+    current: directory_facts.Facts) -> Result[(), String] {
+    let old = registry_auth.semver.parse(previous_version) ?=> |_| "historical release has invalid SemVer"
+    let new = registry_auth.semver.parse(current_version) ?=> |_| "release has invalid SemVer"
+    if registry_auth.semver.ordered(old, new) != Greater {
+        return Error("published version must be greater than the previous release")
+    }
+    required(classify(previous, current), registry_auth.semver.components(old),
+        registry_auth.semver.components(new))
+}

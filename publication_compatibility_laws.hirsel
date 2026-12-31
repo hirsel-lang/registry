@@ -1,0 +1,45 @@
+fn fact(signature: String, extra: bool) -> directory_facts.Facts {
+    let mut exports: List[directory_facts.Export] = list.new()
+    list.push(mut exports, directory_facts.Export(module_path: "m", name: "f",
+        definition: "m.f", signature: clone(signature), item: "{}"))
+    if extra {
+        list.push(mut exports, directory_facts.Export(module_path: "m", name: "g",
+            definition: "m.g", signature: "fn()", item: "{}"))
+    }
+    directory_facts.Facts(ceilings: map.new(), authority: "{\"reached\":{},\"verdict\":\"pure\"}",
+        bindings: "[]", exports: take exports)
+}
+
+@test
+fn publication_compatibility_sidecar_surface_is_checked() -> Result[(), ()] {
+    let raw = b"{\"bindings\":[],\"authority\":{\"reached\":{},\"verdict\":\"pure\"},\"interface\":{\"modules\":[{\"path\":[\"m\"],\"items\":[{\"name\":\"f\",\"definition\":\"m.f\",\"signature\":\"fn()\"}]}]}}"
+    let Ok(facts) = publication_compatibility.surface(raw) else {
+        fail("valid checked sidecar should decode")
+    }
+    assert(list.len(facts.exports) == 1)
+    assert(result.is_err(publication_compatibility.surface(b"not-json")))
+    Ok(())
+}
+
+@test
+fn publication_compatibility_enforces_zero_minor_lines() -> Result[(), ()] {
+    let old = fact("fn()", false)
+    let same = fact("fn()", false)
+    let added = fact("fn()", true)
+    assert(result.is_ok(publication_compatibility.check("0.3.1", old, "0.3.2", same)))
+    assert(result.is_ok(publication_compatibility.check("0.3.1", fact("fn()", false),
+        "0.4.0", added)))
+    assert(result.is_err(publication_compatibility.check("0.3.1", fact("fn()", false),
+        "0.3.2", added)))
+    Ok(())
+}
+
+@test
+fn publication_compatibility_requires_major_for_breaking_changes() -> Result[(), ()] {
+    let old = fact("fn()", false)
+    let changed = fact("fn(String)", false)
+    assert(result.is_err(publication_compatibility.check("1.2.0", old, "1.3.0", changed)))
+    assert(result.is_ok(publication_compatibility.check("1.2.0", fact("fn()", false),
+        "2.0.0", fact("fn(String)", false))))
+    Ok(())
+}

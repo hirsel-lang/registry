@@ -27,7 +27,7 @@ from urllib.parse import urlsplit
 
 
 # Use an exact release so the post-deploy check can run during the registry's adoption wait.
-DEFAULT_PACKAGE = 'hirsel.ai/bitpack@1.1.3'
+DEFAULT_PACKAGE = 'hirsel.ai/json_value@1.0.4'
 PACKAGE = re.compile(r'[a-z0-9][a-z0-9.-]*\.[a-z]{2,}/[a-z0-9][a-z0-9_]*(?:@[0-9]+\.[0-9]+\.[0-9]+)?')
 SLOW_SECONDS = 5.0
 P99_SECONDS = 1.0
@@ -200,11 +200,10 @@ def hirsel(args):
             'XDG_DATA_HOME': str(home / 'data'),
             'XDG_CACHE_HOME': str(home / 'cache'),
         }
-        store = str(root / 'store')
         steps = [
             ('new', [toolchain, 'new', 'app', '--place'], root),
-            ('add', [toolchain, 'add', args.package, '--package-store', store], root / 'app'),
-            ('check', [toolchain, 'check', '--package-store', store], root / 'app'),
+            ('add', [toolchain, 'add', args.package], root / 'app'),
+            ('check', [toolchain, 'check', '--frozen'], root / 'app'),
         ]
         for name, command, cwd in steps:
             try:

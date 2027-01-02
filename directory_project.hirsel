@@ -3,7 +3,7 @@ pub type SourceRow: send =
     | BlockRow(u64, u64, directory_index.Block)
     | SymbolRow(directory_index.Symbol)
 
-pub type YieldRow = scoped fn(take SourceRow, u64) -> Result[(), String] waits
+pub type YieldRow = scoped fn(take SourceRow, u64) -> Result[(), String]
 
 type SourceKey = (String, String, String)
 
@@ -17,7 +17,7 @@ fn join_locations(
     member: compiler.IndexedMember,
     metadata: directory_source.File,
     lines: List[directory_source.Line],
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let mut at = 0u64
     for i in 0u64 .. list.len(member.declarations) {
         if i % SOURCE_BATCH_ROWS == 0 {
@@ -64,10 +64,7 @@ fn file_info(member: compiler.IndexedMember) -> directory_source.File {
     )
 }
 
-fn source_rows(
-    inventory: List[compiler.IndexedMember],
-    write_row: YieldRow,
-) -> Result[(), String] waits {
+fn source_rows(inventory: List[compiler.IndexedMember], write_row: YieldRow) -> Result[(), String] {
     let mut remaining = directory_source.MAX_ATOMS
     for member in inventory {
         let file = file_info(member)
@@ -154,7 +151,7 @@ fn symbol_rows(
     facts: directory_facts.Facts,
     inventory: List[compiler.IndexedMember],
     write_row: YieldRow,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     if list.len(facts.exports) > directory_source.MAX_EXPORTS {
         return Error("exports")
     }
@@ -255,14 +252,14 @@ fn symbol_rows(
 
 pub type Load = Members(List[compiler.IndexedMember]) | Refused(String)
 
-pub type Loader = scoped fn(String) -> Result[Load, String] waits
+pub type Loader = scoped fn(String) -> Result[Load, String]
 
 pub fn load(
     c: Compiler,
     profile: policy.Bound,
     root: String,
     take compressed: Bytes,
-) -> Result[Load, String] waits {
+) -> Result[Load, String] {
     let raw = pending.verified_content(
         profile,
         compressed,
@@ -360,7 +357,7 @@ fn flush(
     next: u64,
     rows: List[SourceRow],
     control: directory.ReplayControl,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let count = list.len(rows)
     let offset = next - count
     let mut first = 0u64
@@ -410,7 +407,7 @@ fn erase[K: key, V: codec + send](
     table: store.Table[K, V],
     root: String,
     control: directory.ReplayControl,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     loop {
         let input: (store.Table[K, V], String) = (store.copy_env(table), clone(root))
         let result = store.run(
@@ -448,7 +445,7 @@ fn drop_code(
     idx: directory_index.Index,
     root: String,
     control: directory.ReplayControl,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     erase(mut db, idx.blocks, root, control)?
     erase(mut db, idx.files, root, control)
 }
@@ -554,7 +551,7 @@ type Preparation: send {
     committed: Receiver[()]
 }
 
-fn send_page(job: Preparation, take page: SourcePage) -> Result[(), String] waits {
+fn send_page(job: Preparation, take page: SourcePage) -> Result[(), String] {
     channel.send(job.pages, take page) ?=> |_| "source writer closed"
     channel.receive(job.committed) ?=> |_| "source writer closed"
     Ok(())
@@ -564,13 +561,13 @@ fn prepare_tab(
     job: Preparation,
     first: u64,
     tab: directory_index.Tab,
-    prepare: scoped fn(YieldRow) -> Result[(), String] waits,
-) -> Result[(u64, Option[String]), String] waits {
+    prepare: scoped fn(YieldRow) -> Result[(), String],
+) -> Result[(u64, Option[String]), String] {
     let mut next = first
     let mut size = 0u64
     let mut rows: List[SourceRow] = list.new()
     let handled = prepare(
-        scoped fn(take row: SourceRow, cost: u64) -> Result[(), String] waits {
+        scoped fn(take row: SourceRow, cost: u64) -> Result[(), String] {
             if cost > 1048576 {
                 return Error("index row bytes")
             }
@@ -599,7 +596,7 @@ fn prepare_tab(
     Ok((next, None))
 }
 
-fn prepare_source(take job: Preparation) -> Result[(Option[String], Option[String]), String] waits {
+fn prepare_source(take job: Preparation) -> Result[(Option[String], Option[String]), String] {
     let (
         next,
         code,
@@ -607,7 +604,7 @@ fn prepare_source(take job: Preparation) -> Result[(Option[String], Option[Strin
         job,
         0,
         Code,
-        scoped fn(write_row: YieldRow) -> Result[(), String] waits {
+        scoped fn(write_row: YieldRow) -> Result[(), String] {
             source_rows(job.items, write_row)
         },
     )?
@@ -618,7 +615,7 @@ fn prepare_source(take job: Preparation) -> Result[(Option[String], Option[Strin
         job,
         next,
         Symbols,
-        scoped fn(write_row: YieldRow) -> Result[(), String] waits {
+        scoped fn(write_row: YieldRow) -> Result[(), String] {
             symbol_rows(job.clock, job.root, job.doc, job.facts, job.items, write_row)
         },
     )?
@@ -633,7 +630,7 @@ fn write_pages(
     take pages: Receiver[SourcePage],
     take committed: Sender[()],
     control: directory.ReplayControl,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     while let Ok(take page) = channel.receive(pages) forever {
         match take page {
             Batch(next, take rows) => flush(mut db, tables, id, root, next, rows, control)?,
@@ -657,7 +654,7 @@ fn build_tabs(
     take facts: directory_facts.Facts,
     take items: List[compiler.IndexedMember],
     control: directory.ReplayControl,
-) -> Result[(Option[String], Option[String]), String] waits {
+) -> Result[(Option[String], Option[String]), String] {
     let (send, pages): (Sender[SourcePage], Receiver[SourcePage]) = channel.new(1)
     let (committed, ack): (Sender[()], Receiver[()]) = channel.new(1)
     let job = Preparation(
@@ -689,7 +686,7 @@ fn save_inventory(
     root: String,
     inventory: Load,
     control: directory.ReplayControl,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let Some(
         offset,
     ) = store.get(reader, store.snapshot(db), idx.inventory_pending, root)
@@ -764,7 +761,7 @@ pub fn reconcile_inventory(
     reader: store.Reader,
     loader: Loader,
     control: directory.ReplayControl,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     loop {
         let snapshot = store.snapshot(db)
         let mut rows = store.scan(
@@ -804,7 +801,7 @@ pub fn reconcile(
     reader: store.Reader,
     loader: Loader,
     control: directory.ReplayControl,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     loop {
         let snapshot = store.snapshot(db)
         let answer = match store.look(

@@ -35,7 +35,7 @@ const SUB_B: String = "[\"ed25519\",\"PUAXw+hDiVqStwqnTRt+vJyYLM8uxJaMwM1V8Sr0Zg
 
 const SUB_C: String = "[\"ed25519\",\"/FHNjmIYoaONpH7QAjDwWAgW7RO6MwOsXeuRFUiQgCU=\"]"
 
-fn live_clock(take input: std.sim.world.World) waits {
+fn live_clock(take input: std.sim.world.World) {
     let mut world = take input
     std.sim.world.run(mut world)
 }
@@ -429,7 +429,7 @@ type SimBucket {
     driver: Task[()],
 }
 
-fn start_bucket(tasks: Tasks, seed: u64, take holds: List[s3.sim.Hold]) -> SimBucket waits {
+fn start_bucket(tasks: Tasks, seed: u64, take holds: List[s3.sim.Hold]) -> SimBucket {
     start_bucket_sized(tasks, seed, take holds, 262144, 16777216)
 }
 
@@ -439,7 +439,7 @@ fn start_bucket_sized(
     take holds: List[s3.sim.Hold],
     max_body: u64,
     service_bytes: u64,
-) -> SimBucket waits {
+) -> SimBucket {
     let mut spec = s3.bucket.spec(seed)
     list.push(mut spec.faults, Clean)
     spec.holds = take holds
@@ -456,12 +456,7 @@ fn start_bucket_sized(
     SimBucket(endpoint: endpoint, clock: clock, server: take server, driver: take driver)
 }
 
-fn connect_client(
-    endpoint: s3.sim.Endpoint,
-    tasks: Tasks,
-    clock: Clock,
-    seed: u64,
-) -> s3.Client waits {
+fn connect_client(endpoint: s3.sim.Endpoint, tasks: Tasks, clock: Clock, seed: u64) -> s3.Client {
     connect_client_sized(endpoint, tasks, clock, seed, 524288)
 }
 
@@ -471,7 +466,7 @@ fn connect_client_sized(
     clock: Clock,
     seed: u64,
     lane_bytes: u64,
-) -> s3.Client waits {
+) -> s3.Client {
     let root = result
         .unwrap(secret.seal(
         string.into_bytes(string.from("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")),
@@ -498,7 +493,7 @@ fn connect_client_sized(
     ))
 }
 
-fn finish_bucket(take b: SimBucket) -> s3.sim.Report waits {
+fn finish_bucket(take b: SimBucket) -> s3.sim.Report {
     let SimBucket(server: take server, driver: take driver, ..) = take b
     let report = result.unwrap(task.join(take server))
     result.unwrap(task.join(take driver))
@@ -781,12 +776,7 @@ fn subjects_two(a: String, b: String) -> String {
     cat3("[[\"owner\",", cat3(first, "],[\"owner\",", second), "]]")
 }
 
-fn do_init_pair(
-    mut seq: commit.Sequencer,
-    mut c: s3.Client,
-    mut w: WitnessPair,
-    random: Random,
-) waits {
+fn do_init_pair(mut seq: commit.Sequencer, mut c: s3.Client, mut w: WitnessPair, random: Random) {
     let now = w.a.clock_s
     result.unwrap(commit.init_genesis(
         mut seq,
@@ -815,7 +805,7 @@ fn do_pub(
     req: commit.PublishRequest,
     stop_at: Option[commit.StepPoint],
     random: Random,
-) -> Result[commit.Receipt, commit.Error] waits {
+) -> Result[commit.Receipt, commit.Error] {
     let now = w.a.clock_s
     commit.commit_publish_with_hook(
         mut seq,
@@ -853,7 +843,7 @@ fn do_status(
     req: commit.StatusRequest,
     stop_at: Option[commit.StepPoint],
     random: Random,
-) -> Result[commit.Receipt, commit.Error] waits {
+) -> Result[commit.Receipt, commit.Error] {
     let now = w.a.clock_s
     commit.commit_status_with_hook(
         mut seq,
@@ -1009,7 +999,7 @@ fn verify_oracle_log(
 }
 
 // --- G14 Rows 1, 2, 3: Death after EVERY step 0..6, helper recovery, equal-size 409, idempotence ---
-fn case_step_deaths_and_helpers(tasks: Tasks, random: Random) -> Result[(), String] waits {
+fn case_step_deaths_and_helpers(tasks: Tasks, random: Random) -> Result[(), String] {
     let bucket = start_bucket(tasks, 101, list.new())
     let mut w = new_witness_pair(1730000000)
     let mut c = connect_client(bucket.endpoint, tasks, bucket.clock, 102)
@@ -1337,7 +1327,7 @@ fn run_uncertain_put_case(
     key_spec: String,
     apply_write: bool,
     seed: u64,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let mut holds: List[s3.sim.Hold] = list.new()
     let then_act: s3.sim.Then = if apply_write {
         ApplyLoseReply
@@ -1403,10 +1393,7 @@ fn run_uncertain_put_case(
 }
 
 @test
-fn frame_readback_checks_the_whole_object(
-    tasks: Tasks,
-    random: Random,
-) -> Result[(), String] waits {
+fn frame_readback_checks_the_whole_object(tasks: Tasks, random: Random) -> Result[(), String] {
     let bucket = start_bucket(tasks, 7349, list.new())
     let mut witnesses = new_witness_pair(1730001000)
     let mut client = connect_client(bucket.endpoint, tasks, bucket.clock, 7350)
@@ -1454,7 +1441,7 @@ fn frame_readback_checks_the_whole_object(
     )
 }
 
-fn case_uncertain_puts(tasks: Tasks, random: Random) -> Result[(), String] waits {
+fn case_uncertain_puts(tasks: Tasks, random: Random) -> Result[(), String] {
     let sample = build_publish_req(
         "acme.dev",
         "acme.dev/u@1",
@@ -1534,7 +1521,7 @@ type WitnessServerArg: send {
     random: Random,
 }
 
-fn witness_server(take arg: WitnessServerArg) -> WitnessPair waits {
+fn witness_server(take arg: WitnessServerArg) -> WitnessPair {
     let WitnessServerArg(rx: take rx, pair: take initial, random) = take arg
     let mut pair = take initial
     while let Ok(take msg) = channel.receive(rx) {
@@ -1562,7 +1549,7 @@ fn rpc_witness(
     idx: u64,
     path: String,
     body: String,
-) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits {
+) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] {
     let (
         rtx,
         rrx,
@@ -1587,7 +1574,7 @@ type PublishTaskArg: send {
     now_s: u64,
 }
 
-fn run_publish_task(take arg: PublishTaskArg) -> Result[commit.Receipt, commit.Error] waits {
+fn run_publish_task(take arg: PublishTaskArg) -> Result[commit.Receipt, commit.Error] {
     let PublishTaskArg(
         endpoint,
         tasks,
@@ -1613,7 +1600,7 @@ fn run_publish_task(take arg: PublishTaskArg) -> Result[commit.Receipt, commit.E
             p: String,
             b: String,
             by: u64,
-        ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits {
+        ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] {
             rpc_witness(w_tx, Release, i, p, b)
         },
     )
@@ -1627,7 +1614,7 @@ fn do_init_rpc(
     w_tx: Sender[WitnessMsg],
     now_s: u64,
     random: Random,
-) waits {
+) {
     result.unwrap(commit.init_genesis(
         mut seq,
         mut c,
@@ -1642,7 +1629,7 @@ fn do_init_rpc(
             p: String,
             b: String,
             by: u64,
-        ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits {
+        ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] {
             rpc_witness(w_tx, k, i, p, b)
         },
     ))
@@ -1656,7 +1643,7 @@ fn do_pub_rpc(
     now_s: u64,
     stop_at: Option[commit.StepPoint],
     random: Random,
-) -> Result[commit.Receipt, commit.Error] waits {
+) -> Result[commit.Receipt, commit.Error] {
     commit.commit_publish_with_hook(
         mut seq,
         mut c,
@@ -1671,7 +1658,7 @@ fn do_pub_rpc(
             p: String,
             b: String,
             by: u64,
-        ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits {
+        ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] {
             rpc_witness(w_tx, Release, i, p, b)
         },
         scoped fn(mut store: s3.Client, mut usage: quota.State) -> Result[(), commit.Error] {
@@ -1687,7 +1674,7 @@ fn do_pub_rpc(
 }
 
 // --- G14 Row 5: Two writers (one full commit behind) + concurrent heartbeat ETag race ---
-fn case_two_writers_and_heartbeat(tasks: Tasks, random: Random) -> Result[(), String] waits {
+fn case_two_writers_and_heartbeat(tasks: Tasks, random: Random) -> Result[(), String] {
     // Hold Writer A's PUT log/pending/2 (#1) until Writer B applies PUT log/checkpoint (#3).
     // Hold Writer C's PUT log/pending/4 (#1) (after Writer C already captured parent ETag at size 4)
     // until heartbeat applies PUT log/checkpoint (updating ETag at unchanged size 4), forcing
@@ -1842,7 +1829,7 @@ fn case_two_writers_and_heartbeat(tasks: Tasks, random: Random) -> Result[(), St
             p: String,
             b: String,
             by: u64,
-        ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits {
+        ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] {
             rpc_witness(w_tx, Release, i, p, b)
         },
     ))
@@ -1867,7 +1854,7 @@ fn case_two_writers_and_heartbeat(tasks: Tasks, random: Random) -> Result[(), St
 }
 
 // --- G14 Row 6: 100 contenders for one label + concurrent enrollment/rebind ---
-fn case_100_contenders_and_rebind(tasks: Tasks, random: Random) -> Result[(), String] waits {
+fn case_100_contenders_and_rebind(tasks: Tasks, random: Random) -> Result[(), String] {
     let bucket = start_bucket(tasks, 601, list.new())
     let (w_tx, w_rx): (Sender[WitnessMsg], Receiver[WitnessMsg]) = channel.new(128)
     let w_task = task.spawn(
@@ -2014,7 +2001,7 @@ fn case_100_contenders_and_rebind(tasks: Tasks, random: Random) -> Result[(), St
                 p: String,
                 b: String,
                 by: u64,
-            ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits {
+            ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] {
                 rpc_witness(w_tx, Release, i, p, b)
             },
         )),
@@ -2081,7 +2068,7 @@ fn case_100_contenders_and_rebind(tasks: Tasks, random: Random) -> Result[(), St
 
 // G14 takedown rows share a committed frame, two independent origin readers and a CDN.
 @test
-fn takedown_and_static_plane(tasks: Tasks, random: Random) -> Result[(), String] waits {
+fn takedown_and_static_plane(tasks: Tasks, random: Random) -> Result[(), String] {
     let bucket = start_bucket(tasks, 801, list.new())
     let mut w = new_witness_pair(1730004000)
     let mut c = connect_client(bucket.endpoint, tasks, bucket.clock, 802)
@@ -2363,7 +2350,7 @@ fn takedown_and_static_plane(tasks: Tasks, random: Random) -> Result[(), String]
 }
 
 @test
-fn g14_fault_matrix(tasks: Tasks, random: Random) -> Result[(), String] waits {
+fn g14_fault_matrix(tasks: Tasks, random: Random) -> Result[(), String] {
     case_step_deaths_and_helpers(tasks, random)?
     case_uncertain_puts(tasks, random)?
     case_two_writers_and_heartbeat(tasks, random)?
@@ -2372,7 +2359,7 @@ fn g14_fault_matrix(tasks: Tasks, random: Random) -> Result[(), String] waits {
 }
 
 @test
-fn reviewed_entry_bundles(tasks: Tasks) -> Result[(), String] waits {
+fn reviewed_entry_bundles(tasks: Tasks) -> Result[(), String] {
     replay_entry_bundles(tasks, C2SP_BUNDLE_JSON)
 }
 
@@ -2391,7 +2378,7 @@ type ConditionalOrigin: send {
     ready: Sender[(String, String, String)],
 }
 
-fn serve_conditional_origin(take job: ConditionalOrigin) waits {
+fn serve_conditional_origin(take job: ConditionalOrigin) {
     let (budget_log, _) = provide.stderr(bytes 0, None)
     let ConditionalOrigin(
         site: take site,
@@ -2491,7 +2478,7 @@ fn http_get_headers(
     target: String,
     headers: List[(String, String)],
     deadline: u64,
-) -> Result[(u16, String, Option[String], Option[String], Bytes), String] waits {
+) -> Result[(u16, String, Option[String], Option[String], Bytes), String] {
     let mut wire_headers: List[std.http_client.Header] = list.new()
     for (k, v) in headers {
         list.push(
@@ -2546,7 +2533,7 @@ fn check_conditional_route(
     target: String,
     expected_cc: String,
     deadline: u64,
-) -> Result[(String, Bytes), String] waits {
+) -> Result[(String, Bytes), String] {
     let (status, cc, etag_opt, _, body) = http_get_headers(cl, base, target, list.new(), deadline)?
     require(
         status == 200 && cc == expected_cc && list.len(body) > 0,
@@ -2598,7 +2585,7 @@ fn conditional_reads_and_static_query_guards(
     tasks: Tasks,
     random: Random,
     stage: Dir,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let bucket = start_bucket(tasks, 3450, list.new())
     let (network, link, docs) = document_network(tasks, bucket.clock)
     let (site, _) = result.unwrap(host.listen(network, std.net.localhost(3450), 8))
@@ -2636,7 +2623,7 @@ fn conditional_reads_and_static_query_guards(
     let base = "http://127.0.0.1:3450"
     let short_cc = "public, max-age=5, must-revalidate"
     let year_cc = "public, max-age=31536000, immutable"
-    let run = scoped fn() -> Result[(), String] waits {
+    let run = scoped fn() -> Result[(), String] {
         let (
             cp_etag,
             _,
@@ -2849,7 +2836,7 @@ fn seed_bind_windows(
     mut client: s3.Client,
     mut w: WitnessPair,
     random: Random,
-) waits {
+) {
     let hash = pending.hash_to_hex(option.unwrap(tlog.root_at(seq.logs.release.log, 0)))
     let mut rows: List[Bytes] = list.new()
     let grants = subjects_one(SUB_B)
@@ -2917,7 +2904,7 @@ fn read_response_head(take read: static.Read) -> static.StaticResponse {
 fn checkpoint_cache_coherence_and_zero_s3_reads(
     tasks: Tasks,
     random: Random,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let bucket = start_bucket(tasks, 3601, list.new())
     let mut c = connect_client(bucket.endpoint, tasks, bucket.clock, 3601)
     let mut seq = new_sequencer()
@@ -3181,7 +3168,7 @@ fn checkpoint_cache_coherence_and_zero_s3_reads(
 fn archive_conditional_304_and_missing_404_short_circuit(
     tasks: Tasks,
     random: Random,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let bucket = start_bucket(tasks, 3602, list.new())
     let mut c = connect_client(bucket.endpoint, tasks, bucket.clock, 3602)
     let mut seq = new_sequencer()
@@ -3411,7 +3398,7 @@ type ConcurrentOrigin: send {
     ready: Sender[(String, String)],
 }
 
-fn serve_concurrent_origin(take job: ConcurrentOrigin) waits {
+fn serve_concurrent_origin(take job: ConcurrentOrigin) {
     let (budget_log, _) = provide.stderr(bytes 0, None)
     let ConcurrentOrigin(
         site: take site,
@@ -3493,7 +3480,7 @@ type ReadWorkerJob: send {
     done: Sender[Result[(), String]],
 }
 
-fn run_read_worker(take job: ReadWorkerJob) waits {
+fn run_read_worker(take job: ReadWorkerJob) {
     let ReadWorkerJob(
         client: take cl,
         base,
@@ -3530,7 +3517,7 @@ fn concurrent_w16_reads_zero_503(
     tasks: Tasks,
     random: Random,
     stage: Dir,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let bucket = start_bucket(tasks, 3603, list.new())
     let (network, link, docs) = document_network(tasks, bucket.clock)
     let (site, _) = result.unwrap(host.listen(network, std.net.localhost(3603), 32))

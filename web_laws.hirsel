@@ -363,7 +363,7 @@ fn web_db(
     random: Random,
     tasks: Tasks,
     take rows: List[WebRow],
-) -> WebDb waits {
+) -> WebDb {
     web_db_scoped(parent, clock, random, tasks, take rows, list.new())
 }
 
@@ -384,7 +384,7 @@ fn web_db_scoped(
     tasks: Tasks,
     take rows: List[WebRow],
     take scopes: List[directory_scope.Scope],
-) -> WebDb waits {
+) -> WebDb {
     let mut name = string.from("registry-web-")
     string.reserve(mut name, host.TEMP_NAME_SPARE_BYTES)
     let destination = result.unwrap(host.mkdtemp(parent, mut name))
@@ -411,14 +411,14 @@ fn web_db_scoped(
     WebDb(db: take db, tables, name: take name)
 }
 
-fn web_close(parent: Dir, take w: WebDb) waits {
+fn web_close(parent: Dir, take w: WebDb) {
     let WebDb(db: take db, name: take name, ..) = take w
     result.unwrap(store.close(take db))
     result.unwrap(std.dir.remove_all(parent, name))
 }
 
 // One GET through the same parse, dispatcher and header path the HTTP front uses.
-fn web_get(w: WebDb, path: String, query: String) -> directory_web.Reply waits {
+fn web_get(w: WebDb, path: String, query: String) -> directory_web.Reply {
     page_get(w.db, w.tables, web_site(), path, query)
 }
 
@@ -428,7 +428,7 @@ fn page_get(
     take site: directory_web.Site,
     path: String,
     query: String,
-) -> directory_web.Reply waits {
+) -> directory_web.Reply {
     let html = match directory_web.parse(string.as_bytes(path), string.as_bytes(query)) {
         Ok(page) => {
             let reader = result.unwrap(store.reader(db))
@@ -454,7 +454,7 @@ fn page_get(
     directory_web.html_reply(take html, false, Private)
 }
 
-fn web_projection(w: WebDb, slots: u64) -> directory_service.Ready waits {
+fn web_projection(w: WebDb, slots: u64) -> directory_service.Ready {
     let mut readers: List[store.Reader] = list.new()
     for _ in 0u64 .. slots {
         list.push(mut readers, result.unwrap(store.reader(w.db)))
@@ -478,7 +478,7 @@ fn serve_install(
         Tasks,
         directory_web.Site,
     ),
-) -> Result[(), std.http.ServeError] waits {
+) -> Result[(), std.http.ServeError] {
     let (take listener, take requests, take stop, clock, tasks, take site) = take job
     let (budget_log, _) = provide.stderr(bytes 0, None)
     directory_http.serve(
@@ -500,7 +500,7 @@ fn install_get(
     net: Net,
     clock: Clock,
     tasks: Tasks,
-) -> Result[(u16, String), String] waits {
+) -> Result[(u16, String), String] {
     let (listener, addr) = result.unwrap(host.listen(net, std.net.localhost(0), 8))
     let (
         to,
@@ -761,7 +761,7 @@ fn web_hostile_fields_render_inert(
     clock: Clock,
     random: Random,
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let mut rows: List[WebRow] = list.new()
     let mut retired = web_doc(
         "acme.dev/evil@1",
@@ -901,7 +901,7 @@ fn check_hostile(
     Ok(())
 }
 
-fn status_of(w: WebDb, path: String, query: String) -> u16 waits {
+fn status_of(w: WebDb, path: String, query: String) -> u16 {
     web_get(w, path, query).status
 }
 
@@ -960,7 +960,7 @@ fn check_install(
     net: Net,
     clock: Clock,
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let active = install_settings()
     let (
         without_pins,
@@ -1065,7 +1065,7 @@ fn web_package_states(
     random: Random,
     tasks: Tasks,
     net: Net,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let mut rows: List[WebRow] = list.new()
     list.push(
         mut rows,
@@ -1132,13 +1132,7 @@ fn web_package_states(
     checked
 }
 
-fn check_states(
-    w: WebDb,
-    config: Dir,
-    net: Net,
-    clock: Clock,
-    tasks: Tasks,
-) -> Result[(), String] waits {
+fn check_states(w: WebDb, config: Dir, net: Net, clock: Clock, tasks: Tasks) -> Result[(), String] {
     check_install(w, config, net, clock, tasks)?
     let home = web_get(w, "/", "")
     require(
@@ -1387,7 +1381,7 @@ fn web_source_viewer(
     clock: Clock,
     random: Random,
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let mut rows: List[WebRow] = list.new()
     let mut row = web_row(
         web_doc("acme.dev/src@1", "1.0.0", 0, Active, "Source"),
@@ -1437,7 +1431,7 @@ fn web_source_viewer(
     checked
 }
 
-fn check_viewer(w: WebDb) -> Result[(), String] waits {
+fn check_viewer(w: WebDb) -> Result[(), String] {
     // 1.1.0 is retired and 1.0.0 is active, so the unpinned route follows 1.0.0.
     let first = web_get(w, "/p/acme.dev/src@1/src/a.hirsel", "")
     require(
@@ -1585,12 +1579,7 @@ fn check_viewer(w: WebDb) -> Result[(), String] waits {
 /// oracle: DESIGN §2 and §6: the first 8 dependents with View all N, 20 per dependents page,
 /// identity order, and the 25 seeded dependents.
 @test
-fn web_graph_pages(
-    parent: Dir,
-    clock: Clock,
-    random: Random,
-    tasks: Tasks,
-) -> Result[(), String] waits {
+fn web_graph_pages(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(), String] {
     let mut rows: List[WebRow] = list.new()
     list.push(
         mut rows,
@@ -1608,7 +1597,7 @@ fn web_graph_pages(
     checked
 }
 
-fn check_graph(w: WebDb) -> Result[(), String] waits {
+fn check_graph(w: WebDb) -> Result[(), String] {
     let pkg = web_get(w, "/p/acme.dev/core@1", "")
     require(pkg.status == 200, "the package page must render with 25 dependents")?
     let used = between(pkg.body, "<section class=\"block\" id=\"used-by\">", "</section>")?
@@ -1672,12 +1661,7 @@ fn check_graph(w: WebDb) -> Result[(), String] waits {
 /// oracle: DESIGN §2 browser routes: tab filters, the 400 rules, the blank-query prompt and a
 /// 20-hit page with lookahead inside 100 hits, against 25 seeded packages.
 @test
-fn web_search_tabs(
-    parent: Dir,
-    clock: Clock,
-    random: Random,
-    tasks: Tasks,
-) -> Result[(), String] waits {
+fn web_search_tabs(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(), String] {
     let mut rows: List[WebRow] = list.new()
     for i in 0u64 .. 25 {
         let mut id = string.from("acme.dev/widget_")
@@ -1701,7 +1685,7 @@ fn web_search_tabs(
     checked
 }
 
-fn check_tabs(w: WebDb) -> Result[(), String] waits {
+fn check_tabs(w: WebDb) -> Result[(), String] {
     let symbols = web_get(w, "/search", "tab=symbols&q=")
     require(
         symbols.status == 200
@@ -2049,7 +2033,7 @@ fn themed_fallback(
     )
 }
 
-fn check_every_route(w: WebDb) -> Result[u64, String] waits {
+fn check_every_route(w: WebDb) -> Result[u64, String] {
     let mut first = string.new()
     let mut kinds = 0u64
     let mut statuses = string.new()
@@ -2109,7 +2093,7 @@ fn web_every_route_themed(
     clock: Clock,
     random: Random,
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let mut row = web_row(
         web_doc("acme.dev/theme@1", "1.0.0", 0, Active, "Themes"),
         web_facts(list.new()),
@@ -2199,7 +2183,7 @@ fn acme_scope(name: String, enrolled: u64) -> directory_scope.Scope {
     web_scope(name, "dns", "null", "null", enrolled, take grants)
 }
 
-fn tool_get(w: WebDb, take query: directory_query.Query) -> Result[String, String] waits {
+fn tool_get(w: WebDb, take query: directory_query.Query) -> Result[String, String] {
     let reader = result.unwrap(store.reader(w.db))
     match directory_service.answer(
         policy.defaults(),
@@ -2257,7 +2241,7 @@ fn web_scope_page_values(
     clock: Clock,
     random: Random,
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let mut rows: List[WebRow] = list.new()
     list.push(
         mut rows,
@@ -2350,7 +2334,7 @@ fn web_scope_twins_match_pages(
     clock: Clock,
     random: Random,
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let mut rows: List[WebRow] = list.new()
     list.push(
         mut rows,
@@ -2504,7 +2488,7 @@ fn web_scope_feed_log_order(
     clock: Clock,
     random: Random,
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let mut rows: List[WebRow] = list.new()
     list.push(
         mut rows,
@@ -2569,7 +2553,7 @@ fn web_scope_bounded_history(
     random: Random,
     tasks: Tasks,
     out: Stdout,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let mut rows: List[WebRow] = list.new()
     for i in 0u64 .. 260 {
         let version = "1.0.\(i)"
@@ -2761,7 +2745,7 @@ fn web_flags_exactly_when_conditions_hold(
     clock: Clock,
     random: Random,
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let net: Inline[String, 2] = ["Net", "Exec"]
     let exec: Inline[String, 2] = ["Exec", "Net"]
     let day = 86400u64

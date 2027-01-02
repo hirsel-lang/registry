@@ -44,7 +44,7 @@ type Buffer {
     at: u64
 }
 
-fn refill(rx: Receiver[Bytes], mut buf: Buffer) -> Result[bool, submit.Error] waits {
+fn refill(rx: Receiver[Bytes], mut buf: Buffer) -> Result[bool, submit.Error] {
     if buf.at < list.len(buf.data) {
         return Ok(true)
     }
@@ -56,7 +56,7 @@ fn refill(rx: Receiver[Bytes], mut buf: Buffer) -> Result[bool, submit.Error] wa
     Ok(list.len(buf.data) != 0)
 }
 
-fn exact(rx: Receiver[Bytes], mut buf: Buffer, n: u64) -> Result[Bytes, submit.Error] waits {
+fn exact(rx: Receiver[Bytes], mut buf: Buffer, n: u64) -> Result[Bytes, submit.Error] {
     let mut out: Bytes = list.with_capacity(n)
     while list.len(out) < n {
         if !refill(rx, mut buf)? {
@@ -72,8 +72,8 @@ fn exact(rx: Receiver[Bytes], mut buf: Buffer, n: u64) -> Result[Bytes, submit.E
 fn body_part(
     cap: submit.Cap,
     mut remaining: u64,
-    read: scoped fn(u64) -> Result[Bytes, submit.Error] waits,
-) -> Result[Bytes, submit.Error] waits {
+    read: scoped fn(u64) -> Result[Bytes, submit.Error],
+) -> Result[Bytes, submit.Error] {
     if remaining < 4 {
         return Error(submit.incomplete(cap))
     }
@@ -91,7 +91,7 @@ fn body_part(
     Ok(read(n) ?=> |_| submit.incomplete(cap))
 }
 
-fn http_exact(mut body: std.http.Responder, n: u64) -> Result[Bytes, submit.Error] waits {
+fn http_exact(mut body: std.http.Responder, n: u64) -> Result[Bytes, submit.Error] {
     let mut out: Bytes = list.with_capacity(n)
     while list.len(out) < n {
         let Ok(count) = std.http.read(mut body, mut out) else {
@@ -108,7 +108,7 @@ fn proof_for(
     front: Front,
     s: submit.Submission,
     deadline: u64,
-) -> Result[registry_auth.Verified, submit.Error] waits {
+) -> Result[registry_auth.Verified, submit.Error] {
     let Workload(..) = view s.subject else {
         return submit.verify(s, None, host.wall_ms(front.clock) / 1000)
     }
@@ -145,7 +145,7 @@ fn proof_plan(
     roots: List[String],
     verified: registry_auth.Verified,
     deadline: u64,
-) -> Result[submit.Plan, submit.Error] waits {
+) -> Result[submit.Plan, submit.Error] {
     let (
         to,
         from,
@@ -173,7 +173,7 @@ fn enrollment_for(
     s: submit.Submission,
     verified: registry_auth.Verified,
     deadline: u64,
-) -> Result[Option[registry_auth.Enrollment], submit.Error] waits {
+) -> Result[Option[registry_auth.Enrollment], submit.Error] {
     if !submit.needs_enrollment(p) {
         return Ok(None)
     }
@@ -214,7 +214,7 @@ fn acquire(
     scope: String,
     reserve: u64,
     deadline: u64,
-) -> Result[admit.Permit, submit.Error] waits {
+) -> Result[admit.Permit, submit.Error] {
     let (
         to,
         from,
@@ -260,7 +260,7 @@ fn submit_from_http(
     req: std.http.Request,
     mut body: std.http.Responder,
     front: Front,
-) -> Result[(static.StaticResponse, bool), submit.Error] waits {
+) -> Result[(static.StaticResponse, bool), submit.Error] {
     let deadline = std.http.handler_deadline(req)
     let mut close = false
     let reserved = body_budget(req, front.profile)
@@ -270,11 +270,11 @@ fn submit_from_http(
         roots,
     ) = submit.read_metadata(
         front.profile,
-        scoped fn(cap: submit.Cap) -> Result[Bytes, submit.Error] waits {
+        scoped fn(cap: submit.Cap) -> Result[Bytes, submit.Error] {
             body_part(
                 cap,
                 mut remaining,
-                scoped fn(n: u64) -> Result[Bytes, submit.Error] waits {
+                scoped fn(n: u64) -> Result[Bytes, submit.Error] {
                     http_exact(mut body, n)
                 },
             )
@@ -352,11 +352,11 @@ fn submit_from_http(
             front.profile,
             take s,
             roots,
-            scoped fn(cap: submit.Cap) -> Result[Bytes, submit.Error] waits {
+            scoped fn(cap: submit.Cap) -> Result[Bytes, submit.Error] {
                 body_part(
                     cap,
                     mut remaining,
-                    scoped fn(n: u64) -> Result[Bytes, submit.Error] waits {
+                    scoped fn(n: u64) -> Result[Bytes, submit.Error] {
                         http_exact(mut body, n)
                     },
                 )
@@ -389,7 +389,7 @@ fn submit_from_http(
 
 const REFUSAL_DRAIN_MAX: u64 = 65536
 
-fn drain_refusal(mut body: std.http.Responder) -> bool waits {
+fn drain_refusal(mut body: std.http.Responder) -> bool {
     let mut drained: u64 = 0
     let mut scratch: Bytes = list.with_capacity(8192)
     while drained < REFUSAL_DRAIN_MAX {
@@ -414,7 +414,7 @@ fn upload(
     r: Region,
     mut body: std.http.Responder,
     front: Front,
-) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+) -> Result[std.http.Outcome, std.http.HandlerError] {
     let budget = body_budget(req, front.profile)
     match submit_from_http(req, mut body, front) {
         Ok((take response, close)) => upload_reply(take response, close),
@@ -546,7 +546,7 @@ fn inspect(
     mut attempts: Inline[List[Attempt], 3],
     clock: Clock,
     deadline: u64,
-) -> Result[submit.Plan, submit.Error] waits {
+) -> Result[submit.Plan, submit.Error] {
     let plan = submit.plan(
         mut seq,
         mut client,
@@ -586,7 +586,7 @@ type ProofWorker: send {
     clock: Clock,
 }
 
-fn check_proofs(take worker: ProofWorker) waits {
+fn check_proofs(take worker: ProofWorker) {
     let ProofWorker(lookup: take lookup, jobs: take jobs, clock) = take worker
     let mut lane = take lookup
     while let Ok(take job) = channel.receive(jobs) {
@@ -635,7 +635,7 @@ type Producer: send {
 /// Streams each verified extent into the compiler input and returns the charge once
 /// the reader has closed. Any failure drops the stage here, closing its descriptor
 /// before the charge, and the compiler sees the closed input.
-fn produce(take job: Producer) -> Option[admit.Permit] waits {
+fn produce(take job: Producer) -> Option[admit.Permit] {
     let Producer(producer: take producer, sealed: take owned) = take job
     let mut sealed = take owned
     let count = list.len(stage.manifest(sealed))
@@ -647,7 +647,7 @@ fn produce(take job: Producer) -> Option[admit.Permit] waits {
         let streamed = stage.expand(
             mut sealed,
             i,
-            scoped fn(chunk: Bytes) -> Result[(), pending.PendingError] waits {
+            scoped fn(chunk: Bytes) -> Result[(), pending.PendingError] {
                 compiler.write_library_chunk(mut writer, chunk) ?=> |_| FrameRead
                 Ok(())
             },
@@ -678,7 +678,7 @@ pub fn staged_worker(
     mut c: Compiler,
     manifest: compiler.LibraryManifest,
     take sealed: stage.Sealed[admit.Permit],
-) -> Result[(compiler.CheckedLibrary, admit.Permit), compiler.Refusal] waits {
+) -> Result[(compiler.CheckedLibrary, admit.Permit), compiler.Refusal] {
     let (take producer, take input) = compiler.library_input(c)?
     let feeding = task.spawn(
         tasks,
@@ -713,18 +713,18 @@ fn read_upload(
     roots: List[String],
     chunks: Receiver[Bytes],
     budget: u64,
-) -> Result[submit.Submission, submit.Error] waits {
+) -> Result[submit.Submission, submit.Error] {
     let mut buf = Buffer(data: list.new(), at: 0)
     let mut remaining = budget
     let s = submit.read_frames(
         profile,
         take metadata,
         roots,
-        scoped fn(cap: submit.Cap) -> Result[Bytes, submit.Error] waits {
+        scoped fn(cap: submit.Cap) -> Result[Bytes, submit.Error] {
             body_part(
                 cap,
                 mut remaining,
-                scoped fn(n: u64) -> Result[Bytes, submit.Error] waits {
+                scoped fn(n: u64) -> Result[Bytes, submit.Error] {
                     exact(chunks, mut buf, n)
                 },
             )
@@ -736,7 +736,7 @@ fn read_upload(
     Ok(take s)
 }
 
-pub fn check_refusal(err: Stderr, e: submit.Error) -> static.StaticResponse waits {
+pub fn check_refusal(err: Stderr, e: submit.Error) -> static.StaticResponse {
     if let WorkerUnavailable(reason) = e {
         let detail = match reason {
             "compiler worker is not installed"
@@ -751,7 +751,7 @@ pub fn check_refusal(err: Stderr, e: submit.Error) -> static.StaticResponse wait
     refusal(e)
 }
 
-fn check_uploads[C: send](take worker: CheckWorker[C]) waits {
+fn check_uploads[C: send](take worker: CheckWorker[C]) {
     let CheckWorker(
         context: take initial,
         check,

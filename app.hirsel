@@ -5,7 +5,7 @@ fn at(kind: String, cidr: String, first: u64, last: u64) -> String {
 }
 
 fn public(cidr: String, first: u64, last: u64) -> String {
-    "Net(Connect(cidr: \"\(cidr)\", first_port: \(first), last_port: \(last), public_only: true))"
+    "Net(Connect(cidr: \"\(cidr)\", first_port: \(first), last_port: \(last), except: \"non-global\"))"
 }
 
 fn listen(port: u64) -> String {
@@ -29,12 +29,7 @@ fn plus(base: List[String], more: List[String]) -> List[String] {
 }
 
 fn member(p: app.ProgramRef, gib: u64, allow: List[String]) -> app.Decl {
-    app
-        .group([
-        app.entry(p),
-        app.program_root_limit(p, gib * 1073741824),
-        app.program_grants(p, allow),
-    ])
+    app.group([app.entry(p), app.root_limit(p, gib * 1073741824), app.grants(p, allow)])
 }
 
 // A program that reaches 127.0.0.1 only and signs with throwaway keys in its state directory.
@@ -45,7 +40,7 @@ fn loopback(p: app.ProgramRef, gib: u64, allow: List[String]) -> app.Decl {
     member(p, gib, plus(local, allow))
 }
 
-pub fn compose() -> app.App {
+pub fn compose() -> List[app.Decl] {
     let writer: u64 = 8111
     let mcp: u64 = 8112
     let json: u64 = 8113
@@ -65,99 +60,96 @@ pub fn compose() -> app.App {
             "Secret(parameter: \"snapshot_secret\", policy: \"kdf\")",
         ],
     )
-    app.new(
-        "registry",
-        [
-            member(
-                app.program_entry("registry_front", ".", "front.main"),
-                2,
-                plus(
-                    service,
-                    [
-                        "ReadOnlyDir(\"/etc/hirsel/registry-front\")",
-                        "ReadOnlyDir(\"/opt/registry/assets\")",
-                        "Net(UnixRoot(label: \"tunnel\", path: \"/run/registry-tunnel\"))",
-                        "Net(UnixListen(label: \"tunnel\", path: \"origin.sock\"))",
-                        at("Listen", "0.0.0.0/0", 8081, 8081),
-                        at("Listen", "::/0", 8081, 8081),
-                        connect(writer),
-                        connect(mcp),
-                        connect(json),
-                    ],
-                ),
+    [
+        member(
+            app.program_entry("registry_front", ".", "front.main"),
+            2,
+            plus(
+                service,
+                [
+                    "ReadOnlyDir(\"/etc/hirsel/registry-front\")",
+                    "ReadOnlyDir(\"/opt/registry/assets\")",
+                    "Net(UnixRoot(label: \"tunnel\", path: \"/run/registry-tunnel\"))",
+                    "Net(UnixListen(label: \"tunnel\", path: \"origin.sock\"))",
+                    at("Listen", "0.0.0.0/0", 8081, 8081),
+                    at("Listen", "::/0", 8081, 8081),
+                    connect(writer),
+                    connect(mcp),
+                    connect(json),
+                ],
             ),
-            member(
-                app.program_entry("writer", ".", "main.static_main"),
-                4,
+        ),
+        member(
+            app.program_entry("writer", ".", "main.static_main"),
+            4,
+            plus(
+                checked,
+                [
+                    "Random",
+                    clone(config),
+                    "Dir(\"/var/cache/registry-stage\")",
+                    listen(writer),
+                    public("0.0.0.0/0", 1, 65535),
+                    public("::/0", 1, 65535),
+                    "Net(Resolve(\"*\"))",
+                    "Net(Tls(\"* 1-65535 System\"))",
+                    "Env([\"AWS_ACCESS_KEY_ID\"])",
+                    "Secret(parameter: \"bucket_secret\", policy: \"kdf\")",
+                    "Secret(parameter: \"release_signer\", policy: \"sign(ed25519)\")",
+                    "Secret(parameter: \"status_signer\", policy: \"sign(ed25519)\")",
+                ],
+            ),
+        ),
+        member(
+            app.program_entry("discovery", ".", "discovery.main"),
+            8,
+            plus(
                 plus(
                     checked,
-                    [
-                        "Random",
-                        clone(config),
-                        "Dir(\"/var/cache/registry-stage\")",
-                        listen(writer),
-                        public("0.0.0.0/0", 1, 65535),
-                        public("::/0", 1, 65535),
-                        "Net(Resolve(\"*\"))",
-                        "Net(Tls(\"* 1-65535 System\"))",
-                        "Env([\"AWS_ACCESS_KEY_ID\"])",
-                        "Secret(parameter: \"bucket_secret\", policy: \"kdf\")",
-                        "Secret(parameter: \"release_signer\", policy: \"sign(ed25519)\")",
-                        "Secret(parameter: \"status_signer\", policy: \"sign(ed25519)\")",
-                    ],
+                    ["Random", clone(config), clone(projection), listen(mcp), listen(json)],
                 ),
+                upstream,
             ),
-            member(
-                app.program_entry("discovery", ".", "discovery.main"),
-                8,
-                plus(
-                    plus(
-                        checked,
-                        ["Random", clone(config), clone(projection), listen(mcp), listen(json)],
-                    ),
-                    upstream,
-                ),
+        ),
+        member(
+            app.program_entry("discovery_cli", ".", "discovery_cli.main"),
+            4,
+            plus(plus(checked, ["Stdout", clone(config), clone(projection)]), upstream),
+        ),
+        member(
+            app.program_entry("prepare_directory", ".", "directory_prepare.main"),
+            4,
+            plus(plus(checked, ["Random", clone(config), clone(projection)]), snapshots),
+        ),
+        member(
+            app.program_entry("snapshot_length", ".", "directory_prepare.length"),
+            4,
+            plus(plus(service, ["Args", "Random", "Stdout", clone(config)]), snapshots),
+        ),
+        app.entry(app.program("supervisor", "deploy/supervisor")),
+        loopback(
+            app.program_entry("local_front", ".", "front.local_main"),
+            2,
+            plus(service, ["Random", "Dir(\".\")", "Dir(\"assets\")"]),
+        ),
+        loopback(
+            app.program_entry("local_writer", ".", "main.local_main"),
+            8,
+            plus(
+                service,
+                [
+                    "Compiler",
+                    "Random",
+                    "Dir(\".\")",
+                    "Dir(\"stage\")",
+                    "Net(Resolve(\"127.0.0.1\"))",
+                ],
             ),
-            member(
-                app.program_entry("discovery_cli", ".", "discovery_cli.main"),
-                4,
-                plus(plus(checked, ["Stdout", clone(config), clone(projection)]), upstream),
-            ),
-            member(
-                app.program_entry("prepare_directory", ".", "directory_prepare.main"),
-                4,
-                plus(plus(checked, ["Random", clone(config), clone(projection)]), snapshots),
-            ),
-            member(
-                app.program_entry("snapshot_length", ".", "directory_prepare.length"),
-                4,
-                plus(plus(service, ["Args", "Random", "Stdout", clone(config)]), snapshots),
-            ),
-            app.entry(app.program("supervisor", "deploy/supervisor")),
-            loopback(
-                app.program_entry("local_front", ".", "front.local_main"),
-                2,
-                plus(service, ["Random", "Dir(\".\")", "Dir(\"assets\")"]),
-            ),
-            loopback(
-                app.program_entry("local_writer", ".", "main.local_main"),
-                8,
-                plus(
-                    service,
-                    [
-                        "Compiler",
-                        "Random",
-                        "Dir(\".\")",
-                        "Dir(\"stage\")",
-                        "Net(Resolve(\"127.0.0.1\"))",
-                    ],
-                ),
-            ),
-            loopback(
-                app.program_entry("local_discovery", ".", "discovery.main"),
-                8,
-                plus(checked, ["Random", "Dir(\"config\")", "Dir(\"projection\")"]),
-            ),
-        ],
-    )
+        ),
+        loopback(
+            app.program_entry("local_discovery", ".", "discovery.main"),
+            8,
+            plus(checked, ["Random", "Dir(\"config\")", "Dir(\"projection\")"]),
+        ),
+    ]
 }

@@ -25,7 +25,7 @@ fn refusal(e: submit.Error) -> static.StaticResponse {
 
 // POST /v1/submit is the writer's only authorization route. The collector receives
 // only refusal variants and the stderr task receives only cumulative snapshots.
-fn count_submission_refusal(refusals: Sender[submit.AuthorizationRefusal], e: submit.Error) waits {
+fn count_submission_refusal(refusals: Sender[submit.AuthorizationRefusal], e: submit.Error) {
     if let Some(class) = submit.authorization_refusal(e) {
         let _ = channel.send(refusals, class)
     }
@@ -42,7 +42,7 @@ type AuthorizationCounts: send {
 
 fn count_authorization_refusals(
     take job: (Clock, Receiver[submit.AuthorizationRefusal], Sender[AuthorizationCounts]),
-) waits {
+) {
     let (clock, take incoming, take snapshots) = take job
     let mut counts = AuthorizationCounts(
         authority: 0,
@@ -94,7 +94,7 @@ fn count_authorization_refusals(
     }
 }
 
-fn write_authorization_counts(take job: (Stderr, Receiver[AuthorizationCounts])) waits {
+fn write_authorization_counts(take job: (Stderr, Receiver[AuthorizationCounts])) {
     let (err, take snapshots) = take job
     while let Ok(counts) = channel.receive(snapshots) {
         let _ = stderr.write(
@@ -108,7 +108,7 @@ fn dispatch(
     deadline: u64,
     take path: String,
     take if_none_match: List[String],
-) -> static.Read waits {
+) -> static.Read {
     let (reply, rx): (Sender[static.Read], Receiver[static.Read]) = channel.new(1)
     if let Error(
         _,
@@ -129,7 +129,7 @@ fn read_route(
     r: Region,
     mut body: std.http.Responder,
     front: Front,
-) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+) -> Result[std.http.Outcome, std.http.HandlerError] {
     let Ok(path) = string.from_utf8(clone(std.http.path(req))) else {
         return Ok(Reply(static.to_http_response(refusal(Invalid("request path must be UTF-8")))?))
     }
@@ -197,7 +197,7 @@ type Server: send {
     jwks: List[std.http_client.Client]
 }
 
-fn http_server(take job: Server) -> Result[(), std.http.ServeError] waits {
+fn http_server(take job: Server) -> Result[(), std.http.ServeError] {
     let Server(
         profile,
         listener: take site,
@@ -283,8 +283,8 @@ pub fn restart(
         String,
         String,
         u64,
-    ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits,
-) -> Result[(), commit.Error] waits {
+    ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error],
+) -> Result[(), commit.Error] {
     commit.init_genesis(mut seq, mut client, random, deadline, now, post)?
     let _ = commit.recover_pending(
         mut seq,
@@ -298,7 +298,7 @@ pub fn restart(
             p: String,
             b: String,
             by: u64,
-        ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits {
+        ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] {
             post(Release, i, p, b, by)
         },
     )?
@@ -314,7 +314,7 @@ pub fn restart(
             p: String,
             b: String,
             by: u64,
-        ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits {
+        ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] {
             post(Status, i, p, b, by)
         },
     )?
@@ -421,7 +421,7 @@ fn settings(
     release: Secret[Bytes],
     status_key: Secret[Bytes],
     config: Dir,
-) -> Result[Settings, submit.Error] waits {
+) -> Result[Settings, submit.Error] {
     let trust = view deploy.trust
     let host = deploy_config.host_name(trust.origin)
         ?=> |_| Invalid("registry origin must be canonical")
@@ -535,7 +535,7 @@ fn witness(
     p: String,
     b: String,
     deadline: u64,
-) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits {
+) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] {
     let mut url = string.from(base)
     string.push(mut url, p)
     let mut payload: List[std.http_client.Segment] = list.new()
@@ -580,7 +580,7 @@ fn configuration(
     config: Dir,
     release_signer: Secret[Bytes],
     status_signer: Secret[Bytes],
-) -> Result[Settings, Exit] waits {
+) -> Result[Settings, Exit] {
     let deploy = deploy_config.read(config) ?=> |reason| policy.report(err, reason)
     let values = policy.arguments(argv, 0) ?=> |reason| policy.report(err, reason)
     let (
@@ -612,7 +612,7 @@ pub fn main(
     aws: Cred,
     release_signer: Secret[Bytes],
     status_signer: Secret[Bytes],
-) -> Result[(), Exit] waits {
+) -> Result[(), Exit] {
     let cfg = configuration(argv, err, c, config, release_signer, status_signer)?
     let invalid = Exit(status: 2)
     let limits = std.data.Limits(
@@ -640,7 +640,8 @@ pub fn main(
         Error(
             std.file.ReadError(
                 std.file.Io(NotFound | Denied | Exists | Closed | Other(..) | NoSpace)
-                    | std.file.NotUtf8,
+                    | std.file.NotUtf8
+                    | std.file.WrongKind(..),
             )
                 | std.file.TooLarge(..),
         ) => return Error(invalid),
@@ -680,7 +681,7 @@ pub fn static_main(
     bucket_secret: Secret[Bytes],
     release_signer: Secret[Bytes],
     status_signer: Secret[Bytes],
-) -> Result[(), Exit] waits {
+) -> Result[(), Exit] {
     let cfg = configuration(argv, err, c, config, release_signer, status_signer)?
     let Ok(Some(id)) = env.get(vars, "AWS_ACCESS_KEY_ID") else {
         return Error(Exit(status: 2))
@@ -716,7 +717,7 @@ fn start(
     refresh: Option[std.cred.RefreshSource],
     announce: Option[Dir],
     deadline: u64,
-) -> Result[(), Exit] waits {
+) -> Result[(), Exit] {
     let down = Exit(status: 1)
     let wrong = wrong_signers(configured.seq.logs, random)
     for name in wrong {
@@ -779,13 +780,13 @@ fn start(
     ) -> Result[
         tlog.witness.HttpResponse,
         tlog.witness.Error,
-    ] waits = fn(
+    ] = fn(
         kind: checkpoint.LogKind,
         i: u64,
         p: String,
         b: String,
         by: u64,
-    ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits {
+    ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] {
         witness(std.http_client.handle(pool), urls[i], p, b, by)
     }
     if let Error(e) = restart(
@@ -881,8 +882,8 @@ pub fn serve[C: send](
         String,
         String,
         u64,
-    ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits,
-) -> Result[(), Exit] waits {
+    ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error],
+) -> Result[(), Exit] {
     let down = Exit(status: 1)
     let profile = seq.profile
     policy.fund_http(profile, handler_bytes) ?=> |_| down
@@ -1060,7 +1061,7 @@ pub fn serve[C: send](
                         p: String,
                         b: String,
                         by: u64,
-                    ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits {
+                    ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] {
                         post(kind, i, p, b, by)
                     },
                 )
@@ -1128,7 +1129,7 @@ pub fn serve[C: send](
                             p: String,
                             b: String,
                             by: u64,
-                        ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] waits {
+                        ) -> Result[tlog.witness.HttpResponse, tlog.witness.Error] {
                             post(kind, i, p, b, by)
                         },
                     ) {

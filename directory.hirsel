@@ -93,7 +93,7 @@ fn dependent_group(
 fn counted[V: codec + send](
     mut decl: store.Declare,
     name: String,
-    group: StaticFn[fn((String, String), V) -> Result[List[(String, u64)], Capacity]],
+    group: StaticFn[fn((String, String), V) -> Result[List[(String, u64)], Capacity] nowait],
 ) -> Result[(store.Table[(String, String), V], store.Aggregate[String]), store.Error] {
     let mut rows: store.TableDecl[(String, String), V] = store.declare_table(mut decl, name)?
     let count = store.aggregate(mut decl, mut rows, "count", group, std.codec.key_string())?
@@ -239,10 +239,10 @@ pub type ReplayPhase: key =
     | Drop
     | Checkpoint
 
-pub type ReplayControl = scoped fn(ReplayPhase) -> Result[(), String] waits
+pub type ReplayControl = scoped fn(ReplayPhase) -> Result[(), String]
 
 // Hirsel gap: std has no task yield (store-tend.hirsel says the same), so a 1 ms sleep yields.
-pub fn yield_projection(clock: Clock) waits {
+pub fn yield_projection(clock: Clock) {
     std.clock.sleep_ns(clock, 1000000)
 }
 
@@ -470,8 +470,8 @@ fn apply(
 fn status_change(
     folded: pending.Fold,
     raw: Bytes,
-    evidence: scoped fn(String, u64) -> Result[Bytes, String] waits,
-) -> Result[Change, Error] waits {
+    evidence: scoped fn(String, u64) -> Result[Bytes, String],
+) -> Result[Change, Error] {
     let Ok(root) = directory_log.status_root(raw) else {
         return Error(Incomplete)
     }
@@ -507,7 +507,7 @@ fn commit_metadata(
     kind: checkpoint.LogKind,
     at: u64,
     take changes: List[Change],
-) -> Result[(), Error] waits {
+) -> Result[(), Error] {
     let hash = pending.hash_to_hex(option.unwrap(tlog.root_at(log, at)))
     match store.run(
         mut db,
@@ -536,9 +536,9 @@ fn ingest(
     reader: store.Reader,
     history: directory_log.History,
     origin: String,
-    evidence: scoped fn(String, u64) -> Result[Bytes, String] waits,
+    evidence: scoped fn(String, u64) -> Result[Bytes, String],
     control: ReplayControl,
-) -> Result[(), Error] waits {
+) -> Result[(), Error] {
     let kinds: Inline[checkpoint.LogKind, 2] = [Release, Status]
     for kind in kinds {
         let log = commit.selected(history.logs, kind)
@@ -687,11 +687,11 @@ pub fn replay(
     tables: Tables,
     mut history: directory_log.History,
     origin: String,
-    evidence: scoped fn(String, u64) -> Result[Bytes, String] waits,
+    evidence: scoped fn(String, u64) -> Result[Bytes, String],
     loader: directory_project.Loader,
-    advance: scoped fn(mut directory_log.History) -> Result[(), String] waits,
+    advance: scoped fn(mut directory_log.History) -> Result[(), String],
     control: ReplayControl,
-) -> Result[(), Failure] waits {
+) -> Result[(), Failure] {
     let mut stage: ReplayPhase = Metadata
     match replay_stages(
         tasks,
@@ -718,14 +718,14 @@ fn replay_stages(
     tables: Tables,
     mut history: directory_log.History,
     origin: String,
-    evidence: scoped fn(String, u64) -> Result[Bytes, String] waits,
+    evidence: scoped fn(String, u64) -> Result[Bytes, String],
     loader: directory_project.Loader,
-    advance: scoped fn(mut directory_log.History) -> Result[(), String] waits,
+    advance: scoped fn(mut directory_log.History) -> Result[(), String],
     control: ReplayControl,
     mut stage: ReplayPhase,
-) -> Result[(), Error] waits {
+) -> Result[(), Error] {
     let reader = store.reader(db) ?=> Database
-    let boundary = scoped fn(phase: ReplayPhase) -> Result[(), String] waits {
+    let boundary = scoped fn(phase: ReplayPhase) -> Result[(), String] {
         yield_projection(clock)
         control(phase)
     }
@@ -788,7 +788,7 @@ fn replay_stages(
     Ok(())
 }
 
-fn publish(mut db: store.Db) -> Result[bool, store.Error] waits {
+fn publish(mut db: store.Db) -> Result[bool, store.Error] {
     let next = store.snapshot(db)
     if let Some(old) = store.pinned(db, SERVING) {
         if store.version(old) == store.version(next) {
@@ -807,12 +807,12 @@ pub fn open_serving(
     dir: Dir,
     clock: Clock,
     store_bytes: u64,
-) -> Result[store.ReadOnly, store.Error] waits {
+) -> Result[store.ReadOnly, store.Error] {
     store.open_read_only_pin(dir, clock, opening(store_bytes), SERVING)
 }
 
 // A complete Store that was closed before publication can be exposed immediately.
-pub fn recover_serving(mut db: store.Db, tables: Tables) -> Result[(), store.Error] waits {
+pub fn recover_serving(mut db: store.Db, tables: Tables) -> Result[(), store.Error] {
     if let None = serving(db) {
         let reader = store.reader(db)?
         if store.cell_get(reader, store.snapshot(db), tables.ready)? == Some(true) {
@@ -846,7 +846,7 @@ pub fn maintain(
     clock: Clock,
     mut db: store.Db,
     control: ReplayControl,
-) -> Result[store.Debt, Error] waits {
+) -> Result[store.Debt, Error] {
     let debt = store.tend(mut db, projection_limits()) ?=> project_error
     if let Some(phase) = tended_phase(debt.did) {
         // Hirsel gap: `tend` has no task yield, so the owner yields between quanta.
@@ -863,7 +863,7 @@ pub fn generation_name() -> String {
     take name
 }
 
-pub fn generation(parent: Dir, writer: bool) -> Result[Dir, IoError] waits {
+pub fn generation(parent: Dir, writer: bool) -> Result[Dir, IoError] {
     let name = generation_name()
     if writer {
         match std.dir.create_dir(parent, name) {
@@ -886,7 +886,7 @@ pub fn opening(store_bytes: u64) -> store.Opening {
 /// lazily, and a cold page that a write first touches is authenticated inside that write's
 /// step bound, where a stopped attempt keeps none of it; hydrating before the bind keeps every
 /// projection write's steps a function of its rows.
-pub fn bind_writer(mut db: store.Db) -> Result[Tables, store.Error] waits {
+pub fn bind_writer(mut db: store.Db) -> Result[Tables, store.Error] {
     let mut decl = store.declare_migrate(mut db)?
     let tables = schema(mut decl)?
     let _ = store.seal(mut db, take decl)?

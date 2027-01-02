@@ -45,7 +45,7 @@ pub fn begin[Quota: send](
     take charge: Quota,
     profile: policy.Bound,
     compressed_cap: u64,
-) -> Result[Builder[Quota], Error] waits {
+) -> Result[Builder[Quota], Error] {
     let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES + 7)
     string.push(mut name, "upload-")
     let sink = std.file.create_temp(d, mut name) ?=> Storage
@@ -79,7 +79,7 @@ fn over_limit(profile: policy.Bound, room: u64, take e: pending.PendingError) ->
 /// Retires the empty names an interrupted `begin` leaves between creating a stage file
 /// and unlinking it. The writer runs this once at startup, before any stage begins, on
 /// its exclusive stage directory.
-pub fn sweep(d: Dir) -> Result[(), Error] waits {
+pub fn sweep(d: Dir) -> Result[(), Error] {
     let mut found: List[std.dir.Entry] = list.new()
     if let Error(_) = std.dir.list(d, mut found, None) {
         return Error(State)
@@ -99,8 +99,8 @@ pub fn append[Quota: send](
     mut stage: Builder[Quota],
     root: String,
     size: u64,
-    read: scoped fn(mut Bytes) -> Result[u64, pending.PendingError] waits,
-) -> Result[(), Error] waits {
+    read: scoped fn(mut Bytes) -> Result[u64, pending.PendingError],
+) -> Result[(), Error] {
     if stage.failed {
         return Error(State)
     }
@@ -128,7 +128,7 @@ pub fn append[Quota: send](
         size,
         root,
         expanded_cap,
-        scoped fn(mut slab: Bytes) -> Result[u64, pending.PendingError] waits {
+        scoped fn(mut slab: Bytes) -> Result[u64, pending.PendingError] {
             let start = list.len(slab)
             let n = read(mut slab)?
             if n > size - received {
@@ -157,7 +157,7 @@ pub fn append[Quota: send](
     Ok(())
 }
 
-pub fn seal[Quota: send](take stage: Builder[Quota]) -> Result[Sealed[Quota], Error] waits {
+pub fn seal[Quota: send](take stage: Builder[Quota]) -> Result[Sealed[Quota], Error] {
     if stage.failed || list.len(stage.entries) == 0 {
         return Error(State)
     }
@@ -175,7 +175,7 @@ pub fn seal[Quota: send](take stage: Builder[Quota]) -> Result[Sealed[Quota], Er
 
 /// Closes the reader and returns the caller's charge once the last read settled.
 /// The owner uses this only after every extent has been replayed or abandoned.
-pub fn release[Quota: send](take stage: Sealed[Quota]) -> Result[Quota, Error] waits {
+pub fn release[Quota: send](take stage: Sealed[Quota]) -> Result[Quota, Error] {
     let Sealed(charge: take charge, source: take source, ..) = take stage
     std.file.close(take source) ?=> Storage
     Ok(take charge)
@@ -194,7 +194,7 @@ fn read_prefix(
     offset: u64,
     remaining: u64,
     mut out: Bytes,
-) -> Result[u64, pending.PendingError] waits {
+) -> Result[u64, pending.PendingError] {
     if remaining == 0 {
         return Ok(0)
     }
@@ -214,7 +214,7 @@ pub fn read_compressed[Quota: send](
     ordinal: u64,
     offset: u64,
     mut out: Bytes,
-) -> Result[u64, Error] waits {
+) -> Result[u64, Error] {
     if ordinal >= list.len(stage.entries) {
         return Error(State)
     }
@@ -230,8 +230,8 @@ pub fn read_compressed[Quota: send](
 pub fn expand[Quota: send](
     mut stage: Sealed[Quota],
     ordinal: u64,
-    write: scoped fn(Bytes) -> Result[(), pending.PendingError] waits,
-) -> Result[(), Error] waits {
+    write: scoped fn(Bytes) -> Result[(), pending.PendingError],
+) -> Result[(), Error] {
     if ordinal >= list.len(stage.entries) {
         return Error(State)
     }
@@ -243,7 +243,7 @@ pub fn expand[Quota: send](
         extent.entry.compressed,
         extent.entry.root,
         extent.entry.expanded,
-        scoped fn(mut buf: Bytes) -> Result[u64, pending.PendingError] waits {
+        scoped fn(mut buf: Bytes) -> Result[u64, pending.PendingError] {
             let n = read_prefix(
                 mut stage.source,
                 extent.offset + read,

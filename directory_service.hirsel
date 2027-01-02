@@ -48,7 +48,7 @@ pub type Ctx: send {
     requests: Sender[Call]
 }
 
-pub type DenialReader = scoped fn(String) -> Result[List[directory_scope.Denial], String] waits
+pub type DenialReader = scoped fn(String) -> Result[List[directory_scope.Denial], String]
 
 pub fn tool_answer(
     profile: policy.Bound,
@@ -57,10 +57,10 @@ pub fn tool_answer(
     tables: directory.Tables,
     name: String,
     arguments: String,
-    frame: scoped fn(String) -> Result[Bytes, String] waits,
+    frame: scoped fn(String) -> Result[Bytes, String],
     extract: mcp_hub.SourceExtractor,
     denials: DenialReader,
-) -> Result[String, mcp_hub.Error] waits {
+) -> Result[String, mcp_hub.Error] {
     let query = result.map_err(directory_query.request(name, arguments), mcp_hub.request_error)?
     read_tool(profile, reader, snapshot, tables, query, frame, extract, denials)
 }
@@ -71,10 +71,10 @@ pub fn read_tool(
     snapshot: store.Snapshot,
     tables: directory.Tables,
     query: directory_query.Query,
-    frame: scoped fn(String) -> Result[Bytes, String] waits,
+    frame: scoped fn(String) -> Result[Bytes, String],
     extract: mcp_hub.SourceExtractor,
     denials: DenialReader,
-) -> Result[String, mcp_hub.Error] waits {
+) -> Result[String, mcp_hub.Error] {
     let rows = if let ScopeInfo(q) = query {
         if let Some(scope) = view q.scope {
             denials(scope) ?=> |reason| Temporary(take reason)
@@ -129,8 +129,8 @@ fn read_snapshot[E: inert, R](
     reader: store.Reader,
     snapshot: store.Snapshot,
     env: scoped fn() -> E,
-    body: fn(store.Tx, E) -> R,
-) -> Result[R, mcp_hub.Error] waits {
+    body: fn(store.Tx, E) -> R nowait,
+) -> Result[R, mcp_hub.Error] {
     let read = bound bytes 33554432 {
         store.look(reader, snapshot, Some(LOOK_STEPS), env(), body)
     }
@@ -152,7 +152,7 @@ fn page_answer(
     site: directory_web.Site,
     denials: DenialReader,
     sse: bool,
-) -> directory_html.Html waits {
+) -> directory_html.Html {
     let rows = if let Scope(name) = wanted {
         let Ok(take rows) = denials(name) else {
             return if sse {
@@ -223,10 +223,10 @@ pub fn answer(
     snapshot: store.Snapshot,
     tables: directory.Tables,
     request: Request,
-    frame: scoped fn(String) -> Result[Bytes, String] waits,
+    frame: scoped fn(String) -> Result[Bytes, String],
     extract: mcp_hub.SourceExtractor,
     denials: DenialReader,
-) -> Answer waits {
+) -> Answer {
     match request {
         Readiness => Data(Ok("true")),
         MachineMetadata(_) => Data(Error(Temporary("release age verifier unavailable"))),
@@ -332,7 +332,7 @@ pub type CoveringAge = scoped fn(
     directory_graph.Head,
     directory_graph.Head,
     u64,
-) -> Result[Option[u64], String] waits
+) -> Result[Option[u64], String]
 
 pub fn info(
     reader: store.Reader,
@@ -340,7 +340,7 @@ pub fn info(
     q: directory_query.InfoArgs,
     now: u64,
     age: CoveringAge,
-) -> Answer waits {
+) -> Answer {
     match directory_query.target(q.root, q.identity, q.version) {
         Ok(
             target,
@@ -367,7 +367,7 @@ pub fn metadata(
     module: Option[String],
     now: u64,
     age: CoveringAge,
-) -> Answer waits {
+) -> Answer {
     let read = read_snapshot(
         reader,
         pin.snapshot,
@@ -449,7 +449,7 @@ pub fn requires_head(value: Answer) -> bool {
     }
 }
 
-pub type FreshHead = scoped fn() -> Result[directory_graph.Head, String] waits
+pub type FreshHead = scoped fn() -> Result[directory_graph.Head, String]
 
 pub fn fenced(
     reader: store.Reader,
@@ -458,7 +458,7 @@ pub fn fenced(
     take prepared: Answer,
     fresh: FreshHead,
     refresh: scoped fn(),
-) -> Answer waits {
+) -> Answer {
     if !requires_head(prepared) {
         return take prepared
     }
@@ -503,7 +503,7 @@ pub fn check_release_freshness(
     tables: directory.Tables,
     take observed: Option[directory_graph.Head],
     refresh: scoped fn(),
-) -> Option[ReleaseFreshness] waits {
+) -> Option[ReleaseFreshness] {
     let Some(take upstream) = take observed else {
         return None
     }
@@ -522,18 +522,14 @@ pub fn release_head(
     reader: store.Reader,
     snapshot: store.Snapshot,
     tables: directory.Tables,
-) -> Result[directory_graph.Head, store.Error] waits {
+) -> Result[directory_graph.Head, store.Error] {
     match store.get(reader, snapshot, tables.heads, Release)? {
         Some(take head) => Ok(take head),
         None => Ok(directory_graph.empty_head()),
     }
 }
 
-pub fn call(
-    ctx: Ctx,
-    take request: Request,
-    clock: Clock,
-) -> Result[Response, mcp_hub.Error] waits {
+pub fn call(ctx: Ctx, take request: Request, clock: Clock) -> Result[Response, mcp_hub.Error] {
     call_until(ctx, take request, clock, std.clock.deadline_after_ms(host.mono_ns(clock), 30000))
 }
 
@@ -542,7 +538,7 @@ pub fn call_until(
     take request: Request,
     clock: Clock,
     deadline: u64,
-) -> Result[Response, mcp_hub.Error] waits {
+) -> Result[Response, mcp_hub.Error] {
     submit(ctx, take request, clock, deadline, None)
 }
 
@@ -563,7 +559,7 @@ pub fn readiness_until(
     clock: Clock,
     deadline: u64,
     started: Option[u64],
-) -> Result[Response, mcp_hub.Error] waits {
+) -> Result[Response, mcp_hub.Error] {
     submit(ctx, Readiness, clock, deadline, started)
 }
 
@@ -573,7 +569,7 @@ fn submit(
     clock: Clock,
     deadline: u64,
     started: Option[u64],
-) -> Result[Response, mcp_hub.Error] waits {
+) -> Result[Response, mcp_hub.Error] {
     let (to, from): (Sender[Response], Receiver[Response]) = channel.new(1)
     if let Error(
         _,
@@ -593,7 +589,7 @@ pub fn tool(
     ctx: Ctx,
     take query: directory_query.Query,
     clock: Clock,
-) -> Result[String, mcp_hub.Error] waits {
+) -> Result[String, mcp_hub.Error] {
     let (take data, _) = tool_call(ctx, Tool(take query), clock)?
     Ok(take data)
 }
@@ -603,7 +599,7 @@ pub fn tool_until(
     take query: directory_query.Query,
     clock: Clock,
     deadline: u64,
-) -> Result[String, mcp_hub.Error] waits {
+) -> Result[String, mcp_hub.Error] {
     let (take data, _) = tool_call_until(ctx, Tool(take query), clock, deadline)?
     Ok(take data)
 }
@@ -614,7 +610,7 @@ pub fn json_tool_until(
     arguments: String,
     clock: Clock,
     deadline: u64,
-) -> Result[(String, Option[directory_graph.Head]), mcp_hub.Error] waits {
+) -> Result[(String, Option[directory_graph.Head]), mcp_hub.Error] {
     tool_call_until(ctx, JsonTool(string.from(name), string.from(arguments)), clock, deadline)
 }
 
@@ -622,7 +618,7 @@ pub fn tool_call(
     ctx: Ctx,
     take query: Request,
     clock: Clock,
-) -> Result[(String, Option[directory_graph.Head]), mcp_hub.Error] waits {
+) -> Result[(String, Option[directory_graph.Head]), mcp_hub.Error] {
     let response = call(ctx, take query, clock)?
     match take response {
         Response(answer: Data(data), head: take head, ..) => Ok(((take data)?, take head)),
@@ -639,7 +635,7 @@ pub fn tool_call_until(
     take query: Request,
     clock: Clock,
     deadline: u64,
-) -> Result[(String, Option[directory_graph.Head]), mcp_hub.Error] waits {
+) -> Result[(String, Option[directory_graph.Head]), mcp_hub.Error] {
     let response = call_until(ctx, take query, clock, deadline)?
     match take response {
         Response(answer: Data(data), head: take head, ..) => Ok(((take data)?, take head)),
@@ -656,7 +652,7 @@ pub fn render(
     take wanted: directory_web.Page,
     site: directory_web.Site,
     clock: Clock,
-) -> (directory_html.Html, Option[directory_graph.Head]) waits {
+) -> (directory_html.Html, Option[directory_graph.Head]) {
     match call(ctx, Page(take wanted, clone(site)), clock) {
         Ok(Response(answer: View(take html), head: take head, ..)) => (take html, take head),
         Ok(Response(answer: Data(..) | Entity(..) | View(..), head: _, release_freshness: _))
@@ -670,7 +666,7 @@ pub fn render_until(
     site: directory_web.Site,
     clock: Clock,
     deadline: u64,
-) -> (directory_html.Html, Option[directory_graph.Head]) waits {
+) -> (directory_html.Html, Option[directory_graph.Head]) {
     match call_until(ctx, Page(take wanted, clone(site)), clock, deadline) {
         Ok(Response(answer: View(take html), head: take head, ..)) => (take html, take head),
         Ok(Response(answer: Data(..) | Entity(..) | View(..), head: _, release_freshness: _))
@@ -684,7 +680,7 @@ pub fn render_fragment_until(
     site: directory_web.Site,
     clock: Clock,
     deadline: u64,
-) -> (directory_html.Html, Option[directory_graph.Head]) waits {
+) -> (directory_html.Html, Option[directory_graph.Head]) {
     match call_until(ctx, Fragment(take wanted, clone(site)), clock, deadline) {
         Ok(Response(answer: View(take html), head: take head, ..)) => (take html, take head),
         Ok(Response(answer: Data(..) | Entity(..) | View(..), head: _, release_freshness: _))

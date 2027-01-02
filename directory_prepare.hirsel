@@ -10,7 +10,7 @@ pub type Prepared: send {
 fn heads(
     db: store.Db,
     tables: directory.Tables,
-) -> Result[(directory_graph.Head, directory_graph.Head), String] waits {
+) -> Result[(directory_graph.Head, directory_graph.Head), String] {
     let reader = store.reader(db)
         ?=> |e| directory.store_error(take e, "cannot read Directory heads")
     let snapshot = store.snapshot(db)
@@ -48,7 +48,7 @@ fn open_generation(
     clock: Clock,
     tasks: Tasks,
     random: Random,
-) -> Result[(Dir, store.Db, directory.Tables), String] waits {
+) -> Result[(Dir, store.Db, directory.Tables), String] {
     let space = directory.generation(projection, true) ?=> |_| "cannot create Directory generation"
     let mut db = store.open(tasks, space, clock, random, directory.opening(store_bytes))
         ?=> |e| directory.store_error(take e, "cannot open Directory")
@@ -70,8 +70,8 @@ pub fn prepare(
     tasks: Tasks,
     random: Random,
     now: u64,
-    get: scoped fn(String, u64) -> Result[Bytes, String] waits,
-) -> Result[Prepared, String] waits {
+    get: scoped fn(String, u64) -> Result[Bytes, String],
+) -> Result[Prepared, String] {
     let name = directory.generation_name()
     match std.dir.remove_all(projection, name) {
         Ok(()) => {},
@@ -159,7 +159,7 @@ fn snapshot_client(
     clock: Clock,
     tasks: Tasks,
     random: Random,
-) -> Result[s3.Client, String] waits {
+) -> Result[s3.Client, String] {
     let bucket = deploy_config.bucket(storage, true)
     let Ok(Some(id)) = env.get(vars, "SNAPSHOT_ACCESS_KEY_ID") else {
         return Error("SNAPSHOT_ACCESS_KEY_ID is unset")
@@ -182,7 +182,7 @@ fn snapshot_client(
     Ok(take client)
 }
 
-fn line(err: Stderr, a: String, b: String) waits {
+fn line(err: Stderr, a: String, b: String) {
     let mut text = string.from("directory snapshot: ")
     string.push(mut text, a)
     string.push(mut text, b)
@@ -202,9 +202,9 @@ pub fn main(
     err: Stderr,
     vars: Env,
     snapshot_secret: Secret[Bytes],
-) -> Result[(), Exit] waits {
+) -> Result[(), Exit] {
     let values = policy.arguments(argv, 0) ?=> |reason| policy.report(err, reason)
-    let run = scoped fn() -> Result[(), String] waits {
+    let run = scoped fn() -> Result[(), String] {
         let profile = policy.read(config, compiler, values)?
         let deploy = deploy_config.read(config)?
         let cfg = discovery.project_settings(config, deploy)?
@@ -231,7 +231,7 @@ pub fn main(
             tasks,
             random,
             host.wall_ms(clock) / 1000,
-            scoped fn(key: String, limit: u64) -> Result[Bytes, String] waits {
+            scoped fn(key: String, limit: u64) -> Result[Bytes, String] {
                 discovery.fetch(std.http_client.handle(pool), origin, key, limit, clock)
             },
         )?
@@ -270,12 +270,12 @@ pub fn length(
     err: Stderr,
     vars: Env,
     snapshot_secret: Secret[Bytes],
-) -> Result[(), Exit] waits {
+) -> Result[(), Exit] {
     if args.len(argv) != 0 {
         let _ = stderr.write(err, "usage: snapshot_length\n")
         return Error(Exit(status: 2))
     }
-    let run = scoped fn() -> Result[u64, String] waits {
+    let run = scoped fn() -> Result[u64, String] {
         let deploy = deploy_config.read(config)?
         let mut snapshots = snapshot_client(
             n,

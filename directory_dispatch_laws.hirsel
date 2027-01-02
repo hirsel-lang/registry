@@ -7,7 +7,7 @@ type DiscoveryListener: send {
     random: Random
 }
 
-fn serve_discovery(take job: DiscoveryListener) -> Result[(), std.http.ServeError] waits {
+fn serve_discovery(take job: DiscoveryListener) -> Result[(), std.http.ServeError] {
     let (budget_log, _) = provide.stderr(bytes 0, None)
     let DiscoveryListener(
         site: take site,
@@ -46,7 +46,7 @@ type DiscoveryReader: send {
     current_frame: Bytes
 }
 
-fn read_calls(take job: DiscoveryReader) waits {
+fn read_calls(take job: DiscoveryReader) {
     let cfg = result.unwrap(discovery.settings(job.config))
     let pins = result.unwrap(discovery.trust(policy.defaults(), cfg.trust))
     while let Ok(call) = channel.receive(job.calls) {
@@ -149,7 +149,7 @@ fn read_calls(take job: DiscoveryReader) waits {
                     content: Bytes,
                     path: String,
                     limit: u64,
-                ) -> Result[String, mcp_hub.Error] waits {
+                ) -> Result[String, mcp_hub.Error] {
                     if inventory {
                         return Error(Internal)
                     }
@@ -166,7 +166,7 @@ fn read_calls(take job: DiscoveryReader) waits {
             job.snapshot,
             job.tables,
             take value,
-            scoped fn() -> Result[directory_graph.Head, String] waits {
+            scoped fn() -> Result[directory_graph.Head, String] {
                 discovery.fresh_status(job.client, cfg, pins, job.clock)
             },
             scoped fn() {},
@@ -190,16 +190,16 @@ fn dispatched(
     n: Net,
     c: Clock,
     peer: mcp.streamable_http.Endpoint,
-    session: mcp.streamable_http.Session,
+    mut session: mcp.streamable_http.Session,
     tool: mcp.metadata.ToolDefinition,
     args: String,
-) -> Result[(String, u64), String] waits {
+) -> Result[(String, u64), String] {
     let id = option.unwrap(mcp.rpc.id_value("27"))
     let result = mcp.streamable_http.call_tool(
         n,
         c,
         peer,
-        session,
+        mut session,
         None,
         clone(id),
         tool,
@@ -231,7 +231,7 @@ fn selector_http(
     name: String,
     arguments: String,
     want: u16,
-) -> Result[String, String] waits {
+) -> Result[String, String] {
     let path = "/v1/discovery/\(name)"
     let mut body: List[std.http_client.Segment] = list.new()
     list.push(mut body, Plain(string.into_bytes(clone(arguments))))
@@ -261,10 +261,10 @@ fn check_selector_parity(
     http: Addr,
     net: Net,
     peer: mcp.streamable_http.Endpoint,
-    session: mcp.streamable_http.Session,
+    mut session: mcp.streamable_http.Session,
     tool: mcp.metadata.ToolDefinition,
     roots: SampleRoots,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let name = mcp.metadata.tool_name(tool)
     let id = "{\"identity\":\"acme.dev/codec@1\""
     let root = "{\"root\":\(pending.quoted(roots.latest))"
@@ -283,14 +283,14 @@ fn check_selector_parity(
         return Ok(())
     }
     let wire = selector_http(client, clock, http, name, a, 200)?
-    let (via_mcp, _) = dispatched(net, clock, peer, session, tool, a)?
+    let (via_mcp, _) = dispatched(net, clock, peer, mut session, tool, a)?
     require(via_mcp == wire, "MCP and HTTP disagree on \(name)")?
     if b != "" {
         require(
             selector_http(client, clock, http, name, b, 200)?
                 == wire, "HTTP selectors disagree on \(name)",
         )?
-        let (by_identity, _) = dispatched(net, clock, peer, session, tool, b)?
+        let (by_identity, _) = dispatched(net, clock, peer, mut session, tool, b)?
         require(by_identity == wire, "MCP selectors disagree on \(name)")?
     }
     if name == "info" {
@@ -309,7 +309,7 @@ fn check_selector_parity(
         )?
         let conflict = "\(root),\"identity\":\"acme.dev/codec@1\"}"
         let _ = selector_http(client, clock, http, name, conflict, 422)?
-        if let Ok(_) = dispatched(net, clock, peer, session, tool, conflict) {
+        if let Ok(_) = dispatched(net, clock, peer, mut session, tool, conflict) {
             return Error("MCP accepted conflicting release selectors")
         }
     }
@@ -339,7 +339,7 @@ fn check_tools(
     out: Stdout,
     cfg_dir: Dir,
     newer: Bytes,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let peer = mcp.streamable_http.Endpoint(
         address: address,
         authority: cat2("127.0.0.1:", pending.decimal(int.widen(address.port))),
@@ -349,7 +349,7 @@ fn check_tools(
     )
     let identity = mcp.rpc.Identity(name: "directory-law", version: "1")
     let Ok(
-        session,
+        mut session,
     ) = mcp.streamable_http.connect(
         n,
         clock,
@@ -368,7 +368,7 @@ fn check_tools(
         n,
         clock,
         peer,
-        session,
+        mut session,
         None,
         option.unwrap(mcp.rpc.id_value("26")),
         "tools/list",
@@ -425,7 +425,7 @@ fn check_tools(
             count += 1
         }
         require(map.len(properties) == count, "unexpected schema properties")?
-        check_selector_parity(client, clock, http_address, n, peer, session, tool, roots)?
+        check_selector_parity(client, clock, http_address, n, peer, mut session, tool, roots)?
         if name == "info" {
             continue
         }
@@ -438,7 +438,7 @@ fn check_tools(
                     pending.quoted(roots.latest),
                     cat3(",\"module\":\"leaf\",\"cursor\":", cursor, "}"),
                 )
-                let (wire, size) = dispatched(n, clock, peer, session, tool, args)?
+                let (wire, size) = dispatched(n, clock, peer, mut session, tool, args)?
                 require(size <= 4096, "MCP interface envelope exceeds G16")?
                 let _ = stdout.write(
                     out,
@@ -465,14 +465,14 @@ fn check_tools(
             require(exports == 48, "wrong number of paged exports")?
         } else if name == "source" {
             let args = cat3("{\"path\":\"leaf.hirsel\",\"root\":", pending.quoted(roots.old), "}")
-            let (wire, _) = dispatched(n, clock, peer, session, tool, args)?
+            let (wire, _) = dispatched(n, clock, peer, mut session, tool, args)?
             require(
                 directory_facts.text(directory_facts.object(wire)?, "source")?
                     == "/// quartz quartz quartz\npub fn one() -> u64 { 1 }\n",
                 "source file disagrees",
             )?
             let inventory = cat3("{\"root\":", pending.quoted(roots.old), "}")
-            let (inventory_wire, _) = dispatched(n, clock, peer, session, tool, inventory)?
+            let (inventory_wire, _) = dispatched(n, clock, peer, mut session, tool, inventory)?
             let fields = directory_facts.object(inventory_wire)?
             let files = directory_facts.array(directory_facts.member(fields, "files")?)?
             require(
@@ -486,7 +486,7 @@ fn check_tools(
             for index in 0u64 .. list.len(inputs) {
                 let input = view inputs[index]
                 if input.0 == name {
-                    let (wire, _) = dispatched(n, clock, peer, session, tool, input.1)?
+                    let (wire, _) = dispatched(n, clock, peer, mut session, tool, input.1)?
                     require(
                         wire == expected_bytes[index],
                         "MCP tool disagrees with read-only snapshot",
@@ -517,7 +517,7 @@ fn check_tools(
         } else {
             continue
         }
-        match dispatched(n, clock, peer, session, tool, args) {
+        match dispatched(n, clock, peer, mut session, tool, args) {
             Error(reason) if reason == "status checkpoint unavailable or changed" => {},
             Ok(..)
                 | Error(..) => return Error("MCP session returned content from a revoked snapshot"),
@@ -526,7 +526,7 @@ fn check_tools(
     require(map.len(remaining) == 0, "missing discovery tools")
 }
 
-fn serve_test_json(take job: DiscoveryListener) -> Result[(), std.http.ServeError] waits {
+fn serve_test_json(take job: DiscoveryListener) -> Result[(), std.http.ServeError] {
     let (budget_log, _) = provide.stderr(bytes 0, None)
     let DiscoveryListener(
         site: take site,
@@ -558,7 +558,7 @@ fn check_json_queries(
     expected: List[String],
     release_head: String,
     revoked: bool,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let pool = result
         .unwrap(std.http_client.pool(
         n,
@@ -660,7 +660,7 @@ type LoadReader: send {
     index: u64
 }
 
-fn load_reader(take job: LoadReader) -> Result[List[u64], String] waits {
+fn load_reader(take job: LoadReader) -> Result[List[u64], String] {
     let pool = std.http_client.pool(
         job.net,
         job.clock,
@@ -722,7 +722,7 @@ fn warm_load(
     address: Addr,
     current: String,
     out: Stdout,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let mut workers: List[Task[Result[List[u64], String]]] = list.new()
     for i in 0u64 .. 4 {
         list.push(
@@ -764,7 +764,7 @@ fn dispatch_law(
     out: Stdout,
     cfg_dir: Dir,
     newer: Bytes,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let (listener, address) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
     let (
         to,
@@ -943,7 +943,7 @@ type DenyDispatch: send {
 
 fn deny_answers(
     take job: (discovery.Lane, std.http_client.Client, Clock, String, discovery.Status),
-) waits {
+) {
     let (take lane, take client, clock, take origin, take status) = take job
     discovery.answers(
         take lane,
@@ -952,10 +952,10 @@ fn deny_answers(
             fail("scope view fetched a frame")
         },
         fixture_extract,
-        scoped fn(scope: String) -> Result[List[directory_scope.Denial], String] waits {
+        scoped fn(scope: String) -> Result[List[directory_scope.Denial], String] {
             discovery.deny_rows(client, origin, scope, clock)
         },
-        scoped fn(deadline: u64) -> Result[directory_graph.Head, String] waits {
+        scoped fn(deadline: u64) -> Result[directory_graph.Head, String] {
             discovery.current_status(status, deadline)
         },
         scoped fn(_deadline: u64) -> Result[directory_graph.Head, String] {
@@ -966,7 +966,7 @@ fn deny_answers(
     )
 }
 
-fn deny_dispatch(take job: DenyDispatch) waits {
+fn deny_dispatch(take job: DenyDispatch) {
     let DenyDispatch(
         calls: take calls,
         clients: take clients,
@@ -1019,7 +1019,7 @@ fn deny_views(
     clock: Clock,
     tasks: Tasks,
     random: Random,
-) -> DenyViews waits {
+) -> DenyViews {
     let (
         to,
         from,
@@ -1066,7 +1066,7 @@ fn start_discovery_views(
     clock: Clock,
     tasks: Tasks,
     random: Random,
-) -> DenyViews waits {
+) -> DenyViews {
     let (http_site, http_addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
     let (mcp_site, mcp_addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
     let (stop_http, http_stopping): (Sender[u64], Receiver[u64]) = channel.new(1)
@@ -1113,7 +1113,7 @@ fn loopback(address: Addr) -> String {
     "http://127.0.0.1:\(address.port)"
 }
 
-fn close_deny_views(take views: DenyViews) waits {
+fn close_deny_views(take views: DenyViews) {
     let DenyViews(
         dispatcher: take dispatcher,
         verifier: take verifier,
@@ -1145,7 +1145,7 @@ fn check_deny_views(
     n: Net,
     clock: Clock,
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let pool = result
         .unwrap(std.http_client.pool(
         n,
@@ -1199,7 +1199,7 @@ fn check_deny_views(
     )
     let identity = mcp.rpc.Identity(name: "directory-deny-law", version: "1")
     let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 5000)
-    let session = mcp.streamable_http.connect(
+    let mut session = mcp.streamable_http.connect(
         n,
         clock,
         peer,
@@ -1214,7 +1214,7 @@ fn check_deny_views(
         n,
         clock,
         peer,
-        session,
+        mut session,
         None,
         option.unwrap(mcp.rpc.id_value("26")),
         "tools/list",
@@ -1228,7 +1228,7 @@ fn check_deny_views(
     let listed = mcp.metadata.tools(catalog.body) ?=> |_| "deny MCP catalog invalid"
     for tool in listed.tools {
         if mcp.metadata.tool_name(tool) == "scope" {
-            let (wire, _) = dispatched(n, clock, peer, session, tool, arguments)?
+            let (wire, _) = dispatched(n, clock, peer, mut session, tool, arguments)?
             return require(wire == json, "scope MCP and JSON views disagree on deny rows")
         }
     }
@@ -1245,7 +1245,7 @@ fn dispatch_skips_expired_calls(
     clock: Clock,
     random: Random,
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let w = web_db(parent, clock, random, tasks, list.new())
     let (time, take _hand) = provide.clock(10, 0)
     let (log, take port) = provide.stderr(bytes 4096, None)
@@ -1288,7 +1288,7 @@ fn dispatch_skips_expired_calls(
                 tasks,
                 bytes 50331648,
                 (take lane, channel.sender(observed)),
-                fn(take job: (discovery.Lane, Sender[()])) waits {
+                fn(take job: (discovery.Lane, Sender[()])) {
                     let (take worker, take calls) = take job
                     discovery.answers(
                         take worker,
@@ -1363,7 +1363,7 @@ fn web_conditional_guides_and_script_http(
     clock: Clock,
     random: Random,
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let mut rows: List[WebRow] = list.new()
     list.push(
         mut rows,
@@ -1397,7 +1397,7 @@ fn web_conditional_guides_and_script_http(
     let client = std.http_client.handle(pool)
     let base = cat2("http://127.0.0.1:", pending.decimal(int.widen(addr.port)))
     let minute_cc = "public, max-age=60, must-revalidate"
-    let run = scoped fn() -> Result[(), String] waits {
+    let run = scoped fn() -> Result[(), String] {
         let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 5000)
         // Before any projection is published, /enroll, /policy, /p/datastar-rocket.js and
         // /p/register.js serve directly with deterministic strong ETags, minute TTL, conditional
@@ -1564,7 +1564,7 @@ fn replay_subject_scopes(
     tables: directory.Tables,
     mut history: directory_log.History,
     evidence: Map[String, Bytes],
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     directory.replay(
         tasks,
         clock,
@@ -1595,7 +1595,7 @@ fn subject_scope_pin(
     w: WebDb,
     history: directory_log.History,
     first: bool,
-) -> String waits {
+) -> String {
     let snapshot = option.unwrap(directory.serving(w.db))
     let size = tlog.size(history.logs.release)
     let hash = pending.hash_to_hex(option.unwrap(tlog.root_at(history.logs.release, size)))
@@ -1623,7 +1623,7 @@ fn subject_scope_http(
     args: String,
     status: u16,
     stamp: String,
-) -> Result[String, String] waits {
+) -> Result[String, String] {
     let mut segments: List[std.http_client.Segment] = list.new()
     list.push(mut segments, Plain(string.into_bytes(clone(args))))
     let request = std.http_client.Fetch(
@@ -1666,7 +1666,7 @@ fn subject_scope_mcp(
     address: Addr,
     args: String,
     expected: String,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let peer = mcp.streamable_http.Endpoint(
         address: address,
         authority: "127.0.0.1:\(address.port)",
@@ -1675,7 +1675,7 @@ fn subject_scope_mcp(
         security: Plain,
     )
     let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 5000)
-    let session = mcp.streamable_http.connect(
+    let mut session = mcp.streamable_http.connect(
         n,
         clock,
         peer,
@@ -1690,7 +1690,7 @@ fn subject_scope_mcp(
         n,
         clock,
         peer,
-        session,
+        mut session,
         None,
         option.unwrap(mcp.rpc.id_value("26")),
         "tools/list",
@@ -1704,14 +1704,14 @@ fn subject_scope_mcp(
     let listed = mcp.metadata.tools(catalog.body) ?=> |_| "subject scopes MCP catalog invalid"
     for tool in listed.tools {
         if mcp.metadata.tool_name(tool) == "scope" {
-            let (wire, _) = dispatched(n, clock, peer, session, tool, args)?
+            let (wire, _) = dispatched(n, clock, peer, mut session, tool, args)?
             return require(wire == expected, "subject scopes MCP and HTTP disagree")
         }
     }
     Error("missing scope MCP tool")
 }
 
-fn subject_scope_read_bound(w: WebDb, args: String, key: String) -> Result[(), String] waits {
+fn subject_scope_read_bound(w: WebDb, args: String, key: String) -> Result[(), String] {
     let _ = directory_query.request("subject_scopes", args)?
     require(
         result.is_err(directory_query.request("subject_scopes", "{\"scope\":\"a.dev\"}")),
@@ -1768,7 +1768,7 @@ fn check_subject_scopes(
     n: Net,
     clock: Clock,
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let mut history = directory_log.empty()
     let mut evidence: Map[String, Bytes] = map.new()
     let z_grants = "[[\"publisher\",\(SUB_A),null,[\"publish\"]],[\"owner\",\(SUB_B)]]"
@@ -1859,7 +1859,7 @@ fn directory_subject_scopes(
     clock: Clock,
     random: Random,
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let mut w = web_db(parent, clock, random, tasks, list.new())
     let (
         to,
@@ -1882,7 +1882,7 @@ fn directory_subject_scopes(
 }
 
 // The first fenced call claims the hold and keeps its lane until that call's own deadline.
-fn held_answers(take job: (discovery.Lane, Clock, Sender[()], Sender[()], Sender[()])) waits {
+fn held_answers(take job: (discovery.Lane, Clock, Sender[()], Sender[()], Sender[()])) {
     let (take lane, clock, take claim, take entered, take fences) = take job
     discovery.answers(
         take lane,
@@ -1892,7 +1892,7 @@ fn held_answers(take job: (discovery.Lane, Clock, Sender[()], Sender[()], Sender
         },
         fixture_extract,
         no_deny_rows,
-        scoped fn(deadline: u64) -> Result[directory_graph.Head, String] waits {
+        scoped fn(deadline: u64) -> Result[directory_graph.Head, String] {
             let _ = channel.try_send(fences, ())
             if let Ok(()) = channel.try_send(claim, ()) {
                 let _ = channel.try_send(entered, ())
@@ -1912,7 +1912,7 @@ fn held_answers(take job: (discovery.Lane, Clock, Sender[()], Sender[()], Sender
 
 fn held_dispatch(
     take job: (Receiver[directory_service.Call], Clock, Tasks, Sender[()], Sender[()], Sender[()]),
-) waits {
+) {
     let (take calls, clock, tasks, take claim, take entered, take fences) = take job
     discovery.dispatch(
         take calls,
@@ -1958,7 +1958,7 @@ fn readiness_has_its_own_reader(
     clock: Clock,
     random: Random,
     tasks: Tasks,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let w = web_db(parent, clock, random, tasks, list.new())
     let (
         to,

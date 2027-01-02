@@ -103,12 +103,7 @@ fn zero_block(data: Bytes, lo: u64, hi: u64) -> bool {
 }
 
 // A file is its length and the extents of its nonzero blocks, so sparse Store files stay small.
-fn pack_file(
-    root: Dir,
-    path: String,
-    mut archive: Bytes,
-    mut out: Bytes,
-) -> Result[(), String] waits {
+fn pack_file(root: Dir, path: String, mut archive: Bytes, mut out: Bytes) -> Result[(), String] {
     let mut f = std.file.open(root, path, Read) ?=> |_| "cannot open Directory file"
     let size = match std.file.stat(mut f) {
         Ok(Stat(kind: File, size, ..)) => size,
@@ -156,7 +151,7 @@ fn pack_file(
 }
 
 /// Packs a closed generation directory as concatenated zstd frames.
-pub fn pack(root: Dir) -> Result[Bytes, String] waits {
+pub fn pack(root: Dir) -> Result[Bytes, String] {
     let mut archive: Bytes = list.with_capacity(FRAME_BYTES + CHUNK_BYTES + 65536)
     let mut out: Bytes = list.new()
     list.append(mut archive, string.as_bytes(MAGIC))
@@ -187,7 +182,7 @@ type Unpacking {
     ended: bool
 }
 
-fn finish_file(mut u: Unpacking) -> Result[(), String] waits {
+fn finish_file(mut u: Unpacking) -> Result[(), String] {
     let Some(f) = replace(mut u.file, None) else {
         return Ok(())
     }
@@ -220,7 +215,7 @@ fn path_at(buf: Bytes, at: u64) -> Option[(String, u64)] {
 }
 
 // Consumes every complete record at the front of buf.
-fn parse(mut u: Unpacking, mut buf: Bytes) -> Result[(), String] waits {
+fn parse(mut u: Unpacking, mut buf: Bytes) -> Result[(), String] {
     let mut at = 0u64
     if !u.started {
         let magic = string.as_bytes(MAGIC)
@@ -306,7 +301,7 @@ fn parse(mut u: Unpacking, mut buf: Bytes) -> Result[(), String] waits {
 }
 
 /// Unpacks a snapshot into an empty directory, decoding at most limit archive bytes.
-pub fn unpack(data: Bytes, root: Dir, limit: u64) -> Result[(), String] waits {
+pub fn unpack(data: Bytes, root: Dir, limit: u64) -> Result[(), String] {
     let mut decoder = std.zstd.decoder(WINDOW_BYTES, limit, None())
     let mut buf: Bytes = list.with_capacity(FRAME_BYTES)
     let mut u = Unpacking(root: root, file: None, size: 0, end: 0, started: false, ended: false)
@@ -347,7 +342,7 @@ fn deadline(client: s3.Client) -> u64 {
 pub fn read_pointer(
     mut client: s3.Client,
     generation: String,
-) -> Result[Option[(s3.ETag, Pointer)], String] waits {
+) -> Result[Option[(s3.ETag, Pointer)], String] {
     let fetched = checkpoint.fetch_object(
         mut client,
         head_key(generation),
@@ -395,7 +390,7 @@ fn key_heads(prefix_len: u64, key: String) -> Option[(u64, u64)] {
 
 // Deletes snapshots older than the pointer's previous target. A reader that loses the race
 // gets 404 and reads the pointer again.
-fn retire(mut client: s3.Client, generation: String, previous: Pointer) waits {
+fn retire(mut client: s3.Client, generation: String, previous: Pointer) {
     let base = prefix(generation)
     let floor = (previous.release.size, previous.status.size)
     let mut after = string.new()
@@ -432,7 +427,7 @@ pub fn publish(
     release: directory_graph.Head,
     status: directory_graph.Head,
     take data: Bytes,
-) -> Result[bool, String] waits {
+) -> Result[bool, String] {
     if let Some((_, current)) = read_pointer(mut client, generation)? {
         if newer(current, release) {
             return Ok(false)
@@ -501,7 +496,7 @@ pub fn publish(
 
 /// Fills an absent generation directory below parent from its pointer's snapshot.
 /// Every refusal leaves the directory absent and reports why the Directory starts cold.
-pub fn hydrate(mut client: s3.Client, parent: Dir, generation: String, limit: u64) -> Start waits {
+pub fn hydrate(mut client: s3.Client, parent: Dir, generation: String, limit: u64) -> Start {
     for _ in 0u64 .. 2 {
         let pointer = match read_pointer(mut client, generation) {
             Ok(Some((_, take p))) => take p,

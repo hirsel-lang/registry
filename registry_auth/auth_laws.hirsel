@@ -13,7 +13,7 @@ type AuthClock: send {
     world: std.sim.world.World
 }
 
-fn drive_auth_clock(take job: AuthClock) waits {
+fn drive_auth_clock(take job: AuthClock) {
     let AuthClock(world: take world) = take job
     let mut w = take world
     std.sim.world.run(mut w)
@@ -27,7 +27,7 @@ type AuthNetJob: send {
     root: Net
 }
 
-fn drive_auth_net(take job: AuthNetJob) waits {
+fn drive_auth_net(take job: AuthNetJob) {
     let AuthNetJob(network: take network, port: take port, clock, tasks, root) = take job
     let mut plan = std.sim.world.plan(4101)
     let _ = std.sim.net.serve(tasks, root, network, mut plan, clock, take port)
@@ -39,7 +39,7 @@ type JwksServerJob: send {
     document: String
 }
 
-fn serve_jwks_fixture(take job: JwksServerJob) waits {
+fn serve_jwks_fixture(take job: JwksServerJob) {
     let JwksServerJob(site: take site, clock, document: take document) = take job
     let mut listener = take site
     loop {
@@ -81,12 +81,7 @@ fn serve_jwks_fixture(take job: JwksServerJob) waits {
     }
 }
 
-fn fixture_profile(
-    tasks: Tasks,
-    kind: ForgeKind,
-    issuer: String,
-    document: String,
-) -> Profile waits {
+fn fixture_profile(tasks: Tasks, kind: ForgeKind, issuer: String, document: String) -> Profile {
     let (world, clock) = std.sim.world.new(4100, 0, 100000)
     let clock_task = task.spawn(tasks, bytes 65536, AuthClock(world: take world), drive_auth_clock)
     let (root, port) = provide.net(bytes 65536)
@@ -250,7 +245,7 @@ fn bind_org(p: Profile) -> Authority {
 
 // Registry §1 "Claim profiles", profile `github` (registry.md:169-191): the subject pins the
 // repository ID, the workflow path and the environment, and never a ref or a login.
-fn oidc_authority(tasks: Tasks) waits {
+fn oidc_authority(tasks: Tasks) {
     let p = fixture_profile(tasks, Github, ISSUER, JWKS)
     let current = bind_org(p)
     let intent = release(SCOPE, 1, ROOT_A, "fixture", None)
@@ -335,7 +330,7 @@ fn oidc_authority(tasks: Tasks) waits {
 // That one token commits at most one intent is the registry package's
 // `fixed_audience_token_commits_one_intent`.
 @test
-fn gitlab_fixed_audience(tasks: Tasks) -> Result[(), ()] waits {
+fn gitlab_fixed_audience(tasks: Tasks) -> Result[(), ()] {
     let p = fixture_profile(tasks, Gitlab, GITLAB, JWKS)
     let job = Workload(string.from(GITLAB), string.from("77"), string.from(".gitlab-ci.yml"), None)
     let intent = release(SCOPE, 1, ROOT_A, "fixture", None)
@@ -406,7 +401,7 @@ fn gitlab_fixed_audience(tasks: Tasks) -> Result[(), ()] waits {
 // for github under the Fixed audience, and no environment claim, so only a subject whose
 // `environment` is null matches, even when the token carries an `environment` claim.
 @test
-fn forgejo_claim_profile(tasks: Tasks) -> Result[(), ()] waits {
+fn forgejo_claim_profile(tasks: Tasks) -> Result[(), ()] {
     let p = fixture_profile(tasks, Forgejo, FORGEJO, JWKS)
     let job = Workload(
         string.from(FORGEJO),
@@ -512,7 +507,7 @@ fn key_authority() {
 }
 
 @test
-fn publisher_authority(tasks: Tasks) -> Result[(), ()] waits {
+fn publisher_authority(tasks: Tasks) -> Result[(), ()] {
     let empty_id = Intent(
         origin: string.from(ORIGIN),
         scope: string.from(DOMAIN),
@@ -791,7 +786,7 @@ fn proven(i: Intent, signer: Subject) -> Verified {
 // generation "0" with a null root and the initial grant set as its body, any member of that
 // set signs it, and it passes the proof check a publish carrying the same enrollment passes.
 @test
-fn enroll_binds_a_scope_alone(tasks: Tasks) -> Result[(), ()] waits {
+fn enroll_binds_a_scope_alone(tasks: Tasks) -> Result[(), ()] {
     let p = fixture_profile(tasks, Github, ISSUER, JWKS)
     let enroll = enroll_of(SCOPE, org_grants())
     require(
@@ -1072,7 +1067,7 @@ fn txt_answer(rows: List[TxtRow], host: String, q: Bytes) -> Bytes {
     take out
 }
 
-fn genesis_reply(pages: List[Page], txt: List[TxtRow], head: String, clock: Clock) -> Bytes waits {
+fn genesis_reply(pages: List[Page], txt: List[TxtRow], head: String, clock: Clock) -> Bytes {
     let Some(sp) = std.string.find(head, 4, " ") else {
         return clone(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
     }
@@ -1131,7 +1126,7 @@ fn genesis_reply(pages: List[Page], txt: List[TxtRow], head: String, clock: Cloc
     take wire
 }
 
-fn serve_genesis_fixture(take job: GenesisServerJob) waits {
+fn serve_genesis_fixture(take job: GenesisServerJob) {
     let GenesisServerJob(site: take site, clock, pages: take pages, txt: take txt) = take job
     let mut listener = take site
     loop {
@@ -1202,7 +1197,7 @@ fn owner_only() -> List[Grant] {
 
 // What `fetch_enrollment` answers the owner key's enroll of `scope`: its evidence, or the
 // refusal.
-fn enroll_scope(mut client: Lookup, scope: String) -> Result[String, Refusal] waits {
+fn enroll_scope(mut client: Lookup, scope: String) -> Result[String, Refusal] {
     let i = enroll_of(scope, owner_only())
     let wire = intent_wire(i)?
     // RFC 8410 PKCS#8 prefix for the Ed25519 seed used by fixtures/generate.py.
@@ -1223,14 +1218,14 @@ fn enroll_scope(mut client: Lookup, scope: String) -> Result[String, Refusal] wa
     Ok(clone(e.evidence))
 }
 
-fn proves(mut client: Lookup, scope: String, head: String, why: String) waits {
+fn proves(mut client: Lookup, scope: String, head: String, why: String) {
     match enroll_scope(mut client, scope) {
         Ok(got) => require(std.string.starts_with(got, head), "\(why): \(got)"),
         Error(e) => fail("\(why): refused \(refusal_name(e))"),
     }
 }
 
-fn refuses(mut client: Lookup, scope: String, why: String) waits {
+fn refuses(mut client: Lookup, scope: String, why: String) {
     match enroll_scope(mut client, scope) {
         Ok(got) => fail("\(why): accepted \(got)"),
         Error(e) => if let EnrollmentRefused = e {
@@ -1272,7 +1267,7 @@ fn genesis_fixture(
     take pages: List[Page],
     take rows: List[TxtRow],
     extra_hosts: List[String],
-) -> GenesisFixture waits {
+) -> GenesisFixture {
     let (world, clock) = std.sim.world.new(4102, 0, 100000)
     let timer = task.spawn(tasks, bytes 65536, AuthClock(world: take world), drive_auth_clock)
     let (root, port) = provide.net(bytes 65536)
@@ -1312,7 +1307,7 @@ fn genesis_fixture(
     GenesisFixture(clock, root, server: take server, driver: take driver, timer: take timer)
 }
 
-fn close_genesis_fixture(take fixture: GenesisFixture) waits {
+fn close_genesis_fixture(take fixture: GenesisFixture) {
     let GenesisFixture(
         clock,
         root,
@@ -1334,7 +1329,7 @@ fn close_genesis_fixture(take fixture: GenesisFixture) waits {
 // a line for any other value. Lines, documents and key lines come from the fixture
 // generator's own SHA-256, base32 and OpenSSH encoding.
 @test
-fn genesis_channels(tasks: Tasks) -> Result[(), ()] waits {
+fn genesis_channels(tasks: Tasks) -> Result[(), ()] {
     let mut pages: List[Page] = list.new()
     let mut rows: List[TxtRow] = list.new()
     let tail = option.unwrap(std.string.strip_prefix(LINE_DNS, "hirsel-enroll="))
@@ -1474,7 +1469,7 @@ fn signed_enroll(
     mut client: Lookup,
     scope: String,
     signature: String,
-) -> Result[Enrollment, Refusal] waits {
+) -> Result[Enrollment, Refusal] {
     let i = enroll_of(scope, owner_only())
     let v = verify_key(i, owner_key(), decode_fixture(signature))?
     fetch_enrollment(mut client, i, v, LAW_DEADLINE)
@@ -1483,7 +1478,7 @@ fn signed_enroll(
 // Registry §1 forge profiles and key lists (registry.md:261-267). Only the unique matching
 // username may supply the account ID and signing list.
 @test
-fn gitlab_genesis_username_lookup(tasks: Tasks) -> Result[(), ()] waits {
+fn gitlab_genesis_username_lookup(tasks: Tasks) -> Result[(), ()] {
     let mut pages: List[Page] = list.new()
     page(mut pages, "gitlab.com", "/api/v4/users?username=alice", GITLAB_USERS)
     page(mut pages, "gitlab.com", "/api/v4/users/71/keys", GITLAB_OWNER_KEYS)
@@ -1529,7 +1524,7 @@ fn gitlab_genesis_username_lookup(tasks: Tasks) -> Result[(), ()] waits {
 // Registry §1 fetches (registry.md:277-282). Use the same signed intent before and after the
 // miss expires. A separate lookup proves the network already serves the line during the TTL.
 @test
-fn genesis_negative_cache_ttl(tasks: Tasks) -> Result[(), ()] waits {
+fn genesis_negative_cache_ttl(tasks: Tasks) -> Result[(), ()] {
     let scope = "cache.example"
     let path = "/.well-known/hirsel-enroll"
     let mut pages: List[Page] = list.new()
@@ -1586,7 +1581,7 @@ fn genesis_negative_cache_ttl(tasks: Tasks) -> Result[(), ()] waits {
 // registry.md:276-281. The public enrollment path refuses nonpublic literal
 // endpoints before dialing them. The public-only Net narrow also governs DNS answers.
 @test
-fn genesis_refuses_nonpublic_targets(tasks: Tasks) -> Result[(), ()] waits {
+fn genesis_refuses_nonpublic_targets(tasks: Tasks) -> Result[(), ()] {
     let (world, clock) = std.sim.world.new(4103, 0, 100000)
     let driver = task.spawn(tasks, bytes 65536, AuthClock(world: take world), drive_auth_clock)
     let (root, port) = provide.net(bytes 65536)
@@ -1627,7 +1622,7 @@ fn genesis_refuses_nonpublic_targets(tasks: Tasks) -> Result[(), ()] waits {
             "nonpublic genesis endpoint must refuse before network work",
         )
     }
-    require(net.denials(root).not_public == 0, "no nonpublic dial reached the Net boundary")
+    require(net.denials(root).missing_rule == 0, "no nonpublic dial reached the Net boundary")
     let _ = take c
     let _ = take root
     let _ = task.join(take net_task)
@@ -1639,7 +1634,7 @@ fn genesis_refuses_nonpublic_targets(tasks: Tasks) -> Result[(), ()] waits {
 // Registry §1 backoff cache cap: >256 distinct 429 peers stay bounded at RETRY_CACHE_SIZE (256)
 // and evict the earliest-expiring entry when inserting into a full cache.
 @test
-fn genesis_retry_cache_bounded(tasks: Tasks) -> Result[(), ()] waits {
+fn genesis_retry_cache_bounded(tasks: Tasks) -> Result[(), ()] {
     let mut hosts: List[String] = list.with_capacity(260)
     for i in 0u64 .. 260 {
         list.push(mut hosts, "h\(i).limit.example")

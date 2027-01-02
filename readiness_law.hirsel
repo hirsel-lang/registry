@@ -1,4 +1,4 @@
-fn readiness_answers(take lane: discovery.Lane) waits {
+fn readiness_answers(take lane: discovery.Lane) {
     discovery.answers(
         take lane,
         policy.defaults(),
@@ -18,7 +18,7 @@ fn readiness_answers(take lane: discovery.Lane) waits {
     )
 }
 
-fn readiness_dispatch(take job: (Receiver[directory_service.Call], Clock, Tasks)) waits {
+fn readiness_dispatch(take job: (Receiver[directory_service.Call], Clock, Tasks)) {
     let (take calls, clock, tasks) = take job
     discovery.dispatch(
         take calls,
@@ -36,7 +36,7 @@ fn probe_page(
     base: String,
     path: String,
     clock: Clock,
-) -> Result[(u16, String), String] waits {
+) -> Result[(u16, String), String] {
     let req = std.http_client.Fetch(
         method: "GET",
         url: cat2(base, path),
@@ -66,7 +66,7 @@ fn directory_cold_readiness(
     clock: Clock,
     tasks: Tasks,
     random: Random,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let fixture = catchup_fixture(compiler, 29)?
     let mut name = string.from("registry-ready-")
     string.reserve(mut name, host.TEMP_NAME_SPARE_BYTES)
@@ -109,7 +109,7 @@ fn directory_cold_readiness(
     let mut sent: Option[u64] = None
     let mut history = directory_log.empty()
     let mut observed = 2u64
-    let run = scoped fn() -> Result[(), String] waits {
+    let run = scoped fn() -> Result[(), String] {
         catchup_boundary(replay_catchup(
             tasks,
             clock,
@@ -172,7 +172,7 @@ fn directory_cold_readiness(
             boot,
             mut observed,
             random,
-            scoped fn(phase: directory.ReplayPhase) -> Result[(), String] waits {
+            scoped fn(phase: directory.ReplayPhase) -> Result[(), String] {
                 if phase == Metadata {
                     batches += 1
                     let (
@@ -232,7 +232,7 @@ fn held_checkpoint(
     _scratch: Region,
     mut _responder: std.http.Responder,
     front: CheckpointFront,
-) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+) -> Result[std.http.Outcome, std.http.HandlerError] {
     let (to, from): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
     let deadline = std.clock.deadline_after_ms(host.mono_ns(front.clock), 4000)
     let mut reply = if let Ok(()) = channel.try_send(front.requests, take to) {
@@ -247,7 +247,7 @@ fn held_checkpoint(
     Ok(Reply(take reply))
 }
 
-fn serve_held_checkpoint(take job: HeldCheckpoint) -> Result[(), std.http.ServeError] waits {
+fn serve_held_checkpoint(take job: HeldCheckpoint) -> Result[(), std.http.ServeError] {
     let HeldCheckpoint(
         listener: take listener,
         clock,
@@ -294,7 +294,7 @@ type CheckpointCounter: send {
     note: Bytes
 }
 
-fn count_checkpoints(take job: CheckpointCounter) -> u64 waits {
+fn count_checkpoints(take job: CheckpointCounter) -> u64 {
     let mut count = 0u64
     while let Ok(reply) = channel.receive(job.requests) {
         if count == 0 {
@@ -315,7 +315,7 @@ type CheckpointDispatch: send {
     cfg: discovery.Settings
 }
 
-fn checkpoint_dispatch(take job: CheckpointDispatch) waits {
+fn checkpoint_dispatch(take job: CheckpointDispatch) {
     let CheckpointDispatch(
         calls: take calls,
         clock,
@@ -346,7 +346,7 @@ fn checkpoint_dispatch(take job: CheckpointDispatch) waits {
     result.unwrap(task.join(take verifier))
 }
 
-fn checkpoint_answers(take job: (discovery.Lane, discovery.Status)) waits {
+fn checkpoint_answers(take job: (discovery.Lane, discovery.Status)) {
     let (take lane, take status) = take job
     discovery.answers(
         take lane,
@@ -356,10 +356,10 @@ fn checkpoint_answers(take job: (discovery.Lane, discovery.Status)) waits {
         },
         fixture_extract,
         no_deny_rows,
-        scoped fn(deadline: u64) -> Result[directory_graph.Head, String] waits {
+        scoped fn(deadline: u64) -> Result[directory_graph.Head, String] {
             discovery.current_status(status, deadline)
         },
-        scoped fn(deadline: u64) -> Result[directory_graph.Head, String] waits {
+        scoped fn(deadline: u64) -> Result[directory_graph.Head, String] {
             discovery.current_release(status, deadline)
         },
         no_metadata_age,
@@ -369,16 +369,12 @@ fn checkpoint_answers(take job: (discovery.Lane, discovery.Status)) waits {
 
 fn ready_probe(
     take input: (std.http_client.Client, String, Clock),
-) -> Result[(u16, String), String] waits {
+) -> Result[(u16, String), String] {
     let (take client, take base, clock) = take input
     probe_page(client, base, "/v1/discovery/ready", clock)
 }
 
-fn refused_probe(
-    client: std.http_client.Client,
-    base: String,
-    clock: Clock,
-) -> Result[(), String] waits {
+fn refused_probe(client: std.http_client.Client, base: String, clock: Clock) -> Result[(), String] {
     let request = std.http_client.Fetch(
         method: "POST",
         url: cat2(base, "/v1/discovery/unknown_tool"),
@@ -407,7 +403,7 @@ fn checkpoint_concurrency(
     random: Random,
     independent: bool,
     bad_signature: bool,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let w = web_db(parent, clock, random, tasks, list.new())
     let (
         calls,
@@ -569,7 +565,7 @@ fn discovery_checkpoint_head_of_line(
     clock: Clock,
     tasks: Tasks,
     random: Random,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     checkpoint_concurrency(net, parent, clock, tasks, random, true, false)
 }
 
@@ -581,7 +577,7 @@ fn discovery_checkpoint_single_flight(
     clock: Clock,
     tasks: Tasks,
     random: Random,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     checkpoint_concurrency(net, parent, clock, tasks, random, false, false)?
     checkpoint_concurrency(net, parent, clock, tasks, random, false, true)
 }
@@ -611,7 +607,7 @@ type OpenProbe: send {
     failures: Sender[String]
 }
 
-fn probe_open(take job: OpenProbe) -> Result[bool, String] waits {
+fn probe_open(take job: OpenProbe) -> Result[bool, String] {
     let opened = discovery.open_projection(
         job.projection,
         536870912,
@@ -619,7 +615,7 @@ fn probe_open(take job: OpenProbe) -> Result[bool, String] waits {
         job.tasks,
         job.random,
         job.urgent,
-        scoped fn(reason: String) waits {
+        scoped fn(reason: String) {
             let _ = channel.send(job.failures, clone(reason))
         },
     )?
@@ -638,7 +634,7 @@ fn discovery_open_retry_recovers_and_cancels(
     wall: Clock,
     tasks: Tasks,
     random: Random,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let mut name = string.from("registry-open-")
     string.reserve(mut name, host.TEMP_NAME_SPARE_BYTES)
     let dir = result.unwrap(host.mkdtemp(parent, mut name))
@@ -737,7 +733,7 @@ type LagUpstream: send {
     stop: Receiver[u64]
 }
 
-fn serve_lag_upstream(take job: LagUpstream) -> Result[(), std.http.ServeError] waits {
+fn serve_lag_upstream(take job: LagUpstream) -> Result[(), std.http.ServeError] {
     let LagUpstream(
         listener: take listener,
         clock,
@@ -813,7 +809,7 @@ type LagDispatch: send {
     wake: Sender[()]
 }
 
-fn lag_answers(take job: (discovery.Lane, discovery.Status, Sender[()])) waits {
+fn lag_answers(take job: (discovery.Lane, discovery.Status, Sender[()])) {
     let (take lane, take status, take wake) = take job
     discovery.answers(
         take lane,
@@ -823,10 +819,10 @@ fn lag_answers(take job: (discovery.Lane, discovery.Status, Sender[()])) waits {
         },
         fixture_extract,
         no_deny_rows,
-        scoped fn(deadline: u64) -> Result[directory_graph.Head, String] waits {
+        scoped fn(deadline: u64) -> Result[directory_graph.Head, String] {
             discovery.current_status(status, deadline)
         },
-        scoped fn(deadline: u64) -> Result[directory_graph.Head, String] waits {
+        scoped fn(deadline: u64) -> Result[directory_graph.Head, String] {
             discovery.current_release(status, deadline)
         },
         no_metadata_age,
@@ -836,7 +832,7 @@ fn lag_answers(take job: (discovery.Lane, discovery.Status, Sender[()])) waits {
     )
 }
 
-fn lag_dispatch(take job: LagDispatch) waits {
+fn lag_dispatch(take job: LagDispatch) {
     let LagDispatch(
         calls: take calls,
         clock,
@@ -872,7 +868,7 @@ fn probe_ready_headers(
     client: std.http_client.Client,
     base: String,
     clock: Clock,
-) -> Result[(u16, String, String, String, String), String] waits {
+) -> Result[(u16, String, String, String, String), String] {
     let req = std.http_client.Fetch(
         method: "GET",
         url: cat2(base, "/v1/discovery/ready"),
@@ -930,7 +926,7 @@ fn discovery_readiness_surfaces_release_lag(
     clock: Clock,
     tasks: Tasks,
     random: Random,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let fixture = catchup_fixture(compiler, 2)?
     let mut name = string.from("registry-lag-")
     string.reserve(mut name, host.TEMP_NAME_SPARE_BYTES)
@@ -1022,7 +1018,7 @@ fn discovery_readiness_surfaces_release_lag(
     let client = std.http_client.handle(pool)
     let base = loopback(addr)
     let mut sent: Option[u64] = None
-    let run = scoped fn() -> Result[(), String] waits {
+    let run = scoped fn() -> Result[(), String] {
         // Publish a projection at release size 2 while upstream /log/checkpoint is at size 3.
         replay_catchup(
             tasks,
@@ -1110,13 +1106,13 @@ type FlightWorker: send {
     resume: Receiver[()],
 }
 
-fn flight_head(entered: Sender[()], resume: Receiver[()]) -> discovery.HeadResult waits {
+fn flight_head(entered: Sender[()], resume: Receiver[()]) -> discovery.HeadResult {
     result.unwrap(channel.send(entered, ()))
     result.unwrap(channel.receive(resume))
     Ok(directory_graph.empty_head())
 }
 
-fn flight_worker(take work: FlightWorker) waits {
+fn flight_worker(take work: FlightWorker) {
     let FlightWorker(lane: take lane, entered: take entered, resume: take resume) = take work
     discovery.answers(
         take lane,
@@ -1126,10 +1122,10 @@ fn flight_worker(take work: FlightWorker) waits {
         },
         fixture_extract,
         no_deny_rows,
-        scoped fn(_deadline: u64) -> discovery.HeadResult waits {
+        scoped fn(_deadline: u64) -> discovery.HeadResult {
             flight_head(entered, resume)
         },
-        scoped fn(_deadline: u64) -> discovery.HeadResult waits {
+        scoped fn(_deadline: u64) -> discovery.HeadResult {
             flight_head(entered, resume)
         },
         no_metadata_age,
@@ -1146,7 +1142,7 @@ type FlightDispatch: send {
     resume: Receiver[()],
 }
 
-fn flight_dispatch(take job: FlightDispatch) waits {
+fn flight_dispatch(take job: FlightDispatch) {
     let FlightDispatch(
         calls: take calls,
         tasks,
@@ -1176,9 +1172,7 @@ fn flight_dispatch(take job: FlightDispatch) waits {
     )
 }
 
-fn serve_flight_json(
-    take input: (DiscoveryListener, bool),
-) -> Result[(), std.http.ServeError] waits {
+fn serve_flight_json(take input: (DiscoveryListener, bool)) -> Result[(), std.http.ServeError] {
     let (take job, enabled) = take input
     let (budget_log, _) = provide.stderr(bytes 0, None)
     let DiscoveryListener(
@@ -1202,7 +1196,7 @@ fn serve_flight_json(
     )
 }
 
-fn flight_line(mut capture: Served[StreamOp]) -> Option[String] waits {
+fn flight_line(mut capture: Served[StreamOp]) -> Option[String] {
     let Some(take call) = provide.next(mut capture) else {
         return None
     }
@@ -1221,7 +1215,7 @@ fn readiness_flight_arm(
     random: Random,
     enabled: bool,
     fast_requests: u64,
-) -> Result[Option[String], String] waits {
+) -> Result[Option[String], String] {
     let w = web_db(parent, wall, random, tasks, list.new())
     let (virtual_time, take hand) = provide.clock(0, 0)
     let mut time = take hand
@@ -1333,7 +1327,7 @@ fn readiness_slow_request_keeps_stages(
     clock: Clock,
     tasks: Tasks,
     random: Random,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let line = readiness_flight_arm(net, parent, clock, tasks, random, true, 1)?
     require(
         line
@@ -1351,7 +1345,7 @@ fn readiness_flight_recorder_paired_overhead(
     clock: Clock,
     tasks: Tasks,
     random: Random,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let off = readiness_flight_arm(net, parent, clock, tasks, random, false, 32)?
     let on = readiness_flight_arm(net, parent, clock, tasks, random, true, 32)?
     require(off == None, "disabled recorder issued a diagnostic")?
@@ -1365,7 +1359,7 @@ fn readiness_flight_recorder_paired_overhead(
 }
 
 @test
-fn readiness_flight_recorder_bounds_loss_and_rate(tasks: Tasks) -> Result[(), String] waits {
+fn readiness_flight_recorder_bounds_loss_and_rate(tasks: Tasks) -> Result[(), String] {
     let (virtual_time, take hand) = provide.clock(1000000000, 0)
     let mut time = take hand
     let (err, take port) = provide.stderr(bytes 4096, None)

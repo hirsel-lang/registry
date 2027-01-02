@@ -980,7 +980,7 @@ class Project:
 
     def write(self, greeting="app"):
         package(self.dir, "local/app", "1.0.0", "main",
-                "pub fn main(out: Stdout) -> Result[(), WriteError] waits {\n"
+                "pub fn main(out: Stdout) -> Result[(), WriteError] {\n"
                 f'    stdout.write(out, "{greeting}: \\(ledger.book.line())\\n")\n}}\n', grants="Stdout")
 
     def runs(self, expected, *flags):
@@ -1063,7 +1063,7 @@ def native_archive(author, app, relay, scope, work):
     project.dir = app.dir / "native"
     package(project.dir, "local/native", "1.0.0", "main",
             "pub fn main(out: Stdout, f: Foreign[seven.box.Box]) "
-            "-> Result[(), WriteError] waits {\n"
+            "-> Result[(), WriteError] {\n"
             '    stdout.write(out, "native: \\(seven.box.seven(f))\\n")\n}\n',
             grants=f'Stdout, Foreign("{name}@1/box/Box")')
     app.run("add seven", "add", f"{name}@1.0.0", "--allow", "Foreign", cwd=project.dir)

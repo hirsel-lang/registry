@@ -70,3 +70,57 @@ fn publication_compatibility_requires_major_for_breaking_changes() -> Result[(),
     )))
     Ok(())
 }
+
+fn fact_with_authority(signature: String, extra: bool, authority: String) -> directory_facts.Facts {
+    let mut f = fact(signature, extra)
+    f.authority = clone(authority)
+    take f
+}
+
+@test
+fn publication_compatibility_normalizes_contained_to_wasm_authority_key() -> Result[(), ()] {
+    let legacy =
+        "{\"carried\":{\"m/f\":{\"returns\":[],\"takes\":[\"function\"]}},\"reached\":{\"m/f\":{\"contained\":[],\"kinds\":[],\"operations\":[],\"provided\":[],\"unresolved\":null}},\"verdict\":\"conditional\"}"
+    let current =
+        "{\"carried\":{\"m/f\":{\"returns\":[],\"takes\":[\"function\"]}},\"reached\":{\"m/f\":{\"kinds\":[],\"operations\":[],\"provided\":[],\"unresolved\":null,\"wasm\":[]}},\"verdict\":\"conditional\"}"
+    let escalated =
+        "{\"carried\":{\"m/f\":{\"returns\":[],\"takes\":[\"function\"]}},\"reached\":{\"m/f\":{\"kinds\":[],\"operations\":[],\"provided\":[],\"unresolved\":null,\"wasm\":[\"Exec\"]}},\"verdict\":\"conditional\"}"
+    assert(result
+        .is_ok(publication_compatibility.check(
+        "1.2.0",
+        fact_with_authority("fn()", false, legacy),
+        "1.2.1",
+        fact_with_authority("fn()", false, current),
+    )))
+    assert(result
+        .is_err(publication_compatibility.check(
+        "1.2.0",
+        fact_with_authority("fn()", false, legacy),
+        "1.3.0",
+        fact_with_authority("fn()", false, escalated),
+    )))
+    Ok(())
+}
+
+@test
+fn publication_compatibility_allows_additive_reached_entry_on_minor_bump() -> Result[(), ()] {
+    let before =
+        "{\"carried\":{},\"reached\":{\"m/f\":{\"kinds\":[],\"operations\":[],\"provided\":[],\"unresolved\":null,\"wasm\":[]}},\"verdict\":\"pure\"}"
+    let after =
+        "{\"carried\":{},\"reached\":{\"m/f\":{\"kinds\":[],\"operations\":[],\"provided\":[],\"unresolved\":null,\"wasm\":[]},\"m/g\":{\"kinds\":[],\"operations\":[],\"provided\":[],\"unresolved\":null,\"wasm\":[]}},\"verdict\":\"pure\"}"
+    assert(result
+        .is_err(publication_compatibility.check(
+        "1.2.0",
+        fact_with_authority("fn()", false, before),
+        "1.2.1",
+        fact_with_authority("fn()", true, after),
+    )))
+    assert(result
+        .is_ok(publication_compatibility.check(
+        "1.2.0",
+        fact_with_authority("fn()", false, before),
+        "1.3.0",
+        fact_with_authority("fn()", true, after),
+    )))
+    Ok(())
+}

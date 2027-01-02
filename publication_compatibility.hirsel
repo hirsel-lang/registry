@@ -85,12 +85,166 @@ fn export_signatures(facts: directory_facts.Facts) -> Map[String, String] {
     take result
 }
 
+type ReachedEntry: key {
+    kinds: List[String],
+    operations: List[String],
+    provided: List[String],
+    wasm: List[String],
+    unresolved: String
+}
+
+type CarriedEntry: key {
+    takes: List[String],
+    returns: List[String]
+}
+
+fn reached_entry(raw: String) -> Result[ReachedEntry, String] {
+    let entry = directory_facts.object(raw)?
+    let kinds = directory_facts.strings(directory_facts.member(entry, "kinds")?)?
+    let operations = directory_facts.strings(directory_facts.member(entry, "operations")?)?
+    let provided = directory_facts.strings(directory_facts.member(entry, "provided")?)?
+    let wasm = match map.get(entry, "wasm") {
+        Some(value) => directory_facts.strings(clone(value))?,
+        None => match map.get(entry, "contained") {
+            Some(value) => directory_facts.strings(clone(value))?,
+            None => list.new(),
+        },
+    }
+    let unresolved = match map.get(entry, "unresolved") {
+        Some(value) => clone(value),
+        None => string.from("null"),
+    }
+    Ok(ReachedEntry(kinds, operations, provided, wasm, unresolved))
+}
+
+fn carried_entry(raw: String) -> Result[CarriedEntry, String] {
+    let entry = directory_facts.object(raw)?
+    let takes = directory_facts.strings(directory_facts.member(entry, "takes")?)?
+    let returns = directory_facts.strings(directory_facts.member(entry, "returns")?)?
+    Ok(CarriedEntry(takes, returns))
+}
+
+fn optional_object(card: mcp.rpc.Fields, key: String) -> Result[mcp.rpc.Fields, String] {
+    match map.get(card, key) {
+        Some(raw) => directory_facts.object(clone(raw)),
+        None => Ok(map.new()),
+    }
+}
+
+fn authority_change(before_raw: String, after_raw: String) -> Change {
+    if before_raw == after_raw {
+        return Unchanged
+    }
+    let Ok(before_card) = directory_facts.object(before_raw) else {
+        return Breaking
+    }
+    let Ok(after_card) = directory_facts.object(after_raw) else {
+        return Breaking
+    }
+    let Ok(before_verdict) = directory_facts.member(before_card, "verdict") else {
+        return Breaking
+    }
+    let Ok(after_verdict) = directory_facts.member(after_card, "verdict") else {
+        return Breaking
+    }
+    if before_verdict != after_verdict {
+        return Breaking
+    }
+    let Ok(
+        before_reached,
+    ) = directory_facts.object(
+        match directory_facts.member(before_card, "reached") {
+            Ok(raw) => raw,
+            Error(_) => return Breaking,
+        },
+    ) else {
+        return Breaking
+    }
+    let Ok(
+        after_reached,
+    ) = directory_facts.object(
+        match directory_facts.member(after_card, "reached") {
+            Ok(raw) => raw,
+            Error(_) => return Breaking,
+        },
+    ) else {
+        return Breaking
+    }
+    let mut added = false
+    for (name, old_raw) in before_reached {
+        let Some(new_raw) = map.get(after_reached, name) else {
+            return Breaking
+        }
+        let Ok(old_entry) = reached_entry(clone(old_raw)) else {
+            return Breaking
+        }
+        let Ok(new_entry) = reached_entry(clone(new_raw)) else {
+            return Breaking
+        }
+        if old_entry != new_entry {
+            return Breaking
+        }
+    }
+    for (name, new_raw) in after_reached {
+        if option.is_some(map.get(before_reached, name)) {
+            continue
+        }
+        let Ok(new_entry) = reached_entry(clone(new_raw)) else {
+            return Breaking
+        }
+        if list.len(new_entry.wasm) != 0 || new_entry.unresolved != "null" {
+            return Breaking
+        }
+        added = true
+    }
+    let Ok(before_carried) = optional_object(before_card, "carried") else {
+        return Breaking
+    }
+    let Ok(after_carried) = optional_object(after_card, "carried") else {
+        return Breaking
+    }
+    for (name, old_raw) in before_carried {
+        let Some(new_raw) = map.get(after_carried, name) else {
+            return Breaking
+        }
+        let Ok(old_entry) = carried_entry(clone(old_raw)) else {
+            return Breaking
+        }
+        let Ok(new_entry) = carried_entry(clone(new_raw)) else {
+            return Breaking
+        }
+        if old_entry != new_entry {
+            return Breaking
+        }
+    }
+    if map.len(after_carried) > map.len(before_carried) {
+        for (name, new_raw) in after_carried {
+            if option.is_some(map.get(before_carried, name)) {
+                continue
+            }
+            if result.is_err(carried_entry(clone(new_raw))) {
+                return Breaking
+            }
+            added = true
+        }
+    }
+    if added {
+        Additive
+    } else {
+        Unchanged
+    }
+}
+
 pub fn classify(before: directory_facts.Facts, after: directory_facts.Facts) -> Change {
-    if before.bindings != after.bindings || before.authority != after.authority {
+    if before.bindings != after.bindings {
+        return Breaking
+    }
+    let auth = authority_change(before.authority, after.authority)
+    if auth == Breaking {
         return Breaking
     }
     let mut old = export_signatures(before)
-    let mut added = false
+    let mut added = auth == Additive
     let mut breaking = false
     for export in after.exports {
         match map.remove(mut old, export.definition) {

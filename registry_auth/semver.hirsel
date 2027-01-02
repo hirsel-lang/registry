@@ -1,394 +1,110 @@
-// SemVer 2.0.0 versions and Cargo-style requirements, for registry_auth and registry.
-//
-// `semver.parse` accepts the [SemVer 2.0.0 grammar](https://semver.org/spec/v2.0.0.html).
-// `semver.format` returns the complete version, including build metadata. `semver.ordered`
-// compares precedence and ignores build metadata. Numeric components are compared as decimal text,
-// so precedence works beyond u64. `semver.precedence_key` returns bytes whose lexicographic order
-// matches `ordered`, including equal keys for versions that differ only in build metadata.
-//
-// `semver.requirement` accepts `^`, `~`, `=`, `>`, `>=`, `<` and `<=`. A bare version is a caret
-// requirement. Caret holds the prefix through the first nonzero component fixed, or all supplied
-// components when they are zero. Tilde holds the major and, if supplied, the minor fixed. Both
-// follow Cargo's version requirements:
-// https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html#version-requirement-syntax
-// For example, `^0.2.3` admits `0.2.9` and excludes `0.3.0`, while `~1.2` admits `1.2.9` and
-// excludes `1.3.0`.
-//
-// Commas join comparators within an alternative. `||` joins alternatives. Spaces and tabs may
-// surround operators and separators. A pre-release can match only if its alternative includes a
-// comparator with a pre-release at the same major, minor and patch. Comparator build metadata is
-// ignored.
-//
-// Each input is bounded to 4096 bytes, with no nesting. Parsers return `SemVerTooLong` above the
-// byte bound or `SemVerSyntax` with a byte offset for malformed input.
+// SemVer 2.0.0 versions and Cargo-style requirements for registry_auth and registry,
+// backed by the pure `hirsel.ai/semver@1` library.
 pub type Error = SemVerSyntax(u64) | SemVerTooLong
 
-type Shape {
-    core: Inline[(u64, u64), 3],
-    count: u64,
-    pre_start: u64,
-    pre_end: u64,
-    end: u64
-}
-
 pub opaque type Version {
-    text: String,
-    shape: Shape
-}
-
-type Operator: key = Caret | Tilde | Exact | Above | AtLeast | Below | AtMost
-
-type Comparator {
-    op: Operator,
-    shape: Shape,
-    last: bool
+    inner: semver_pkg.Version
 }
 
 pub opaque type Requirement {
-    text: String,
-    comparators: List[Comparator]
+    inner: semver_pkg.VersionReq
 }
 
 const MAX_BYTES: u64 = 4096
 
-fn at(b: Bytes, i: u64, c: u8) -> bool {
-    i < list.len(b) && b[i] == c
-}
-
-fn number_end(b: Bytes, start: u64) -> Result[u64, Error] {
-    let mut i = start
-    while i < list.len(b) && int.is_ascii_digit(b[i]) {
-        i += 1
-    }
-    if i == start || (i - start > 1 && b[start] == b'0') {
-        return Error(SemVerSyntax(start))
-    }
-    Ok(i)
-}
-
-fn identifiers_end(b: Bytes, start: u64, prerelease: bool) -> Result[u64, Error] {
-    let mut i = start
-    loop {
-        let first = i
-        let mut numeric = true
-        while i < list.len(b) {
-            let digit = int.is_ascii_digit(b[i])
-            if !digit && !int.is_ascii_alpha(b[i]) && b[i] != b'-' {
-                break
-            }
-            numeric = numeric && digit
-            i += 1
-        }
-        if i == first || (prerelease && numeric && i - first > 1 && b[first] == b'0') {
-            return Error(SemVerSyntax(first))
-        }
-        if !at(b, i, b'.') {
-            return Ok(i)
-        }
-        i += 1
+fn map_error(err: semver_pkg.Error) -> Error {
+    match err {
+        InvalidChar(pos) | ExpectedComma(pos) => SemVerSyntax(pos),
+        VersionTooLong => SemVerTooLong,
+        Empty
+            | UnexpectedEnd
+            | LeadingZero
+            | Overflow
+            | EmptyIdentifier
+            | InvalidWildcard
+            | ExcessiveComparators
+            | BuildMetadataNotAllowed
+            | ComponentOutOfRange
+            | IdentifierTooLong
+            | PrereleaseTooLong => SemVerSyntax(0),
     }
 }
 
-fn read_shape(b: Bytes, start: u64) -> Result[Shape, Error] {
-    let mut core: Inline[(u64, u64), 3] = [(0, 0), (0, 0), (0, 0)]
-    let mut i = start
-    let mut count: u64 = 0
-    loop {
-        let end = number_end(b, i)?
-        core[count] = (i, end)
-        count += 1
-        i = end
-        if count == 3 || !at(b, i, b'.') {
-            break
-        }
-        i += 1
-    }
-    let mut pre_start = i
-    let mut pre_end = i
-    if count == 3 && at(b, i, b'-') {
-        pre_start = i + 1
-        pre_end = identifiers_end(b, pre_start, true)?
-        i = pre_end
-    }
-    if count == 3 && at(b, i, b'+') {
-        i = identifiers_end(b, i + 1, false)?
-    }
-    Ok(Shape(core, count, pre_start, pre_end, end: i))
-}
-
-fn has_pre(s: Shape) -> bool {
-    s.pre_start < s.pre_end
-}
-
-/// Parses SemVer 2.0.0. Numeric fields have no machine-integer limit.
-/// Fails: SemVerSyntax(byte offset) for bad syntax, SemVerTooLong above 4096 bytes.
-/// Alloc: copies the validated text, may raise Capacity. Cost: O(bytes).
+/// Parses SemVer 2.0.0 via `hirsel.ai/semver@1`.
 pub fn parse(s: String) -> Result[Version, Error] {
-    let n = string.byte_len(s)
-    if n > MAX_BYTES {
+    if string.byte_len(s) > MAX_BYTES {
         return Error(SemVerTooLong)
     }
-    let shape = read_shape(string.as_bytes(s), 0)?
-    if shape.count != 3 || shape.end != n {
-        return Error(SemVerSyntax(shape.end))
+    match semver_pkg.parse(s) {
+        Ok(inner) => Ok(Version(inner)),
+        Error(err) => Error(map_error(err)),
     }
-    Ok(Version(text: string.from(s), shape))
 }
 
 /// Formats all components, including the original build metadata.
-/// Alloc: copies the version text, may raise Capacity. Cost: O(bytes).
 pub fn format(v: Version) -> String {
-    string.from(v.text)
+    semver_pkg.format(v.inner)
 }
 
 /// Returns the canonical decimal core components in major, minor, patch order.
-/// Build metadata and pre-release identifiers are omitted.
 pub fn components(v: Version) -> (String, String, String) {
-    let raw = string.as_bytes(v.text)
-    let (a0, a1) = v.shape.core[0]
-    let (b0, b1) = v.shape.core[1]
-    let (c0, c1) = v.shape.core[2]
-    (
-        result.unwrap(string.from_utf8(clone(list.slice(raw, a0, a1)))),
-        result.unwrap(string.from_utf8(clone(list.slice(raw, b0, b1)))),
-        result.unwrap(string.from_utf8(clone(list.slice(raw, c0, c1)))),
-    )
-}
-
-fn number_order(a: Bytes, b: Bytes) -> Order {
-    let by_length = order.compare(list.len(a), list.len(b))
-    if by_length != Equal {
-        return by_length
-    }
-    list.compare_bytes(a, b)
-}
-
-fn core_order(a: Bytes, sa: Shape, b: Bytes, sb: Shape, count: u64) -> Order {
-    for i in 0 .. count {
-        let (alo, ahi) = sa.core[i]
-        let (blo, bhi) = sb.core[i]
-        let cmp = number_order(list.slice(a, alo, ahi), list.slice(b, blo, bhi))
-        if cmp != Equal {
-            return cmp
-        }
-    }
-    Equal
-}
-
-fn identifier(b: Bytes, start: u64, end: u64) -> (u64, bool) {
-    let mut i = start
-    let mut numeric = true
-    while i < end && b[i] != b'.' {
-        numeric = numeric && int.is_ascii_digit(b[i])
-        i += 1
-    }
-    (i, numeric)
-}
-
-fn pre_order(a: Bytes, sa: Shape, b: Bytes, sb: Shape) -> Order {
-    if !has_pre(sa) || !has_pre(sb) {
-        // A release sorts above a pre-release.
-        return order.compare(has_pre(sb), has_pre(sa))
-    }
-    let mut i = sa.pre_start
-    let mut j = sb.pre_start
-    while i < sa.pre_end && j < sb.pre_end {
-        let (ie, an) = identifier(a, i, sa.pre_end)
-        let (je, bn) = identifier(b, j, sb.pre_end)
-        let av = list.slice(a, i, ie)
-        let bv = list.slice(b, j, je)
-        let cmp = if an != bn {
-            order.compare(bn, an)
-        } else if an {
-            number_order(av, bv)
-        } else {
-            list.compare_bytes(av, bv)
-        }
-        if cmp != Equal {
-            return cmp
-        }
-        i = ie + 1
-        j = je + 1
-    }
-    order.compare(i < sa.pre_end, j < sb.pre_end)
+    ("\(v.inner.major)", "\(v.inner.minor)", "\(v.inner.patch)")
 }
 
 /// Produces a bytewise ordering key for SemVer precedence. Build metadata
-/// does not participate. Lengths precede numeric fields to compare unbounded
-/// digit sequences without converting them to machine integers.
+/// does not participate. Lengths precede numeric fields so lexicographic order
+/// matches SemVer 2.0.0 §11 precedence.
 pub fn precedence_key(v: Version) -> Bytes {
-    let raw = string.as_bytes(v.text)
     let mut key: Bytes = list.new()
-    for (start, end) in v.shape.core {
-        list.put_word_be(mut key, (int.narrow(end - start) : u16))
-        list.append(mut key, list.slice(raw, start, end))
+    let (major, minor, patch) = components(v)
+    let core: Inline[String, 3] = [major, minor, patch]
+    for part in core {
+        let raw = string.as_bytes(part)
+        list.put_word_be(mut key, (int.narrow(list.len(raw)) : u16))
+        list.append(mut key, raw)
     }
-    if !has_pre(v.shape) {
+    if semver_pkg.prerelease_is_empty(v.inner.pre) {
         list.push(mut key, 1)
         return take key
     }
     list.push(mut key, 0)
-    let mut i = v.shape.pre_start
-    while i < v.shape.pre_end {
-        let (end, numeric) = identifier(raw, i, v.shape.pre_end)
-        if numeric {
-            list.push(mut key, 1)
-            list.put_word_be(mut key, (int.narrow(end - i) : u16))
-        } else {
-            list.push(mut key, 2)
+    let mut at = 0u64
+    while let Some((id, next)) = semver_pkg.next_pre_id(v.inner.pre, at) {
+        match id {
+            Numeric(digits) => {
+                let raw = string.as_bytes(digits)
+                list.push(mut key, 1)
+                list.put_word_be(mut key, (int.narrow(list.len(raw)) : u16))
+                list.append(mut key, raw)
+            },
+            AlphaNumeric(text) => {
+                list.push(mut key, 2)
+                list.append(mut key, string.as_bytes(text))
+            },
         }
-        list.append(mut key, list.slice(raw, i, end))
         list.push(mut key, 0)
-        i = end + 1
+        at = next
     }
     take key
 }
 
 /// Compares precedence per SemVer 2.0.0 §11, ignoring build metadata.
-/// Alloc: nothing. Cost: O(bytes compared).
 pub fn ordered(a: Version, b: Version) -> Order {
-    let ab = string.as_bytes(a.text)
-    let bb = string.as_bytes(b.text)
-    let cmp = core_order(ab, a.shape, bb, b.shape, 3)
-    if cmp != Equal {
-        return cmp
-    }
-    pre_order(ab, a.shape, bb, b.shape)
+    semver_pkg.compare(a.inner, b.inner)
 }
 
-fn skip_space(b: Bytes, start: u64) -> u64 {
-    let mut i = start
-    while at(b, i, b' ') || at(b, i, b'\t') {
-        i += 1
-    }
-    i
-}
-
-fn read_op(b: Bytes, i: u64) -> (Operator, u64) {
-    if i == list.len(b) {
-        return (Caret, i)
-    }
-    let eq = at(b, i + 1, b'=')
-    match b[i] {
-        b'^' => (Caret, i + 1),
-        b'~' => (Tilde, i + 1),
-        b'=' => (Exact, i + 1),
-        b'>' => if eq {
-            (AtLeast, i + 2)
-        } else {
-            (Above, i + 1)
-        },
-        b'<' => if eq {
-            (AtMost, i + 2)
-        } else {
-            (Below, i + 1)
-        },
-        _ => (Caret, i),
-    }
-}
-
-/// Parses Cargo caret (also the default) and tilde ranges, including 0.x and
-/// missing minor or patch fields. Accepts =, >, >=, < and <=. Comma binds as
-/// AND within each || alternative. Spaces and tabs may surround operators.
-/// Fails: SemVerSyntax(byte offset) for bad syntax, SemVerTooLong above 4096 bytes.
-/// Alloc: copies text and stores one record per comparator, may raise Capacity.
-/// Cost: O(bytes). Ex: `semver.requirement("^0.2, >=0.2.4 || ~1.5")`.
+/// Parses Cargo/npm version requirements via `hirsel.ai/semver@1`.
 pub fn requirement(s: String) -> Result[Requirement, Error] {
-    let n = string.byte_len(s)
-    if n > MAX_BYTES {
+    if string.byte_len(s) > MAX_BYTES {
         return Error(SemVerTooLong)
     }
-    let b = string.as_bytes(s)
-    let mut i = skip_space(b, 0)
-    let mut comparators: List[Comparator] = list.new()
-    loop {
-        let (op, start) = read_op(b, i)
-        let shape = read_shape(b, skip_space(b, start))?
-        i = skip_space(b, shape.end)
-        let last = !at(b, i, b',')
-        list.push(mut comparators, Comparator(op, shape, last))
-        if i == n {
-            return Ok(Requirement(text: string.from(s), comparators: take comparators))
-        }
-        if !last {
-            i = skip_space(b, i + 1)
-        } else if at(b, i, b'|') && at(b, i + 1, b'|') {
-            i = skip_space(b, i + 2)
-        } else {
-            return Error(SemVerSyntax(i))
-        }
+    match semver_pkg.parse_req(s) {
+        Ok(inner) => Ok(Requirement(inner)),
+        Error(err) => Error(map_error(err)),
     }
 }
 
-// Caret fixes the prefix through the first nonzero field, to the precision
-// supplied. Tilde fixes the major and (when supplied) minor.
-fn compatible_prefix(b: Bytes, s: Shape, op: Operator) -> u64 {
-    if op == Tilde {
-        if s.count == 1 {
-            return 1
-        }
-        return 2
-    }
-    for i in 0 .. s.count {
-        let (lo, _) = s.core[i]
-        if b[lo] != b'0' {
-            return i + 1
-        }
-    }
-    s.count
-}
-
-fn accepts(v: Bytes, vs: Shape, r: Bytes, c: Comparator, core_cmp: Order) -> bool {
-    let cmp = if core_cmp == Equal {
-        pre_order(v, vs, r, c.shape)
-    } else {
-        core_cmp
-    }
-    let strict = if c.shape.count == 3 {
-        cmp
-    } else {
-        core_cmp
-    }
-    let compatible = if c.op == Caret && c.shape.count < 3 {
-        core_cmp
-    } else {
-        cmp
-    }
-    if c.op == Caret || c.op == Tilde {
-        return compatible != Less
-            && core_order(v, vs, r, c.shape, compatible_prefix(r, c.shape, c.op)) == Equal
-    }
-    match c.op {
-        Exact => cmp == Equal,
-        Above => strict == Greater,
-        AtLeast => strict == Greater || cmp == Equal,
-        Below => strict == Less,
-        AtMost => strict == Less || cmp == Equal,
-        Caret | Tilde => false,
-    }
-}
-
-/// Tests a requirement. Each AND group admits a pre-release only if a comparator
-/// in that group names a pre-release with the same major, minor and patch.
-/// Alloc: nothing. Cost: O(requirement bytes + comparators * version bytes).
+/// Tests whether `v` satisfies `req`.
 pub fn matches(req: Requirement, v: Version) -> bool {
-    let version = string.as_bytes(v.text)
-    let range = string.as_bytes(req.text)
-    let mut all = true
-    let mut eligible = !has_pre(v.shape)
-    for c in req.comparators {
-        if all {
-            let cmp = core_order(version, v.shape, range, c.shape, c.shape.count)
-            all = accepts(version, v.shape, range, c, cmp)
-            eligible = eligible || (has_pre(c.shape) && cmp == Equal)
-        }
-        if c.last {
-            if all && eligible {
-                return true
-            }
-            all = true
-            eligible = !has_pre(v.shape)
-        }
-    }
-    false
+    semver_pkg.matches(req.inner, v.inner)
 }

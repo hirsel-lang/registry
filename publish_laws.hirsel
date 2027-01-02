@@ -267,7 +267,7 @@ fn library_admission(
         ) => return Error("valid C refused"),
     }
     let expected =
-        b"{\"authority\":{\"carried\":{},\"reached\":{\"leaf/one\":{\"contained\":[],\"kinds\":[],\"operations\":[],\"provided\":[],\"unresolved\":null}},\"verdict\":\"pure\"},\"bindings\":[],\"header\":{\"charge\":\"charge-v1\",\"identity\":\"github.com/example/leaf@1\",\"min_hirsel\":\"0.6.0\",\"version\":\"1.0.0\"},\"interface\":{\"modules\":[{\"doc\":null,\"extends_core\":false,\"items\":[{\"definition\":\"github.com/example/leaf@1/leaf/one\",\"kind\":\"function\",\"name\":\"one\",\"signature\":\"pub fn one() -> u64\"}],\"path\":[\"leaf\"]}],\"package\":{\"name\":\"github.com/example/leaf\",\"version\":\"1\"},\"version\":1},\"root\":\"69b7a10d247b86797d9ab69b080e6d22bbe9cdce188affd45010971c8e8dbe5d\"}"
+        b"{\"authority\":{\"carried\":{},\"reached\":{\"leaf/one\":{\"kinds\":[],\"operations\":[],\"provided\":[],\"unresolved\":null,\"wasm\":[]}},\"verdict\":\"pure\"},\"bindings\":[],\"header\":{\"charge\":\"charge-v1\",\"identity\":\"github.com/example/leaf@1\",\"min_hirsel\":\"0.6.0\",\"version\":\"1.0.0\"},\"interface\":{\"modules\":[{\"doc\":null,\"extends_core\":false,\"items\":[{\"definition\":\"github.com/example/leaf@1/leaf/one\",\"kind\":\"function\",\"name\":\"one\",\"signature\":\"pub fn one() -> u64\"}],\"path\":[\"leaf\"]}],\"package\":{\"name\":\"github.com/example/leaf\",\"version\":\"1\"},\"version\":1},\"root\":\"69b7a10d247b86797d9ab69b080e6d22bbe9cdce188affd45010971c8e8dbe5d\"}"
     require(
         checked.facts_bytes == expected
             && checked.facts_digest == pending.sha256_hex(expected)
@@ -1393,11 +1393,30 @@ fn fixture_compile(
             let Ok(take permit) = stage.release(take sealed) else {
                 return Error(Internal("fixture stage did not close"))
             }
+            let mock_id = "\(SELF_SCOPE_A)/\(name)@1"
+            let mut fb = std.json.builder()
+            std.json.begin_object(mut fb)
+            std.json.builder_field_object(mut fb, "header")
+            std.json.builder_field_str(mut fb, "identity", mock_id)
+            std.json.builder_field_str(mut fb, "version", "1.0.0")
+            std.json.end_object(mut fb)
+            std.json.builder_field_str(mut fb, "root", manifest.head.root)
+            result.unwrap(std.json.builder_field_raw(mut fb, "bindings", "[]"))
+            result.unwrap(std.json.builder_field_raw(mut fb, "interface", "{\"modules\":[]}"))
+            result
+                .unwrap(std.json.builder_field_raw(
+                mut fb,
+                "authority",
+                "{\"reached\":{},\"carried\":{},\"verdict\":\"pure\"}",
+            ))
+            std.json.end_object(mut fb)
+            let mock_facts = string.into_bytes(std.json.finish_builder(take fb))
+            let mock_digest = pending.sha256_hex(mock_facts)
             return Ok((
                 compiler.CheckedLibrary(
                     root: clone(manifest.head.root),
                     header: compiler.Header(
-                        identity: "\(SELF_SCOPE_A)/\(name)@1",
+                        identity: take mock_id,
                         version: "1.0.0",
                         min_hirsel: "0.6.0",
                         charge: "charge-v1",
@@ -1409,8 +1428,8 @@ fn fixture_compile(
                         modules: list.new(),
                     ),
                     authority: compiler.Card(carried: map.new(), reached: map.new(), verdict: Pure),
-                    facts_digest: pending.sha256_hex(b"[]"),
-                    facts_bytes: b"[]",
+                    facts_digest: take mock_digest,
+                    facts_bytes: take mock_facts,
                     compiler_id: clone(FIRST_ROOT),
                 ),
                 take permit,

@@ -671,10 +671,43 @@ fn build_publish_bytes(
         std.zstd.encode(mut packed, raw, option.unwrap(std.zstd.checked_level(1)))
         take packed
     }
-    let facts = string.into_bytes(string.from("{\"facts\":1}"))
+    let facts = string
+        .into_bytes(cat3(
+        cat3(
+            "{\"header\":{\"identity\":",
+            pending.quoted(identity),
+            cat3(",\"version\":", pending.quoted(version), "},\"root\":"),
+        ),
+        pending.quoted(root),
+        ",\"bindings\":[],\"interface\":{\"modules\":[]},\"authority\":{\"reached\":{},\"carried\":{},\"verdict\":\"pure\"}}",
+    ))
     let facts_digest = pending.sha256_hex(facts)
-    let intent_bytes = string
-        .into_bytes(cat3(cat3(identity, "@", version), "|", cat3(root, "|", pending.decimal(gen))))
+    let enrollment_json = match view subjects_opt {
+        Some(subjects_json) => clone(subjects_json),
+        None => string.from("null"),
+    }
+    let mut ib = std.json.builder()
+    std.json.begin_array(mut ib)
+    std.json.builder_string(mut ib, "hirsel-intent-v1")
+    std.json.builder_string(mut ib, "https://pkg.example")
+    std.json.builder_string(mut ib, "publish")
+    std.json.builder_string(mut ib, scope)
+    std.json.builder_string(mut ib, pending.decimal(gen))
+    std.json.builder_string(mut ib, root)
+    std.json.begin_array(mut ib)
+    std.json.builder_string(mut ib, "publish-v5")
+    std.json.builder_string(mut ib, identity)
+    std.json.builder_string(mut ib, version)
+    std.json.builder_string(mut ib, "0.6.0")
+    std.json.builder_string(mut ib, "fixture")
+    std.json.builder_null(mut ib)
+    std.json.builder_null(mut ib)
+    result.unwrap(std.json.builder_raw(mut ib, enrollment_json))
+    result.unwrap(std.json.builder_raw(mut ib, "[]"))
+    std.json.builder_null(mut ib)
+    std.json.end_array(mut ib)
+    std.json.end_array(mut ib)
+    let intent_bytes = string.into_bytes(std.json.finish_builder(take ib))
     let intent_digest = pending.sha256_hex(intent_bytes)
     let mut sb_entry: Option[Bytes] = None
     let mut sb_ev: List[commit.EvidenceInput] = list.new()
@@ -2109,13 +2142,9 @@ fn takedown_and_static_plane(tasks: Tasks, random: Random) -> Result[(), String]
         EdgeCache(events: take inbox, url: cat2(seq.registry_origin, frame_url)),
         edge_cache,
     )
-    let (network, link, take server) = edge_network(tasks, bucket.clock, events)
-    let mut limits = std.http_client.limits(65536)
-    limits.redirects = Return
-    let pool = result
-        .unwrap(std.http_client.pool(network, bucket.clock, tasks, System, PublicWeb1, limits))
-    reader.purge = edge_target(pool)
-    seq.purge = edge_target(pool)
+    let (network, purge_pool, link, take server) = edge_network(tasks, bucket.clock, events)
+    reader.purge = edge_target(purge_pool)
+    seq.purge = edge_target(purge_pool)
     let mut settings = policy.empty()
     settings.cache_immutable_s = Some(73)
     reader.profile = result.unwrap(policy.resolve(settings))
@@ -2231,7 +2260,7 @@ fn takedown_and_static_plane(tasks: Tasks, random: Random) -> Result[(), String]
     )?
     let _ = result.unwrap(static.to_http_response(take during))
     let mut cleanup_seq = new_sequencer()
-    cleanup_seq.purge = edge_target(pool)
+    cleanup_seq.purge = edge_target(purge_pool)
     require(
         edge_get(events, mut reader, mut c, frame_url, 101).body == before_td.body,
         "crash leaves a fresh CDN copy before reconciliation",
@@ -2317,7 +2346,7 @@ fn takedown_and_static_plane(tasks: Tasks, random: Random) -> Result[(), String]
     let _ = take reader
     let _ = take seq
     let _ = take cleanup_seq
-    let _ = take pool
+    let _ = take purge_pool
     let mut serving = take server
     task.cancel(mut serving)
     let _ = task.join(take serving)

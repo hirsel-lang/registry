@@ -291,40 +291,37 @@ pub fn dependencies(
     ))
 }
 
-fn nullable(value: Option[String]) -> String {
-    match value {
-        Some(s) => pending.quoted(s),
-        None => string.from("null")
-    }
-}
-
 pub fn edge_json(edge: Edge, declared: List[String]) -> String {
-    let mut fields: mcp.rpc.Fields = map.new()
-    mcp.rpc.put(mut fields, "alias", pending.quoted(edge.binding.alias))
-    mcp.rpc.put(mut fields, "identity", pending.quoted(edge.binding.identity))
-    mcp.rpc.put(mut fields, "tag", pending.quoted(edge.binding.tag))
-    mcp.rpc.put(mut fields, "tested_root", nullable(edge.binding.tested_root))
-    mcp.rpc.put(mut fields, "tested_version", nullable(edge.tested_version))
-    mcp.rpc.put(
-        mut fields,
-        "tested_status",
-        match view edge.tested_status {
-            Some(state) => pending.quoted(pending.lifecycle_tag(state)),
-            None => "null"
-        },
-    )
-    mcp.rpc.put(mut fields, "floor_version", nullable(edge.binding.floor_version))
-    mcp.rpc.put(mut fields, "package_url", nullable(edge.package_url))
-    mcp.rpc.put(mut fields, "pinned_url", nullable(edge.pinned_url))
-    let mut ceiling: mcp.rpc.Fields = map.new()
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "alias", edge.binding.alias)
+    std.json.builder_field_object(mut b, "ceiling")
     if edge.binding.tag == "toolchain" {
-        mcp.rpc.put(mut ceiling, "state", "\"toolchain\"")
+        std.json.builder_field_str(mut b, "state", "toolchain")
     } else {
-        mcp.rpc.put(mut ceiling, "state", "\"declared\"")
-        mcp.rpc.put(mut ceiling, "kinds", mcp.rpc.typed_json(declared))
+        std.json.builder_field_array(mut b, "kinds")
+        for kind in declared {
+            std.json.builder_string(mut b, kind)
+        }
+        std.json.end_array(mut b)
+        std.json.builder_field_str(mut b, "state", "declared")
     }
-    mcp.rpc.put(mut fields, "ceiling", mcp.rpc.encode_object(ceiling))
-    mcp.rpc.encode_object(fields)
+    std.json.end_object(mut b)
+    std.json.builder_field_opt_str(mut b, "floor_version", edge.binding.floor_version)
+    std.json.builder_field_str(mut b, "identity", edge.binding.identity)
+    std.json.builder_field_opt_str(mut b, "package_url", edge.package_url)
+    std.json.builder_field_opt_str(mut b, "pinned_url", edge.pinned_url)
+    std.json.builder_field_str(mut b, "tag", edge.binding.tag)
+    std.json.builder_field_opt_str(mut b, "tested_root", edge.binding.tested_root)
+    match view edge.tested_status {
+        Some(
+            state,
+        ) => std.json.builder_field_str(mut b, "tested_status", pending.lifecycle_tag(state)),
+        None => std.json.builder_field_null(mut b, "tested_status"),
+    }
+    std.json.builder_field_opt_str(mut b, "tested_version", edge.tested_version)
+    std.json.end_object(mut b)
+    std.json.finish_builder(take b)
 }
 
 pub fn dependents(

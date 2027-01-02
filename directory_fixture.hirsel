@@ -58,7 +58,7 @@ fn newer_content() -> Bytes {
 
 fn reader_content(target: String) -> Bytes {
     let mut content: Bytes = clone(
-        b"\x07\x00\x06\x00\x0facme.dev/reader\x01\x00\x00\x00\x09charge-v1\x80\x80\x80\x08\x80\x80\x80\x20\x80\x20\x80\x80\x80\x10\x03\x05codec\x0eacme.dev/codec\x01\x02",
+        b"\x07\x00\x06\x00\x0facme.dev/reader\x00\x01\x00\x00\x09charge-v1\x80\x80\x80\x08\x80\x80\x80\x20\x80\x20\x80\x80\x80\x10\x03\x05codec\x0eacme.dev/codec\x01\x02",
     )
     list.append(mut content, hex_bytes(string.as_bytes(target)))
     list.append(mut content, b"\x00\x00\x05other\x0eacme.dev/codec\x01\x02")
@@ -68,7 +68,7 @@ fn reader_content(target: String) -> Bytes {
         mut content,
         "leaf.hirsel",
         "leaf",
-        "/// decode quartz over a network\npub fn one(n: Net, addr: Addr) -> u64 waits {\n    let _ = host.listen(n, addr, 1)\n    codec.leaf.one()\n}\n",
+        "/// decode quartz over a network\npub fn one(n: Net, addr: Addr) -> u64 {\n    let _ = host.listen(n, addr, 1)\n    codec.leaf.one()\n}\n",
     )
     list.append(mut content, b"\x00\x00")
     take content
@@ -92,7 +92,7 @@ fn legacy_content(target: String) -> Bytes {
 
 fn reader_prerelease() -> Bytes {
     let mut content: Bytes = clone(
-        b"\x07\x00\x06\x00\x0facme.dev/reader\x01\x09\x00\x04rc.1\x09charge-v1\x80\x80\x80\x08\x80\x80\x80\x20\x80\x20\x80\x80\x80\x10\x00\x01",
+        b"\x07\x00\x06\x00\x0facme.dev/reader\x00\x03\x00\x04rc.1\x09charge-v1\x80\x80\x80\x08\x80\x80\x80\x20\x80\x20\x80\x80\x80\x10\x00\x01",
     )
     fixture_member(mut content, "leaf.hirsel", "leaf", "pub fn candidate() -> u64 { 9 }\n")
     list.append(mut content, b"\x00\x00")
@@ -703,8 +703,8 @@ fn checked_queries(tx: store.Tx, env: (directory.Tables, SearchFixture)) -> Resu
         ?=> |_| "filtered graph lookup"
     require(
         list.len(grouped.releases) == 1
-            && grouped.releases[0].identity == "acme.dev/reader@1"
-            && grouped.releases[0].version == "1.0.0"
+            && grouped.releases[0].identity == "acme.dev/reader@0"
+            && grouped.releases[0].version == "0.1.0"
             && !grouped.has_more,
         "identity and authority filter lost a matching version",
     )?
@@ -720,12 +720,12 @@ fn checked_queries(tx: store.Tx, env: (directory.Tables, SearchFixture)) -> Resu
     require(list.len(none.releases) == 0, "pure and reached Net returned an identity")?
     let Some(
         newest,
-    ) = store.fetch(tx, tables.graph.current, "acme.dev/reader@1")
+    ) = store.fetch(tx, tables.graph.current, "acme.dev/reader@0")
         ?=> |_| "current reader lookup" else {
         return Error("missing current reader")
     }
     require(
-        newest.version == "1.1.0" && newest.root != data.reader,
+        newest.version == "0.2.0" && newest.root != data.reader,
         "older matching dependency became global winner",
     )?
     let deps = directory_graph.dependencies(
@@ -800,7 +800,7 @@ fn checked_queries(tx: store.Tx, env: (directory.Tables, SearchFixture)) -> Resu
         directory_query.DependentsArgs(identity: "acme.dev/codec@1", after: None, limit: None),
     )?
     require(
-        users.total == 1 && users.dependents[0].package_url == "/p/acme.dev/reader@1/1.0.0",
+        users.total == 1 && users.dependents[0].package_url == "/p/acme.dev/reader@0/0.1.0",
         "identity-wide dependent",
     )
 }
@@ -817,8 +817,8 @@ fn stale_pure_read(tx: store.Tx, tables: directory.Tables) -> Result[(), String]
     let page = directory_query.packages(tx, tables, filter, 1, 20) ?=> |_| "stale-pure lookup"
     require(
         list.len(page.releases) == 1
-            && page.releases[0].identity == "acme.dev/edge@1"
-            && page.releases[0].version == "1.0.0"
+            && page.releases[0].identity == "acme.dev/edge@0"
+            && page.releases[0].version == "0.1.0"
             && !page.has_more,
         "stale pure hit was hidden or rewritten to the effectful current release",
     )
@@ -1011,14 +1011,17 @@ fn typed_fixture(
 }
 
 fn latency_archive(identity: String, minor: u64, topic: String, exports: u64, pure: bool) -> Bytes {
-    let Some((name, _)) = std.string.split_once(identity, "@") else {
+    let Some((name, major_text)) = std.string.split_once(identity, "@") else {
         fail("fixture identity")
+    }
+    let Ok(major) = std.int.parse_uint(major_text, 10) else {
+        fail("fixture major")
     }
     let mut archive: Bytes = list.new()
     list.append(mut archive, b"\x07\x00\x06\x00")
     list.push(mut archive, int.narrow(string.byte_len(name)))
     list.append(mut archive, string.as_bytes(name))
-    list.push(mut archive, 1)
+    list.push(mut archive, int.narrow(major))
     list.push(mut archive, int.narrow(minor))
     list.append(
         mut archive,

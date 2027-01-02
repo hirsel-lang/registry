@@ -106,66 +106,180 @@ fn edge_get(
     take response
 }
 
-type EdgeSite: send {
-    site: Listener,
+type EdgeNet: send {
+    port: Served[NetOp],
     events: Sender[EdgeEvent],
-    clock: Clock,
 }
 
-// Returns the JSON body of one purge request. The simulated network withholds the
-// request head because it carries the sealed credential, so only the body arrives.
-fn edge_request(mut reader: ReadHalf, clock: Clock) -> Option[Bytes] {
-    let mut input: Bytes = list.with_capacity(16384)
-    loop {
-        let Ok(
-            n,
-        ) = host.recv_bounded(
-            mut reader,
-            mut input,
-            16384 - list.len(input),
-            At(clock, DEADLINE),
-        ) else {
-            return None
-        }
-        if n == 0 {
-            return None
-        }
-        let Some(open) = std.list.find_bytes(input, 0, b"{") else {
-            continue
-        }
-        if let Some(close) = std.list.find_bytes(input, open, b"]}") {
-            return Some(clone(list.slice(input, open, close + 2)))
+type EdgeConn {
+    addr: Addr,
+    rx: Bytes,
+    tx: Bytes,
+    tx_off: u64,
+    responded: bool,
+}
+
+fn edge_evict_response(events: Sender[EdgeEvent], take payload: Bytes) -> Bytes {
+    let (reply, answer): (Sender[bool], Receiver[bool]) = channel.new(1)
+    result.unwrap(channel.send(events, Evict(take payload, take reply)))
+    let data = if result.unwrap(channel.receive(answer)) {
+        "{\"success\":true}"
+    } else {
+        "{\"success\":false}"
+    }
+    let mut msg = string.from(
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ",
+    )
+    string.push(mut msg, "\(string.byte_len(data))")
+    string.push(mut msg, "\r\n\r\n")
+    string.push(mut msg, data)
+    string.into_bytes(take msg)
+}
+
+fn edge_ingest(mut conns: Map[u64, EdgeConn], id: u64, chunk: Bytes, events: Sender[EdgeEvent]) {
+    let Some(take mut conn) = map.remove(mut conns, id) else {
+        return
+    }
+    list.extend(mut conn.rx, chunk)
+    if !conn.responded {
+        if let Some(open) = std.list.find_bytes(conn.rx, 0, b"{") {
+            if let Some(close) = std.list.find_bytes(conn.rx, open, b"]}") {
+                let payload = clone(list.slice(conn.rx, open, close + 2))
+                conn.tx = edge_evict_response(events, take payload)
+                conn.tx_off = 0
+                conn.responded = true
+            }
         }
     }
+    let _ = map.insert(mut conns, id, take conn)
 }
 
-fn serve_edge(take job: EdgeSite) {
-    let EdgeSite(site: take site, events: take events, clock) = take job
-    let mut listener = take site
-    loop {
-        let Ok((sock, _)) = host.accept(mut listener, At(clock, DEADLINE)) else {
-            return
+// Serves the simulated CDN purge endpoint directly over provide.net so sealed
+// HTTP purge requests (where http_client coalesces head + small JSON body into
+// one SendSecret frame) deliver their plaintext JSON payload to EdgeCache.
+fn serve_edge(take job: EdgeNet) {
+    let EdgeNet(port: take mut port, events: take events) = take job
+    let mut conns: Map[u64, EdgeConn] = map.new()
+    let mut next_id = 1u64
+    let edge_addr = Addr(ip: V4(8, 8, 8, 8), port: 443)
+    let mut ip_wire: Bytes = list.with_capacity(17)
+    list.fill(mut ip_wire, 13, 0u8)
+    list.push(mut ip_wire, 8u8)
+    list.push(mut ip_wire, 8u8)
+    list.push(mut ip_wire, 8u8)
+    list.push(mut ip_wire, 8u8)
+    let tls_receipt = b"\x00\x01\x04\x03\x1d\x00\x02\x13\x01\x00"
+    while let Some(take mut call) = provide.next(mut port) {
+        match provide.net_op(call) {
+            Resolve(..) => {
+                let count = provide.fill(mut port, mut call, ip_wire) / 17
+                let _ = provide.reply(mut port, take call, provide.net_reply(Count(count)))
+            },
+            Connect(addr) | ConnectWith(addr, ..) => {
+                let id = next_id
+                next_id += 1
+                let _ = map.insert(
+                    mut conns,
+                    id,
+                    EdgeConn(
+                        addr: addr,
+                        rx: list.new(),
+                        tx: list.new(),
+                        tx_off: 0,
+                        responded: false,
+                    ),
+                )
+                let _ = provide.reply(mut port, take call, provide.net_reply(Socket(id, addr)))
+            },
+            Handshake(..) => {
+                if provide.tls_profile(call) != None {
+                    let _ = provide.fill(mut port, mut call, tls_receipt)
+                }
+                let _ = provide.reply(
+                    mut port,
+                    take call,
+                    provide.net_reply(Secured(Handshake(protocol: Some(0), peer: (0, 0, 0, 0)))),
+                )
+            },
+            SendSecret(socket: id, wire: wlen, ..) => {
+                let mut chunk: Bytes = list.with_capacity(wlen)
+                provide.payload(call, 1, mut chunk)
+                let _ = provide.reply(mut port, take call, provide.net_reply(Done))
+                edge_ingest(mut conns, id, chunk, events)
+            },
+            Send(socket: id, prefix: plen, tail: tlen) => {
+                let mut chunk: Bytes = list.with_capacity(plen + tlen)
+                provide.payload(call, 1, mut chunk)
+                provide.payload(call, 2, mut chunk)
+                let _ = provide.reply(mut port, take call, provide.net_reply(Done))
+                edge_ingest(mut conns, id, chunk, events)
+            },
+            Recv(socket: id, room, max) => {
+                let mut filled = 0u64
+                if let Some(take mut conn) = map.remove(mut conns, id) {
+                    if conn.tx_off < list.len(conn.tx) {
+                        let rem = list.len(conn.tx) - conn.tx_off
+                        let cap = if room < max {
+                            room
+                        } else {
+                            max
+                        }
+                        let want = if rem < cap {
+                            rem
+                        } else {
+                            cap
+                        }
+                        filled = provide.fill(
+                            mut port,
+                            mut call,
+                            list.slice(conn.tx, conn.tx_off, conn.tx_off + want),
+                        )
+                        conn.tx_off += filled
+                    }
+                    let _ = map.insert(mut conns, id, take conn)
+                }
+                let _ = provide.reply(mut port, take call, provide.net_reply(Count(filled)))
+            },
+            Ready(..) | TcpSetOption(..) | TcpQuickAck(..) => {
+                let _ = provide.reply(mut port, take call, provide.net_reply(Done))
+            },
+            LocalAddr(..) | PeerAddr(..) => {
+                let _ = provide.reply(mut port, take call, provide.net_reply(Address(edge_addr)))
+            },
+            Released(id, part) => {
+                if let Whole = part {
+                    let _ = map.remove(mut conns, id)
+                }
+            },
+            Listen(..)
+                | ListenWith(..)
+                | Accept(..)
+                | ConnectUnix(..)
+                | ListenUnix(..)
+                | AcceptUnix(..)
+                | OpenDatagram
+                | BindDatagram(..)
+                | ConnectDatagram(..)
+                | SendDatagram(..)
+                | SendTo(..)
+                | RecvDatagram(..)
+                | UdpOpen(..)
+                | UdpBind(..)
+                | UdpRecv(..)
+                | UdpTryRecv(..)
+                | UdpSend(..)
+                | UdpLocal(..)
+                | Hello(..)
+                | Serve(..)
+                | Verify(..)
+                | Present(..)
+                | TcpOptions(..)
+                | TcpInfo(..)
+                | RecvStamped(..)
+                | SendStamped(..) => {
+                let _ = provide.reply(mut port, take call, provide.net_reply(Failed(Denied)))
+            },
         }
-        let (rx, tx) = net.split(take sock)
-        let mut reader = take rx
-        let mut writer = take tx
-        let Some(take payload) = edge_request(mut reader, clock) else {
-            return
-        }
-        let (reply, answer): (Sender[bool], Receiver[bool]) = channel.new(1)
-        result.unwrap(channel.send(events, Evict(take payload, take reply)))
-        let data = if result.unwrap(channel.receive(answer)) {
-            "{\"success\":true}"
-        } else {
-            "{\"success\":false}"
-        }
-        let mut msg = string.from(
-            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ",
-        )
-        string.push(mut msg, "\(string.byte_len(data))")
-        string.push(mut msg, "\r\n\r\n")
-        string.push(mut msg, data)
-        let _ = std.http.write_wire(mut writer, string.as_bytes(msg), b"", clock, DEADLINE)
     }
 }
 
@@ -173,32 +287,27 @@ fn edge_network(
     tasks: Tasks,
     clock: Clock,
     events: Sender[EdgeEvent],
-) -> (Net, Task[()], Task[()]) {
+) -> (Net, std.http_client.Pool, Task[()], Task[()]) {
     let (root, port) = provide.net(bytes 65536)
-    let mut network = std.sim.net.new(std.sim.net.defaults())
-    let ip = V4(8, 8, 8, 8)
-    let mut ips: List[Ip] = list.new()
-    list.push(mut ips, ip)
-    std.sim.net.resolve_as(mut network, "edge.example", take ips)
-    std.sim.net.handshake_as(
-        mut network,
-        "edge.example",
-        Ok(Handshake(protocol: Some(0), peer: (0, 0, 0, 0))),
-    )
+    let network = std.sim.net.new(std.sim.net.defaults())
     let driver = task.spawn(
         tasks,
         bytes 8388608,
         DocumentNetwork(network: take network, port: take port, clock: clock, tasks, root),
         drive_documents,
     )
-    let (site, _) = result.unwrap(host.listen(root, Addr(ip: ip, port: 443), 8))
+    let (purge_net, purge_port) = provide.net(bytes 65536)
     let server = task.spawn(
         tasks,
         bytes 1048576,
-        EdgeSite(site: take site, events: channel.sender(events), clock: clock),
+        EdgeNet(port: take purge_port, events: channel.sender(events)),
         serve_edge,
     )
-    (root, take driver, take server)
+    let mut purge_limits = std.http_client.limits(65536)
+    purge_limits.redirects = Return
+    let purge_pool = result
+        .unwrap(std.http_client.pool(purge_net, clock, tasks, System, PublicWeb1, purge_limits))
+    (root, take purge_pool, take driver, take server)
 }
 
 fn edge_target(pool: std.http_client.Pool) -> Option[cdn.Target] {

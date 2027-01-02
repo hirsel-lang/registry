@@ -69,7 +69,22 @@ pub fn authorization_refusal(e: Error) -> Option[AuthorizationRefusal] noalloc {
 }
 
 fn coded(status: u16, code: String, message: String) -> (u16, Bytes) {
-    (status, string.into_bytes("[\(pending.quoted(code)),\(pending.quoted(message))]"))
+    let mut b = std.json.builder()
+    std.json.begin_array(mut b)
+    std.json.builder_string(mut b, code)
+    std.json.builder_string(mut b, message)
+    std.json.end_array(mut b)
+    (status, string.into_bytes(std.json.finish_builder(take b)))
+}
+
+fn coded3(status: u16, code: String, first: String, second: String) -> (u16, Bytes) {
+    let mut b = std.json.builder()
+    std.json.begin_array(mut b)
+    std.json.builder_string(mut b, code)
+    std.json.builder_string(mut b, first)
+    std.json.builder_string(mut b, second)
+    std.json.end_array(mut b)
+    (status, string.into_bytes(std.json.finish_builder(take b)))
 }
 
 /// Registry §3: the HTTP status and body a refused submission answers.
@@ -103,30 +118,9 @@ pub fn refusal(e: Error) -> (u16, Bytes) {
         Quota(
             budget,
             limit,
-        ) => (
-            429,
-            string.into_bytes(
-                "[\"quota\",\(pending.quoted(quota.budget_name(budget))),\(pending.quoted(pending.decimal(limit)))]",
-            ),
-        ),
-        TooLarge(
-            key,
-            limit,
-        ) => (
-            413,
-            string.into_bytes(
-                "[\"too-large\",\(pending.quoted(key)),\(pending.quoted(pending.decimal(limit)))]",
-            ),
-        ),
-        MinHirsel(
-            required,
-            running,
-        ) => (
-            422,
-            string.into_bytes(
-                "[\"min-hirsel\",\(pending.quoted(required)),\(pending.quoted(running))]",
-            ),
-        ),
+        ) => coded3(429, "quota", quota.budget_name(budget), pending.decimal(limit)),
+        TooLarge(key, limit) => coded3(413, "too-large", key, pending.decimal(limit)),
+        MinHirsel(required, running) => coded3(422, "min-hirsel", required, running),
         Internal => (500, string.into_bytes(string.from("[\"internal\"]"))),
         WorkerUnavailable(_) | Unavailable | Readmit => (503, b"[\"unavailable\"]"),
     }
@@ -770,14 +764,26 @@ fn install_denials(
 pub fn denial_rows(rules: Deny, scope: String, current_grants: List[registry_auth.Grant]) -> Bytes {
     let mut rows: List[String] = list.new()
     if let Some(reason) = map.get(rules.scopes, scope) {
-        list.push(mut rows, "[\"scope\",\(pending.quoted(scope)),\(pending.quoted(reason))]")
+        let mut b = std.json.builder()
+        std.json.begin_array(mut b)
+        std.json.builder_string(mut b, "scope")
+        std.json.builder_string(mut b, scope)
+        std.json.builder_string(mut b, reason)
+        std.json.end_array(mut b)
+        list.push(mut rows, std.json.finish_builder(take b))
     }
     let mut seen: Map[String, ()] = map.new()
     for grant in current_grants {
         let key = registry_auth.grant_subject(grant)
         if let Some(reason) = map.get(rules.subjects, key) {
             if !map.contains(seen, key) {
-                list.push(mut rows, "[\"subject\",\(key),\(pending.quoted(reason))]")
+                let mut b = std.json.builder()
+                std.json.begin_array(mut b)
+                std.json.builder_string(mut b, "subject")
+                result.unwrap(std.json.builder_raw(mut b, key))
+                std.json.builder_string(mut b, reason)
+                std.json.end_array(mut b)
+                list.push(mut rows, std.json.finish_builder(take b))
                 map.insert(mut seen, take key, ())
             }
         }

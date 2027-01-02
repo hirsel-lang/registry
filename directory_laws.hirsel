@@ -345,7 +345,7 @@ fn directory_bucket_rebuild(
     let second = discovery_publish(source_compiler, newer_content(), None, false, false)?
     let independent = discovery_publish(
         source_compiler,
-        latency_archive("acme.dev/reader@1", 1, "monitor", 1, false),
+        latency_archive("acme.dev/reader@0", 2, "monitor", 1, false),
         None,
         false,
         false,
@@ -381,8 +381,8 @@ fn directory_bucket_rebuild(
     let mut history = directory_log.empty()
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, first, None, random))
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, second, None, random))
-    let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, independent, None, random))
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, third, None, random))
+    let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, independent, None, random))
     let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, candidate, None, random))
     let loaded = (
         refresh_bucket(
@@ -464,7 +464,7 @@ fn directory_bucket_rebuild(
     }
     let over = discovery_publish(
         source_compiler,
-        latency_archive("acme.dev/reader@1", 2, long_doc, 1, true),
+        latency_archive("acme.dev/reader@0", 4, long_doc, 1, true),
         None,
         false,
         false,
@@ -507,7 +507,7 @@ fn directory_bucket_rebuild(
         )?
     }
     let metadata = hit_roots(
-        read_query(db, tables, "releases", "{\"identity\":\"acme.dev/reader@1\"}")?,
+        read_query(db, tables, "releases", "{\"identity\":\"acme.dev/reader@0\"}")?,
     )
     require(list.contains(metadata, over_root), "exclusion hid release metadata")?
     match read_query(db, tables, "search", cat3("{\"query\":", pending.quoted(long_doc), "}")) {
@@ -521,14 +521,14 @@ fn directory_bucket_rebuild(
     )?
     let edge_pure = discovery_publish(
         source_compiler,
-        latency_archive("acme.dev/edge@1", 0, "staleness probe", 1, true),
+        latency_archive("acme.dev/edge@0", 1, "staleness probe", 1, true),
         None,
         false,
         false,
     )?
     let edge_net = discovery_publish(
         source_compiler,
-        latency_archive("acme.dev/edge@1", 1, "staleness probe", 1, false),
+        latency_archive("acme.dev/edge@0", 2, "staleness probe", 1, false),
         None,
         false,
         false,
@@ -602,7 +602,7 @@ fn directory_bucket_rebuild(
     )
     let second_page = read_query(db, tables, "dependents", cursor_args)?
     require(
-        std.string.find(second_page, 0, "/p/acme.dev/reader@1/1.0.0") != None
+        std.string.find(second_page, 0, "/p/acme.dev/reader@0/0.1.0") != None
             && directory_facts.member(directory_facts.object(second_page)?, "next")? == "null",
         "second reverse page",
     )?
@@ -1030,24 +1030,29 @@ fn directory_bucket_rebuild(
         SUB_A,
         obsolete.intent_digest,
     )
-    let _ = result.unwrap(do_pub(mut seq, mut c, mut witnesses, obsolete, None, random))
-    match refresh_bucket(
-        tasks,
-        clock,
-        source_compiler,
-        mut rebuilt,
-        rebound,
-        mut empty,
-        mut c,
-        witnesses.a.clock_s,
-        None,
+    let obsolete_entry = clone(obsolete.release_entry)
+    let obsolete_facts = clone(obsolete.evidence[0].data)
+    let obsolete_intent = clone(obsolete.evidence[1].data)
+    match do_pub(mut seq, mut c, mut witnesses, obsolete, None, random) {
+        Error(SemverViolation(msg)) if std.string.contains(msg, "invalid publish intent") => {},
+        Ok(..) | Error(..) => return Error("commit accepted a five-field publish body"),
+    }
+    let Ok(pending.Release(obsolete_release)) = pending.decode_release_entry(obsolete_entry) else {
+        return Error("malformed obsolete fixture release entry")
+    }
+    match directory_facts.decode(
+        obsolete_release,
+        0,
+        obsolete_facts,
+        obsolete_intent,
+        "https://pkg.example",
     ) {
         Error(e) if e == "invalid publish intent" => {},
         Ok(..)
             | Error(
                 ..,
             ) => return Error(
-            "directory replay accepted a five-field publish body or failed elsewhere",
+            "directory decode accepted a five-field publish body or failed elsewhere",
         ),
     }
     let _ = take c

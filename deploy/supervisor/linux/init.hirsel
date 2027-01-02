@@ -3,6 +3,9 @@
 // stdin or let an exec'd service keep the CLOEXEC control descriptor.
 const policy: Inline[u64, 4] = [0x6765722f74706f2f, 0x75732f7972747369, 0x726f736976726570, 0]
 
+// "cgroup2"
+const cgroup2_fs: Inline[u64, 1] = [0x003270756f726763]
+
 @private_kernel
 fn dispatch(header: u64, data: u64, size: u64, reply: u64) -> bool noalloc {
     let op = rt.load64(header)
@@ -51,9 +54,13 @@ fn dispatch(header: u64, data: u64, size: u64, reply: u64) -> bool noalloc {
     } else if op == 8 && count == 2 {
         different_mount(path, other, true) && unused(other)
     } else if op == 9 && count == 3 {
+        // Detach the pre-existing /sys/fs/cgroup/unified mount before mounting
+        // cgroup2 on /sys/fs/cgroup so /proc/self/mountinfo has no shadowed
+        // earlier cgroup2 entry.
         rt.syscall(272, 0x20000) == 0
             && rt.syscall(165, 0, path, 0, 0x44000, 0) == 0
-            && rt.syscall(165, other, third, 0, 4096, 0) == 0
+            && rt.syscall(166, other, 2) == 0
+            && rt.syscall(165, rt.global(cgroup2_fs), third, rt.global(cgroup2_fs), 14, 0) == 0
     } else if op == 10 && count == 6 {
         delegate(w, a)
     } else if op == 11 && count == 4 {

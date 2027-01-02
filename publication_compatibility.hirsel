@@ -6,8 +6,9 @@ pub type Change: key + send = Unchanged | Additive | Breaking
 fn validate_authority(raw: String) -> Result[(), String] {
     let card = directory_facts.object(raw)?
     for (_, reached) in directory_facts.object(directory_facts.member(card, "reached")?)? {
-        for kind in directory_facts.strings(directory_facts.member(
-            directory_facts.object(reached)?, "kinds")?)? {
+        for kind in directory_facts.strings(
+            directory_facts.member(directory_facts.object(reached)?, "kinds")?,
+        )? {
             if !registry_auth.authority_kind(kind) {
                 return Error("unknown reached authority")
             }
@@ -48,18 +49,32 @@ pub fn surface(data: Bytes) -> Result[directory_facts.Facts, String] {
     for raw in directory_facts.array(directory_facts.member(api, "modules")?)? {
         let module_fields = directory_facts.object(raw)?
         let mut path = string.new()
-        std.string.join(mut path, directory_facts.strings(
-            directory_facts.member(module_fields, "path")?)?, "/")
+        std.string.join(
+            mut path,
+            directory_facts.strings(directory_facts.member(module_fields, "path")?)?,
+            "/",
+        )
         for item in directory_facts.array(directory_facts.member(module_fields, "items")?)? {
             let export = directory_facts.object(item)?
-            list.push(mut exports, directory_facts.Export(module_path: clone(path),
-                name: directory_facts.text(export, "name")?,
-                definition: directory_facts.text(export, "definition")?,
-                signature: directory_facts.text(export, "signature")?, item: take item))
+            list.push(
+                mut exports,
+                directory_facts.Export(
+                    module_path: clone(path),
+                    name: directory_facts.text(export, "name")?,
+                    definition: directory_facts.text(export, "definition")?,
+                    signature: directory_facts.text(export, "signature")?,
+                    item: clone(item),
+                ),
+            )
         }
     }
-    Ok(directory_facts.Facts(ceilings: map.new(), authority: take authority,
-        bindings: take bindings, exports: take exports))
+    Ok(directory_facts.Facts(
+        ceilings: map.new(),
+        authority: take authority,
+        bindings: take bindings,
+        exports: take exports,
+        module_docs: map.new(),
+    ))
 }
 
 fn export_signatures(facts: directory_facts.Facts) -> Map[String, String] {
@@ -101,8 +116,11 @@ pub fn classify(before: directory_facts.Facts, after: directory_facts.Facts) -> 
     }
 }
 
-fn required(change: Change, before: (String, String, String), after: (String, String, String)) ->
-    Result[(), String] {
+fn required(
+    change: Change,
+    before: (String, String, String),
+    after: (String, String, String),
+) -> Result[(), String] {
     let (before_major, before_minor, _) = before
     let (after_major, after_minor, _) = after
     match change {
@@ -130,13 +148,21 @@ fn required(change: Change, before: (String, String, String), after: (String, St
     }
 }
 
-pub fn check(previous_version: String, previous: directory_facts.Facts, current_version: String,
-    current: directory_facts.Facts) -> Result[(), String] {
-    let old = registry_auth.semver.parse(previous_version) ?=> |_| "historical release has invalid SemVer"
+pub fn check(
+    previous_version: String,
+    previous: directory_facts.Facts,
+    current_version: String,
+    current: directory_facts.Facts,
+) -> Result[(), String] {
+    let old = registry_auth.semver.parse(previous_version)
+        ?=> |_| "historical release has invalid SemVer"
     let new = registry_auth.semver.parse(current_version) ?=> |_| "release has invalid SemVer"
-    if registry_auth.semver.ordered(old, new) != Greater {
+    if registry_auth.semver.ordered(old, new) != Less {
         return Error("published version must be greater than the previous release")
     }
-    required(classify(previous, current), registry_auth.semver.components(old),
-        registry_auth.semver.components(new))
+    required(
+        classify(previous, current),
+        registry_auth.semver.components(old),
+        registry_auth.semver.components(new),
+    )
 }

@@ -792,8 +792,11 @@ fn put_exact(
     }
 }
 
-fn publication_evidence(req: PublishRequest, facts_digest: String, intent_digest: String) -> Result[
-    (Bytes, Bytes), Error] {
+fn publication_evidence(
+    req: PublishRequest,
+    facts_digest: String,
+    intent_digest: String,
+) -> Result[(Bytes, Bytes), Error] {
     let mut facts: Option[Bytes] = None
     let mut intent: Option[Bytes] = None
     for evidence in req.evidence {
@@ -823,7 +826,10 @@ fn same_package(a: pending.ReleaseRecord, scope: String, package: String) -> boo
     }
 }
 
-fn previous_release(seq: Sequencer, identity: String) -> Result[Option[pending.ReleaseRecord], Error] {
+fn previous_release(
+    seq: Sequencer,
+    identity: String,
+) -> Result[Option[pending.ReleaseRecord], Error] {
     let Some(scope) = registry_auth.scope_of_identity(identity) else {
         return Error(SemverViolation("release identity has no package scope"))
     }
@@ -835,13 +841,13 @@ fn previous_release(seq: Sequencer, identity: String) -> Result[Option[pending.R
         if !same_package(candidate, scope, package) {
             continue
         }
-        let version = registry_auth.semver.parse(candidate.version) ?=> |_| Error(SemverViolation(
-            "historical release has invalid SemVer"))
+        let version = registry_auth.semver.parse(candidate.version)
+            ?=> |_| SemverViolation("historical release has invalid SemVer")
         let choose = match view selected {
             None => true,
             Some(old) => {
-                let previous = registry_auth.semver.parse(old.version) ?=> |_| Error(SemverViolation(
-                    "historical release has invalid SemVer"))
+                let previous = registry_auth.semver.parse(old.version)
+                    ?=> |_| SemverViolation("historical release has invalid SemVer")
                 registry_auth.semver.ordered(version, previous) == Greater
             },
         }
@@ -852,22 +858,51 @@ fn previous_release(seq: Sequencer, identity: String) -> Result[Option[pending.R
     Ok(take selected)
 }
 
-fn check_publication_api(mut client: s3.Client, seq: Sequencer, req: PublishRequest,
-    release: pending.ReleaseFields, deadline_ns: u64) -> Result[(), Error] waits {
-    let _ = registry_auth.semver.parse(clone(release.version)) ?=> |_| Error(SemverViolation("release has invalid SemVer"))
-    let (current_data, intent_data) = publication_evidence(req, clone(release.facts_digest),
-        clone(release.auth.intent_digest))?
-    if pending.sha256_hex(current_data) != release.facts_digest { return Error(SemverViolation("checked API evidence digest mismatch")) }
-    let (_, current) = directory_facts.decode(clone(release), 0, current_data, intent_data,
-        clone(seq.registry_origin)) ?=> |message| Error(SemverViolation(
-        "current checked API evidence refused: \(message)"))
-    let Some(previous) = previous_release(seq, clone(release.identity))? else { return Ok(()) }
+fn check_publication_api(
+    mut client: s3.Client,
+    seq: Sequencer,
+    req: PublishRequest,
+    release: pending.ReleaseFields,
+    deadline_ns: u64,
+) -> Result[(), Error] waits {
+    let _ = registry_auth.semver.parse(clone(release.version))
+        ?=> |_| SemverViolation("release has invalid SemVer")
+    let (
+        current_data,
+        intent_data,
+    ) = publication_evidence(req, clone(release.facts_digest), clone(release.auth.intent_digest))?
+    if pending.sha256_hex(current_data) != release.facts_digest {
+        return Error(SemverViolation("checked API evidence digest mismatch"))
+    }
+    let (
+        _,
+        current,
+    ) = directory_facts.decode(
+        clone(release),
+        0,
+        current_data,
+        intent_data,
+        clone(seq.registry_origin),
+    )
+        ?=> |message| SemverViolation("current checked API evidence refused: \(message)")
+    let Some(previous) = previous_release(seq, clone(release.identity))? else {
+        return Ok(())
+    }
     let mut evidence_key = string.from("e/")
     string.push(mut evidence_key, previous.facts_digest)
-    let (_, historical_data) = checkpoint.fetch_object(mut client, take evidence_key, 4096, 67108864, deadline_ns) ?=> |_| Error(SemverViolation("historical checked API evidence is missing"))
-    if pending.sha256_hex(historical_data) != previous.facts_digest { return Error(SemverViolation("historical checked API evidence digest mismatch")) }
-    let historical = publication_compatibility.surface(historical_data) ?=> |message| Error(SemverViolation("historical checked API evidence refused: \(message)"))
-    publication_compatibility.check(previous.version, historical, release.version, current) ?=> |message| Error(SemverViolation(take message))
+    let (
+        _,
+        historical_data,
+    ) = checkpoint.fetch_object(mut client, evidence_key, 4096, 67108864, deadline_ns)
+        ?=> |_| SemverViolation("historical checked API evidence is missing")
+    if pending.sha256_hex(historical_data) != previous.facts_digest {
+        return Error(SemverViolation("historical checked API evidence digest mismatch"))
+    }
+    let historical = publication_compatibility.surface(historical_data)
+        ?=> |message| SemverViolation("historical checked API evidence refused: \(message)")
+    publication_compatibility.check(previous.version, historical, release.version, current)
+        ?=> |message| SemverViolation(take message)
+    Ok(())
 }
 
 fn store_evidence_list(

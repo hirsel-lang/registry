@@ -235,8 +235,54 @@ fn authority_change(before_raw: String, after_raw: String) -> Change {
     }
 }
 
+fn bindings_change(before_raw: String, after_raw: String) -> Change {
+    if before_raw == after_raw {
+        return Unchanged
+    }
+    let Ok(before) = directory_graph.bindings(before_raw) else {
+        return Breaking
+    }
+    let Ok(after) = directory_graph.bindings(after_raw) else {
+        return Breaking
+    }
+    if list.len(before) != list.len(after) {
+        return Breaking
+    }
+    let mut added = false
+    for i in 0 .. list.len(before) {
+        let b = view before[i]
+        let a = view after[i]
+        if b.alias != a.alias || b.identity != a.identity || b.tag != a.tag {
+            return Breaking
+        }
+        if b.floor_version != a.floor_version {
+            match (b.floor_version, a.floor_version) {
+                (Some(bf), Some(af)) => {
+                    let Ok(bv) = registry_auth.semver.parse(bf) else {
+                        return Breaking
+                    }
+                    let Ok(av) = registry_auth.semver.parse(af) else {
+                        return Breaking
+                    }
+                    if registry_auth.semver.ordered(av, bv) == Less {
+                        return Breaking
+                    }
+                    added = true
+                },
+                (None, None) | (Some(_), None) | (None, Some(_)) => return Breaking,
+            }
+        }
+    }
+    if added {
+        Additive
+    } else {
+        Unchanged
+    }
+}
+
 pub fn classify(before: directory_facts.Facts, after: directory_facts.Facts) -> Change {
-    if before.bindings != after.bindings {
+    let bind = bindings_change(before.bindings, after.bindings)
+    if bind == Breaking {
         return Breaking
     }
     let auth = authority_change(before.authority, after.authority)
@@ -244,7 +290,7 @@ pub fn classify(before: directory_facts.Facts, after: directory_facts.Facts) -> 
         return Breaking
     }
     let mut old = export_signatures(before)
-    let mut added = auth == Additive
+    let mut added = bind == Additive || auth == Additive
     let mut breaking = false
     for export in after.exports {
         match map.remove(mut old, export.definition) {

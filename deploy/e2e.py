@@ -595,24 +595,34 @@ def source_line(tree, path, needle):
     raise Failure(f"{tree / path} has no {needle!r}")
 
 
+def package_major(tree):
+    match = re.search(r'version:\s*"([0-9]+)\.', (tree / "hirsel.hdata").read_text())
+    require(match is not None, f"{tree / 'hirsel.hdata'} has no version")
+    return match.group(1)
+
+
 def known_answers(front, scope, trees):
     """Five answers read off the pinned sources, not off the code under test. SCOPE maps each
     package to the scope that published it."""
+    csv_id = f"{scope['csv']}/csv@{package_major(trees['csv'])}"
+    cron_id = f"{scope['cron']}/cron@{package_major(trees['cron'])}"
     packages, _, _ = tool(front, "search", {"query": "csv", "limit": 10})
-    require(packages and packages[0]["identity"] == f"{scope['csv']}/csv@1",
+    require(packages and packages[0]["identity"] == csv_id,
             f"search csv: first hit {packages[:1]}")
     packages, _, _ = tool(front, "search", {"query": "cron schedule", "limit": 10})
-    require(packages and packages[0]["identity"] == f"{scope['cron']}/cron@1",
+    require(packages and packages[0]["identity"] == cron_id,
             f"search 'cron schedule': first hit {packages[:1]}")
     symbols, _, _ = tool(front, "symbol_search", {"query": "parse", "limit": 50})
     found = {(h["identity"], h["location"]["path"], h["location"]["line"]) for h in symbols["hits"]}
     for package, path, needle in (("cron", "cron.hirsel", "pub fn parse("),
                                   ("decimal", "decimal.hirsel", "pub fn parse(")):
-        want = (f"{scope[package]}/{package}@1", path, source_line(trees[package], path, needle))
+        pkg_id = f"{scope[package]}/{package}@{package_major(trees[package])}"
+        want = (pkg_id, path, source_line(trees[package], path, needle))
         require(want in found, f"symbol_search parse: no {want} in {sorted(found)}")
     code, _, _ = tool(front, "code_search", {"query": "parse_tree", "limit": 50})
     found = {(h["identity"], h["path"], h["line"]) for h in code["hits"]}
-    want = (f"{scope['json_value']}/json_value@1", "json_value.hirsel",
+    jv_id = f"{scope['json_value']}/json_value@{package_major(trees['json_value'])}"
+    want = (jv_id, "json_value.hirsel",
             source_line(trees["json_value"], "json_value.hirsel", "fn parse_tree("))
     require(want in found, f"code_search parse_tree: no {want} in {sorted(found)}")
     status, _, page, _ = front.request("GET", "/search?q=csv", accept="text/html")
@@ -800,7 +810,7 @@ def o7_failures(result):
     return failures
 
 
-def degraded(unit, front, alice, scope, source, work, logs):
+def degraded(unit, front, alice, scope, csv_identity, source, work, logs):
     """4430 risk 5: a refused projection keeps the old pin serving and says so."""
     _, fields, _, _ = front.request("GET", "/v1/discovery/ready")
     size = release_head(fields)
@@ -832,7 +842,7 @@ def degraded(unit, front, alice, scope, source, work, logs):
     require(release_head(fields) == size,
             f"degraded leg: serving head {fields.get('hirsel-release-head')}, old pin was {size}")
     packages, _, _ = tool(front, "search", {"query": "csv", "limit": 10})
-    require(packages and packages[0]["identity"] == f"{scope}/csv@1",
+    require(packages and packages[0]["identity"] == csv_identity,
             "degraded leg: the old pin stopped answering search")
     refusal = logs.full()
     unit.command(f"discovery {STORE_BYTES}")
@@ -1280,7 +1290,8 @@ def main():
         log(f"O7: {json.dumps(result)}")
 
         # 4. The degraded leg (after O7, whose Full( count it must not touch).
-        summary["degraded"] = degraded(unit, front, users[0], scopes[0], degraded_dir, work, logs)
+        summary["degraded"] = degraded(unit, front, users[0], scopes[0], identity(by_name["csv"]),
+                                       degraded_dir, work, logs)
         log(f"degraded leg: {summary['degraded']}")
 
         peak, oom = memory(registry)
